@@ -328,4 +328,12 @@ export const dataCorrections = {
     "proofs": ["none"],
     "anonymize": true
   },
+  "jTewpKwyOo_3": {
+    "permalink": "/id/jTewpKwyOo_3",
+    "change": "remove",
+    "request": "child",
+    "reason": "cnil-art-85",
+    "proofs": ["none"],
+    "anonymize": true
+  },
 };
