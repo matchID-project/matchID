@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import express from 'express';
 
 const bullMocks = vi.hoisted(() => ({
@@ -197,4 +197,75 @@ describe('BullMQ Redis memory bounds (streams.events.maxLen & chunks cleanup)', 
       expect.objectContaining({ skipMetasUpdate: true }),
     ]);
   });
+});
+
+describe('ProcessStream batch flush when the stream ends', () => {
+  const originalConcurrency = process.env.BACKEND_CHUNK_CONCURRENCY;
+
+  beforeEach(() => {
+    process.env.BACKEND_CHUNK_CONCURRENCY = '3';
+    bullMocks.chunkAdd.mockReset();
+    bullMocks.chunkAdd.mockImplementation((jobId: string, data: any) => Promise.resolve({
+      id: jobId,
+      waitUntilFinished: () => Promise.resolve([
+        data.chunk.map((request: any) => ({ metadata: request.metadata, results: [] })),
+      ]),
+      remove: () => Promise.resolve(undefined),
+    }));
+  });
+
+  afterEach(() => {
+    if (originalConcurrency === undefined) {
+      delete process.env.BACKEND_CHUNK_CONCURRENCY;
+    } else {
+      process.env.BACKEND_CHUNK_CONCURRENCY = originalConcurrency;
+    }
+  });
+
+  const runProcessStream = (rows: number): Promise<{ pushed: any[]; job: any }> => new Promise((resolve, reject) => {
+    const job = {
+      id: 'a1b2c3d4e5f6',
+      data: { totalRows: rows, candidateNumber: 1, esIndex: 'deces-test', dateFormatA: 'dd/MM/yyyy' },
+      opts: { priority: 1 },
+      updateProgress: vi.fn(),
+    };
+    const stream = new ProcessStream(job as any, { Prenom: 'firstName' });
+    const pushed: any[] = [];
+    stream.on('data', (record: any) => pushed.push(record));
+    stream.on('error', reject);
+    stream.on('end', () => resolve({ pushed, job }));
+    for (let index = 0; index < rows; index += 1) {
+      stream.write({ Prenom: `Prenom${index + 1}` });
+    }
+    stream.end();
+  });
+
+  const expectedChunkSizes = (rows: number): number[] => {
+    const sizes: number[] = [];
+    for (let remaining = rows; remaining > 0; remaining -= 50) {
+      sizes.push(Math.min(50, remaining));
+    }
+    return sizes;
+  };
+
+  it.each([49, 50, 51, 100, 150, 200])(
+    'delivers every row and every pending batch for %i rows',
+    async (rows) => {
+      const { pushed, job } = await runProcessStream(rows);
+      const chunkCalls = bullMocks.chunkAdd.mock.calls as [string, any][];
+      const headers = pushed.filter((record: any) => record.metadata && record.metadata.mapping);
+      const results = pushed.filter((record: any) => record.metadata && record.metadata.sourceLineNumber !== undefined);
+      const sizes = expectedChunkSizes(rows);
+
+      expect(headers).toHaveLength(1);
+      expect(headers[0].metadata.header).toEqual(['Prenom']);
+      expect(results.map((record: any) => record.metadata.sourceLineNumber)).toEqual(
+        Array.from({ length: rows }, (_, index) => index + 1),
+      );
+      expect(pushed).toHaveLength(rows + 1);
+      expect(chunkCalls.map(([jobId]) => jobId)).toEqual(sizes.map((_, index) => `a1b2c3d4e5f6-${index}`));
+      expect(chunkCalls.map(([, data]) => data.chunk.length)).toEqual(sizes);
+      expect(job.updateProgress).toHaveBeenLastCalledWith({ rows, percentage: 100 });
+    },
+  );
 });
