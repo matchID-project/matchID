@@ -392,7 +392,9 @@ export class ProcessStream extends Transform {
               .catch(err => callback(err));
           return;
       }
-      callback();
+      this.flushRecords(this.batchNumber)
+          .then(() => callback())
+          .catch(err => callback(err));
   }
 
   pushRecords(records: Record[]): void {
