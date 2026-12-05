@@ -203,6 +203,12 @@ describe('data.gouv download link', () => {
   const repoFile = (file) => path.resolve(root, '../..', file);
   const repoCheckout = fs.existsSync(repoFile('deploy/k8s/base/deces-ui.configmap.yaml')) &&
     fs.existsSync(repoFile('Makefile'));
+  const repoMakefiles = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
+    if (['.git', 'node_modules'].includes(entry.name)) return [];
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) return repoMakefiles(full);
+    return entry.name === 'Makefile' ? [full] : [];
+  });
 
   it('the bundle path has a single definition, owned by this package', () => {
     const exported = read('Makefile').match(/^export DATAGOUV_PROXY_PATH \?= (\S+)$/m);
@@ -223,9 +229,13 @@ describe('data.gouv download link', () => {
     const runtime = configmap.match(/^\s*DATAGOUV_PROXY_PATH: "([^"]+)"$/m);
     expect(runtime, 'the deces-ui configmap must set DATAGOUV_PROXY_PATH').not.toBeNull();
     expect(exported[1]).toBe(runtime[1]);
-    // A second definition at the repository root is what made the bundle and
-    // the nginx disagree in production.
-    expect(fs.readFileSync(repoFile('Makefile'), 'utf8')).not.toMatch(/^export DATAGOUV_PROXY_PATH/m);
+    // A second definition anywhere in the Makefile set brought the two values
+    // apart in production: the one carried by the backend Makefile was
+    // included after this one and won every build started from the root.
+    const owners = repoMakefiles(repoFile('.'))
+      .filter(file => /^\s*(export\s+)?DATAGOUV_PROXY_PATH\s*[:+?]?=/m.test(fs.readFileSync(file, 'utf8')))
+      .map(file => path.relative(repoFile('.'), file).split(path.sep).join('/'));
+    expect(owners).toEqual(['packages/deces-ui/Makefile']);
     // 1r/m was the prod override that turned two clicks into an error page.
     expect(configmap).toMatch(/^\s*API_DOWNLOAD_LIMIT_RATE: "30r\/m"$/m);
   });

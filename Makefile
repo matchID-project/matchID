@@ -185,6 +185,12 @@ release-context:
 	@echo RELEASE_TAG_PREFIX=${RELEASE_TAG_PREFIX}
 	@echo APP_DNS_TARGET=${APP_DNS_TARGET}
 
+# Path baked into the deces-ui bundle and read by its nginx at runtime, as
+# evaluated with every package Makefile included. Asserted by
+# deploy/k8s/tests/datagouv-proxy-path.sh.
+datagouv-proxy-path:
+	@echo ${DATAGOUV_PROXY_PATH}
+
 config-minimal:
 	@if [ ! -d "${TOOLS_PATH}" ];then\
 		echo "missing tools package at ${TOOLS_PATH}";\

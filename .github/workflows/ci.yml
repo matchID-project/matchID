@@ -315,6 +315,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      - name: Check the data.gouv proxy path of the bundle
+        run: bash deploy/k8s/tests/datagouv-proxy-path.sh
       - name: Run deces-ui unit tests
         run: make -C packages/deces-ui frontend-unit-test
       - name: Config
