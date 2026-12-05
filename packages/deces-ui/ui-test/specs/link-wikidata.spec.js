@@ -25,12 +25,12 @@ test.describe('bulk matching (/link)', () => {
 
     await test.step('register by email and log in with the OTP from MailDev', async () => {
       await page.locator('input[type="email"]#email').fill(email);
-      await page.locator('button[type="submit"]').first().click();
+      await page.locator('button[title="Valider le courriel"]').click();
       const code = await getOtp(email);
       const otp = page.locator('input[type="text"]#emailOTP');
       await expect(otp).toBeVisible();
       await otp.fill(code);
-      await page.locator('button[type="submit"]').first().click();
+      await page.locator('button[title="Valider pour s\'identifier"]').click();
     });
 
     await test.step('start the job and wait for matched rows', async () => {
