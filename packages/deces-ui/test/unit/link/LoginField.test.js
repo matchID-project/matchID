@@ -67,13 +67,14 @@ describe('LoginField (inline email OTP login on /link)', () => {
     expect(registerCalls(fetchMock)).toHaveLength(0);
   });
 
-  it('LK-183 a failed registration (valid:false) shows the backend message in red and stays on the email stage', async () => {
+  it('LK-183 a failed registration (valid:false) shows the backend message and keeps the code field', async () => {
     stubFetch({ 'POST /deces/api/v1/register': () => jsonResponse({ valid: false, msg: 'Coudn\'t send mail' }, 422) });
     render(LoginField, { button: true });
     await submitEmail('bob@example.org');
     await waitFor(() => expect(document.querySelector('p.rf-error-text').textContent.trim()).toBe('Coudn\'t send mail'));
-    expect(email().closest('.rf-input-group').classList.contains('rf-input-group--error')).toBe(true);
-    expect(otp()).toBeNull();
+    // The answer may follow a mail that did leave: the code must stay enterable.
+    expect(otp()).not.toBeNull();
+    expect(document.querySelector('label[for="emailOTP"]').textContent.trim()).toBe('Code de validation');
   });
 
   it('LK-184 a successful registration switches to the OTP stage "Code de validation" with its hint', async () => {

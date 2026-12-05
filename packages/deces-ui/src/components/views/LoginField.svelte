@@ -1,5 +1,5 @@
 <div style={style}>
-    {#if (!emailSent || (emailSent && !emailSent.valid) || $user)}
+    {#if ($user || !codeSent)}
         <div
             class="rf-input-group"
             class:rf-input-group--valid={email && emailSent}
@@ -100,10 +100,16 @@
             {/if}
             </form>
             {#if (!emailOTP)}
-                <p class="rf-valid-text rf-text--left">
-                    Un code vous a été envoyé à l'adresse<br>
-                    indiquée pour valider votre identité
-                </p>
+                {#if (emailSent && emailSent.valid === false)}
+                    <p class="rf-error-text rf-text--xs rf-text--left">
+                        {emailSent.msg}
+                    </p>
+                {:else}
+                    <p class="rf-valid-text rf-text--left">
+                        Un code vous a été envoyé à l'adresse<br>
+                        indiquée pour valider votre identité
+                    </p>
+                {/if}
             {:else if (emailValidate === false)}
                 <p class="rf-error-text rf-text--left">
                     Le code d'accès n'est pas valide<br>
@@ -122,6 +128,9 @@
     export let button = false;
     let email;
     let emailSent;
+    // Set once /register has answered: the code field is then always available,
+    // even if the answer reports an error, so a user whose code left can enter it.
+    let codeSent = false;
     let emailOTP;
     let emailValidate;
     $: if ($user) { email = $user;}
@@ -173,6 +182,7 @@
                 }).then(async (response) => {
                     await response.json().then((json) => {
                         emailSent = json;
+                        codeSent = true;
                     });
                 })
             } else {

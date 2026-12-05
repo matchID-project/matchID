@@ -155,14 +155,6 @@ export const sendOTP = async (email: string): Promise<sendOTPResponse> => {
       }
 
       const code = generateOtpCode();
-      const hash = crypto.createHash('sha256').update(email).digest('hex').substring(0, 16);
-      await transporter.sendMail({
-          subject: `Validez votre identité - ${process.env.APP_DNS} - ${hash}`,
-          text: `Votre code, valide 6 heures: ${code}`,
-          from: process.env.API_EMAIL,
-          to: `${email}`,
-      } as any);
-
       const entry: OTPEntry = {
         code,
         lastSendTime: Date.now(),
@@ -171,11 +163,34 @@ export const sendOTP = async (email: string): Promise<sendOTPResponse> => {
       try {
         await writeOtpEntry(email, entry);
       } catch (err) {
-        // Mail already left — but we cannot validate without persistence.
-        // Surface the failure rather than pretending success.
+        // Nothing was sent yet: refuse before the mail leaves, so the user
+        // never receives a code that could not be stored.
         log({ error: 'Redis unreachable in sendOTP (write)', details: (err)?.message });
         return {
           msg: "Service temporairement indisponible",
+          valid: false
+        };
+      }
+
+      const hash = crypto.createHash('sha256').update(email).digest('hex').substring(0, 16);
+      try {
+        await transporter.sendMail({
+            subject: `Validez votre identité - ${process.env.APP_DNS} - ${hash}`,
+            text: `Votre code, valide 6 heures: ${code}`,
+            from: process.env.API_EMAIL,
+            to: `${email}`,
+        } as any);
+      } catch (err) {
+        // The code is stored but undelivered: drop it, so the user gets a clear
+        // error and can ask for a new code instead of holding a dead one.
+        try {
+          await deleteOtpEntry(email);
+        } catch (cleanupErr) {
+          log({ error: 'Redis unreachable in sendOTP (cleanup)', details: (cleanupErr)?.message });
+        }
+        log({ error: 'Mail delivery failed in sendOTP', details: (err)?.message });
+        return {
+          msg: "Erreur lors de l'envoi du code par mail",
           valid: false
         };
       }
