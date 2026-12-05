@@ -11,11 +11,11 @@ const catalogResponse = (body, status = 200) => ({ status, json: async () => bod
 
 const resources = () => ({
   resources: [
-    { title: 'deces-2020.txt', url: '/data.gouv.fr/resources/fichier/deces-2020.txt' },
-    { title: 'deces-2021-m01.txt', url: '/data.gouv.fr/resources/fichier/deces-2021-m01.txt' },
-    { title: 'documentation.pdf', url: '/data.gouv.fr/resources/fichier/documentation.pdf' },
+    { id: 'id-2020', title: 'deces-2020.txt', url: '/data.gouv.fr/resources/fichier/deces-2020.txt' },
+    { id: 'id-2021-m01', title: 'deces-2021-m01.txt', url: '/data.gouv.fr/resources/fichier/deces-2021-m01.txt' },
+    { id: 'id-doc', title: 'documentation.pdf', url: '/data.gouv.fr/resources/fichier/documentation.pdf' },
     { title: 'deces-1999.txt' },
-    { url: '/data.gouv.fr/resources/fichier/orphan.txt' }
+    { id: 'id-orphan' }
   ]
 });
 
@@ -31,12 +31,25 @@ describe('getDataGouvCatalog', () => {
     const catalog = await getDataGouvCatalog();
     expect(fetchMock).toHaveBeenCalledWith('/data.gouv.fr/catalog', { method: 'GET' });
     expect(catalog).toEqual({
-      2020: '/data.gouv.fr/fichier/deces-2020.txt',
-      '2021-m01': '/data.gouv.fr/fichier/deces-2021-m01.txt',
+      2020: '/data.gouv.fr/id-2020',
+      '2021-m01': '/data.gouv.fr/id-2021-m01',
       // titles that are not "deces-*.txt" are kept as is (pinned)
-      'documentation.pdf': '/data.gouv.fr/fichier/documentation.pdf'
+      'documentation.pdf': '/data.gouv.fr/id-doc'
     });
     expect(get(dataGouvCatalog)).toEqual(catalog);
+  });
+
+  it('IN-205 deces-1978 -> the proxy path and the resource id, not the resource URL', async () => {
+    // The proxy rewrites to /fr/datasets/r/<id>, which only accepts a resource
+    // identifier: the dated file path used before returned a data.gouv 404.
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(catalogResponse({
+      resources: [{
+        id: '2ee50f77-6b54-4b75-849b-1aaeda48b8ed',
+        title: 'deces-1978.txt',
+        url: 'https://static.data.gouv.fr/resources/fichier-des-personnes-decedees/20191209-183422/deces-1978.txt'
+      }]
+    }));
+    expect(await getDataGouvCatalog()).toEqual({ 1978: '/data.gouv.fr/2ee50f77-6b54-4b75-849b-1aaeda48b8ed' });
   });
 
   it('IN-202 later calls return the stored catalog without fetching again', async () => {
