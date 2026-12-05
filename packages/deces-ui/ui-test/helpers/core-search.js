@@ -7,8 +7,8 @@ const origin = `http://${process.env.TEST_HOST || 'localhost'}:${process.env.POR
 /** Backend proxy path baked into the build (BACKEND_PROXY_PATH). */
 const apiPath = process.env.BACKEND_PROXY_PATH || '/deces/api/v1';
 
-/** data.gouv proxy path baked into the build (DATAGOUV_PROXY_PATH). */
-const dataGouvProxyPath = process.env.DATAGOUV_PROXY_PATH || '/deces/api/v0/getDataGouvFile';
+/** data.gouv proxy path baked into the build (DATAGOUV_PROXY_PATH), default of packages/deces-ui/Makefile. */
+const dataGouvProxyPath = process.env.DATAGOUV_PROXY_PATH || '/datagouv';
 
 /** Text of the reference person card in the 2020-m01 test data. */
 const referencePerson = 'DUPONT Jean Pierre';

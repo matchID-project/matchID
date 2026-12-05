@@ -102,7 +102,8 @@ export MONITOR_DIR = ${APP_FRONTEND}/log/instances/${APP_GROUP}-${APP_FRONTEND}-
 export BACKUP_DIR = ${APP_PATH}/backup
 
 # datagouv paths for downloading files
-export DATAGOUV_PROXY_PATH = /${API_PATH}/api/v0/getDataGouvFile
+# DATAGOUV_PROXY_PATH is owned by packages/deces-ui/Makefile and must stay equal
+# to the runtime nginx value of deploy/k8s/base/deces-ui.configmap.yaml.
 export DATAGOUV_CATALOG_URL = https://www.data.gouv.fr/api/1/datasets/${DATASET}/
 export DATAGOUV_RESOURCES_HOST = https://static.data.gouv.fr
 export DATAGOUV_RESOURCES_PATH = resources/${DATASET}

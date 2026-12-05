@@ -8,7 +8,7 @@ const { default: ResultCard } = await import('../../../src/components/views/Resu
 const stores = await import('../../../src/components/tools/stores.js');
 const { getById, searchSubmit } = await import('../../../src/components/tools/search.js');
 
-const catalog = { resources: [{ title: 'deces-2020-m01.txt', url: '/data.gouv.fr/resources/deces-2020-m01.txt' }] };
+const catalog = { resources: [{ id: 'deces-2020-m01-id', title: 'deces-2020-m01.txt', url: '/data.gouv.fr/resources/deces-2020-m01.txt' }] };
 
 const card = (container) => container.querySelector('.rf-card');
 const column = (container) => container.firstElementChild;
@@ -331,7 +331,7 @@ describe('ResultCard', () => {
       const { container } = expanded(person());
       await waitFor(() => expect(tableRows(container, 'Décès')).toContainEqual(['Source INSEE', 'fichier 2020-m01, ligne n°212']));
       const link = screen.getByTitle('source INSEE 2020-m01');
-      expect(link.getAttribute('href')).toBe('/data.gouv.fr/deces-2020-m01.txt');
+      expect(link.getAttribute('href')).toBe('/data.gouv.fr/deces-2020-m01-id');
       expect(link.getAttribute('target')).toBe('_blank');
       expect(link.getAttribute('rel')).toBe('noopener noreferrer');
     });

@@ -7,9 +7,12 @@ let loading = false;
 let c = dataGouvCatalog.subscribe((value) => { myDataGouvCatalog = value });
 
 const dataGouvCatalogURL = '__DATAGOUV_CATALOG_URL__';
+// The proxy only resolves a resource identifier (it rewrites to
+// /fr/datasets/r/<id>), so the download URL is built from the id, not from the
+// resource URL.
+const dataGouvProxyPath = '__DATAGOUV_PROXY_PATH__';
 const dataGouvRewrite = {
-    title: [/deces-(.*).txt/,'$1'],
-    url: ['__DATAGOUV_RESOURCES_URL__', '__DATAGOUV_PROXY_PATH__']
+    title: [/deces-(.*).txt/,'$1']
 };
 
 
@@ -30,8 +33,8 @@ export default async function getDataGouvCatalog() {
         if (resources) {
             let catalog = {};
             resources.map(r => {
-                if (r.url && r.title) {
-                    catalog[r.title.replace(dataGouvRewrite.title[0],dataGouvRewrite.title[1])] = r.url.replace(dataGouvRewrite.url[0], dataGouvRewrite.url[1])
+                if (r.id && r.title) {
+                    catalog[r.title.replace(dataGouvRewrite.title[0],dataGouvRewrite.title[1])] = `${dataGouvProxyPath}/${r.id}`
                 }
             });
             await dataGouvCatalog.update(v => catalog);

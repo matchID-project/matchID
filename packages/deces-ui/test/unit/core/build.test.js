@@ -190,3 +190,43 @@ describe('CO-093 PWA manifest', () => {
     expect(indexHtml).toContain('<link rel="manifest" href="/manifest.json" />');
   });
 });
+
+// The "Source INSEE" link is built at compile time from DATAGOUV_PROXY_PATH,
+// while the nginx answering it reads the same path from its runtime
+// environment. When the two disagree the link falls into the SPA router and
+// shows "Pas de page à l'adresse indiquée" (prod incident of 2026-12-04).
+describe('data.gouv download link', () => {
+  // The k8s manifests and the repository Makefile are outside this package, so
+  // they are missing from the container mount of `frontend-unit-test` (only
+  // packages/deces-ui is mounted at /app). The cross-file invariant is asserted
+  // when the full checkout is available and skipped inside that container.
+  const repoFile = (file) => path.resolve(root, '../..', file);
+  const repoCheckout = fs.existsSync(repoFile('deploy/k8s/base/deces-ui.configmap.yaml')) &&
+    fs.existsSync(repoFile('Makefile'));
+
+  it('the bundle path has a single definition, owned by this package', () => {
+    const exported = read('Makefile').match(/^export DATAGOUV_PROXY_PATH \?= (\S+)$/m);
+    expect(exported, 'packages/deces-ui/Makefile must export DATAGOUV_PROXY_PATH').not.toBeNull();
+    expect(exported[1]).toBe('/datagouv');
+  });
+
+  it('the proxy answers 429, not a raw 503, when the download rate is exceeded', () => {
+    const location = read('nginx/default-run.template')
+      .match(/location ~ "\^<DATAGOUV_PROXY_PATH>\.\*" \{[\s\S]*?\n  \}/)[0];
+    expect(location).toMatch(/limit_req zone=download;/);
+    expect(location).toMatch(/limit_req_status 429;/);
+  });
+
+  it.skipIf(!repoCheckout)('the build path, the runtime path and the rate are the same value', () => {
+    const exported = read('Makefile').match(/^export DATAGOUV_PROXY_PATH \?= (\S+)$/m);
+    const configmap = fs.readFileSync(repoFile('deploy/k8s/base/deces-ui.configmap.yaml'), 'utf8');
+    const runtime = configmap.match(/^\s*DATAGOUV_PROXY_PATH: "([^"]+)"$/m);
+    expect(runtime, 'the deces-ui configmap must set DATAGOUV_PROXY_PATH').not.toBeNull();
+    expect(exported[1]).toBe(runtime[1]);
+    // A second definition at the repository root is what made the bundle and
+    // the nginx disagree in production.
+    expect(fs.readFileSync(repoFile('Makefile'), 'utf8')).not.toMatch(/^export DATAGOUV_PROXY_PATH/m);
+    // 1r/m was the prod override that turned two clicks into an error page.
+    expect(configmap).toMatch(/^\s*API_DOWNLOAD_LIMIT_RATE: "30r\/m"$/m);
+  });
+});
