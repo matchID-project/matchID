@@ -67,24 +67,33 @@ describe('LoginField (inline email OTP login on /link)', () => {
     expect(registerCalls(fetchMock)).toHaveLength(0);
   });
 
-  it('LK-183 a failed registration (valid:false) shows the backend message and keeps the code field', async () => {
-    stubFetch({ 'POST /deces/api/v1/register': () => jsonResponse({ valid: false, msg: 'Coudn\'t send mail' }, 422) });
+  it('LK-183 a failed registration (valid:false) keeps the email and the code field', async () => {
+    const fetchMock = stubFetch({ 'POST /deces/api/v1/register': () => jsonResponse({ valid: false, msg: 'Coudn\'t send mail' }, 422) });
     render(LoginField, { button: true });
     await submitEmail('bob@example.org');
     await waitFor(() => expect(document.querySelector('p.rf-error-text').textContent.trim()).toBe('Coudn\'t send mail'));
     // The answer may follow a mail that did leave: the code must stay enterable.
     expect(otp()).not.toBeNull();
     expect(document.querySelector('label[for="emailOTP"]').textContent.trim()).toBe('Code de validation');
+    // The message sits under the email field, which stays editable: the user can
+    // correct the address or ask for another code.
+    expect(email().closest('.rf-input-group').contains(document.querySelector('p.rf-error-text'))).toBe(true);
+    expect(email().value).toBe('bob@example.org');
+    await fireEvent.submit(email().closest('form'));
+    await flush();
+    expect(registerCalls(fetchMock)).toHaveLength(2);
   });
 
-  it('LK-184 a successful registration switches to the OTP stage "Code de validation" with its hint', async () => {
+  it('LK-184 a successful registration shows the email and the code field together', async () => {
     stubFetch({ 'POST /deces/api/v1/register': { valid: true, msg: 'code sent' } });
     render(LoginField, { button: true });
     await submitEmail('bob@example.org');
     await waitFor(() => expect(otp()).not.toBeNull());
     expect(document.querySelector('label[for="emailOTP"]').textContent.trim()).toBe('Code de validation');
     expect(text()).toContain('Un code vous a été envoyé à l\'adresse indiquée pour valider votre identité');
-    expect(email()).toBeNull();
+    // Same two fields as the Connexion modal (Login.svelte).
+    expect(email()).not.toBeNull();
+    expect(email().value).toBe('bob@example.org');
     expect(screen.getByTitle('Valider pour s\'identifier').type).toBe('submit');
   });
 
@@ -152,14 +161,14 @@ describe('LoginField (inline email OTP login on /link)', () => {
     expect(get(accessToken)).toBeUndefined();
   });
 
-  it('LK-189 focus clears the email (stage 1) and the code (stage 2)', async () => {
+  it('LK-189 focus clears the messages and keeps the address', async () => {
     stubFetch({ 'POST /deces/api/v1/register': { valid: true, msg: 'code sent' } });
     render(LoginField, { button: true });
     await fireEvent.input(email(), { target: { value: 'bob@' } });
     await fireEvent.submit(email().closest('form'));
     expect(text()).toContain('Format email invalide');
     await fireEvent.focus(email());
-    expect(email().value).toBe('');
+    expect(email().value).toBe('bob@');
     expect(text()).not.toContain('Format email invalide');
     await fireEvent.input(email(), { target: { value: 'bob@example.org' } });
     await fireEvent.submit(email().closest('form'));
@@ -167,6 +176,21 @@ describe('LoginField (inline email OTP login on /link)', () => {
     await fireEvent.input(otp(), { target: { value: '12' } });
     await fireEvent.focus(otp());
     expect(otp().value).toBe('');
+  });
+
+  it('LK-206 non-button mode: leaving the email for the code field does not ask for a second code', async () => {
+    const fetchMock = stubFetch({ 'POST /deces/api/v1/register': { valid: true, msg: 'code sent' } });
+    render(LoginField);
+    await typeEmail('bob@example.org');
+    await fireEvent.blur(email());
+    await waitFor(() => expect(otp()).not.toBeNull());
+    expect(registerCalls(fetchMock)).toHaveLength(1);
+    await fireEvent.blur(email());
+    expect(registerCalls(fetchMock)).toHaveLength(1);
+    // A corrected address is registered again on the next blur.
+    await fireEvent.input(email(), { target: { value: 'bob2@example.org' } });
+    await fireEvent.blur(email());
+    expect(registerCalls(fetchMock)).toHaveLength(2);
   });
 
   it('LK-190 logged in: email disabled and prefilled, "Vous êtes identifié(e)", no buttons', async () => {

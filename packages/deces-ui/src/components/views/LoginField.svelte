@@ -1,61 +1,57 @@
 <div style={style}>
-    {#if ($user || !codeSent)}
-        <div
-            class="rf-input-group"
-            class:rf-input-group--valid={email && emailSent}
-            class:rf-input-group--error={emailSent && emailSent.valid===false}
+    <div
+        class="rf-input-group"
+        class:rf-input-group--valid={email && emailSent}
+        class:rf-input-group--error={emailSent && emailSent.valid===false}
+    >
+        <label
+            class="rf-label rf-text--left"
+            for="email"
+            style="overflow: hidden;text-overflow:ellipsis;position: relative"
         >
-            <label
-                class="rf-label rf-text--left"
-                for="email"
-                style="overflow: hidden;text-overflow:ellipsis;position: relative"
-            >
-                Courriel
-            </label>
-            <form style="display: flex" on:submit|preventDefault={register}>
-            <input
-                id="email"
-                type="email"
-                class:rf-input--valid={emailSent && emailSent.valid}
-                class="rf-input rf-margin-top-0"
-                style="width: 100%"
-                bind:value={email}
-                on:input={() => emailSent = undefined}
-                on:focus={() => {
-                    email = undefined;
-                    emailSent = undefined;
-                }}
-                on:blur={button?null:register}
-                disabled={$user}
-            >
-                {#if button && !$user}
-                    <button
-                        title="Valider le courriel"
-                        type="submit"
-                        class="rf-btn"
-                        style="margin-top: 0px; padding: 0 0.5rem 0 0.5rem; overflow: visible!important;"
-                    >
-                        <Icon icon="ri:send-plane-line" style="margin: 0"/>
-                    </button>
-                {/if}
-            </form>
-            {#if ($user)}
-                <p class="rf-valid-text">
-                    Vous êtes identifié(e)<br>
-                </p>
-            {:else if !emailSent}
-                <p class="rf-text--xs rf-text--left" style="margin-top:.5rem">
-                    Un code d'accès sera envoyé à cette adresse pour valider votre identité
-                </p>
-            {:else if emailSent && !emailSent.valid}
-                <p class="rf-error-text rf-text--xs rf-text--left">
-                    {emailSent.msg}
-                </p>
+            Courriel
+        </label>
+        <form style="display: flex" on:submit|preventDefault={register}>
+        <input
+            id="email"
+            type="email"
+            class:rf-input--valid={emailSent && emailSent.valid}
+            class="rf-input rf-margin-top-0"
+            style="width: 100%"
+            bind:value={email}
+            on:input={() => emailSent = undefined}
+            on:focus={() => emailSent = undefined}
+            on:blur={button?null:registerEmail}
+            disabled={$user}
+        >
+            {#if button && !$user}
+                <button
+                    title="Valider le courriel"
+                    type="submit"
+                    class="rf-btn"
+                    style="margin-top: 0px; padding: 0 0.5rem 0 0.5rem; overflow: visible!important;"
+                >
+                    <Icon icon="ri:send-plane-line" style="margin: 0"/>
+                </button>
             {/if}
-        </div>
-    {:else}
+        </form>
+        {#if ($user)}
+            <p class="rf-valid-text">
+                Vous êtes identifié(e)<br>
+            </p>
+        {:else if !emailSent}
+            <p class="rf-text--xs rf-text--left" style="margin-top:.5rem">
+                Un code d'accès sera envoyé à cette adresse pour valider votre identité
+            </p>
+        {:else if emailSent && !emailSent.valid}
+            <p class="rf-error-text rf-text--xs rf-text--left">
+                {emailSent.msg}
+            </p>
+        {/if}
+    </div>
+    {#if codeSent && !$user}
         <div
-            class="rf-input-group"
+            class="rf-input-group rf-margin-top-1N"
             class:rf-input-group--valid={email && emailValidate}
             class:rf-input-group--error={emailValidate===false}
         >
@@ -100,11 +96,7 @@
             {/if}
             </form>
             {#if (!emailOTP)}
-                {#if (emailSent && emailSent.valid === false)}
-                    <p class="rf-error-text rf-text--xs rf-text--left">
-                        {emailSent.msg}
-                    </p>
-                {:else}
+                {#if (emailSent && emailSent.valid !== false)}
                     <p class="rf-valid-text rf-text--left">
                         Un code vous a été envoyé à l'adresse<br>
                         indiquée pour valider votre identité
@@ -133,6 +125,9 @@
     let codeSent = false;
     let emailOTP;
     let emailValidate;
+    // Address of the last registration attempt, so that leaving the email field
+    // for the code field does not ask for a second code.
+    let registered;
     $: if ($user) { email = $user;}
 
     $: emailValidate = $user;
@@ -169,9 +164,15 @@
         }
     }
 
+    const registerEmail = () => {
+        if (!email || email === registered) return;
+        register();
+    }
+
     const register = () => {
         if (/^\S+\@\S+\.\S+$/.test(email)) {
             if (!$user) {
+                registered = email;
                 fetch('__BACKEND_PROXY_PATH__/register', {
                     method: 'POST',
                     headers: {
