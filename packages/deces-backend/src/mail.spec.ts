@@ -2,10 +2,13 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import nodemailer from 'nodemailer';
 import RedisMock from 'ioredis-mock';
 
-const { disposableMailPath } = vi.hoisted(() => {
+const { disposableMailPath, sendMailMock } = vi.hoisted(() => {
   const path = '/tmp/disposable-mail.test.txt';
   process.env.DISPOSABLE_MAIL = path;
-  return { disposableMailPath: path };
+  return {
+    disposableMailPath: path,
+    sendMailMock: vi.fn(() => Promise.resolve({ accepted: ['ok'], response: 'Accepted (mocked)' })),
+  };
 });
 
 vi.mock('fs', async () => {
@@ -32,7 +35,7 @@ vi.mock('nodemailer', async () => {
     default: {
       ...actual.default,
       createTransport: () => ({
-        sendMail: vi.fn(() => Promise.resolve({ accepted: ['ok'], response: 'Accepted (mocked)' })),
+        sendMail: sendMailMock,
       }),
     },
   };
@@ -52,6 +55,7 @@ beforeAll(() => {
 
 beforeEach(async () => {
   await mockRedis.flushall();
+  sendMailMock.mockClear();
 });
 
 describe('mail.ts - Sending emails', () => {
@@ -150,5 +154,29 @@ describe('mail.ts - Sending emails', () => {
     expect(keys.length).to.equal(1);
     // eslint-disable-next-line @typescript-eslint/no-unused-expressions
     expect(keys[0].includes(email)).to.be.false;
+  })
+
+  it('sendOTP stores the code before sending, so a Redis write failure sends nothing', async () => {
+    // With `noeviction` a saturated Redis only rejects writes: the code used to
+    // leave by mail while its entry could not be stored.
+    const setSpy = vi.spyOn(mockRedis as any, 'set').mockRejectedValueOnce(new Error('OOM command not allowed'));
+    const res = await sendOTP("write-fail@example.com");
+    setSpy.mockRestore();
+
+    expect(res.valid).toBe(false);
+    expect(res.msg).toContain('indisponible');
+    expect(sendMailMock).not.toHaveBeenCalled();
+    expect(await mockRedis.keys('otp:*')).toHaveLength(0);
+  })
+
+  it('sendOTP deletes the stored code when the mail cannot be sent', async () => {
+    sendMailMock.mockRejectedValueOnce(new Error('SMTP down'));
+    const res = await sendOTP("mail-fail@example.com");
+
+    expect(res.valid).toBe(false);
+    expect(res.msg).toContain("Erreur lors de l'envoi");
+    // No dead code left behind: the next request is not held by the rate limit.
+    expect(await mockRedis.keys('otp:*')).toHaveLength(0);
+    expect((await sendOTP("mail-fail@example.com")).valid).toBe(true);
   })
 })

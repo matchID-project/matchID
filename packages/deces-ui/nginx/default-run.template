@@ -36,6 +36,7 @@ server {
       return 405;
     }
     limit_req zone=download;
+    limit_req_status 429;
     rewrite "^<DATAGOUV_PROXY_PATH>/?(.*)?$" <DATAGOUV_RESOURCES_REWRITE_PATH>/$1 break;
     proxy_pass <DATAGOUV_RESOURCES_PROXY>;
     proxy_redirect off;

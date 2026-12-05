@@ -93,7 +93,6 @@ export JOBS=$(abspath ${DATA_DIR}/jobs)
 
 export DATAGOUV_CATALOG_URL = https://www.data.gouv.fr/api/1/datasets/${DATASET}/
 export DATAGOUV_RESOURCES_URL = https://static.data.gouv.fr/resources/${DATASET}
-export DATAGOUV_PROXY_PATH = /${API_PATH}/api/v0/getDataGouvFile
 
 export WIKIDATA_SRC= ${BACKEND_PATH}/tests/wikidata_dead_french.csv
 export WIKIDATA_LINKS=${DATA_DIR}/wikidata.json
