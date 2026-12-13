@@ -14,6 +14,7 @@ import { format } from '@fast-csv/format';
 import { ScoreResult, personFromRequest } from '../score';
 import { getAllUpdates, getAuthorUpdates, updatedFields, resultsFromUpdates, cleanRawUpdates } from '../updatedIds';
 import { sendUpdateConfirmation } from '../mail';
+import { SearchAccessLog, startSearchAccessLog, startSearchRequestLog } from '../searchAccessLog';
 // import getDataGouvCatalog from '../getDataGouvCatalog';
 
 const writeFileAsync = promisify(writeFile);
@@ -94,7 +95,8 @@ export class SearchController extends Controller {
     @Query() size?: number,
     @Query() page?: number,
     @Query() fuzzy?: 'true'|'false',
-    @Query() sort?: string
+    @Query() sort?: string,
+    @Request() request?: express.Request
   ): Promise<Result> {
     if (q || firstName || lastName || legalName || sex || birthDate || birthCity || birthLocationCode || birthPostalCode || birthDepartment || birthCountry || birthGeoPoint || deathDate || deathCity || deathLocationCode || deathPostalCode || deathDepartment || deathCountry || deathGeoPoint || deathAge || lastSeenAliveDate || source || scroll) {
       const requestInput = new RequestInput({q, firstName, lastName, legalName, sex, birthDate, birthCity, birthPostalCode, birthLocationCode, birthDepartment, birthCountry, birthGeoPoint, deathDate, deathCity, deathPostalCode, deathLocationCode, deathDepartment, deathCountry, deathGeoPoint, deathAge, lastSeenAliveDate, source, scroll, scrollId, size, page, fuzzy, sort});
@@ -107,7 +109,8 @@ export class SearchController extends Controller {
         return  { msg: "error - simple and complex request at the same time" };
       }
       const requestBuild = buildRequest(requestInput);
-      const result = await runRequest(requestBuild, scroll);
+      const accessLog = startSearchRequestLog(request?.res, requestInput, requestBuild, Boolean(sort));
+      const result = await runRequest(requestBuild, scroll, accessLog);
       const builtResult = buildResult(result, requestInput)
       this.setStatus(200);
       return  builtResult;
@@ -150,12 +153,13 @@ export class SearchController extends Controller {
         requestInput.size = 1000
       }
       const requestBuild = buildRequest(requestInput);
-      const result = await runRequest(requestBuild, requestInput.scroll);
+      const accessLog = startSearchRequestLog(response, requestInput, requestBuild, Boolean(requestBody.sort));
+      const result = await runRequest(requestBuild, requestInput.scroll, accessLog);
       const builtResult = buildResult(result, requestInput)
 
       if (accept === 'text/csv') {
         if (builtResult.response.total < 500000) {
-          await this.responseJson2Csv(response, builtResult, requestInput, requestBody.headerLang)
+          await this.responseJson2Csv(response, builtResult, requestInput, requestBody.headerLang, accessLog)
         } else {
           this.setStatus(402);
           return  { msg: "error - Too large request:  payment required" };
@@ -169,7 +173,7 @@ export class SearchController extends Controller {
     }
   }
 
-  private async responseJson2Csv(response: express.Response, builtResult: Result, requestInput: RequestInput, headerLang: string): Promise<void> {
+  private async responseJson2Csv(response: express.Response, builtResult: Result, requestInput: RequestInput, headerLang: string, accessLog?: SearchAccessLog): Promise<void> {
     let requestBuild;
     let result;
     response.setHeader('Content-disposition', 'attachment; filename=download.csv');
@@ -215,7 +219,7 @@ export class SearchController extends Controller {
     while ( builtResult.response.persons.length > 0 ) {
       requestInput.scrollId = builtResult.response.scrollId
       requestBuild = buildRequest(requestInput);
-      result = await runRequest(requestBuild, requestInput.scroll);
+      result = await runRequest(requestBuild, requestInput.scroll, accessLog);
       builtResult = buildResult(result, requestInput)
       builtResult.response.persons.forEach((row: any) => {
         csvStream.write([
@@ -236,11 +240,13 @@ export class SearchController extends Controller {
   @Tags('Simple')
   @Get('/id/{id}')
   public async searchId(
-    @Path() id: string
+    @Path() id: string,
+    @Request() request?: express.Request
   ): Promise<Result> {
     const requestInput = new RequestInput({id});
+    const accessLog = startSearchAccessLog(request?.res, 'id_lookup');
     const requestBuild = buildRequest(requestInput);
-    const result = await runRequest(requestBuild, requestInput.scroll);
+    const result = await runRequest(requestBuild, requestInput.scroll, accessLog);
     const builtResult = buildResult(result, requestInput)
     return builtResult
   }
@@ -267,8 +273,9 @@ export class SearchController extends Controller {
     const author = (request as any).user && (request as any).user.user
     const isAdmin = (request as any).user && (request as any).user.scopes && (request as any).user.scopes.includes('admin');
     const requestInput = new RequestInput({id});
+    const accessLog = startSearchAccessLog(request.res, 'id_lookup');
     const requestBuild = buildRequest(requestInput);
-    const result = await runRequest(requestBuild, requestInput.scroll);
+    const result = await runRequest(requestBuild, requestInput.scroll, accessLog);
     const builtResult = buildResult(result, requestInput)
     if (builtResult.response.persons.length > 0) {
       const date = new Date(Date.now()).toISOString()
@@ -385,7 +392,8 @@ export class SearchController extends Controller {
     const isAdmin = (request as any).user && (request as any).user.scopes && (request as any).user.scopes.includes('admin');
     const updates:any = isAdmin ? getAllUpdates() : getAuthorUpdates(author);
     if (Object.keys(updates).length === 0) return []
-    const rawUpdates = await resultsFromUpdates(updates);
+    const accessLog = startSearchAccessLog(request.res, 'id_lookup');
+    const rawUpdates = await resultsFromUpdates(updates, accessLog);
     return await cleanRawUpdates(rawUpdates, updates);
   }
 

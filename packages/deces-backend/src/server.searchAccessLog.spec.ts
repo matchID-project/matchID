@@ -1,0 +1,386 @@
+/* eslint max-classes-per-file: ["error", 2] -- The engine and BullMQ each expose constructors. */
+import { once } from 'node:events';
+import fs from 'node:fs';
+import { request } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { performance } from 'node:perf_hooks';
+import { Writable } from 'node:stream';
+import type { Response } from 'express';
+import supertest from 'supertest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { QUERY_SHAPES } from './searchAccessLog';
+import { app } from './server';
+import { updatedFields } from './updatedIds';
+
+const { search, scroll, msearch, getAlias, writeLog } = vi.hoisted(() => {
+  vi.stubEnv('SEARCH_ENGINE_LABEL', undefined);
+  return {
+    search: vi.fn(), scroll: vi.fn(), msearch: vi.fn(), getAlias: vi.fn(), writeLog: vi.fn<(line: string) => void>(),
+  };
+});
+
+vi.mock('./logger', () => ({ default: { write: writeLog } }));
+vi.mock('@elastic/elasticsearch', () => {
+  class ClientMock {
+    search = search;
+    scroll = scroll;
+    msearch = msearch;
+    indices = { getAlias };
+  }
+  return { Client: ClientMock };
+});
+vi.mock('./authentification', () => ({
+  expressAuthentication: () => Promise.resolve({ user: 'test@example.test', scopes: ['admin'] }),
+}));
+vi.mock('./wikidata', () => ({ wikidata: {} }));
+vi.mock('./mail', async (importOriginal) => ({
+  ...await importOriginal<typeof import('./mail')>(),
+  sendJobUpdate: vi.fn(),
+}));
+vi.mock('bullmq', () => {
+  class QueueMock {
+    getJobs = () => Promise.resolve([]);
+    add = vi.fn();
+    on = vi.fn();
+  }
+  return { Queue: QueueMock, Worker: QueueMock, QueueEvents: QueueMock };
+});
+
+const api = supertest(app);
+const base = '/deces/api/v1';
+const fields = ['query-shape', 'engine', 'engine-time-ms', 'hits', 'page', 'size'];
+const engineResult = { took: 800, _shards: { failed: 0 }, hits: { total: { value: 42, relation: 'eq' }, hits: [] } };
+const partialResults = [
+  ['failed shards', { ...engineResult, _shards: { failed: 1 } }],
+  ['a lower-bound total', { ...engineResult, hits: { ...engineResult.hits, total: { value: 42, relation: 'gte' } } }],
+] as const;
+const firstCompositePage = () => {
+  const first = { firstName: 'Ari', lastName: 'Example' };
+  const last = { firstName: 'Ari', lastName: 'Sample' };
+  return {
+    ...engineResult,
+    aggregations: {
+      firstName_count: { value: 1 }, lastName_count: { value: 2 },
+      bucketResults: { buckets: [{ key: first, doc_count: 40 }, { key: last, doc_count: 2 }], after_key: last },
+    },
+  };
+};
+const lastCompositeAggregation = { bucketResults: { buckets: [] } };
+
+const loggedFields = () => {
+  const lines = writeLog.mock.calls
+    .map(([line]) => JSON.parse(line).backend as Record<string, unknown>)
+    .filter(backend => backend.method !== undefined);
+  expect(lines).toHaveLength(1);
+  const shape = lines[0]['query-shape'];
+  if (shape !== undefined) expect(QUERY_SHAPES).toContain(shape);
+  return Object.fromEntries(Object.entries(lines[0]).filter(([key]) => fields.includes(key)));
+};
+
+describe('search fields in the JSON access log', () => {
+  let clock: number;
+
+  beforeEach(() => {
+    clock = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => clock);
+    writeLog.mockClear();
+    msearch.mockReset();
+    getAlias.mockReset();
+    search.mockReset().mockImplementation(() => {
+      clock += 1.24;
+      return Promise.resolve(engineResult);
+    });
+    scroll.mockReset().mockImplementation(() => {
+      clock += 2.42;
+      return Promise.resolve(engineResult);
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it('exports at most 30 distinct query shapes', () => {
+    expect(QUERY_SHAPES.length).toBeLessThanOrEqual(30);
+    expect(new Set(QUERY_SHAPES).size).toBe(QUERY_SHAPES.length);
+  });
+
+  describe.each([
+    ['name_only', { lastName: 'Example' }],
+    ['name_date', { firstName: 'Ari', lastSeenAliveDate: '17/04/1902' }],
+    ['name_date_place', { firstName: 'Ari', deathDate: '17/04/1902', deathPostalCode: '01230' }],
+    ['filtered', { birthCountry: 'Exampleland' }],
+  ])('GET /search with a %s query', (shape, filters) => {
+    it.each([
+      ['fuzzy', {}],
+      ['fuzzy.sorted', { sort: '[{"score":"desc"}]', page: 3 }],
+      ['exact', { fuzzy: 'false', page: 2 }],
+      ['exact.sorted', { fuzzy: 'false', sort: '[{"deathDate":"asc"}]' }],
+    ])('logs the %s matching and sorting label', async (match, options) => {
+      await api.get(`${base}/search`).query({ ...filters, ...options }).expect(200);
+      expect(loggedFields()).toEqual({
+        'query-shape': `${shape}.${match}`, engine: 'es', 'engine-time-ms': 1.2, hits: 42,
+        page: 'page' in options ? options.page : 1, size: 20
+      });
+    });
+  });
+
+  it('classifies a fuzzy name and date range search with a sort', async () => {
+    await api.get(`${base}/search`).query({
+      firstName: 'Ari', birthDate: '17/04/1902-21/06/1904', fuzzy: 'true', sort: '[{"deathDate":"asc"}]'
+    }).expect(200);
+    expect(loggedFields()['query-shape']).toBe('name_date.fuzzy.sorted');
+  });
+
+  it.each([
+    [{ sex: 'F' }, { match: { SEXE: 'F' } }],
+    [{ birthDate: '1902' }, { prefix: { DATE_NAISSANCE: '1902' } }],
+    [{ birthDate: '17/04/1902-21/06/1904' }, { range: { DATE_NAISSANCE: { gte: '19020417', lte: '19040621' } } }],
+  ])('classifies %j by the emitted non-fuzzy clause', async (filters, clause) => {
+    await api.get(`${base}/search`).query({ ...filters, fuzzy: 'true' }).expect(200);
+    expect(search.mock.calls[0][0].body.query.bool.must[0].function_score.query.bool.must).toEqual([clause]);
+    expect(loggedFields()['query-shape']).toBe('filtered.exact');
+  });
+
+  it('logs a complete structured date as fuzzy when the builder emits a fuzzy clause', async () => {
+    await api.get(`${base}/search`).query({ birthDate: '17/04/1902' }).expect(200);
+    expect(JSON.stringify(search.mock.calls[0][0].body.query)).toContain('"fuzziness":"auto"');
+    expect(loggedFields()['query-shape']).toBe('filtered.fuzzy');
+  });
+
+  it('classifies a full-text search as fuzzy by default', async () => {
+    await api.get(`${base}/search`).query({ q: 'Example 17/04/1902' }).expect(200);
+    expect(loggedFields()).toEqual({
+      'query-shape': 'fulltext.fuzzy', engine: 'es', 'engine-time-ms': 1.2, hits: 42, page: 1, size: 20
+    });
+  });
+
+  it.each([
+    [undefined, 'fulltext.match_all'],
+    ['[{"score":"desc"}]', 'fulltext.match_all.sorted'],
+  ])('classifies unrecognized full text with sort %s without logging the expression', async (sort, shape) => {
+    const q = '1902';
+    await api.get(`${base}/search`).query(sort ? { q, sort } : { q }).expect(200);
+    expect(search.mock.calls[0][0].body.query.bool.must).toEqual([{ match_all: {} }]);
+    const logged = loggedFields();
+    expect(logged['query-shape']).toBe(shape);
+    expect(JSON.stringify(logged)).not.toContain(q);
+  });
+
+  it.each(['get', 'post'] as const)('omits the sorted suffix for an empty effective %s sort', async method => {
+    const path = `${base}/search`;
+    const response = method === 'get'
+      ? api.get(path).query({ lastName: 'Example', sort: '[{}]' })
+      : api.post(path).send({ lastName: 'Example', sort: [{}] });
+    await response.expect(200);
+    expect(search.mock.calls[0][0].body.sort).toEqual([]);
+    expect(loggedFields()['query-shape']).toBe('name_only.fuzzy');
+  });
+
+  it.each([
+    [undefined, 'es'], ['es', 'es'], ['surch', 'surch'], ['unexpected-engine', 'unknown'], ['', 'unknown']
+  ])('validates the engine label %j once when the module loads', async (configured, expected) => {
+    vi.stubEnv('SEARCH_ENGINE_LABEL', configured);
+    vi.resetModules();
+    const { startSearchAccessLog } = await import('./searchAccessLog');
+    vi.stubEnv('SEARCH_ENGINE_LABEL', 'changed-after-startup');
+    const logged = startSearchAccessLog({ locals: {} } as Response, 'agg');
+    expect(logged?.engine).toBe(expected);
+  });
+
+  it('logs only labels and paging/engine numbers from a POST with personal values', async () => {
+    const personalValues = {
+      firstName: 'Ari', lastName: 'Example', birthDate: '17/04/1902-21/06/1904', birthCity: 'Exampleville'
+    };
+    await api.post(`${base}/search`).send({
+      ...personalValues, fuzzy: false, sort: [{ deathDate: 'asc' }], page: 3, size: 12
+    }).expect(200);
+    const logged = loggedFields();
+    expect(logged).toEqual({
+      'query-shape': 'name_date_place.exact.sorted', engine: 'es', 'engine-time-ms': 1.2, hits: 42, page: 3, size: 12
+    });
+    const serialized = JSON.stringify(logged);
+    for (const value of [...Object.values(personalValues), ...personalValues.birthDate.split('-'), 'deathDate']) {
+      expect(serialized).not.toContain(value);
+    }
+  });
+
+  it('logs sorted full text as fuzzy and keeps the search expression out of the new fields', async () => {
+    const q = 'Ari Example 17/04/1902';
+    await api.post(`${base}/search`).send({ q, fuzzy: false, sort: [{ deathDate: 'asc' }], page: 2 }).expect(200);
+    const logged = loggedFields();
+    expect(logged).toEqual({
+      'query-shape': 'fulltext.fuzzy.sorted', engine: 'es', 'engine-time-ms': 1.2, hits: 42, page: 2, size: 20
+    });
+    expect(JSON.stringify(search.mock.calls[0][0].body.query)).toContain('"fuzziness":"auto"');
+    const serialized = JSON.stringify(logged);
+    for (const token of q.split(' ')) expect(serialized).not.toContain(token);
+  });
+
+  it('classifies an ID lookup without logging its ID', async () => {
+    const id = 'private-person-id';
+    await api.get(`${base}/id/${id}`).expect(200);
+    expect(loggedFields()).toEqual({ 'query-shape': 'id_lookup', engine: 'es', 'engine-time-ms': 1.2, hits: 42 });
+    expect(JSON.stringify(loggedFields())).not.toContain(id);
+  });
+
+  it('classifies /updated as a batch of ID lookups and counts the returned hits', async () => {
+    updatedFields['first-id'] = [];
+    updatedFields['second-id'] = [];
+    msearch.mockImplementationOnce(() => {
+      clock += 3.47;
+      return Promise.resolve({ responses: [engineResult, { hits: { total: 2, hits: [] } }] });
+    });
+    try {
+      await api.get(`${base}/updated`).expect(200);
+      expect(loggedFields()).toEqual({ 'query-shape': 'id_lookup', engine: 'es', 'engine-time-ms': 3.5, hits: 44 });
+    } finally {
+      delete updatedFields['first-id'];
+      delete updatedFields['second-id'];
+    }
+  });
+
+  it.each(partialResults)('omits hits when one batch item has %s', async (_reason, partial) => {
+    updatedFields['first-id'] = [];
+    updatedFields['second-id'] = [];
+    msearch.mockResolvedValueOnce({ responses: [engineResult, partial] });
+    try {
+      await api.get(`${base}/updated`).expect(200);
+      expect(loggedFields()).not.toHaveProperty('hits');
+    } finally {
+      delete updatedFields['first-id'];
+      delete updatedFields['second-id'];
+    }
+  });
+
+  it.each(partialResults)('omits hits from a search with %s', async (_reason, partial) => {
+    search.mockResolvedValueOnce(partial);
+    const result = await api.get(`${base}/search`).query({ firstName: 'Ari' }).expect(200);
+    expect(result.body.response.total).toBe(42);
+    expect(loggedFields()).not.toHaveProperty('hits');
+  });
+
+  it('classifies scroll continuation without logging its cursor', async () => {
+    await api.get(`${base}/search`).query({ scroll: '1m', scrollId: 'private-cursor' }).expect(200);
+    expect(loggedFields()).toEqual({ 'query-shape': 'scroll_next_page', engine: 'es', 'engine-time-ms': 2.4, hits: 42 });
+    expect(scroll).toHaveBeenCalledWith({ scroll: '1m', scroll_id: 'private-cursor' });
+  });
+
+  it('sums search CSV engine calls and counts the hit total once', async () => {
+    search.mockImplementationOnce(() => {
+      clock += 1.24;
+      const hit = { _score: 1, _source: { UID: 'fake-id', PRENOMS: 'Ari', NOM: 'Example', DATE_NAISSANCE: '19020417', DATE_DECES: '19820417' } };
+      return Promise.resolve({ ...engineResult, _scroll_id: 'cursor', hits: { ...engineResult.hits, hits: [hit] } });
+    });
+    const response = await api.post(`${base}/search`).set('Accept', 'text/csv').send({ firstName: 'Ari', size: 5 });
+    expect(response.status, response.text).toBe(200);
+    expect(search.mock.calls[0][0].body.size).toBe(1000);
+    expect(scroll).toHaveBeenCalledTimes(1);
+    expect(loggedFields()).toEqual({ 'query-shape': 'name_only.fuzzy', engine: 'es', 'engine-time-ms': 3.7, hits: 42, page: 1, size: 1000 });
+  });
+
+  it('classifies a GET aggregation', async () => {
+    search.mockResolvedValueOnce({ ...engineResult, aggregations: { birthCity: { buckets: [] } } });
+    await api.get(`${base}/agg`).query({ aggs: ['birthCity'] }).expect(200);
+    expect(loggedFields()).toEqual({ 'query-shape': 'agg', engine: 'es', 'engine-time-ms': 0, hits: 42 });
+  });
+
+  it.each([
+    ['both complete', engineResult, engineResult, 42],
+    ['first partial', partialResults[0][1], engineResult, undefined],
+    ['last partial', engineResult, partialResults[1][1], undefined],
+  ] as const)('sums aggregation times and checks all hit totals (%s)', async (_case, first, last, hits) => {
+    search.mockImplementationOnce(() => {
+      clock += 1.24;
+      return Promise.resolve({ ...firstCompositePage(), ...first });
+    }).mockImplementationOnce(() => {
+      clock += 2.42;
+      return Promise.resolve({ ...last, aggregations: lastCompositeAggregation });
+    });
+    await api.post(`${base}/agg`).send({ aggs: ['firstName', 'lastName'] }).expect(200);
+    expect(search).toHaveBeenCalledTimes(2);
+    const logged = loggedFields();
+    expect(logged).toMatchObject({ 'query-shape': 'agg', engine: 'es', 'engine-time-ms': 3.7 });
+    if (hits === undefined) expect(logged).not.toHaveProperty('hits');
+    else expect(logged.hits).toBe(hits);
+  });
+
+  it('logs only completed engine calls when a composite aggregation client disconnects', async () => {
+    let finishLastPage: () => void;
+    const lastPage = new Promise(resolve => {
+      finishLastPage = () => {
+        clock += 50;
+        resolve({ ...engineResult, aggregations: lastCompositeAggregation });
+      };
+    });
+    search.mockImplementationOnce(() => {
+      clock += 5;
+      return Promise.resolve(firstCompositePage());
+    }).mockReturnValueOnce(lastPage);
+    const accessLogged = new Promise<void>(resolve => {
+      writeLog.mockImplementationOnce(() => resolve());
+    });
+    const server = app.listen(0, '127.0.0.1');
+    try {
+      await once(server, 'listening');
+      const { port } = server.address() as AddressInfo;
+      await new Promise<void>((resolve, reject) => {
+        const client = request({
+          host: '127.0.0.1', port, path: `${base}/agg`, method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+        }, response => {
+          response.once('data', () => {
+            client.destroy();
+            resolve();
+          });
+        });
+        client.once('error', reject);
+        client.end(JSON.stringify({ aggs: ['firstName', 'lastName'] }));
+      });
+      await accessLogged;
+      expect(search).toHaveBeenCalledTimes(2);
+      expect(loggedFields()).toEqual({ 'query-shape': 'agg', engine: 'es', 'engine-time-ms': 5, hits: 42 });
+    } finally {
+      finishLastPage();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+    expect(writeLog).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('times only the alias lookup during bulk CSV submission (failure: %s)', async (failed) => {
+    vi.spyOn(fs, 'createWriteStream').mockReturnValueOnce(new Writable({
+      write: (_chunk, _encoding, done) => done(),
+    }) as fs.WriteStream);
+    getAlias.mockImplementationOnce(() => {
+      clock += 2.65;
+      return failed ? Promise.reject(new Error('alias missing')) : Promise.resolve({ deces: {} });
+    });
+    if (failed) writeLog.mockImplementationOnce(() => { clock += 20; });
+    await api.post(`${base}/search/csv`)
+      .attach('fileName', Buffer.from('firstName\nAri\n'), { filename: 'people.csv', contentType: 'text/csv' })
+      .expect(200);
+    expect(getAlias).toHaveBeenCalledOnce();
+    if (failed) expect(writeLog.mock.calls[0][0]).toContain('using configured index');
+    expect(loggedFields()).toEqual({ 'query-shape': 'bulk_csv', engine: 'es', 'engine-time-ms': 2.7 });
+  });
+
+  it('omits hits after an engine error while recording time spent', async () => {
+    search.mockImplementationOnce(() => {
+      clock += 1.24;
+      return Promise.reject(new Error('engine unavailable'));
+    });
+    writeLog.mockImplementationOnce(() => { clock += 10; });
+    await api.get(`${base}/search`).query({ firstName: 'Ari' }).expect(200);
+    expect(loggedFields()).toEqual({ 'query-shape': 'name_only.fuzzy', engine: 'es', 'engine-time-ms': 1.2, page: 1, size: 20 });
+  });
+
+  it('omits search fields on a non-search request', async () => {
+    await api.get(`${base}/healthcheck`).expect(200);
+    expect(loggedFields()).toEqual({});
+    expect(search).not.toHaveBeenCalled();
+    expect(scroll).not.toHaveBeenCalled();
+    expect(msearch).not.toHaveBeenCalled();
+    expect(getAlias).not.toHaveBeenCalled();
+  });
+});

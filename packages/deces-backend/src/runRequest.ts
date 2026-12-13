@@ -1,7 +1,9 @@
 import { estypes } from '@elastic/elasticsearch';
+import { performance } from 'node:perf_hooks';
 import { getClient } from './elasticsearch';
 import loggerStream from './logger';
 import { BodyResponse, ScrolledResponse } from './models/body';
+import { hitCount, recordEngineTime, SearchAccessLog } from './searchAccessLog';
 
 const log = (json:any) => {
   loggerStream.write(JSON.stringify({
@@ -16,37 +18,37 @@ const isBodyResponse = (body: BodyResponse|ScrolledResponse): body is BodyRespon
   return 'query' in body;
 }
 
-export const runRequest = async (body: BodyResponse|ScrolledResponse, scroll: string): Promise<any> => {
+export const runRequest = async (body: BodyResponse|ScrolledResponse, scroll: string, accessLog?: SearchAccessLog): Promise<any> => {
   const client = getClient();
   let operation = 'unknown';
+  const startedAt = accessLog && performance.now();
+  let response: estypes.SearchResponse | estypes.ScrollResponse;
   try {
     if (body.scroll_id) {
       operation = 'scroll';
-      const response = await client.scroll({
+      response = await client.scroll({
         scroll_id: body.scroll_id,
         scroll
       });
-      return response;
     } else if (scroll && isBodyResponse(body)) {
       operation = 'search_with_scroll';
-      const response = await client.search({
+      response = await client.search({
         index: 'deces',
         scroll,
         body: body as any
       });
-      return response;
     } else if (isBodyResponse(body)) {
       operation = 'search';
-      const response = await client.search({
+      response = await client.search({
         index: 'deces',
         body: body as any
       });
-      return response;
     } else {
       operation = 'invalid_body_type';
       throw new Error('Invalid request body type');
     }
   } catch (error) {
+    recordEngineTime(accessLog, startedAt);
     log({
       elasticsearchError: error.toString(),
       msg: `Elasticsearch request failed during ${operation}`
@@ -66,14 +68,23 @@ export const runRequest = async (body: BodyResponse|ScrolledResponse, scroll: st
       error: true
     };
   }
+  recordEngineTime(accessLog, startedAt);
+  // Scroll and composite aggregation calls repeat the original hit total.
+  if (accessLog && accessLog.hits !== null) {
+    const hits = hitCount(response);
+    if (hits === null || accessLog.hits === undefined) accessLog.hits = hits;
+  }
+  return response;
 };
 
-export const runBulkRequest = async (bulkRequest: any): Promise<estypes.MsearchResponse> => {
+export const runBulkRequest = async (bulkRequest: any, accessLog?: SearchAccessLog): Promise<estypes.MsearchResponse> => {
   const client = getClient();
+  const startedAt = accessLog && performance.now();
+  let response: estypes.MsearchResponse;
   try {
-    const response = await client.msearch(bulkRequest);
-    return response;
+    response = await client.msearch(bulkRequest);
   } catch (error) {
+    recordEngineTime(accessLog, startedAt);
     const errorMessage = `Elasticsearch bulk request failed: ${error.message || error.toString()}`;
     log({
       elasticsearchError: error.toString(),
@@ -81,4 +92,18 @@ export const runBulkRequest = async (bulkRequest: any): Promise<estypes.MsearchR
     });
     throw new Error(errorMessage);
   }
+  recordEngineTime(accessLog, startedAt);
+  if (accessLog && response?.responses?.length > 0) {
+    let hits = 0;
+    for (const item of response.responses) {
+      const total = 'hits' in item ? hitCount(item) : undefined;
+      if (total == null) {
+        accessLog.hits = null;
+        return response;
+      }
+      hits += total;
+    }
+    accessLog.hits = hits;
+  }
+  return response;
 };
