@@ -4,6 +4,7 @@ import { Writable } from 'node:stream';
 import supertest from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getClient, resolveConcreteIndex } from './elasticsearch';
+import { QUERY_SHAPES } from './searchAccessLog';
 import { app } from './server';
 import { updatedFields } from './updatedIds';
 
@@ -43,6 +44,8 @@ const loggedFields = () => {
     .map(([line]) => JSON.parse(line).backend as Record<string, unknown>)
     .filter(backend => backend.method !== undefined);
   expect(lines).toHaveLength(1);
+  const shape = lines[0]['query-shape'];
+  if (shape !== undefined) expect(QUERY_SHAPES).toContain(shape);
   return Object.fromEntries(Object.entries(lines[0]).filter(([key]) => fields.includes(key)));
 };
 
@@ -70,38 +73,73 @@ describe('search fields in the JSON access log', () => {
     vi.unstubAllEnvs();
   });
 
-  it.each([
+  it('exports at most 24 distinct query shapes', () => {
+    expect(QUERY_SHAPES.length).toBeLessThanOrEqual(24);
+    expect(new Set(QUERY_SHAPES).size).toBe(QUERY_SHAPES.length);
+  });
+
+  describe.each([
     ['name_only', { lastName: 'Example' }],
     ['name_date', { firstName: 'Ari', lastSeenAliveDate: '17/04/1902' }],
     ['name_date_place', { firstName: 'Ari', deathDate: '17/04/1902', deathPostalCode: '01230' }],
     ['filtered', { birthCountry: 'Exampleland' }],
-    ['exact', { firstName: 'Ari', fuzzy: 'false' }],
-    ['sorted', { firstName: 'Ari', sort: '[{"score":"desc"}]', page: 3 }],
-    ['paginated', { firstName: 'Ari', page: 2 }],
-    ['fulltext', { q: 'Example 17/04/1902' }],
-  ])('classifies GET /search as %s', async (shape, query) => {
-    await api.get(`${base}/search`).query(query).expect(200);
+  ])('GET /search with a %s query', (shape, filters) => {
+    it.each([
+      ['fuzzy', {}],
+      ['fuzzy.sorted', { sort: '[{"score":"desc"}]', page: 3 }],
+      ['exact', { fuzzy: 'false', page: 2 }],
+      ['exact.sorted', { fuzzy: 'false', sort: '[{"deathDate":"asc"}]' }],
+    ])('logs the %s matching and sorting label', async (match, options) => {
+      await api.get(`${base}/search`).query({ ...filters, ...options }).expect(200);
+      expect(loggedFields()).toEqual({
+        'query-shape': `${shape}.${match}`, engine: 'es', 'engine-time-ms': 1.2, hits: 42,
+        page: 'page' in options ? options.page : 1, size: 20
+      });
+    });
+  });
+
+  it('classifies a fuzzy name and date range search with a sort', async () => {
+    await api.get(`${base}/search`).query({
+      firstName: 'Ari', birthDate: '17/04/1902-21/06/1904', fuzzy: 'true', sort: '[{"deathDate":"asc"}]'
+    }).expect(200);
+    expect(loggedFields()['query-shape']).toBe('name_date.fuzzy.sorted');
+  });
+
+  it('classifies a full-text search as fuzzy by default', async () => {
+    await api.get(`${base}/search`).query({ q: 'Example 17/04/1902' }).expect(200);
     expect(loggedFields()).toEqual({
-      'query-shape': shape, engine: 'es', 'engine-time-ms': 1.2, hits: 42, page: 'page' in query ? query.page : 1, size: 20
+      'query-shape': 'fulltext.fuzzy', engine: 'es', 'engine-time-ms': 1.2, hits: 42, page: 1, size: 20
     });
   });
 
   it('logs only labels and paging/engine numbers from a POST with personal values', async () => {
     vi.stubEnv('SEARCH_ENGINE_LABEL', 'surch');
-    const personalValues = { firstName: 'Ari', lastName: 'Example', birthDate: '17/04/1902', birthCity: 'Exampleville' };
-    await api.post(`${base}/search`).send({ ...personalValues, fuzzy: true, size: 12 }).expect(200);
+    const personalValues = {
+      firstName: 'Ari', lastName: 'Example', birthDate: '17/04/1902-21/06/1904', birthCity: 'Exampleville'
+    };
+    await api.post(`${base}/search`).send({
+      ...personalValues, fuzzy: false, sort: [{ deathDate: 'asc' }], page: 3, size: 12
+    }).expect(200);
     const logged = loggedFields();
     expect(logged).toEqual({
-      'query-shape': 'name_date_place', engine: 'surch', 'engine-time-ms': 1.2, hits: 42, page: 1, size: 12
+      'query-shape': 'name_date_place.exact.sorted', engine: 'surch', 'engine-time-ms': 1.2, hits: 42, page: 3, size: 12
     });
-    for (const value of Object.values(personalValues)) expect(JSON.stringify(logged)).not.toContain(value);
+    const serialized = JSON.stringify(logged);
+    for (const value of [...Object.values(personalValues), ...personalValues.birthDate.split('-'), 'deathDate']) {
+      expect(serialized).not.toContain(value);
+    }
   });
 
-  it('does not expose a search expression in the new fields', async () => {
+  it('logs sorted full text as fuzzy and keeps the search expression out of the new fields', async () => {
     const q = 'Ari Example 17/04/1902';
-    await api.post(`${base}/search`).send({ q }).expect(200);
-    expect(loggedFields()['query-shape']).toBe('fulltext');
-    expect(JSON.stringify(loggedFields())).not.toContain(q);
+    await api.post(`${base}/search`).send({ q, fuzzy: false, sort: [{ deathDate: 'asc' }], page: 2 }).expect(200);
+    const logged = loggedFields();
+    expect(logged).toEqual({
+      'query-shape': 'fulltext.fuzzy.sorted', engine: 'es', 'engine-time-ms': 1.2, hits: 42, page: 2, size: 20
+    });
+    expect(JSON.stringify(search.mock.calls[0][0].body.query)).toContain('"fuzziness":"auto"');
+    const serialized = JSON.stringify(logged);
+    for (const token of q.split(' ')) expect(serialized).not.toContain(token);
   });
 
   it('classifies an ID lookup without logging its ID', async () => {
@@ -142,7 +180,7 @@ describe('search fields in the JSON access log', () => {
     const response = await api.post(`${base}/search`).set('Accept', 'text/csv').send({ firstName: 'Ari', size: 5 });
     expect(response.status, response.text).toBe(200);
     expect(scroll).toHaveBeenCalledTimes(1);
-    expect(loggedFields()).toEqual({ 'query-shape': 'name_only', engine: 'es', 'engine-time-ms': 3.7, hits: 42, page: 1, size: 5 });
+    expect(loggedFields()).toEqual({ 'query-shape': 'name_only.fuzzy', engine: 'es', 'engine-time-ms': 3.7, hits: 42, page: 1, size: 5 });
   });
 
   it('classifies a GET aggregation', async () => {
@@ -190,7 +228,7 @@ describe('search fields in the JSON access log', () => {
     });
     writeLog.mockImplementationOnce(() => { clock += 10; });
     await api.get(`${base}/search`).query({ firstName: 'Ari' }).expect(200);
-    expect(loggedFields()).toEqual({ 'query-shape': 'name_only', engine: 'es', 'engine-time-ms': 1.2, page: 1, size: 20 });
+    expect(loggedFields()).toEqual({ 'query-shape': 'name_only.fuzzy', engine: 'es', 'engine-time-ms': 1.2, page: 1, size: 20 });
   });
 
   it('omits search fields on a non-search request', async () => {
