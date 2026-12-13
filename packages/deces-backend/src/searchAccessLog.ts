@@ -2,30 +2,35 @@ import { performance } from 'node:perf_hooks';
 import type { Response } from 'express';
 import type { RequestInput } from './models/requestInput';
 
-// ID lookups, aggregations and bulk uploads have route-specific shapes. Searches
-// use the first matching shape below. Structured searches default to fuzzy matching.
-export type QueryShape =
-  | 'id_lookup'
-  | 'agg'
-  | 'bulk_csv'
-  | 'scroll_next_page'
-  | 'sorted'
-  | 'paginated'
-  | 'fulltext'
-  | 'exact'
-  | 'name_date_place'
-  | 'name_date'
-  | 'name_only'
-  | 'filtered';
+// Search labels combine the base, matching mode and optional explicit sort.
+export const QUERY_SHAPES = [
+  'id_lookup',
+  'agg',
+  'bulk_csv',
+  'scroll_next_page',
+  'fulltext.fuzzy',
+  'fulltext.fuzzy.sorted',
+  'name_date_place.fuzzy',
+  'name_date_place.fuzzy.sorted',
+  'name_date_place.exact',
+  'name_date_place.exact.sorted',
+  'name_date.fuzzy',
+  'name_date.fuzzy.sorted',
+  'name_date.exact',
+  'name_date.exact.sorted',
+  'name_only.fuzzy',
+  'name_only.fuzzy.sorted',
+  'name_only.exact',
+  'name_only.exact.sorted',
+  'filtered.fuzzy',
+  'filtered.fuzzy.sorted',
+  'filtered.exact',
+  'filtered.exact.sorted',
+] as const;
 
-const classifySearch = (input: RequestInput, hasSort: boolean): QueryShape => {
-  if (input.scroll && input.scrollId) return 'scroll_next_page';
-  if (hasSort) return 'sorted';
-  if (input.page > 1) return 'paginated';
-  if (input.fullText) return 'fulltext';
-  const fuzzy = input.fuzzy?.value;
-  if (fuzzy === false || fuzzy === 'false') return 'exact';
+export type QueryShape = typeof QUERY_SHAPES[number];
 
+const classifyStructuredBase = (input: RequestInput) => {
   // RequestInput maps lastSeenAliveDate to a deathDate filter.
   const hasDate = Boolean(input.birthDate || input.deathDate);
   const hasPlace = Boolean(
@@ -36,6 +41,19 @@ const classifySearch = (input: RequestInput, hasSort: boolean): QueryShape => {
   if (input.name && hasDate) return hasPlace ? 'name_date_place' : 'name_date';
   if (input.name && !hasPlace && !input.sex && !input.deathAge && !input.source) return 'name_only';
   return 'filtered';
+};
+
+const classifySearch = (input: RequestInput, hasSort: boolean): QueryShape => {
+  if (input.scroll && input.scrollId) return 'scroll_next_page';
+  const suffix = hasSort ? '.sorted' : '';
+  // The full-text builder ignores the fuzzy flag and uses AUTO fuzziness for
+  // recognized names and dates, with a match_all fallback for other text.
+  if (input.fullText) return `fulltext.fuzzy${suffix}`;
+
+  const base = classifyStructuredBase(input);
+  const fuzzy = input.fuzzy?.value;
+  const match = fuzzy === false || fuzzy === 'false' ? 'exact' : 'fuzzy';
+  return `${base}.${match}${suffix}`;
 };
 
 export interface SearchAccessLog {
