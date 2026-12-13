@@ -4,6 +4,7 @@ import forge from 'node-forge';
 import { Controller, Hidden, Get, Post, Delete, Route, Query, Tags, Request, Path, Security } from 'tsoa';
 import { csvHandle, returnBulkResults, deleteThreadJob, validFields } from '../processStream';
 import { validateWebhookUrl, isWebhookValidated } from '../webhook';
+import { startSearchAccessLog } from '../searchAccessLog';
 
 /**
  * @swagger
@@ -169,7 +170,8 @@ export class BulkController extends Controller {
         }
       }
 
-      return await csvHandle(request, options)
+      const accessLog = startSearchAccessLog(request.res, 'bulk_csv');
+      return await csvHandle(request, options, accessLog)
     } else {
       // res.send({msg: 'no files attached'});
       return {msg: 'no files attached'};

@@ -5,6 +5,7 @@ import { buildRequest } from './buildRequest';
 import { buildResultSingle, Result } from './models/result';
 import { RequestInput } from './models/requestInput';
 import { estypes } from '@elastic/elasticsearch';
+import type { SearchAccessLog } from './searchAccessLog';
 
 const walk = (directory: string): string[]=> {
   const fileList: string[] = [];
@@ -71,12 +72,12 @@ export const getAuthorUpdates = (author: string):any => {
   return updates;
 }
 
-export const resultsFromUpdates = async (updates: any): Promise<estypes.MsearchResponse['responses']> => {
+export const resultsFromUpdates = async (updates: any, accessLog?: SearchAccessLog): Promise<estypes.MsearchResponse['responses']> => {
   const bulkRequest = {searches: Object.keys(updates).map((id: any) => {
     const requestInput = new RequestInput({id});
     return [{index: "deces"}, buildRequest(requestInput)];
   }).flat()}
-  const result =  await runBulkRequest(bulkRequest);
+  const result =  await runBulkRequest(bulkRequest, accessLog);
   return result.responses
 }
 
