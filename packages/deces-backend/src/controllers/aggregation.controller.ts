@@ -5,6 +5,7 @@ import { buildRequest } from '../buildRequest';
 import { RequestInput, RequestBody, AggsInputParams } from '../models/requestInput';
 import { ResultAgg } from '../models/result';
 import { StrAndNumber } from '../models/entities';
+import { startSearchAccessLog } from '../searchAccessLog';
 
 /**
  * @swagger
@@ -111,9 +112,10 @@ export class AggregationController extends Controller {
   }
 
   private async streamAggs(response: express.Response, requestInput: RequestInput, accept: string) {
+    const accessLog = startSearchAccessLog(response, 'agg');
     let requestBuild = buildRequest(requestInput);
     const transformedAggs = requestInput.aggs.mask.transform(requestInput.aggs.value)
-    let result = await runRequest(requestBuild, null);
+    let result = await runRequest(requestBuild, null, accessLog);
 
     let afterKey
     let buckets
@@ -162,7 +164,7 @@ export class AggregationController extends Controller {
       while (result.aggregations.bucketResults && result.aggregations.bucketResults.buckets.length > 0 ) {
         requestInput.afterKey = afterKey
         requestBuild = buildRequest(requestInput);
-        result = await runRequest(requestBuild, null);
+        result = await runRequest(requestBuild, null, accessLog);
         afterKey = result.aggregations.bucketResults.after_key
         delay += result.took
         const { buckets: afterBucket } = result.aggregations.bucketResults
@@ -209,7 +211,7 @@ export class AggregationController extends Controller {
       while (result.aggregations.bucketResults && result.aggregations.bucketResults.buckets.length > 0 ) {
         requestInput.afterKey = afterKey
         requestBuild = buildRequest(requestInput);
-        result = await runRequest(requestBuild, null);
+        result = await runRequest(requestBuild, null, accessLog);
         afterKey = result.aggregations.bucketResults.after_key
         delay += result.took
         const { buckets: afterBucket } = result.aggregations.bucketResults

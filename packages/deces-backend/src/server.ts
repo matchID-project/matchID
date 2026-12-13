@@ -8,6 +8,7 @@ import { JsonWebTokenError } from 'jsonwebtoken';
 import morgan from 'morgan';
 import { RegisterRoutes } from './routes/routes';
 import loggerStream from './logger';
+import type { SearchAccessLog } from './searchAccessLog';
 import crypto from 'crypto';
 // import { router as bulk } from './controllers/bulk';
 import { router as documentation } from './controllers/documentation';
@@ -49,6 +50,8 @@ const parseJobHeader = (res: any) => {
 }
 
 const formatAsJson = (tokens: any, req: any, res: any) => {
+  const searchAccessLog: SearchAccessLog | undefined = res.locals.searchAccessLog;
+  const engineTimeMs = searchAccessLog?.engineTimeMs;
   return JSON.stringify({
     backend: {
       'remote-address': tokens['remote-addr'](req, res),
@@ -65,7 +68,13 @@ const formatAsJson = (tokens: any, req: any, res: any) => {
       'content-length': +tokens.res(req, res, 'content-length'),
       referrer: tokens.referrer(req, res),
       'user-agent': tokens['user-agent'](req, res),
-      'job': parseJobHeader(res)
+      'job': parseJobHeader(res),
+      'query-shape': searchAccessLog?.queryShape,
+      'engine': searchAccessLog?.engine,
+      'engine-time-ms': engineTimeMs === undefined ? undefined : Math.round(engineTimeMs * 10) / 10,
+      'hits': searchAccessLog?.hits,
+      'page': searchAccessLog?.page,
+      'size': searchAccessLog?.size
     },
   })
 }

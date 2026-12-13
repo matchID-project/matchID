@@ -18,6 +18,8 @@ import { parse } from '@fast-csv/parse';
 import { format } from '@fast-csv/format';
 import iconv from 'iconv-lite';
 import { resolveConcreteIndex, getSearchIndex } from './elasticsearch';
+import { performance } from 'node:perf_hooks';
+import { recordEngineTime, SearchAccessLog } from './searchAccessLog';
 
 import timer from './timer';
 import { buildRedisConnectionOptions } from './redisClient';
@@ -504,7 +506,7 @@ workerJobs.on('failed', async (job: Job) => {
     }
 });
 
-export const csvHandle = async (request: Request, options: Options): Promise<any> => {
+export const csvHandle = async (request: Request, options: Options, accessLog?: SearchAccessLog): Promise<any> => {
   // Use hash key index
   const jobId = crypto.createHash('sha256').update(options.randomKey).digest('hex');
   const gzipStream =  createGzip();
@@ -538,7 +540,14 @@ export const csvHandle = async (request: Request, options: Options): Promise<any
     await finishedAsync(writeStream);
     const inputFile = `${process.env.JOBS}/${jobId}.in.enc`;
     const priority = Math.round(options.totalRows/1000)+1;
-    const esIndex = await resolveConcreteIndex();
+    // Matching runs in the queue worker. Only index resolution runs in this request.
+    const startedAt = accessLog && performance.now();
+    let esIndex: string;
+    try {
+      esIndex = await resolveConcreteIndex();
+    } finally {
+      recordEngineTime(accessLog, startedAt);
+    }
     await jobQueue.add(jobId,
       {...options, inputFile, inputSize: options.totalRows, priority, esIndex},
       {jobId, priority}
