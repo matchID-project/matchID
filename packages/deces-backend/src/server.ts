@@ -51,6 +51,7 @@ const parseJobHeader = (res: any) => {
 
 const formatAsJson = (tokens: any, req: any, res: any) => {
   const searchAccessLog: SearchAccessLog | undefined = res.locals.searchAccessLog;
+  // Includes engine calls completed before the response finished or the client disconnected.
   const engineTimeMs = searchAccessLog?.engineTimeMs;
   return JSON.stringify({
     backend: {
@@ -72,7 +73,7 @@ const formatAsJson = (tokens: any, req: any, res: any) => {
       'query-shape': searchAccessLog?.queryShape,
       'engine': searchAccessLog?.engine,
       'engine-time-ms': engineTimeMs === undefined ? undefined : Math.round(engineTimeMs * 10) / 10,
-      'hits': searchAccessLog?.hits,
+      'hits': searchAccessLog?.hits ?? undefined,
       'page': searchAccessLog?.page,
       'size': searchAccessLog?.size
     },

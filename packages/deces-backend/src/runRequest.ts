@@ -70,7 +70,10 @@ export const runRequest = async (body: BodyResponse|ScrolledResponse, scroll: st
   }
   recordEngineTime(accessLog, startedAt);
   // Scroll and composite aggregation calls repeat the original hit total.
-  if (accessLog && accessLog.hits === undefined) accessLog.hits = hitCount(response?.hits?.total);
+  if (accessLog && accessLog.hits !== null) {
+    const hits = hitCount(response);
+    if (hits === null || accessLog.hits === undefined) accessLog.hits = hits;
+  }
   return response;
 };
 
@@ -93,8 +96,11 @@ export const runBulkRequest = async (bulkRequest: any, accessLog?: SearchAccessL
   if (accessLog && response?.responses?.length > 0) {
     let hits = 0;
     for (const item of response.responses) {
-      const total = 'hits' in item ? hitCount(item.hits?.total) : undefined;
-      if (total === undefined) return response;
+      const total = 'hits' in item ? hitCount(item) : undefined;
+      if (total == null) {
+        accessLog.hits = null;
+        return response;
+      }
       hits += total;
     }
     accessLog.hits = hits;
