@@ -18,8 +18,7 @@ import { parse } from '@fast-csv/parse';
 import { format } from '@fast-csv/format';
 import iconv from 'iconv-lite';
 import { resolveConcreteIndex, getSearchIndex } from './elasticsearch';
-import { performance } from 'node:perf_hooks';
-import { recordEngineTime, SearchAccessLog } from './searchAccessLog';
+import type { SearchAccessLog } from './searchAccessLog';
 
 import timer from './timer';
 import { buildRedisConnectionOptions } from './redisClient';
@@ -541,13 +540,7 @@ export const csvHandle = async (request: Request, options: Options, accessLog?: 
     const inputFile = `${process.env.JOBS}/${jobId}.in.enc`;
     const priority = Math.round(options.totalRows/1000)+1;
     // Matching runs in the queue worker. Only index resolution runs in this request.
-    const startedAt = accessLog && performance.now();
-    let esIndex: string;
-    try {
-      esIndex = await resolveConcreteIndex();
-    } finally {
-      recordEngineTime(accessLog, startedAt);
-    }
+    const esIndex = await resolveConcreteIndex(undefined, accessLog);
     await jobQueue.add(jobId,
       {...options, inputFile, inputSize: options.totalRows, priority, esIndex},
       {jobId, priority}

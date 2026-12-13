@@ -108,8 +108,8 @@ export class SearchController extends Controller {
         this.setStatus(400);
         return  { msg: "error - simple and complex request at the same time" };
       }
-      const accessLog = startSearchRequestLog(request?.res, requestInput, Boolean(sort));
       const requestBuild = buildRequest(requestInput);
+      const accessLog = startSearchRequestLog(request?.res, requestInput, requestBuild, Boolean(sort));
       const result = await runRequest(requestBuild, scroll, accessLog);
       const builtResult = buildResult(result, requestInput)
       this.setStatus(200);
@@ -152,8 +152,8 @@ export class SearchController extends Controller {
         requestInput.scroll = '1m'
         requestInput.size = 1000
       }
-      const accessLog = startSearchRequestLog(response, requestInput, Boolean(requestBody.sort), requestBody.size ?? requestInput.size);
       const requestBuild = buildRequest(requestInput);
+      const accessLog = startSearchRequestLog(response, requestInput, requestBuild, Boolean(requestBody.sort));
       const result = await runRequest(requestBuild, requestInput.scroll, accessLog);
       const builtResult = buildResult(result, requestInput)
 

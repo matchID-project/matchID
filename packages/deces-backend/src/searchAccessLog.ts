@@ -1,6 +1,12 @@
 import { performance } from 'node:perf_hooks';
+import type { estypes } from '@elastic/elasticsearch';
 import type { Response } from 'express';
+import type { BodyResponse, ScrolledResponse } from './models/body';
 import type { RequestInput } from './models/requestInput';
+
+const ENGINE_LABELS = ['es', 'surch'] as const;
+const configuredEngine = process.env.SEARCH_ENGINE_LABEL ?? 'es';
+const engineLabel = ENGINE_LABELS.find(label => label === configuredEngine) ?? 'unknown';
 
 // Search labels combine the base, matching mode and optional explicit sort.
 export const QUERY_SHAPES = [
@@ -10,6 +16,8 @@ export const QUERY_SHAPES = [
   'scroll_next_page',
   'fulltext.fuzzy',
   'fulltext.fuzzy.sorted',
+  'fulltext.match_all',
+  'fulltext.match_all.sorted',
   'name_date_place.fuzzy',
   'name_date_place.fuzzy.sorted',
   'name_date_place.exact',
@@ -43,24 +51,22 @@ const classifyStructuredBase = (input: RequestInput) => {
   return 'filtered';
 };
 
-const classifySearch = (input: RequestInput, hasSort: boolean): QueryShape => {
-  if (input.scroll && input.scrollId) return 'scroll_next_page';
-  const suffix = hasSort ? '.sorted' : '';
-  // The full-text builder ignores the fuzzy flag and uses AUTO fuzziness for
-  // recognized names and dates, with a match_all fallback for other text.
-  if (input.fullText) return `fulltext.fuzzy${suffix}`;
-
-  const base = classifyStructuredBase(input);
-  const fuzzy = input.fuzzy?.value;
-  const match = fuzzy === false || fuzzy === 'false' ? 'exact' : 'fuzzy';
-  return `${base}.${match}${suffix}`;
+const hasFuzzyClause = (query: estypes.QueryDslQueryContainer | estypes.QueryDslQueryContainer[]): boolean => {
+  if (!query) return false;
+  if (Array.isArray(query)) return query.some(hasFuzzyClause);
+  if (query.match) {
+    return Object.values(query.match).some(match => typeof match === 'object' && Boolean(match?.fuzziness));
+  }
+  if (query.bool) return hasFuzzyClause(query.bool.must) || hasFuzzyClause(query.bool.should);
+  const functionScore = query.function_score;
+  return functionScore && !Array.isArray(functionScore) ? hasFuzzyClause(functionScore.query) : false;
 };
 
 export interface SearchAccessLog {
   queryShape: QueryShape;
-  engine: string;
+  engine: typeof engineLabel;
   engineTimeMs?: number;
-  hits?: number;
+  hits?: number | null;
   page?: number;
   size?: number;
 }
@@ -71,7 +77,7 @@ export const startSearchAccessLog = (
   if (!response?.locals) return;
   const accessLog: SearchAccessLog = {
     queryShape,
-    engine: process.env.SEARCH_ENGINE_LABEL || 'es',
+    engine: engineLabel,
     page: Number.isFinite(page) ? page : undefined,
     size: Number.isFinite(size) ? size : undefined
   };
@@ -80,15 +86,22 @@ export const startSearchAccessLog = (
 };
 
 export const startSearchRequestLog = (
-  response: Response | undefined, input: RequestInput, hasSort: boolean, size = input.size
+  response: Response | undefined, input: RequestInput, body: BodyResponse | ScrolledResponse, hasExplicitSort: boolean
 ): SearchAccessLog | undefined => {
-  const shape = classifySearch(input, hasSort);
-  return shape === 'scroll_next_page'
-    ? startSearchAccessLog(response, shape)
-    : startSearchAccessLog(response, shape, input.page, size);
+  if (!response?.locals) return;
+  if (!('query' in body)) return startSearchAccessLog(response, 'scroll_next_page');
+  const suffix = hasExplicitSort && body.sort.length > 0 ? '.sorted' : '';
+  const fuzzy = hasFuzzyClause(body.query);
+  const shape: QueryShape = input.fullText
+    ? `fulltext.${fuzzy ? 'fuzzy' : 'match_all'}${suffix}`
+    : `${classifyStructuredBase(input)}.${fuzzy ? 'fuzzy' : 'exact'}${suffix}`;
+  return startSearchAccessLog(response, shape, input.page, body.size);
 };
 
-export const hitCount = (total?: number | { value: number }): number | undefined => {
+export const hitCount = (response?: Pick<estypes.SearchResponse, '_shards' | 'hits'>): number | null | undefined => {
+  const total = response?.hits?.total;
+  // Preserve a known partial count across later scroll or aggregation responses.
+  if (response?._shards?.failed > 0 || (typeof total === 'object' && total?.relation === 'gte')) return null;
   const value = typeof total === 'number' ? total : total?.value;
   return Number.isFinite(value) ? value : undefined;
 };

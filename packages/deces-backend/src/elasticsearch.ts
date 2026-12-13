@@ -1,5 +1,7 @@
-import { Client, ClientOptions } from '@elastic/elasticsearch';
+import { Client, ClientOptions, estypes } from '@elastic/elasticsearch';
+import { performance } from 'node:perf_hooks';
 import loggerStream from './logger';
+import { recordEngineTime, SearchAccessLog } from './searchAccessLog';
 
 const config: ClientOptions = {
   node: 'http://elasticsearch:9200',
@@ -61,11 +63,17 @@ export const checkClientHealth = async (): Promise<boolean> => {
 
 export const getSearchIndex = (): string => process.env.ES_INDEX || 'deces';
 
-export const resolveConcreteIndex = async (index = getSearchIndex()): Promise<string> => {
+export const resolveConcreteIndex = async (index = getSearchIndex(), accessLog?: SearchAccessLog): Promise<string> => {
   const esClient = getClient();
 
   try {
-    const aliases = await esClient.indices.getAlias({ name: index });
+    const startedAt = accessLog && performance.now();
+    let aliases: estypes.IndicesGetAliasResponse;
+    try {
+      aliases = await esClient.indices.getAlias({ name: index });
+    } finally {
+      recordEngineTime(accessLog, startedAt);
+    }
     const concreteIndices = Object.keys(aliases || {});
 
     if (concreteIndices.length === 1) {
