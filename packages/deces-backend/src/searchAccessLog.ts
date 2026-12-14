@@ -90,12 +90,17 @@ export const startSearchRequestLog = (
 ): SearchAccessLog | undefined => {
   if (!response?.locals) return;
   if (!('query' in body)) return startSearchAccessLog(response, 'scroll_next_page');
+  return startSearchAccessLog(response, classifySearchQuery(input, body, hasExplicitSort), input.page, body.size);
+};
+
+export const classifySearchQuery = (
+  input: RequestInput, body: BodyResponse, hasExplicitSort = false
+): QueryShape => {
   const suffix = hasExplicitSort && body.sort.length > 0 ? '.sorted' : '';
   const fuzzy = hasFuzzyClause(body.query);
-  const shape: QueryShape = input.fullText
+  return input.fullText
     ? `fulltext.${fuzzy ? 'fuzzy' : 'match_all'}${suffix}`
     : `${classifyStructuredBase(input)}.${fuzzy ? 'fuzzy' : 'exact'}${suffix}`;
-  return startSearchAccessLog(response, shape, input.page, body.size);
 };
 
 export const hitCount = (response?: Pick<estypes.SearchResponse, '_shards' | 'hits'>): number | null | undefined => {

@@ -5,6 +5,7 @@ import type { BulkCaptureOptions } from './bulkCapture';
 import { getClient } from './elasticsearch';
 import loggerStream from './logger';
 import { BodyResponse, ScrolledResponse } from './models/body';
+import type { RequestInput } from './models/requestInput';
 import { hitCount, recordEngineTime, SearchAccessLog } from './searchAccessLog';
 
 const log = (json:any) => {
@@ -80,7 +81,7 @@ export const runRequest = async (body: BodyResponse|ScrolledResponse, scroll: st
 };
 
 export const runBulkRequest = async (
-  bulkRequest: any, accessLog?: SearchAccessLog, captureOptions?: BulkCaptureOptions
+  bulkRequest: any, accessLog?: SearchAccessLog, captureOptions?: BulkCaptureOptions, captureInputs?: RequestInput[]
 ): Promise<estypes.MsearchResponse> => {
   const client = getClient();
   const sampled = captureOptions !== undefined && shouldCaptureBulk();
@@ -106,7 +107,7 @@ export const runBulkRequest = async (
   const engineMs = sampled ? performance.now() - startedAt : undefined;
   recordEngineTime(accessLog, startedAt);
   if (sampled) {
-    queueBulkCapture(bulkRequest, response, captureOptions, Date.now(), engineMs);
+    queueBulkCapture(bulkRequest, response, captureOptions, Date.now(), engineMs, captureInputs);
   }
   if (accessLog && response?.responses?.length > 0) {
     let hits = 0;

@@ -56,13 +56,24 @@ Redis can reduce the realized sample.
 
 Each versioned entry records the UTC completion time, engine label, elapsed
 milliseconds, item count, per-item `took`, `hits.total.value`, and `status`,
-plus the batch size, requested chunk size, candidate limit, prune score, and
-recognized date format when available. Row-level fuzzy, blocking, and size
-settings are represented by the generated queries in `body`. Upload field
-mappings and source CSV files are outside the capture. Missing per-item metrics
-are `null`. For an array body, replay the alternating header and query entries
-with the Elasticsearch client's NDJSON serializer. A string body is already
-NDJSON. The `listBytes` field is Redis bookkeeping.
+plus a per-item `queryShape` using the search access-log labels for CSV queries.
+The job options include the upload's reported total row count when available,
+mapped search field names, the number of unmapped columns, the configured batch
+size, the requested chunk size, candidate limit, prune score, recognized date
+format, and blocking defaults. A custom date format or blocking threshold is
+labeled `custom` when it falls outside the metadata allowlist. Each CSV item's
+options record its effective fuzzy setting, result-size range, and allowlisted
+blocking settings. Raw upload headers, search cell values, and job identifiers
+are excluded from metadata. Missing per-item metrics are `null`. Job metadata
+may be absent for chunks already queued before the change.
+
+Replay each captured `body` on both Elasticsearch and surch with the same
+envelope boundaries. For array bodies, pass the alternating headers and queries
+through the Elasticsearch client's NDJSON serializer. String bodies are
+already NDJSON. Compare the two benchmark engines using paired envelopes, and
+compare benchmark Elasticsearch with the captured production Elasticsearch
+timing and result metrics to check representativeness. The `listBytes` field
+tracks the Redis list's serialized size.
 
 From this package directory on an authorized workstation, export the production
 list using its Kubernetes context and a new path in private storage.
@@ -79,9 +90,15 @@ matches the export before deleting it and retains the file if deletion cannot
 be confirmed.
 
 Treat Redis and workstation copies as personal data. Keep request and Redis
-command tracing disabled while collecting the sample. The list TTL covers live
-Redis data. Redis persistence files, backups, and workstation exports follow
-their own retention schedules.
+command tracing disabled while collecting the sample. Production Redis runs
+with `appendonly yes`, `maxmemory 384mb`, and `maxmemory-policy noeviction`.
+Captured entries have the same persistence exposure as BullMQ rows. They
+remain in the append-only file until a rewrite removes expired or deleted
+entries. At the memory limit, Redis rejects writes that need more memory and
+can block BullMQ. Start production collection with
+`BACKEND_BULK_CAPTURE_RATIO=0.05` and
+`BACKEND_BULK_CAPTURE_MAX_BYTES=16777216` (16 MiB).
+[Production Redis configuration](../../deploy/k8s/overlays/prod/redis.prod.yaml)
 
 ## Project resources
 
