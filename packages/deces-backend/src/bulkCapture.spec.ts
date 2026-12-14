@@ -1,11 +1,14 @@
 import { Serializer } from '@elastic/transport';
 import RedisMock from 'ioredis-mock';
+import { finished } from 'node:stream/promises';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 
-const { getRedisClient, msearch, writeLog } = vi.hoisted(() => ({
+const { getRedisClient, msearch, writeLog, registerWorker, addChunk } = vi.hoisted(() => ({
   getRedisClient: vi.fn(),
   msearch: vi.fn(),
   writeLog: vi.fn(),
+  registerWorker: vi.fn(),
+  addChunk: vi.fn(),
 }));
 
 vi.mock('./redisClient', () => ({
@@ -20,8 +23,14 @@ vi.mock('./elasticsearch', () => ({
 vi.mock('./mail', () => ({sendJobUpdate: vi.fn()}));
 vi.mock('./webhook', () => ({sendWebhook: vi.fn()}));
 vi.mock('bullmq', () => {
-  class QueueMock { on() {} }
-  return {Queue: QueueMock, QueueEvents: QueueMock, Worker: QueueMock};
+  class BullMock {
+    add = addChunk;
+    constructor(name: string, process?: unknown) {
+      if (typeof process === 'function') registerWorker(name, process);
+    }
+    on() {}
+  }
+  return {Queue: BullMock, QueueEvents: BullMock, Worker: BullMock};
 });
 
 const key = 'matchid:bulk-msearch:capture:v1';
@@ -87,38 +96,82 @@ describe('bulk search capture', () => {
     expect(await redis.llen(key)).toBe(1);
   });
 
-  it('captures the request built by the CSV chunk path and only numeric response metadata', async () => {
+  it('captures the CSV worker request and keeps headers, cell values and identifiers out of metadata', async () => {
     vi.stubEnv('BACKEND_BULK_CAPTURE_RATIO', '1');
-    const {processChunk} = await import('./processStream');
-    const rows = [{lastName: marker, fuzzy: false}, {lastName: 'synthetic-row-2', fuzzy: true}];
-    const params = {
-      ...options, requestedChunkSize: '30', pruneScore: 0.1, dateFormatA: 'yyyy-MM-dd',
-      fileName: 'omitted-file.csv', user: 'omitted-user@example.org', ip: '192.0.2.1', id: 'omitted-job',
-    };
+    const {ProcessStream} = await import('./processStream');
+    const chunkWorker = registerWorker.mock.calls.find(([name]) => name === 'chunks')[1];
+    addChunk.mockImplementation((_jobId, data) => ({
+      waitUntilFinished: () => chunkWorker({data: JSON.parse(JSON.stringify(data))}),
+      remove: vi.fn(),
+    }));
+    const stream = new ProcessStream({
+      id: 'omitted-job',
+      data: {
+        totalRows: 122, chunkSize: '30', candidateNumber: '2', pruneScore: 0.1, dateFormatA: 'yyyy-MM-dd',
+        block: JSON.stringify({scope: ['name', 'omitted-job-scope', 'birthDate'], minimum_match: 1, should: true}),
+        fileName: 'omitted-file.csv', user: 'omitted-user@example.org', ip: '192.0.2.1',
+      },
+      opts: {priority: 1},
+      updateProgress: vi.fn(),
+    } as any, {
+      'omitted-name-header': 'lastName', 'omitted-date-header': 'birthDate',
+      'omitted-city-header': 'birthCity', 'omitted-fuzzy-header': 'fuzzy',
+      'omitted-size-header': 'size', block: 'block',
+      'omitted-unrecognized-header': 'omitted-unknown-target',
+    });
     msearch.mockResolvedValueOnce({
       responses: [response.responses[0], {took: 5, hits: {hits: []}, status: 200}],
     });
-    expect(await processChunk(rows, 2, params)).toEqual(rows.map(row => [row]));
-    expect(getRedisClient).not.toHaveBeenCalled();
+    stream.resume();
+    stream.write({
+      'omitted-name-header': marker, 'omitted-date-header': '1987-12-24',
+      'omitted-city-header': 'synthetic-city', 'omitted-fuzzy-header': 'false',
+      'omitted-size-header': '1987', block: JSON.stringify({scope: ['name', 'omitted-row-scope'], minimum_match: 1, should: true}),
+      'omitted-unrecognized-header': 'omitted-extra-value', 'omitted-extra-header': 'omitted-other-value',
+    });
+    stream.end({
+      'omitted-name-header': 'synthetic-row-2', 'omitted-date-header': '', 'omitted-city-header': '',
+      'omitted-fuzzy-header': 'true', 'omitted-size-header': '10', block: 'null',
+      'omitted-unrecognized-header': 'omitted-extra-value', 'omitted-extra-header': 'omitted-other-value',
+    });
+    await finished(stream);
     await drainCapture();
 
     const [stored] = await redis.lrange(key, 0, -1);
-    const entry = JSON.parse(stored);
+    const {body, ...entry} = JSON.parse(stored);
     const serializer = new Serializer();
-    expect(serializer.ndserialize(entry.body)).toBe(serializer.ndserialize(msearch.mock.calls[0][0].searches));
+    expect(serializer.ndserialize(body)).toBe(serializer.ndserialize(msearch.mock.calls[0][0].searches));
+    expect(JSON.stringify(body)).toContain(marker);
+    expect(JSON.stringify(body)).toContain('synthetic-city');
+    expect(body[1].size).toBe('1987');
     expect(entry).toMatchObject({
       v: 1,
       items: 2,
       engine: 'surch',
       engineMs: expect.any(Number),
       results: [
-        {took: 4, hits: {total: {value: 3}}, status: 200},
-        {took: 5, hits: {total: {value: null}}, status: 200},
+        {
+          queryShape: 'name_date_place.exact', took: 4, hits: {total: {value: 3}}, status: 200,
+          options: {fuzzy: false, size: '101+', block: {scope: ['name'], minimum_match: 1, should: true}},
+        },
+        {
+          queryShape: 'name_only.fuzzy', took: 5, hits: {total: {value: null}}, status: 200,
+          options: {fuzzy: true, size: '1-20', block: {scope: ['name', 'birthDate'], minimum_match: 1, should: true}},
+        },
       ],
     });
     expect(entry.engineMs).toBeGreaterThanOrEqual(0);
     expect(new Date(entry.at).toISOString()).toBe(entry.at);
-    expect(entry.options).toEqual({...options, requestedChunkSize: 30, pruneScore: 0.1, dateFormatA: 'yyyy-MM-dd'});
+    expect(entry.options).toEqual({
+      ...options, requestedChunkSize: 30, pruneScore: 0.1, dateFormatA: 'yyyy-MM-dd',
+      totalRows: 122, mappedFields: ['lastName', 'birthDate', 'birthCity', 'size', 'fuzzy', 'block'], unmappedColumns: 2,
+      block: {scope: ['name', 'birthDate'], minimum_match: 1, should: true},
+    });
+    const metadata = JSON.stringify(entry);
+    for (const value of [marker, 'synthetic-row-2', 'synthetic-city', '1987', 'omitted-', '192.0.2.1']) {
+      expect(metadata).not.toContain(value);
+      expect(JSON.stringify(addChunk.mock.calls[0][1].captureJob)).not.toContain(value);
+    }
     expect(stored).not.toContain('omitted-');
     expect(writeLog).not.toHaveBeenCalled();
   });
@@ -126,18 +179,38 @@ describe('bulk search capture', () => {
   it('preserves raw NDJSON bytes and omits error details and arbitrary option strings', async () => {
     vi.stubEnv('BACKEND_BULK_CAPTURE_RATIO', '1');
     const {runBulkRequest} = await import('./runRequest');
-    const body = '{"index":"deces"}\r\n  {"query": { "match_all": {} }}\n{"index":"deces"}\n{}\n';
+    const body = '{"index":"deces"}\r\n  {"query": { "match_all": {} }}\n{"index":"deces"}\n{}';
     await runBulkRequest({body}, undefined, {
-      ...options, candidateNumber: marker, dateFormatA: 'dd/MM/yyyy-' + marker,
+      ...options, candidateNumber: marker, dateFormatA: 'dd/MM/yyyy-' + marker, mappedFields: [marker, 'birthCity'],
+      block: {scope: [marker], minimum_match: marker},
     });
     await drainCapture();
     const [stored] = await redis.lrange(key, 0, -1);
     const entry = JSON.parse(stored);
     expect(Buffer.from(entry.body)).toEqual(Buffer.from(body));
     expect(entry.items).toBe(2);
-    expect(entry.options).toEqual({chunkSize: 50});
-    expect(entry.results[1]).toEqual({took: null, hits: {total: {value: null}}, status: 400});
+    expect(entry.options).toEqual({
+      chunkSize: 50, dateFormatA: 'custom', mappedFields: ['birthCity'],
+      block: {scope: [], minimum_match: 'custom', should: false},
+    });
+    expect(entry.results.map(result => result.queryShape)).toEqual(['match_all', 'unknown']);
+    expect(entry.results[1]).toEqual({queryShape: 'unknown', took: null, hits: {total: {value: null}}, status: 400});
     expect(stored).not.toContain(marker);
+  });
+
+  it('labels captures from previously queued chunks with no upload metadata', async () => {
+    vi.stubEnv('BACKEND_BULK_CAPTURE_RATIO', '1');
+    await import('./processStream');
+    const chunkWorker = registerWorker.mock.calls.find(([name]) => name === 'chunks')[1];
+    msearch.mockResolvedValueOnce({responses: [response.responses[0]]});
+    await chunkWorker({data: {
+      chunk: [{lastName: marker}], chunkSize: 50, requestedChunkSize: 30, candidateNumber: 1,
+    }});
+    await drainCapture();
+    const [stored] = await redis.lrange(key, 0, -1);
+    const entry = JSON.parse(stored);
+    expect(entry.options).toEqual({chunkSize: 50, requestedChunkSize: 30, candidateNumber: 1});
+    expect(entry.results[0]).toMatchObject({queryShape: 'name_only.fuzzy', options: {fuzzy: true, size: '1-20'}});
   });
 
   it('trims the oldest entries by count without extending the initial expiry', async () => {

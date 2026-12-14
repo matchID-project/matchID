@@ -1,7 +1,9 @@
 import type { estypes } from '@elastic/elasticsearch';
 import loggerStream from './logger';
+import type { BodyResponse } from './models/body';
+import { bulkSearchFields, type RequestInput } from './models/requestInput';
 import { getRedisClient } from './redisClient';
-import { engineLabel } from './searchAccessLog';
+import { classifySearchQuery, engineLabel } from './searchAccessLog';
 
 const BULK_CAPTURE_KEY = 'matchid:bulk-msearch:capture:v1';
 
@@ -50,11 +52,15 @@ return 1
 `;
 
 export interface BulkCaptureOptions {
+  totalRows?: number;
+  mappedFields?: string[];
+  unmappedColumns?: number;
   chunkSize?: number;
   requestedChunkSize?: number | string;
   candidateNumber?: number | string;
   pruneScore?: number;
   dateFormatA?: string;
+  block?: unknown;
 }
 
 type BulkCaptureRequest = {
@@ -70,16 +76,90 @@ const numericOption = (value: unknown): number | undefined => {
   return finiteNumber(value);
 };
 
+const countOption = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
+const blockingFields = ['name', ...bulkSearchFields.filter(field =>
+  !['q', 'firstName', 'lastName', 'legalName', 'lastSeenAliveDate', 'size', 'fuzzy', 'block'].includes(field)
+)];
+
+const captureMinimumMatch = (value: unknown): number | string | undefined => {
+  if (value === undefined) return undefined;
+  const threshold = typeof value === 'string' && /^-?\d{1,3}%?$/.test(value)
+    ? Number(value.replace('%', '')) : value;
+  if (typeof threshold !== 'number' || !Number.isInteger(threshold) || Math.abs(threshold) > 100) return 'custom';
+  return typeof value === 'string' && value.endsWith('%') ? `${threshold}%` : threshold;
+};
+
+export const captureBlock = (value: unknown) => {
+  if (!value || typeof value !== 'object') return undefined;
+  const {scope, minimum_match, should} = value as Record<string, unknown>;
+  return {
+    scope: blockingFields.filter(field => (Array.isArray(scope) || typeof scope === 'string') && scope.includes(field)),
+    minimum_match: captureMinimumMatch(minimum_match),
+    should: Boolean(should),
+  };
+};
+
+const captureDateFormat = (value: unknown): string | undefined => {
+  if (typeof value !== 'string' || value === '') return undefined;
+  // Date formats are supplied by users. Accept only date tokens and separators.
+  return /^(?:yyyy|YYYY|MM|mm|dd|DD)(?:[/ .-]?(?:yyyy|YYYY|MM|mm|dd|DD)){0,2}$/.test(value) ? value : 'custom';
+};
+
 const captureOptions = (options: BulkCaptureOptions) => ({
+  totalRows: countOption(options.totalRows),
+  mappedFields: Array.isArray(options.mappedFields)
+    ? bulkSearchFields.filter(field => options.mappedFields.includes(field)) : undefined,
+  unmappedColumns: countOption(options.unmappedColumns),
   chunkSize: finiteNumber(options.chunkSize),
   requestedChunkSize: numericOption(options.requestedChunkSize),
   candidateNumber: numericOption(options.candidateNumber),
   pruneScore: finiteNumber(options.pruneScore),
-  // Date formats are supplied by users. Accept only date tokens and separators.
-  dateFormatA: typeof options.dateFormatA === 'string' &&
-    /^(?:yyyy|YYYY|MM|mm|dd|DD)(?:[/ .-]?(?:yyyy|YYYY|MM|mm|dd|DD)){0,2}$/.test(options.dateFormatA)
-    ? options.dateFormatA : undefined,
+  dateFormatA: captureDateFormat(options.dateFormatA),
+  block: captureBlock(options.block),
 });
+
+const captureSize = (value: unknown): string => {
+  const size = numericOption(value);
+  if (size === undefined || !Number.isInteger(size) || size < 0) return 'invalid';
+  if (size === 0) return '0';
+  if (size <= 20) return '1-20';
+  if (size <= 100) return '21-100';
+  return '101+';
+};
+
+// Raw NDJSON callers have no RequestInput. Use only known clause names in the label.
+const queryClauses = [
+  'bool', 'function_score', 'geo_distance', 'match', 'match_all', 'match_none', 'prefix', 'range', 'term', 'terms',
+] as const;
+
+const classifyRawQuery = (body: unknown): string => {
+  const clauses = new Set<string>();
+  const visit = (node: unknown) => {
+    if (Array.isArray(node)) {
+      node.forEach(visit);
+    } else if (node && typeof node === 'object') {
+      const query = node as Record<string, unknown>;
+      queryClauses.forEach(clause => { if (Object.prototype.hasOwnProperty.call(query, clause)) clauses.add(clause); });
+      const bool = query.bool as Record<string, unknown> | undefined;
+      if (bool) [bool.filter, bool.must, bool.must_not, bool.should].forEach(visit);
+      const score = query.function_score as {query?: unknown} | undefined;
+      if (score) visit(score.query);
+    }
+  };
+  visit((body as {query?: unknown})?.query);
+  return queryClauses.filter(clause => clauses.has(clause)).join('.') || 'unknown';
+};
+
+const parseQuery = (part: string | estypes.MsearchRequestItem): unknown => {
+  if (typeof part !== 'string') return part;
+  try {
+    return JSON.parse(part);
+  } catch {
+    return undefined;
+  }
+};
 
 let pending = false;
 
@@ -92,6 +172,7 @@ export const queueBulkCapture = (
   options: BulkCaptureOptions,
   at: number,
   engineMs: number,
+  inputs?: RequestInput[],
 ): void => {
   if (pending) return;
   pending = true;
@@ -99,18 +180,29 @@ export const queueBulkCapture = (
     try {
       const body = request.searches ?? request.body;
       if (body === undefined) return;
+      const parts = typeof body === 'string' ? body.trimEnd().split('\n') : body;
+      const items = Math.floor(parts.length / 2);
       const record = JSON.stringify({
         v: 1,
         at: new Date(at).toISOString(),
-        items: (typeof body === 'string' ? body.split('\n').length - 1 : body.length) / 2,
+        items,
         engine: engineLabel,
         engineMs,
-        results: response.responses.map(item => {
-          const total = 'hits' in item ? item.hits?.total : undefined;
+        results: Array.from({length: items}, (_, index) => {
+          const item = response.responses[index];
+          const total = item && 'hits' in item ? item.hits?.total : undefined;
+          const input = inputs?.[index];
+          const query = parseQuery(parts[2 * index + 1]);
           return {
-            took: 'took' in item ? finiteNumber(item.took) ?? null : null,
+            queryShape: input ? classifySearchQuery(input, query as BodyResponse) : classifyRawQuery(query),
+            options: input && {
+              fuzzy: input.fuzzy ? Boolean(input.fuzzy.mask.transform(input.fuzzy.value)) : true,
+              size: captureSize(input.size),
+              block: captureBlock(input.block),
+            },
+            took: item && 'took' in item ? finiteNumber(item.took) ?? null : null,
             hits: {total: {value: finiteNumber(typeof total === 'number' ? total : total?.value) ?? null}},
-            status: finiteNumber(item.status) ?? null,
+            status: finiteNumber(item?.status) ?? null,
           };
         }),
         options: captureOptions(options),

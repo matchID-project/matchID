@@ -26,6 +26,13 @@ import {
 
 import { GeoPoint, RequestField, Sort } from './entities';
 
+export const bulkSearchFields = [
+  'q', 'firstName', 'lastName', 'legalName', 'sex', 'birthDate', 'birthCity', 'birthLocationCode',
+  'birthPostalCode', 'birthDepartment', 'birthCountry', 'birthGeoPoint', 'deathDate', 'deathCity',
+  'deathLocationCode', 'deathPostalCode', 'deathDepartment', 'deathCountry', 'deathGeoPoint',
+  'deathAge', 'lastSeenAliveDate', 'source', 'size', 'fuzzy', 'block',
+] as const;
+
 export interface Block {
   scope: string[],
   'minimum_match': number,
