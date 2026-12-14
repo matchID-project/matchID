@@ -36,7 +36,7 @@ spec:
               json_count="$(find /data/proofs -type f -name '*.json' 2>/dev/null | wc -l | tr -d ' ')"
               echo "restoring proofs from $source; local json files before restore: $json_count"
               if [ "$json_count" = "0" ]; then
-                rclone copy "$source" /data/proofs --checksum --ignore-existing --fast-list --include '*.json' --exclude '*'
+                rclone copy "$source" /data/proofs --checksum --ignore-existing --fast-list --exclude '/.k8s-restored-from-bucket'
               else
                 echo "local proofs JSON already present; skipping initial bucket restore"
               fi
@@ -126,7 +126,7 @@ spec:
               fi
               while true; do
                 echo "backing up proofs to $target"
-                rclone copy /data/proofs "$target" --checksum --fast-list || echo "proofs backup failed"
+                rclone copy /data/proofs "$target" --checksum --fast-list --exclude '/.k8s-restored-from-bucket' || echo "proofs backup failed"
                 sleep "${PROOFS_BACKUP_INTERVAL:-300}"
               done
           env:

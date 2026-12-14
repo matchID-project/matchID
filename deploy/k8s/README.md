@@ -155,6 +155,16 @@ and proofs storage secrets, restores the selected snapshot, smokes
 over to `TRAEFIK_LB_IP_PROD` in DNS-only mode, and verifies S3/New Relic log
 delivery before the release job passes.
 
+Before replacing the production backend pod, pause bulk submissions, drain
+queued and active work, and leave completed results available through their
+download retention window. Bulk files use an encryption IV generated at
+process startup. After rollout, verify a fresh bulk upload through download.
+
+Before the hardened-image cutover, check file-backed correction references in
+the current pod. For recoverable PDFs stored outside `/data/proofs`, copy each
+to `/data/proofs/<person ID>/` and update its correction JSON to reference
+`<person ID>/<filename>`. Confirm the JSON and PDFs reached the proofs backup.
+
 Prod DNS cutover uses `CDN_DNS_TOKEN` with Cloudflare `Zone:DNS:Edit` and
 `Zone:Read` on `matchid.io`; `CDN_TOKEN` is kept for cache purge.
 
@@ -237,8 +247,8 @@ legacy VM monitoring path, and falls back to `STORAGE_ACCESS_KEY`/
   backend pod deletion and node rescheduling for the single-replica prod
   topology. The prod backend pod also restores `/data/proofs` from the legacy
   `PROOFS_BUCKET/master` object-storage path on first boot when the PVC has no
-  update JSONs, then a `backup-proofs` sidecar copies new/changed proofs back
-  to the same bucket path.
+  update JSONs. The restore copies correction JSONs and attachments. The
+  `backup-proofs` sidecar copies new and changed files to the same bucket path.
 - **Redis persistence** — Redis is an in-cluster StatefulSet with append-only
   persistence. Keep backend at one prod replica unless the queue and `/data`
   semantics are reworked for concurrent workers.
