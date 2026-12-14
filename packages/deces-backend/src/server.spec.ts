@@ -5,10 +5,41 @@ import { promisify } from 'util';
 import { parseString } from '@fast-csv/parse';
 import { writeToBuffer } from '@fast-csv/format';
 import fs from "fs";
+import { basename, join } from 'node:path';
+import { updatedFields } from './updatedIds';
 import { describe, expect, it, test } from 'vitest'
 import supertest from 'supertest';
 const server = supertest(app)
 const finishedAsync:any = promisify(finished);
+
+it('serves only a regular PDF from the recorded person directory', async () => {
+  const fixture = fs.mkdtempSync(join(process.env.PROOFS, 'proof-test-'));
+  const personId = basename(fixture);
+  const outside = fs.mkdtempSync(join(process.env.PROOFS, 'other-proof-test-'));
+  const pdf = Buffer.from('%PDF-1.4\n');
+
+  try {
+    fs.writeFileSync(join(fixture, 'proof.pdf'), pdf);
+    fs.writeFileSync(join(outside, 'other.pdf'), pdf);
+    fs.symlinkSync(join(fs.realpathSync(outside), 'other.pdf'), join(fixture, 'linked.pdf'));
+    fs.mkdirSync(join(fixture, 'directory.pdf'));
+    updatedFields[personId] = [
+      { id: 'a', proof: `${personId}/proof.pdf` },
+      { id: 'b', proof: join(fs.realpathSync(outside), 'other.pdf') },
+      { id: 'c', proof: `${personId}/../${basename(outside)}/other.pdf` },
+      { id: 'd', proof: `${personId}/linked.pdf` },
+      { id: 'e', proof: `${personId}/directory.pdf` },
+    ];
+    const url = `${process.env.BACKEND_PROXY_PATH}/updates/proof/${personId}`;
+    const response = await server.get(`${url}-a`).responseType('blob').expect(200).expect('Content-Type', 'application/pdf');
+    expect(response.body).toEqual(pdf);
+    for (const id of ['b', 'c', 'd', 'e']) await server.get(`${url}-${id}`).expect(404);
+  } finally {
+    delete updatedFields[personId];
+    fs.rmSync(fixture, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
 
 const csv2Buffer = async (filePath: string, nrows: number) => {
   let data = '';
