@@ -2,9 +2,10 @@ import { Controller, Get, Post, Body, Route, Query, Response, Tags, Header, Requ
 import multer from 'multer';
 import forge from 'node-forge';
 import express from 'express';
-import { mkdir, open, rm, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { mkdir, open, realpath, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { basename, join, resolve as resolvePath } from 'node:path';
+import { dirname, join, resolve as resolvePath } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { resultsHeader, jsonPath, prettyString } from '../processStream';
 import { runRequest } from '../runRequest';
@@ -17,7 +18,11 @@ import { ScoreResult, personFromRequest } from '../score';
 import { getAllUpdates, getAuthorUpdates, updatedFields, resultsFromUpdates, cleanRawUpdates } from '../updatedIds';
 import { sendUpdateConfirmation } from '../mail';
 import { SearchAccessLog, startSearchAccessLog, startSearchRequestLog } from '../searchAccessLog';
-// import getDataGouvCatalog from '../getDataGouvCatalog';
+
+// Match the UI's advertised upload budget of 100 MB.
+const maxProofBytes = 100_000_000;
+const isPathComponent = (value: string) =>
+  value && value !== '.' && value !== '..' && !/[\/\\\x00]/.test(value);
 
 /**
  * @swagger
@@ -259,6 +264,8 @@ export class SearchController extends Controller {
    */
   @Security("jwt", ["user"])
   @Response<ErrorResponse>('400', 'Bad request')
+  @Response<ErrorResponse>('413', 'PDF exceeds 100 MB')
+  @Response<ErrorResponse>('503', 'Correction writes paused')
   @Tags('Simple')
   @Post('/id/{id}')
   public async updateId(
@@ -267,7 +274,11 @@ export class SearchController extends Controller {
     @Request() request: express.Request
   ): Promise<any> {
     // get user & rights from Security
-    if (basename(id) !== id || id === '.' || id === '..') {
+    if (process.env.CORRECTION_WRITES_PAUSED === 'true') {
+      this.setStatus(503);
+      return { msg: 'Correction writes paused' };
+    }
+    if (!isPathComponent(id)) {
       this.setStatus(400);
       return { msg: 'Invalid person id' };
     }
@@ -280,7 +291,14 @@ export class SearchController extends Controller {
     const builtResult = buildResult(result, requestInput)
     if (builtResult.response.persons.length > 0) {
       const proofDir = resolvePath(process.env.PROOFS, id);
-      await this.handleFile(request, isAdmin ? undefined : proofDir);
+      try {
+        await this.handleFile(request, isAdmin ? undefined : proofDir);
+      } catch (error) {
+        if (!(error instanceof multer.MulterError) || error.code !== 'LIMIT_FILE_SIZE') throw error;
+        // Multer removes the partial disk upload before propagating the limit error.
+        this.setStatus(413);
+        return { msg: 'PDF exceeds 100 MB' };
+      }
       const date = new Date(Date.now()).toISOString()
       const bytes = forge.random.getBytesSync(24);
       const randomId = forge.util.bytesToHex(bytes);
@@ -408,7 +426,7 @@ export class SearchController extends Controller {
       },
       filename: (_, __, cb) => cb(null, `${randomUUID()}.pdf`)
     });
-    const parse = dir ? multer({ storage, limits: { files: 1 } }).any() : multer().none();
+    const parse = dir ? multer({ storage, limits: { files: 1, fileSize: maxProofBytes } }).any() : multer().none();
     return new Promise((resolve, reject) => {
       parse(request, request.res, error => {
         if (error) return reject(error);
@@ -433,17 +451,12 @@ export class SearchController extends Controller {
   ): Promise<any> {
     const match = /^(.*)-([a-f0-9]+)$/.exec(id);
     const [, personId, updateId] = match ?? [];
-    if (!updatedFields[personId]) {
+    if (!isPathComponent(personId) || !Object.prototype.hasOwnProperty.call(updatedFields, personId)) {
       this.setStatus(404);
       return { msg: "No such person id" }
     }
-    let proof;
-    updatedFields[personId].forEach((update: any) => {
-      if (update.id === updateId) {
-        proof = update.proof
-      }
-    })
-    if (!proof) {
+    const proof = updatedFields[personId].find((update: Modification) => update.id === updateId)?.proof;
+    if (typeof proof !== 'string' || !proof) {
       this.setStatus(404);
       return { msg: "No such update id" }
     }
@@ -451,17 +464,42 @@ export class SearchController extends Controller {
       this.setStatus(406);
       return { msg: "Proof is not a file, but a web reference" }
     }
-    // Earlier corrections stored a filesystem pathname, including temporary uploads.
-    const path = proof.startsWith(`${personId}/`) ? join(process.env.PROOFS, proof) : proof;
-    const file = await open(path).catch(error => {
-      if (error.code !== 'ENOENT') throw error;
-    });
+    const file = await this.openProof(personId, proof);
     if (!file) {
       this.setStatus(404);
       return { msg: 'Proof file not found' };
     }
-    request.res.type('application/pdf');
-    await pipeline(file.createReadStream(), request.res);
+    try {
+      request.res.type('application/pdf');
+      await pipeline(file.createReadStream(), request.res);
+    } finally {
+      await file.close();
+    }
+  }
+
+  private async openProof(personId: string, proof: string) {
+    const prefix = `${personId}/`;
+    const filename = proof.slice(prefix.length);
+    if (!proof.startsWith(prefix) || !isPathComponent(filename) || !/\.pdf$/i.test(filename)) return;
+
+    try {
+      const dir = join(await realpath(process.env.PROOFS), personId);
+      if (await realpath(dir) !== dir) return;
+      const path = await realpath(join(dir, filename));
+      if (dirname(path) !== dir || !/\.pdf$/i.test(path)) return;
+
+      // eslint-disable-next-line no-bitwise
+      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        if ((await file.stat()).isFile()) return file;
+      } catch (error) {
+        await file.close();
+        throw error;
+      }
+      await file.close();
+    } catch (error) {
+      if (!['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) throw error;
+    }
   }
 
   /**
