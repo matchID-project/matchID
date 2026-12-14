@@ -88,11 +88,25 @@ RUN if [ -n "$http_proxy" ]; then \
 
 COPY --chown=65532:65532 package.json package-lock.json ./
 
-FROM production-build-base AS build
+FROM production-build-base AS build-source
 RUN npm ci --no-audit
 COPY --chown=65532:65532 tsconfig*.json eslint.config.mjs ./
 COPY --chown=65532:65532 src ./src
+
+FROM build-source AS build
 RUN npm run build
+
+FROM build AS test
+ENV NODE_ENV=development
+COPY --chown=65532:65532 tests/clients_test.csv /deces-backend/tests/clients_test.csv
+COPY --from=backend_test_data --chown=65532:65532 /communes.json /disposable-mail.txt /userDB.json /wikidata.json ./data/
+# Vitest compiles the source itself. Threads also avoid the fork worker's kill EACCES on Kiri.
+RUN mkdir -p data/jobs data/proofs && rm -rf dist
+CMD ["npm", "test", "--", "--pool=threads"]
+
+FROM build-source AS production-build
+RUN npm run build -- -p tsconfig.production.json && \
+    find dist -type f -name '*.map' -delete
 
 FROM production-build-base AS production-dependencies
 ARG NPM_AUDIT_DRY_RUN
@@ -111,9 +125,11 @@ ENV NODE_ENV=production
 WORKDIR /${app_path}
 
 COPY package.json ./
-COPY --from=build /app/dist ./dist
+COPY --from=production-build /app/dist ./dist
 COPY --from=production-dependencies /app/node_modules ./node_modules
-COPY --chown=65532:65532 ${DATA_DIR}/ ./data/
+COPY --chown=65532:65532 ${DATA_DIR}/communes.json ${DATA_DIR}/disposable-mail.txt ${DATA_DIR}/userDB.json ${DATA_DIR}/wikidata.json ./data/
+COPY prepare-storage.cjs ./
+RUN ["/usr/bin/node", "-e", "const fs = require('node:fs'); for (const dir of ['data/jobs', 'data/proofs']) { fs.mkdirSync(dir); fs.chownSync(dir, 65532, 65532); }"]
 
 USER 65532:65532
 EXPOSE ${port}

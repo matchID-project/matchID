@@ -229,7 +229,7 @@ jobs:
           ES_MEM: 1024m
           STORAGE_ACCESS_KEY: ${{ secrets.STORAGE_ACCESS_KEY }}
           STORAGE_SECRET_KEY: ${{ secrets.STORAGE_SECRET_KEY }}
-      - name: Run backend vitest tests
+      - name: Run backend Vitest tests on the pinned Node 26 build image
         run: make -C packages/deces-backend DATA_DIR=${GITHUB_WORKSPACE}/packages/deces-backend/data NPM_AUDIT_DRY_RUN=true backend-test-vitest GIT_BRANCH=${GIT_BRANCH}
       - name: Stop backend test dependencies
         if: always()

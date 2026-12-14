@@ -1,0 +1,7 @@
+services:
+  backend:
+    build:
+      additional_contexts:
+        backend_test_data: ${DATA_DIR}
+    depends_on: !reset {}
+    volumes: !reset []

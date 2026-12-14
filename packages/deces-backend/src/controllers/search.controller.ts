@@ -2,8 +2,10 @@ import { Controller, Get, Post, Body, Route, Query, Response, Tags, Header, Requ
 import multer from 'multer';
 import forge from 'node-forge';
 import express from 'express';
-import { writeFile, access, mkdir, createReadStream } from 'fs';
-import { promisify } from 'util';
+import { mkdir, open, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { basename, join, resolve as resolvePath } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { resultsHeader, jsonPath, prettyString } from '../processStream';
 import { runRequest } from '../runRequest';
 import { buildRequest } from '../buildRequest';
@@ -16,10 +18,6 @@ import { getAllUpdates, getAuthorUpdates, updatedFields, resultsFromUpdates, cle
 import { sendUpdateConfirmation } from '../mail';
 import { SearchAccessLog, startSearchAccessLog, startSearchRequestLog } from '../searchAccessLog';
 // import getDataGouvCatalog from '../getDataGouvCatalog';
-
-const writeFileAsync = promisify(writeFile);
-const mkdirAsync = promisify(mkdir);
-const accessAsync = promisify(access);
 
 /**
  * @swagger
@@ -269,7 +267,10 @@ export class SearchController extends Controller {
     @Request() request: express.Request
   ): Promise<any> {
     // get user & rights from Security
-    await this.handleFile(request);
+    if (basename(id) !== id || id === '.' || id === '..') {
+      this.setStatus(400);
+      return { msg: 'Invalid person id' };
+    }
     const author = (request as any).user && (request as any).user.user
     const isAdmin = (request as any).user && (request as any).user.scopes && (request as any).user.scopes.includes('admin');
     const requestInput = new RequestInput({id});
@@ -278,23 +279,22 @@ export class SearchController extends Controller {
     const result = await runRequest(requestBuild, requestInput.scroll, accessLog);
     const builtResult = buildResult(result, requestInput)
     if (builtResult.response.persons.length > 0) {
+      const proofDir = resolvePath(process.env.PROOFS, id);
+      await this.handleFile(request, isAdmin ? undefined : proofDir);
       const date = new Date(Date.now()).toISOString()
       const bytes = forge.random.getBytesSync(24);
       const randomId = forge.util.bytesToHex(bytes);
       if (!isAdmin) {
         updateRequest = {...await request.body} as UpdateUserRequest;
+        const [file] = (request.files as Express.Multer.File[]) ?? [];
         let proof;
         const message = updateRequest.message;
         delete updateRequest.message;
-        if (request.files && request.files.length as number > 0) {
-          const [ file ]: any = request.files
-          proof = file.path
-        } else if (updateRequest.proof) {
+        if (file) {
+          // Keep references portable between the Compose mount and the Kubernetes PVC.
+          proof = `${id}/${file.filename}`;
+        } else if (typeof updateRequest.proof === 'string' && /^https?:\/\//.test(updateRequest.proof)) {
           ({ proof } = updateRequest);
-          if (Object.keys(updateRequest).length === 0) {
-            this.setStatus(400);
-            return { msg: 'A field at least must be provided' }
-          }
         } else {
           this.setStatus(400);
           return { msg: 'Proof must be provided' }
@@ -312,11 +312,12 @@ export class SearchController extends Controller {
           correctionData.message = message;
         }
         try {
-          await accessAsync(`${process.env.PROOFS}/${id}`);
-        } catch(err) {
-          await mkdirAsync(`${process.env.PROOFS}/${id}`, { recursive: true });
+          await mkdir(proofDir, { recursive: true });
+          await writeFile(join(proofDir, `${date}_${id}.json`), JSON.stringify(correctionData));
+        } catch (error) {
+          if (file) await rm(file.path, { force: true });
+          throw error;
         }
-        await writeFileAsync(`${process.env.PROOFS}/${id}/${date}_${id}.json`, JSON.stringify(correctionData));
         if (!updatedFields[id]) { updatedFields[id] = [] }
         updatedFields[id].push(correctionData);
         return { msg: "Update stored" };
@@ -344,7 +345,7 @@ export class SearchController extends Controller {
                 update.auth = auth;
                 count[review.status]++;
                 update.review = review;
-                await writeFileAsync(`${process.env.PROOFS}/${id}/${update.date as string}_${id}.json`, JSON.stringify(update));
+                await writeFile(join(proofDir, `${update.date as string}_${id}.json`), JSON.stringify(update));
                 if (!review.silent) {
                   await sendUpdateConfirmation(update.author, review.status, review.message, id);
                 }
@@ -397,33 +398,21 @@ export class SearchController extends Controller {
     return await cleanRawUpdates(rawUpdates, updates);
   }
 
-  private async handleFile(request: express.Request): Promise<any> {
+  private async handleFile(request: express.Request, dir?: string): Promise<void> {
     const storage = multer.diskStorage({
-      destination: void(async (req: any, file: any, cb: any) => {
+      destination: (_, file, cb) => {
         if (file.mimetype !== 'application/pdf') {
-          cb(new Error('Only PDF upload is allowed'), null)
+          return cb(new Error('Only PDF upload is allowed'), '');
         }
-        const { id } = req.params;
-        const dir = `${process.env.PROOFS}/${id as string}`;
-        try {
-          await accessAsync(dir);
-        } catch(err) {
-          await mkdirAsync(dir, { recursive: true });
-        }
-        cb(null, dir)
-      }),
-      filename: (_, file, cb) => {
-        const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1E9)}`
-        cb(null, `${uniqueSuffix}_${file.originalname}`)
-      }
-    })
-    const multerSingle = multer({storage}).any();
+        void mkdir(dir, { recursive: true }).then(() => cb(null, dir), error => cb(error, ''));
+      },
+      filename: (_, __, cb) => cb(null, `${randomUUID()}.pdf`)
+    });
+    const parse = dir ? multer({ storage, limits: { files: 1 } }).any() : multer().none();
     return new Promise((resolve, reject) => {
-      multerSingle(request, undefined, (error: any) => {
-        if (error) {
-          reject(error);
-        }
-        resolve(true);
+      parse(request, request.res, error => {
+        if (error) return reject(error);
+        resolve();
       });
     });
   }
@@ -442,7 +431,8 @@ export class SearchController extends Controller {
     @Request() request: express.Request,
     @Path() id: string,
   ): Promise<any> {
-    const [, personId, updateId] = /^(.*)-([a-f0-9]+)$/.exec(id);
+    const match = /^(.*)-([a-f0-9]+)$/.exec(id);
+    const [, personId, updateId] = match ?? [];
     if (!updatedFields[personId]) {
       this.setStatus(404);
       return { msg: "No such person id" }
@@ -461,18 +451,17 @@ export class SearchController extends Controller {
       this.setStatus(406);
       return { msg: "Proof is not a file, but a web reference" }
     }
-    let start; let end;
-    const stream = createReadStream(proof, {
-      start,
-      end
+    // Earlier corrections stored a filesystem pathname, including temporary uploads.
+    const path = proof.startsWith(`${personId}/`) ? join(process.env.PROOFS, proof) : proof;
+    const file = await open(path).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
     });
-    stream.pipe(request.res);
-    await new Promise((resolve) => {
-        stream.on('end', () => {
-            request.res.end();
-            resolve(true);
-        })
-    })
+    if (!file) {
+      this.setStatus(404);
+      return { msg: 'Proof file not found' };
+    }
+    request.res.type('application/pdf');
+    await pipeline(file.createReadStream(), request.res);
   }
 
   /**
