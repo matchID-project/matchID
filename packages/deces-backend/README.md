@@ -45,18 +45,21 @@ replicas.
 | --- | --- | --- |
 | `BACKEND_BULK_CAPTURE_DIR` | Unset | Dedicated pod-local directory. The Kubernetes mount is `/var/run/matchid/bulk-capture`. |
 | `BACKEND_BULK_CAPTURE_RATIO` | `0` | Probability per CSV envelope, between 0 and 1. |
-| `BACKEND_BULK_CAPTURE_MAX_BYTES` | `32505856` (31 MiB) | Total NDJSON bytes per pod. Larger values are clamped to 31 MiB at startup. The oldest segments are evicted. |
-| `BACKEND_BULK_CAPTURE_SEGMENT_BYTES` | `1048576` | Rotation size, limited by the total-byte cap. |
+| `BACKEND_BULK_CAPTURE_MAX_BYTES` | `30408704` (29 MiB) | Total NDJSON bytes per pod. Larger values are clamped to 29 MiB at startup. The oldest segments are evicted. |
+| `BACKEND_BULK_CAPTURE_SEGMENT_BYTES` | `1048576` (1 MiB) | Rotation size. This setting can lower the 1 MiB cap and is limited by the total-byte cap. |
 | `BACKEND_BULK_CAPTURE_ENVELOPE_BYTES` | `131072` | Maximum size of one fully encoded record, limited by the segment size and capped at 256 KiB. |
 | `BACKEND_BULK_CAPTURE_TTL_S` | `604800` | Segment lifetime in seconds from creation. |
 
 Limits accept positive integers, with a 512-byte minimum for the total and
-segment limits. Invalid values use the defaults. The 31 MiB cap leaves room for
+segment limits. Invalid values use the defaults. The 29 MiB cap leaves room for
 up to 16 MiB of 4 KiB block rounding across 4,096 files, including the active
-segment, and 1 MiB for directory overhead on the 64 MiB volume. The writer
+segment, 1 MiB for directory overhead, and a 2 MiB reserve for a stalled reader.
+The reader reserve stays charged if the writer unlinks a segment the exporter
+still has open. The estimated total is 48 MiB on the 64 MiB volume. The writer
 creates mode-`0600` segments. Rotation and the 30-second maintenance tick seal
 segments for export. Appends and maintenance check expiry, and a failed scan
-blocks writes until a complete scan and prune succeed. A pod replacement
+blocks writes until a complete scan and prune succeed. Scans discard segments
+from older configurations that exceed 1 MiB. A pod replacement
 removes the `emptyDir`. If the backend process restarts inside the pod, it
 discards the previous process's unfinished segment. Use a directory owned by
 one backend process.
@@ -73,6 +76,7 @@ Version 2 NDJSON has two record types.
 
 - `capture` stores the exact NDJSON request in `body`, the UTC completion time,
   engine label, engine call wall time, item count, and per-item took and status.
+  The wall time includes request serialization when the input is an array.
   Results include the hit total and relation, returned hit count, timeout flag,
   and failed shard count when supplied. `requestedOptions` holds allowlisted
   job and row options. `queryShape` and `effective` describe the emitted
@@ -109,6 +113,10 @@ in each backend container. It streams sealed segments into a mode-`0600`
 file and verifies record counts, byte sizes and SHA-256 digests. It prints totals
 and fixed diagnostics. Allow a maintenance tick for recent captures to seal,
 and export while the same pods and mount settings are still in place.
+Listing, reading, and deletion share one reader lock per pod. Concurrent
+operations on the same pod fail while the lock is held. The exporter recovers
+locks from exited readers and uses a one-minute grace period for incomplete
+locks or reused PIDs.
 
 When retention removes a segment during listing or before the exporter opens
 it, the exporter keeps the verified segments and reports the number that
@@ -117,7 +125,12 @@ local export. Each pod verifies the name, size and SHA-256 before unlinking.
 Verification failures remove the partial local file, and deletion failures
 retain the verified local file. The exporter refuses Node child-process,
 stream and inspector diagnostics, and starts kubectl with only `PATH`, `HOME`
-and `KUBECONFIG` from the workstation environment.
+and `KUBECONFIG` from the workstation environment by default. Prefer setting
+non-secret selectors such as a cloud profile in the kubeconfig user's
+`exec.env`. If the credential plugin requires variables from the workstation
+environment, pass their names explicitly with `--pass-env NAME[,NAME]`.
+For example, `--pass-env AWS_PROFILE` forwards the current `AWS_PROFILE` to
+kubectl and its credential plugin during discovery and export. Use names only.
 
 Capture bodies and exports contain personal data. Restrict access to backend
 pod execution and workstation exports. Production manifests forward application

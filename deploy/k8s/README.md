@@ -265,11 +265,12 @@ only in the backend container. The production overlay sets
 `BACKEND_BULK_CAPTURE_RATIO=0` and leaves `BACKEND_BULK_CAPTURE_DIR` unset.
 To collect an authorized sample, configure the mount path as
 `BACKEND_BULK_CAPTURE_DIR` and set a nonzero ratio in the target Deployment.
-The default and maximum application byte budget is 31 MiB per pod. The writer
-reserves 16 MiB for 4 KiB block rounding across up to 4,096 files and 1 MiB for
-directory overhead, keeping estimated allocation within 48 MiB on the 64 MiB
-volume. The pod's volume is ephemeral, so export from the existing pods before
-replacing them.
+The default and maximum application byte budget is 29 MiB per pod. The writer
+reserves 16 MiB for 4 KiB block rounding across up to 4,096 files, 1 MiB for
+directory overhead, and 2 MiB for reader headroom. Segments are at most 1 MiB
+and only one pod-side exporter process can open a segment at a time. The
+48 MiB estimate includes a pruned segment held open by an exporter. The pod's
+volume is ephemeral, so export from the existing pods before replacing them.
 
 The production backend Deployment and runtime image declare no
 Elasticsearch `DEBUG` setting, Node diagnostic preload, or OpenTelemetry
