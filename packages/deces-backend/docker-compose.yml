@@ -2,7 +2,7 @@
 
 services:
   backend:
-    image: ${DOCKER_USERNAME}/deces-backend:${APP_VERSION}
+    image: ${DOCKER_USERNAME}/deces-backend${BACKEND_IMAGE_SUFFIX:-}:${APP_VERSION}
     container_name: deces-backend
     build:
       context: ${BACKEND_PATH}
