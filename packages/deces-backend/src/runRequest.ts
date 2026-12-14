@@ -83,17 +83,30 @@ export const runBulkRequest = async (
 ): Promise<estypes.MsearchResponse> => {
   const client = getClient();
   const sampled = csv && sampleBulkCapture(captureSelected);
+  let serialized: string | undefined;
+  if (sampled) {
+    // Match the client's precedence for searches and body. Transport metadata
+    // can contain compressed bytes or omit the body entirely.
+    try {
+      const key = 'searches' in bulkRequest ? 'searches' : 'body';
+      const body = bulkRequest[key];
+      if (typeof body === 'string') {
+        serialized = body;
+      } else if (Array.isArray(body)) {
+        const ndjson = client.serializer.ndserialize(body);
+        if (typeof ndjson === 'string') {
+          bulkRequest = {...bulkRequest, [key]: ndjson};
+          serialized = ndjson;
+        }
+      }
+    } catch {
+      // Leave the original request available to the engine.
+    }
+  }
   const startedAt = (accessLog || sampled) ? performance.now() : undefined;
   let response: estypes.MsearchResponse;
-  let serialized: unknown;
   try {
-    if (sampled) {
-      const result = await client.msearch(bulkRequest, {meta: true});
-      response = result.body;
-      serialized = result.meta?.request?.params?.body;
-    } else {
-      response = await client.msearch(bulkRequest);
-    }
+    response = await client.msearch(bulkRequest);
   } catch (error) {
     recordEngineTime(accessLog, startedAt);
     if (csv) {

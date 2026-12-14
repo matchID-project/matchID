@@ -5,6 +5,11 @@ import { join } from 'node:path';
 
 const segmentName = /^capture-(\d{13})-[a-f0-9-]{36}\.ndjson$/;
 const maxSegments = 4096;
+const blockBytes = 4096;
+const directoryReserve = 1024 * 1024;
+// The capture emptyDir is 64 MiB. Budget at most 75% including block rounding
+// for every segment (including the active one) and directory overhead.
+export const maxCaptureBytes = 48 * 1024 * 1024 - maxSegments * blockBytes - directoryReserve;
 
 interface Segment {
   name: string;
@@ -51,7 +56,6 @@ export class BulkCaptureStorage {
     }
     this.segments = segments.sort((a, b) => a.createdAt - b.createdAt);
     this.bytes = this.segments.reduce((total, segment) => total + segment.bytes, 0);
-    this.initialized = true;
   }
 
   private async prune(now: number, incomingBytes: number): Promise<void> {
@@ -67,6 +71,7 @@ export class BulkCaptureStorage {
   }
 
   private async rotate(now: number): Promise<void> {
+    this.initialized = false;
     if (this.active) {
       const segment = this.active;
       if (now - segment.createdAt >= this.ttlMs) {
@@ -80,11 +85,14 @@ export class BulkCaptureStorage {
   }
 
   async append(line: string, bytes: number): Promise<void> {
+    const limit = Math.min(this.segmentBytes, this.maxBytes);
+    if (bytes > limit) throw new Error('Capture record exceeds storage limit');
     const now = Date.now();
     if (!this.initialized || (this.active && (
-      this.active.bytes + bytes > this.segmentBytes || now - this.active.createdAt >= this.ttlMs
+      this.active.bytes + bytes > limit || now - this.active.createdAt >= this.ttlMs
     ))) await this.rotate(now);
     await this.prune(now, bytes);
+    this.initialized = true;
     const segment = this.active ?? {name: `capture-${now}-${randomUUID()}.ndjson`, createdAt: now, bytes: 0};
     // eslint-disable-next-line no-bitwise
     const appendFlags = constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW;
@@ -102,9 +110,7 @@ export class BulkCaptureStorage {
       try {
         await file.truncate(segment.bytes);
       } catch {
-        this.bytes -= segment.bytes;
         this.active = undefined;
-        this.initialized = false;
       }
       if (!this.active) this.initialized = false;
       throw error;
@@ -117,5 +123,6 @@ export class BulkCaptureStorage {
     const now = Date.now();
     if (this.active || !this.initialized) await this.rotate(now);
     await this.prune(now, 0);
+    this.initialized = true;
   }
 }
