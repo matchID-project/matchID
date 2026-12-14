@@ -179,11 +179,11 @@ const effectiveShape = (body: unknown) => {
   let id = false;
   let otherFilter = false;
   const visitField = (field: string) => {
-    const base = field.split(/[.^]/, 1)[0];
-    if (/^(?:NOM|PRENOM|PRENOMS|PRENOM_NOM|PRENOMS_NOM)$/.test(base)) name = true;
-    else if (/^(?:DATE_NAISSANCE|DATE_DECES)(?:_NORM)?$/.test(base)) date = true;
-    else if (placeField.test(base)) place = true;
-    else if (base === 'UID') id = true;
+    const fieldBase = field.split(/[.^]/, 1)[0];
+    if (/^(?:NOM|PRENOM|PRENOMS|PRENOM_NOM|PRENOMS_NOM)$/.test(fieldBase)) name = true;
+    else if (/^(?:DATE_NAISSANCE|DATE_DECES)(?:_NORM)?$/.test(fieldBase)) date = true;
+    else if (placeField.test(fieldBase)) place = true;
+    else if (fieldBase === 'UID') id = true;
     else otherFilter = true;
   };
   const visit = (node: unknown, depth: number) => {
