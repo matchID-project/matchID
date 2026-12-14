@@ -29,7 +29,7 @@ var (
 	variable    = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 	rate        = regexp.MustCompile(`^[1-9][0-9]{0,8}r/[sm]$`)
 	burst       = regexp.MustCompile(`^[1-9][0-9]{0,8}(?: (?:nodelay|delay=[0-9]{1,9}))?$`)
-	duration    = regexp.MustCompile(`^(?:[0-9]+[yMwdhms]?)+$`)
+	duration    = regexp.MustCompile(`^(?:[0-9]+(?:ms|[yMwdhms])?)+$`)
 	size        = regexp.MustCompile(`^[0-9]+[kKmMgG]?$`)
 	pathLiteral = regexp.MustCompile(`^/[a-zA-Z0-9._~/-]*$`)
 )

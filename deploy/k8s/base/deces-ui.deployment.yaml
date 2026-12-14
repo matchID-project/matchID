@@ -31,7 +31,9 @@ spec:
             sizeLimit: 1Gi
       containers:
         - name: deces-ui
-          image: matchid/deces-ui:latest
+          # Content-version tag published by CD for the hardened launcher.
+          # Direct overlay applies use this pin. Release automation supplies its own version.
+          image: matchid/deces-ui:0.4.0-f434d6
           imagePullPolicy: IfNotPresent
           securityContext:
             readOnlyRootFilesystem: true
