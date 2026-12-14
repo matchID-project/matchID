@@ -1,5 +1,5 @@
-# Defaults for the nginx.template placeholders that run.sh sed-substitutes
-# at container boot. Values copied verbatim from packages/deces-ui/Makefile.
+# Environment used to render the nginx templates at container startup.
+# Defaults come from packages/deces-ui/Makefile.
 # Override per-overlay if needed (e.g. tighter limits in prod).
 apiVersion: v1
 kind: ConfigMap
