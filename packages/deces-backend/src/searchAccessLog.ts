@@ -6,7 +6,7 @@ import type { RequestInput } from './models/requestInput';
 
 const ENGINE_LABELS = ['es', 'surch'] as const;
 const configuredEngine = process.env.SEARCH_ENGINE_LABEL ?? 'es';
-const engineLabel = ENGINE_LABELS.find(label => label === configuredEngine) ?? 'unknown';
+export const engineLabel = ENGINE_LABELS.find(label => label === configuredEngine) ?? 'unknown';
 
 // Search labels combine the base, matching mode and optional explicit sort.
 export const QUERY_SHAPES = [

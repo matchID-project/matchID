@@ -22,8 +22,10 @@ import type { SearchAccessLog } from './searchAccessLog';
 
 import timer from './timer';
 import { buildRedisConnectionOptions } from './redisClient';
+import { bulkCaptureEnabled } from './bulkCapture';
 
 const timerRunBulkRequest = timer(runBulkRequest, 'runBulkRequest', 1);
+const BULK_CHUNK_SIZE = 50;
 
 export const validFields: string[] = ['q', 'firstName', 'lastName', 'legalName', 'sex', 'birthDate', 'birthCity', 'birthLocationCode', 'birthPostalCode', 'birthDepartment', 'birthCountry',
 'birthGeoPoint', 'deathDate', 'deathCity', 'deathLocationCode', 'deathPostalCode', 'deathDepartment', 'deathCountry', 'deathGeoPoint', 'deathAge', 'lastSeenAliveDate', 'source',
@@ -246,6 +248,8 @@ export const processCsv =  async (job: Job<any>, jobFile: JobInput): Promise<any
 
 interface BulkSearchParams extends ScoreParams {
   esIndex?: string;
+  chunkSize?: number;
+  requestedChunkSize?: number | string;
 }
 
 export const buildBulkSearchRequest = (chunk: any[], params: BulkSearchParams): any => {
@@ -270,7 +274,7 @@ export const processChunk = async (chunk: any[], candidateNumber: number, params
   const bulkRequest = buildBulkSearchRequest(chunk, params);
 
   try {
-    const result =  await timerRunBulkRequest(bulkRequest);
+    const result =  await timerRunBulkRequest(bulkRequest, undefined, params);
     if (result && result.responses && result.responses.length > 0) {
       return result.responses.map((item: ResultRawES, idx: number) => {
         if (item.hits.hits.length > 0) {
@@ -304,7 +308,11 @@ new Worker('chunks', async (chunkJob: Job) => {
     dateFormatA: chunkJob.data.dateFormatA,
     pruneScore: chunkJob.data.pruneScore,
     candidateNumber: chunkJob.data.candidateNumber,
-    esIndex: chunkJob.data.esIndex
+    esIndex: chunkJob.data.esIndex,
+    ...(bulkCaptureEnabled && {
+      chunkSize: chunkJob.data.chunkSize ?? BULK_CHUNK_SIZE,
+      requestedChunkSize: chunkJob.data.requestedChunkSize,
+    }),
   });
 }, {
   connection: buildRedisConnectionOptions(),
@@ -350,7 +358,7 @@ export class ProcessStream extends Transform {
     this.mapField = mapField;
     this.batch = [];
     this.batchNumber = 0;
-    this.batchSize = 50;
+    this.batchSize = BULK_CHUNK_SIZE;
     this.processedRows = 0;
     this.sourceLineNumber = 1;
     this.totalRows = this.job.data.totalRows;
@@ -430,13 +438,19 @@ export class ProcessStream extends Transform {
 
   async processBatch(): Promise<void> {
     const jobId = `${this.job.id}-${this.batchNumber++}`;
+    const requestedChunkSize = bulkCaptureEnabled && this.job.data.chunkSize;
     const job = await chunkQueue
       .add(jobId, {
         chunk: this.batch.map((r: any) => this.toRequest(r)),
         dateFormatA: this.dateFormatA,
         pruneScore: this.pruneScore,
         candidateNumber: this.candidateNumber,
-        esIndex: this.esIndex
+        esIndex: this.esIndex,
+        ...(bulkCaptureEnabled && {
+          chunkSize: this.batchSize,
+          requestedChunkSize: typeof requestedChunkSize === 'number' || typeof requestedChunkSize === 'string'
+            ? Number(requestedChunkSize) : undefined,
+        }),
       }, {
         attempts: 2,
         jobId,

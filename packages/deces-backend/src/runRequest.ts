@@ -1,5 +1,7 @@
 import { estypes } from '@elastic/elasticsearch';
 import { performance } from 'node:perf_hooks';
+import { queueBulkCapture, shouldCaptureBulk } from './bulkCapture';
+import type { BulkCaptureOptions } from './bulkCapture';
 import { getClient } from './elasticsearch';
 import loggerStream from './logger';
 import { BodyResponse, ScrolledResponse } from './models/body';
@@ -77,14 +79,23 @@ export const runRequest = async (body: BodyResponse|ScrolledResponse, scroll: st
   return response;
 };
 
-export const runBulkRequest = async (bulkRequest: any, accessLog?: SearchAccessLog): Promise<estypes.MsearchResponse> => {
+export const runBulkRequest = async (
+  bulkRequest: any, accessLog?: SearchAccessLog, captureOptions?: BulkCaptureOptions
+): Promise<estypes.MsearchResponse> => {
   const client = getClient();
-  const startedAt = accessLog && performance.now();
+  const sampled = captureOptions !== undefined && shouldCaptureBulk();
+  const startedAt = (accessLog || sampled) ? performance.now() : undefined;
   let response: estypes.MsearchResponse;
   try {
     response = await client.msearch(bulkRequest);
   } catch (error) {
     recordEngineTime(accessLog, startedAt);
+    if (captureOptions !== undefined) {
+      // Engine errors may include the submitted searches.
+      const message = 'Elasticsearch bulk request failed';
+      log({msg: message});
+      throw new Error(message);
+    }
     const errorMessage = `Elasticsearch bulk request failed: ${error.message || error.toString()}`;
     log({
       elasticsearchError: error.toString(),
@@ -92,7 +103,11 @@ export const runBulkRequest = async (bulkRequest: any, accessLog?: SearchAccessL
     });
     throw new Error(errorMessage);
   }
+  const engineMs = sampled ? performance.now() - startedAt : undefined;
   recordEngineTime(accessLog, startedAt);
+  if (sampled) {
+    queueBulkCapture(bulkRequest, response, captureOptions, Date.now(), engineMs);
+  }
   if (accessLog && response?.responses?.length > 0) {
     let hits = 0;
     for (const item of response.responses) {

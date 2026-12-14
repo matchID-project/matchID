@@ -63,10 +63,7 @@ const buildAdaptativeBlockMatch = (searchInput: RequestInput) => {
         ];
       }
     } else {
-      log({
-        error: "Bad birthDate parsing",
-        ...searchInput.birthDate && {birthDate: searchInput.birthDate.value}
-      });
+      log({error: "Bad birthDate parsing"});
     }
     if (searchInput.deathDate && searchInput.deathDate.value) {
       if (isDateRange(searchInput.deathDate.value as string) || isDateLimit(searchInput.deathDate.value as string)) {
