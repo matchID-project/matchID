@@ -1,58 +1,13 @@
 import type { estypes } from '@elastic/elasticsearch';
-import loggerStream from './logger';
-import type { BodyResponse } from './models/body';
-import { bulkSearchFields, type RequestInput } from './models/requestInput';
-import { getRedisClient } from './redisClient';
-import { classifySearchQuery, engineLabel } from './searchAccessLog';
-
-const BULK_CAPTURE_KEY = 'matchid:bulk-msearch:capture:v1';
-
-const boundedInteger = (value: string | undefined, fallback: number): number => {
-  const parsed = Number(value);
-  return Number.isInteger(parsed) && parsed > 0 && parsed <= 2_147_483_647 ? parsed : fallback;
-};
-
-const configuredRatio = Number(process.env.BACKEND_BULK_CAPTURE_RATIO);
-export const bulkCaptureEnabled = configuredRatio > 0 && configuredRatio <= 1;
-const maxBytes = boundedInteger(process.env.BACKEND_BULK_CAPTURE_MAX_BYTES, 32 * 1024 * 1024);
-const maxEntries = boundedInteger(process.env.BACKEND_BULK_CAPTURE_MAX_ENTRIES, 1_024);
-const ttlSeconds = boundedInteger(process.env.BACKEND_BULK_CAPTURE_TTL_S, 7 * 24 * 60 * 60);
-
-// Keep the byte total in the newest entry so appends read only that entry and
-// the entries being evicted. The fixed-width field counts its own bytes too.
-const appendScript = `
-local key = KEYS[1]
-local record = ARGV[1]
-local maxBytes, maxEntries, ttl = tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
-local prefix = '{"listBytes":"'
-local recordBytes = #prefix + 10 + 2 + #record - 1
-if recordBytes > maxBytes then return 0 end
-
-local newest = redis.call('LINDEX', key, -1)
-local bytes = 0
-if newest then
-  bytes = tonumber(string.match(newest, '^{"listBytes":"(%d+)"'))
-  if not bytes or bytes < #newest then return redis.error_reply('ERR invalid bulk capture list') end
-end
-local count = redis.call('LLEN', key)
-local expiry = redis.call('PEXPIRETIME', key)
-while count >= maxEntries or bytes + recordBytes > maxBytes do
-  local oldest = redis.call('LPOP', key)
-  bytes = bytes - #oldest
-  count = count - 1
-end
-
-redis.call('RPUSH', key, prefix .. string.format('%010d', bytes + recordBytes) .. '",' .. string.sub(record, 2))
-if expiry < 0 then
-  redis.call('EXPIRE', key, ttl)
-elseif count == 0 then
-  redis.call('PEXPIREAT', key, expiry)
-end
-return 1
-`;
+import { randomUUID } from 'node:crypto';
+import { isAbsolute } from 'node:path';
+import { BulkCaptureStorage } from './bulkCaptureStorage';
+import { fuzzyTransform } from './masks';
+import { bulkSearchFields } from './models/requestInput';
+import { engineLabel } from './searchAccessLog';
 
 export interface BulkCaptureOptions {
-  totalRows?: number;
+  estimatedLineBreaks?: number;
   mappedFields?: string[];
   unmappedColumns?: number;
   chunkSize?: number;
@@ -63,16 +18,11 @@ export interface BulkCaptureOptions {
   block?: unknown;
 }
 
-type BulkCaptureRequest = {
-  searches?: estypes.MsearchRequestItem[];
-  body?: estypes.MsearchRequestItem[] | string;
-};
-
 const finiteNumber = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 
 const numericOption = (value: unknown): number | undefined => {
-  if (typeof value === 'string' && value.trim() !== '') return finiteNumber(Number(value));
+  if (typeof value === 'string' && value.length <= 32 && value.trim() !== '') return finiteNumber(Number(value));
   return finiteNumber(value);
 };
 
@@ -85,7 +35,7 @@ const blockingFields = ['name', ...bulkSearchFields.filter(field =>
 
 const captureMinimumMatch = (value: unknown): number | string | undefined => {
   if (value === undefined) return undefined;
-  const threshold = typeof value === 'string' && /^-?\d{1,3}%?$/.test(value)
+  const threshold = typeof value === 'string' && value.length <= 5 && /^-?\d{1,3}%?$/.test(value)
     ? Number(value.replace('%', '')) : value;
   if (typeof threshold !== 'number' || !Number.isInteger(threshold) || Math.abs(threshold) > 100) return 'custom';
   return typeof value === 'string' && value.endsWith('%') ? `${threshold}%` : threshold;
@@ -94,8 +44,9 @@ const captureMinimumMatch = (value: unknown): number | string | undefined => {
 export const captureBlock = (value: unknown) => {
   if (!value || typeof value !== 'object') return undefined;
   const {scope, minimum_match, should} = value as Record<string, unknown>;
+  const boundedScope = (Array.isArray(scope) || typeof scope === 'string') && scope.length <= 256 ? scope : undefined;
   return {
-    scope: blockingFields.filter(field => (Array.isArray(scope) || typeof scope === 'string') && scope.includes(field)),
+    scope: boundedScope && blockingFields.filter(field => boundedScope.includes(field)),
     minimum_match: captureMinimumMatch(minimum_match),
     should: Boolean(should),
   };
@@ -104,11 +55,11 @@ export const captureBlock = (value: unknown) => {
 const captureDateFormat = (value: unknown): string | undefined => {
   if (typeof value !== 'string' || value === '') return undefined;
   // Date formats are supplied by users. Accept only date tokens and separators.
-  return /^(?:yyyy|YYYY|MM|mm|dd|DD)(?:[/ .-]?(?:yyyy|YYYY|MM|mm|dd|DD)){0,2}$/.test(value) ? value : 'custom';
+  return value.length <= 12 && /^(?:yyyy|YYYY|MM|mm|dd|DD)(?:[/ .-]?(?:yyyy|YYYY|MM|mm|dd|DD)){0,2}$/.test(value) ? value : 'custom';
 };
 
 const captureOptions = (options: BulkCaptureOptions) => ({
-  totalRows: countOption(options.totalRows),
+  estimatedLineBreaks: countOption(options.estimatedLineBreaks),
   mappedFields: Array.isArray(options.mappedFields)
     ? bulkSearchFields.filter(field => options.mappedFields.includes(field)) : undefined,
   unmappedColumns: countOption(options.unmappedColumns),
@@ -129,31 +80,134 @@ const captureSize = (value: unknown): string => {
   return '101+';
 };
 
-// Raw NDJSON callers have no RequestInput. Use only known clause names in the label.
-const queryClauses = [
-  'bool', 'function_score', 'geo_distance', 'match', 'match_all', 'match_none', 'prefix', 'range', 'term', 'terms',
-] as const;
+export interface BulkCaptureMetadata {
+  job: BulkCaptureOptions;
+  rows: {fuzzy?: string | boolean; size?: number | string; block?: unknown}[];
+}
 
-const classifyRawQuery = (body: unknown): string => {
-  const clauses = new Set<string>();
-  const visit = (node: unknown) => {
-    if (Array.isArray(node)) {
-      node.forEach(visit);
-    } else if (node && typeof node === 'object') {
-      const query = node as Record<string, unknown>;
-      queryClauses.forEach(clause => { if (Object.prototype.hasOwnProperty.call(query, clause)) clauses.add(clause); });
-      const bool = query.bool as Record<string, unknown> | undefined;
-      if (bool) [bool.filter, bool.must, bool.must_not, bool.should].forEach(visit);
-      const score = query.function_score as {query?: unknown} | undefined;
-      if (score) visit(score.query);
-    }
-  };
-  visit((body as {query?: unknown})?.query);
-  return queryClauses.filter(clause => clauses.has(clause)).join('.') || 'unknown';
+const boundedInteger = (value: string | undefined, fallback: number, max: number, min = 1): number => {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : fallback;
 };
 
-const parseQuery = (part: string | estypes.MsearchRequestItem): unknown => {
-  if (typeof part !== 'string') return part;
+const directory = process.env.BACKEND_BULK_CAPTURE_DIR;
+const ratio = Number(process.env.BACKEND_BULK_CAPTURE_RATIO);
+export const bulkCaptureEnabled = Boolean(directory && isAbsolute(directory) && ratio > 0 && ratio <= 1);
+const maxBytes = boundedInteger(process.env.BACKEND_BULK_CAPTURE_MAX_BYTES, 32 * 1024 * 1024, 64 * 1024 * 1024, 512);
+const segmentBytes = Math.min(maxBytes,
+  boundedInteger(process.env.BACKEND_BULK_CAPTURE_SEGMENT_BYTES, 1024 * 1024, 64 * 1024 * 1024, 512));
+const envelopeBytes = Math.min(segmentBytes,
+  boundedInteger(process.env.BACKEND_BULK_CAPTURE_ENVELOPE_BYTES, 128 * 1024, 256 * 1024));
+const ttlSeconds = boundedInteger(process.env.BACKEND_BULK_CAPTURE_TTL_S, 7 * 24 * 60 * 60, 2_147_483_647);
+const storage = bulkCaptureEnabled ? new BulkCaptureStorage(directory, maxBytes, segmentBytes, ttlSeconds * 1000) : undefined;
+const statsIntervalMs = 30_000;
+const series = storage && randomUUID();
+const counters = {
+  eligible: 0, sampled: 0, busySkips: 0, oversizeDrops: 0, engineFailures: 0, writesOk: 0, writeErrors: 0,
+};
+let busy = false;
+let statsDirty = false;
+let statsDue = false;
+
+export const selectBulkCapture = (): boolean => ratio === 1 || Math.random() < ratio;
+
+export const sampleBulkCapture = (selected?: boolean): boolean => {
+  if (!storage) return false;
+  counters.eligible++;
+  statsDirty = true;
+  if (!(selected ?? selectBulkCapture())) return false;
+  counters.sampled++;
+  if (busy) {
+    counters.busySkips++;
+    return false;
+  }
+  busy = true;
+  return true;
+};
+
+export const recordBulkEngineFailure = (sampled: boolean): void => {
+  if (!storage) return;
+  counters.engineFailures++;
+  statsDirty = true;
+  if (sampled) releaseCapture();
+};
+
+const releaseCapture = (): void => {
+  busy = false;
+  if (statsDue) void writeStats();
+};
+
+const writeStats = async (): Promise<void> => {
+  statsDue = true;
+  if (busy) return;
+  statsDue = false;
+  busy = true;
+  try {
+    if (statsDirty) {
+      const line = JSON.stringify({v: 2, type: 'stats', at: new Date().toISOString(), series, ...counters}) + '\n';
+      statsDirty = false;
+      try {
+        await storage.append(line, Buffer.byteLength(line));
+      } catch {
+        counters.writeErrors++;
+        statsDirty = true;
+      }
+    }
+    await storage.seal();
+  } catch {
+    counters.writeErrors++;
+    statsDirty = true;
+  } finally {
+    releaseCapture();
+  }
+};
+
+if (storage) setInterval(() => { void writeStats(); }, statsIntervalMs).unref();
+
+const clauseTypes = ['match', 'match_phrase', 'multi_match', 'fuzzy', 'term', 'terms', 'prefix', 'range', 'geo_distance'];
+const placeField = /^(?:COMMUNE|CODE_POSTAL|CODE_INSEE|DEPARTEMENT|PAYS|GEOPOINT)_(?:NAISSANCE|DECES)(?:_|$)/;
+
+const effectiveShape = (body: unknown) => {
+  let fuzzy = false;
+  let place = false;
+  let name = false;
+  let date = false;
+  let matchAll = false;
+  let id = false;
+  const visit = (node: unknown, depth: number) => {
+    if (!node || typeof node !== 'object' || depth > 32) return;
+    if (Array.isArray(node)) {
+      node.forEach(clause => visit(clause, depth + 1));
+      return;
+    }
+    const query = node as Record<string, any>;
+    matchAll ||= Boolean(query.match_all);
+    for (const type of clauseTypes) {
+      const fields = query[type];
+      if (!fields || typeof fields !== 'object') continue;
+      fuzzy ||= type === 'fuzzy' || Boolean(fields.fuzziness);
+      for (const field of Object.keys(fields)) {
+        const fieldBase = field.split('.', 1)[0];
+        name ||= /^(?:NOM|PRENOM|PRENOMS|PRENOMS_NOM)$/.test(fieldBase);
+        date ||= /^(?:DATE_NAISSANCE|DATE_DECES)(?:_NORM)?$/.test(fieldBase);
+        place ||= placeField.test(fieldBase);
+        id ||= fieldBase === 'UID';
+        fuzzy ||= Boolean(fields[field]?.fuzziness);
+      }
+    }
+    const bool = query.bool;
+    if (bool) [bool.filter, bool.must, bool.must_not, bool.should].forEach(clause => visit(clause, depth + 1));
+    visit(query.function_score?.query, depth + 1);
+  };
+  visit((body as {query?: unknown})?.query, 0);
+  const base = name && date ? (place ? 'name_date_place' : 'name_date')
+    : name && !place ? 'name_only' : 'filtered';
+  const queryShape = id ? 'id_lookup' : matchAll && !name && !date && !place
+    ? 'fulltext.match_all' : `${base}.${fuzzy ? 'fuzzy' : 'exact'}`;
+  return {queryShape, effective: {fuzzy, place}};
+};
+
+const parseQuery = (part: string): unknown => {
   try {
     return JSON.parse(part);
   } catch {
@@ -161,65 +215,90 @@ const parseQuery = (part: string | estypes.MsearchRequestItem): unknown => {
   }
 };
 
-let pending = false;
-
-export const shouldCaptureBulk = (): boolean =>
-  bulkCaptureEnabled && !pending && (configuredRatio === 1 || Math.random() < configuredRatio);
+// Count the UTF-8 bytes that JSON escaping adds before making a copy of the body.
+const encodedBodyBytes = (body: string): number => {
+  if (body.length > envelopeBytes) return Infinity;
+  let bytes = Buffer.byteLength(body) + 2;
+  for (let i = 0; i < body.length && bytes <= envelopeBytes; i++) {
+    const code = body.charCodeAt(i);
+    if (code === 34 || code === 92 || code === 8 || code === 9 || code === 10 || code === 12 || code === 13) {
+      bytes++;
+    } else if (code < 32) {
+      bytes += 5;
+    } else if (code >= 0xd800 && code <= 0xdfff) {
+      const next = body.charCodeAt(i + 1);
+      if (code < 0xdc00 && next >= 0xdc00 && next <= 0xdfff) i++;
+      else bytes += 3;
+    }
+  }
+  return bytes;
+};
 
 export const queueBulkCapture = (
-  request: BulkCaptureRequest,
+  body: unknown,
   response: estypes.MsearchResponse,
-  options: BulkCaptureOptions,
+  metadata: (() => BulkCaptureMetadata) | undefined,
   at: number,
   engineMs: number,
-  inputs?: RequestInput[],
 ): void => {
-  if (pending) return;
-  pending = true;
   const write = async () => {
     try {
-      const body = request.searches ?? request.body;
-      if (body === undefined) return;
-      const parts = typeof body === 'string' ? body.trimEnd().split('\n') : body;
+      if (typeof body !== 'string') throw new Error('Missing serialized capture body');
+      const bodyBytes = encodedBodyBytes(body);
+      if (bodyBytes >= envelopeBytes) {
+        counters.oversizeDrops++;
+        return;
+      }
+      const parts = body.trimEnd().split('\n');
       const items = Math.floor(parts.length / 2);
-      const record = JSON.stringify({
-        v: 1,
-        at: new Date(at).toISOString(),
-        items,
-        engine: engineLabel,
-        engineMs,
+      if (items > 256) {
+        counters.oversizeDrops++;
+        return;
+      }
+      const requested = metadata?.();
+      const fields = JSON.stringify({
+        v: 2, type: 'capture', at: new Date(at).toISOString(), items, engine: engineLabel, engineMs,
         results: Array.from({length: items}, (_, index) => {
           const item = response.responses[index];
-          const total = item && 'hits' in item ? item.hits?.total : undefined;
-          const input = inputs?.[index];
-          const query = parseQuery(parts[2 * index + 1]);
+          const hits = item && 'hits' in item ? item.hits : undefined;
+          const total = hits?.total;
+          const relation = typeof total === 'object' ? total?.relation : undefined;
+          const row = requested?.rows[index];
           return {
-            queryShape: input ? classifySearchQuery(input, query as BodyResponse) : classifyRawQuery(query),
-            options: input && {
-              fuzzy: input.fuzzy ? Boolean(input.fuzzy.mask.transform(input.fuzzy.value)) : true,
-              size: captureSize(input.size),
-              block: captureBlock(input.block),
+            ...effectiveShape(parseQuery(parts[2 * index + 1])),
+            requestedOptions: row && {
+              fuzzy: row.fuzzy === undefined ? true : Boolean(fuzzyTransform(row.fuzzy)),
+              size: captureSize(row.size ?? 20),
+              block: captureBlock(row.block),
             },
             took: item && 'took' in item ? finiteNumber(item.took) ?? null : null,
-            hits: {total: {value: finiteNumber(typeof total === 'number' ? total : total?.value) ?? null}},
+            hits: {
+              total: {
+                value: countOption(typeof total === 'number' ? total : total?.value) ?? null,
+                relation: relation === 'eq' || relation === 'gte' ? relation : null,
+              },
+              returned: Array.isArray(hits?.hits) ? hits.hits.length : null,
+            },
+            timed_out: item && 'timed_out' in item && typeof item.timed_out === 'boolean' ? item.timed_out : null,
+            _shards: {failed: item && '_shards' in item ? countOption(item._shards?.failed) ?? null : null},
             status: finiteNumber(item?.status) ?? null,
           };
         }),
-        options: captureOptions(options),
-        body,
+        requestedOptions: requested && captureOptions(requested.job),
       });
-      if (Buffer.byteLength(record) <= maxBytes) {
-        await getRedisClient().eval(appendScript, 1, BULK_CAPTURE_KEY, record, maxBytes, maxEntries, ttlSeconds);
+      const bytes = Buffer.byteLength(fields) + bodyBytes + 9; // ,"body": and final newline
+      if (bytes > envelopeBytes) {
+        counters.oversizeDrops++;
+        return;
       }
+      const line = fields.slice(0, -1) + ',"body":' + JSON.stringify(body) + '}\n';
+      await storage.append(line, bytes);
+      counters.writesOk++;
     } catch {
-      // Redis errors can carry their command arguments.
-      try {
-        loggerStream.write('{"backend":{"bulkCaptureErrors":1}}');
-      } catch {
-        // A logging failure must not escape the detached capture.
-      }
+      counters.writeErrors++;
     } finally {
-      pending = false;
+      statsDirty = true;
+      releaseCapture();
     }
   };
   setImmediate(() => { void write(); }).unref();

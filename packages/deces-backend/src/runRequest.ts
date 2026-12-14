@@ -1,11 +1,9 @@
 import { estypes } from '@elastic/elasticsearch';
 import { performance } from 'node:perf_hooks';
-import { queueBulkCapture, shouldCaptureBulk } from './bulkCapture';
-import type { BulkCaptureOptions } from './bulkCapture';
+import { queueBulkCapture, recordBulkEngineFailure, sampleBulkCapture, type BulkCaptureMetadata } from './bulkCapture';
 import { getClient } from './elasticsearch';
 import loggerStream from './logger';
 import { BodyResponse, ScrolledResponse } from './models/body';
-import type { RequestInput } from './models/requestInput';
 import { hitCount, recordEngineTime, SearchAccessLog } from './searchAccessLog';
 
 const log = (json:any) => {
@@ -81,17 +79,25 @@ export const runRequest = async (body: BodyResponse|ScrolledResponse, scroll: st
 };
 
 export const runBulkRequest = async (
-  bulkRequest: any, accessLog?: SearchAccessLog, captureOptions?: BulkCaptureOptions, captureInputs?: RequestInput[]
+  bulkRequest: any, accessLog?: SearchAccessLog, csv?: true | (() => BulkCaptureMetadata), captureSelected?: boolean
 ): Promise<estypes.MsearchResponse> => {
   const client = getClient();
-  const sampled = captureOptions !== undefined && shouldCaptureBulk();
+  const sampled = csv && sampleBulkCapture(captureSelected);
   const startedAt = (accessLog || sampled) ? performance.now() : undefined;
   let response: estypes.MsearchResponse;
+  let serialized: unknown;
   try {
-    response = await client.msearch(bulkRequest);
+    if (sampled) {
+      const result = await client.msearch(bulkRequest, {meta: true});
+      response = result.body;
+      serialized = result.meta?.request?.params?.body;
+    } else {
+      response = await client.msearch(bulkRequest);
+    }
   } catch (error) {
     recordEngineTime(accessLog, startedAt);
-    if (captureOptions !== undefined) {
+    if (csv) {
+      recordBulkEngineFailure(Boolean(sampled));
       // Engine errors may include the submitted searches.
       const message = 'Elasticsearch bulk request failed';
       log({msg: message});
@@ -107,7 +113,7 @@ export const runBulkRequest = async (
   const engineMs = sampled ? performance.now() - startedAt : undefined;
   recordEngineTime(accessLog, startedAt);
   if (sampled) {
-    queueBulkCapture(bulkRequest, response, captureOptions, Date.now(), engineMs, captureInputs);
+    queueBulkCapture(serialized, response, typeof csv === 'function' ? csv : undefined, Date.now(), engineMs);
   }
   if (accessLog && response?.responses?.length > 0) {
     let hits = 0;
