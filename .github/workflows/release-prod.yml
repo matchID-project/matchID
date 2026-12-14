@@ -597,17 +597,33 @@ jobs:
               -l app.kubernetes.io/name=deces-backend,app.kubernetes.io/part-of=matchid \
               -o jsonpath='{.items[0].metadata.name}'
           )"
-          proofs_count="$(
-            kubectl -n "$NAMESPACE" exec "$backend_pod" -c deces-backend -- \
-              node -e '
-                const { readdirSync } = require("node:fs");
-                const proofs = readdirSync("/data/proofs", { recursive: true, withFileTypes: true });
-                console.log(proofs.filter(entry => entry.isFile() && entry.name.endsWith(".json")).length);
-              '
-          )"
-          proofs_count="$(printf '%s' "$proofs_count" | tr -d '[:space:]')"
-          echo "proofs_json_count=$proofs_count"
-          test "$proofs_count" -gt 0
+          kubectl -n "$NAMESPACE" exec "$backend_pod" -c deces-backend -- node -e '
+            const { accessSync, constants, opendirSync } = require("node:fs");
+            const { join } = require("node:path");
+
+            function hasProof(path) {
+              const dir = opendirSync(path);
+              try {
+                for (let entry; (entry = dir.readSync()) !== null;) {
+                  const child = join(path, entry.name);
+                  if (entry.isFile() && entry.name.endsWith(".json")) {
+                    accessSync(child, constants.R_OK);
+                    return true;
+                  }
+                  if (entry.isDirectory() && hasProof(child)) return true;
+                }
+                return false;
+              } finally {
+                dir.closeSync();
+              }
+            }
+
+            if (!hasProof("/data/proofs")) {
+              console.error("No proof JSON files found in /data/proofs");
+              process.exit(1);
+            }
+            console.log("Found a readable proof JSON file");
+          '
 
       - name: Smoke backend via Traefik
         id: smoke_backend
