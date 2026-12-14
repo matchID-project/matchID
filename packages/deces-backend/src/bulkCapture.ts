@@ -1,10 +1,10 @@
 import type { estypes } from '@elastic/elasticsearch';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
-import { BulkCaptureStorage } from './bulkCaptureStorage';
+import { BulkCaptureStorage, maxCaptureBytes } from './bulkCaptureStorage';
 import { fuzzyTransform } from './masks';
 import { bulkSearchFields } from './models/requestInput';
-import { engineLabel } from './searchAccessLog';
+import { engineLabel, type QueryShape } from './searchAccessLog';
 
 export interface BulkCaptureOptions {
   estimatedLineBreaks?: number;
@@ -93,7 +93,8 @@ const boundedInteger = (value: string | undefined, fallback: number, max: number
 const directory = process.env.BACKEND_BULK_CAPTURE_DIR;
 const ratio = Number(process.env.BACKEND_BULK_CAPTURE_RATIO);
 export const bulkCaptureEnabled = Boolean(directory && isAbsolute(directory) && ratio > 0 && ratio <= 1);
-const maxBytes = boundedInteger(process.env.BACKEND_BULK_CAPTURE_MAX_BYTES, 32 * 1024 * 1024, 64 * 1024 * 1024, 512);
+const maxBytes = Math.min(maxCaptureBytes,
+  boundedInteger(process.env.BACKEND_BULK_CAPTURE_MAX_BYTES, maxCaptureBytes, Number.MAX_SAFE_INTEGER, 512));
 const segmentBytes = Math.min(maxBytes,
   boundedInteger(process.env.BACKEND_BULK_CAPTURE_SEGMENT_BYTES, 1024 * 1024, 64 * 1024 * 1024, 512));
 const envelopeBytes = Math.min(segmentBytes,
@@ -103,7 +104,8 @@ const storage = bulkCaptureEnabled ? new BulkCaptureStorage(directory, maxBytes,
 const statsIntervalMs = 30_000;
 const series = storage && randomUUID();
 const counters = {
-  eligible: 0, sampled: 0, busySkips: 0, oversizeDrops: 0, engineFailures: 0, writesOk: 0, writeErrors: 0,
+  eligible: 0, sampled: 0, busySkips: 0, oversizeDrops: 0, engineFailures: 0, representationFailures: 0,
+  writesOk: 0, writeErrors: 0,
 };
 let busy = false;
 let statsDirty = false;
@@ -164,8 +166,9 @@ const writeStats = async (): Promise<void> => {
 
 if (storage) setInterval(() => { void writeStats(); }, statsIntervalMs).unref();
 
-const clauseTypes = ['match', 'match_phrase', 'multi_match', 'fuzzy', 'term', 'terms', 'prefix', 'range', 'geo_distance'];
+const clauseTypes = ['match', 'match_phrase', 'fuzzy', 'term', 'terms', 'prefix', 'range', 'geo_distance'];
 const placeField = /^(?:COMMUNE|CODE_POSTAL|CODE_INSEE|DEPARTEMENT|PAYS|GEOPOINT)_(?:NAISSANCE|DECES)(?:_|$)/;
+const clauseOptions = new Set(['_name', 'boost', 'distance', 'distance_type', 'validation_method', 'ignore_unmapped']);
 
 const effectiveShape = (body: unknown) => {
   let fuzzy = false;
@@ -174,6 +177,15 @@ const effectiveShape = (body: unknown) => {
   let date = false;
   let matchAll = false;
   let id = false;
+  let otherFilter = false;
+  const visitField = (field: string) => {
+    const base = field.split(/[.^]/, 1)[0];
+    if (/^(?:NOM|PRENOM|PRENOMS|PRENOM_NOM|PRENOMS_NOM)$/.test(base)) name = true;
+    else if (/^(?:DATE_NAISSANCE|DATE_DECES)(?:_NORM)?$/.test(base)) date = true;
+    else if (placeField.test(base)) place = true;
+    else if (base === 'UID') id = true;
+    else otherFilter = true;
+  };
   const visit = (node: unknown, depth: number) => {
     if (!node || typeof node !== 'object' || depth > 32) return;
     if (Array.isArray(node)) {
@@ -182,16 +194,24 @@ const effectiveShape = (body: unknown) => {
     }
     const query = node as Record<string, any>;
     matchAll ||= Boolean(query.match_all);
+    id ||= Boolean(query.ids);
+    if (typeof query.exists?.field === 'string') visitField(query.exists.field);
+    if (query.multi_match) {
+      fuzzy ||= Boolean(query.multi_match.fuzziness);
+      const fields = query.multi_match.fields;
+      if (Array.isArray(fields) && fields.length) {
+        for (const field of fields) if (typeof field === 'string') visitField(field);
+      } else {
+        otherFilter = true;
+      }
+    }
     for (const type of clauseTypes) {
       const fields = query[type];
       if (!fields || typeof fields !== 'object') continue;
-      fuzzy ||= type === 'fuzzy' || Boolean(fields.fuzziness);
+      fuzzy ||= type === 'fuzzy';
       for (const field of Object.keys(fields)) {
-        const fieldBase = field.split('.', 1)[0];
-        name ||= /^(?:NOM|PRENOM|PRENOMS|PRENOMS_NOM)$/.test(fieldBase);
-        date ||= /^(?:DATE_NAISSANCE|DATE_DECES)(?:_NORM)?$/.test(fieldBase);
-        place ||= placeField.test(fieldBase);
-        id ||= fieldBase === 'UID';
+        if (clauseOptions.has(field)) continue;
+        visitField(field);
         fuzzy ||= Boolean(fields[field]?.fuzziness);
       }
     }
@@ -200,9 +220,9 @@ const effectiveShape = (body: unknown) => {
     visit(query.function_score?.query, depth + 1);
   };
   visit((body as {query?: unknown})?.query, 0);
-  const base = name && date ? (place ? 'name_date_place' : 'name_date')
+  const base = otherFilter ? 'filtered' : name && date ? (place ? 'name_date_place' : 'name_date')
     : name && !place ? 'name_only' : 'filtered';
-  const queryShape = id ? 'id_lookup' : matchAll && !name && !date && !place
+  const queryShape: QueryShape = id ? 'id_lookup' : matchAll && !name && !date && !place && !otherFilter
     ? 'fulltext.match_all' : `${base}.${fuzzy ? 'fuzzy' : 'exact'}`;
   return {queryShape, effective: {fuzzy, place}};
 };
@@ -235,15 +255,20 @@ const encodedBodyBytes = (body: string): number => {
 };
 
 export const queueBulkCapture = (
-  body: unknown,
+  body: string | undefined,
   response: estypes.MsearchResponse,
   metadata: (() => BulkCaptureMetadata) | undefined,
   at: number,
   engineMs: number,
 ): void => {
+  if (body === undefined) {
+    counters.representationFailures++;
+    statsDirty = true;
+    releaseCapture();
+    return;
+  }
   const write = async () => {
     try {
-      if (typeof body !== 'string') throw new Error('Missing serialized capture body');
       const bodyBytes = encodedBodyBytes(body);
       if (bodyBytes >= envelopeBytes) {
         counters.oversizeDrops++;

@@ -1,9 +1,10 @@
 import { Client } from '@elastic/elasticsearch';
 import { BaseConnection, Serializer } from '@elastic/transport';
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { finished } from 'node:stream/promises';
+import { gunzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {msearch, writeLog, registerWorker, addChunk} = vi.hoisted(() => ({
@@ -11,7 +12,13 @@ const {msearch, writeLog, registerWorker, addChunk} = vi.hoisted(() => ({
 }));
 
 vi.mock('./logger', () => ({default: {write: writeLog}}));
-vi.mock('./elasticsearch', () => ({getClient: () => ({msearch}), getSearchIndex: () => 'deces'}));
+vi.mock('./elasticsearch', () => ({
+  getClient: () => ({msearch, serializer: activeClient.serializer}), getSearchIndex: () => 'deces',
+}));
+vi.mock('node:fs/promises', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return {...fs, readdir: vi.fn(fs.readdir), lstat: vi.fn(fs.lstat)};
+});
 vi.mock('./mail', () => ({sendJobUpdate: vi.fn()}));
 vi.mock('./webhook', () => ({sendWebhook: vi.fn()}));
 vi.mock('bullmq', () => {
@@ -40,6 +47,8 @@ const drain = () => new Promise<void>(resolve => setImmediate(resolve));
 let directory: string;
 
 const client = new Client({node: 'http://engine.invalid:9200', Connection: BaseConnection});
+const compressedClient = new Client({node: 'http://engine.invalid:9200', Connection: BaseConnection, compression: true});
+let activeClient: Client;
 
 beforeEach(async () => {
   vi.resetModules();
@@ -54,7 +63,8 @@ beforeEach(async () => {
   vi.stubEnv('BACKEND_BULK_CAPTURE_TTL_S', undefined);
   vi.stubEnv('SEARCH_ENGINE_LABEL', 'surch');
   backendResponse.mockReturnValue(response);
-  msearch.mockImplementation((params, options) => client.msearch(params, options));
+  activeClient = client;
+  msearch.mockImplementation(params => activeClient.msearch(params));
   vi.spyOn(BaseConnection.prototype, 'request').mockImplementation((params): Promise<any> => {
     wireRequest(params.body);
     return Promise.resolve({
@@ -111,7 +121,7 @@ describe('bulk search capture', () => {
     await runBulkRequest(request, undefined, metadata);
     await vi.waitFor(async () => expect(await records()).toHaveLength(1));
     expect(metadata).toHaveBeenCalledTimes(1);
-    expect(msearch.mock.calls[2]).toEqual([request, {meta: true}]);
+    expect(msearch.mock.calls[2]).toEqual([{searches: serializer.ndserialize(request.searches)}]);
     expect(random).toHaveBeenCalledTimes(2);
   });
 
@@ -224,6 +234,8 @@ describe('bulk search capture', () => {
     await vi.waitFor(async () => expect(await records()).toHaveLength(1));
     const [entry] = await records();
     expect(Buffer.from(entry.body)).toEqual(Buffer.from(body));
+    expect(msearch.mock.calls[0]).toEqual([{body}]);
+    expect(wireRequest.mock.calls[0][0]).toBe(body);
     expect(entry.items).toBe(2);
     expect(entry.requestedOptions).toEqual({
       dateFormatA: 'custom', mappedFields: ['birthCity'], block: {scope: [], minimum_match: 'custom', should: false},
@@ -233,6 +245,60 @@ describe('bulk search capture', () => {
       took: null, timed_out: null, _shards: {failed: null},
     });
     expect(JSON.stringify(entry)).not.toContain(marker);
+  });
+
+  it.each([
+    {compressed: false, key: 'searches'},
+    {compressed: true, key: 'body'},
+  ])('serializes once without transport metadata ($key, compression $compressed)', async ({compressed, key}) => {
+    if (compressed) activeClient = compressedClient;
+    const serialize = vi.spyOn(activeClient.serializer, 'ndserialize');
+    const {runBulkRequest} = await import('./runRequest');
+    expect(await runBulkRequest({[key]: request.searches, index: 'deces'}, undefined, true)).toEqual(response);
+    await vi.waitFor(async () => expect(await records()).toHaveLength(1));
+    const [{body}] = await records();
+    expect(serialize).toHaveBeenCalledExactlyOnceWith(request.searches);
+    expect(msearch.mock.calls[0]).toEqual([{[key]: body, index: 'deces'}]);
+    const wire = wireRequest.mock.calls[0][0];
+    expect(compressed ? gunzipSync(wire) : Buffer.from(wire)).toEqual(Buffer.from(body));
+  });
+
+  it('counts unavailable representations separately while still submitting the original request', async () => {
+    vi.spyOn(client.serializer, 'ndserialize').mockImplementationOnce(() => { throw new Error(marker); });
+    const {runBulkRequest} = await import('./runRequest');
+    const metadata = vi.fn();
+    expect(await runBulkRequest(request, undefined, metadata)).toEqual(response);
+    expect(msearch.mock.calls[0]).toEqual([request]);
+    expect(metadata).not.toHaveBeenCalled();
+    expect(writeLog).not.toHaveBeenCalled();
+    expect(await records()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.waitFor(async () => expect(await records(true)).toHaveLength(1));
+    expect((await records(true))[0]).toMatchObject({type: 'stats', representationFailures: 1, writeErrors: 0, writesOk: 0});
+    expect(JSON.stringify(await records(true))).not.toContain(marker);
+  });
+
+  it('labels emitted sex, source and death-age filters alongside name, date and place clauses', async () => {
+    const {buildBulkSearchRequest} = await import('./processStream');
+    const {runBulkRequest} = await import('./runRequest');
+    const name = {lastName: marker, fuzzy: false};
+    const bulk = buildBulkSearchRequest([
+      name,
+      {...name, sex: 'F'},
+      {...name, birthDate: '1987', source: '2021-m02'},
+      {...name, deathAge: '70-80'},
+      {...name, birthDate: '1987', birthGeoPoint: {latitude: 45, longitude: -73}},
+    ], {});
+    await runBulkRequest(bulk, undefined, true);
+    await vi.waitFor(async () => expect(await records()).toHaveLength(1));
+    const [{body, results}] = await records();
+    const queries = body.trimEnd().split('\n').filter((_line, index) => index % 2 === 1);
+    for (const [index, field] of ['NOM', 'SEXE', 'SOURCE', 'AGE_DECES', 'GEOPOINT_NAISSANCE'].entries()) {
+      expect(queries[index]).toContain(`"${field}"`);
+    }
+    expect(results.map(result => result.queryShape)).toEqual([
+      'name_only.exact', 'filtered.exact', 'filtered.exact', 'filtered.exact', 'name_date_place.exact',
+    ]);
   });
 
   it('labels the legacy queued upload estimate and counts all LF, CRLF and quoted line breaks explicitly', async () => {
@@ -298,7 +364,7 @@ describe('bulk search capture', () => {
     const {runBulkRequest} = await import('./runRequest');
     let finishEngine: () => void;
     msearch.mockImplementationOnce(() => new Promise(resolve => {
-      finishEngine = () => resolve({body: response, meta: {request: {params: {body: serializer.ndserialize(request.searches)}}}});
+      finishEngine = () => resolve(response);
     }));
     const matching = runBulkRequest(request, undefined, true);
     await vi.advanceTimersByTimeAsync(30_000);
@@ -320,7 +386,7 @@ describe('bulk search capture', () => {
     const tooLarge = body + body;
     const delay = monitorEventLoopDelay({resolution: 1});
     const lag = async (ndjson: string) => {
-      msearch.mockResolvedValueOnce({body: response, meta: {request: {params: {body: ndjson}}}});
+      msearch.mockResolvedValueOnce(response);
       await runBulkRequest({body: ndjson}, undefined, true);
       const start = performance.now();
       await drain(); // Runs after the capture's synchronous work on the same turn.
@@ -343,6 +409,55 @@ describe('bulk search capture', () => {
 });
 
 describe('capture segment storage', () => {
+  it.each([false, true])('fails closed after rotation EIO and recovers with maintenance=%s', async maintenance => {
+    const {BulkCaptureStorage} = await import('./bulkCaptureStorage');
+    const storage = new BulkCaptureStorage(directory, 512, 512, 60_000);
+    const first = 'a'.repeat(409) + '\n';
+    const next = 'b'.repeat(409) + '\n';
+    const eio = Object.assign(new Error('injected scan failure'), {code: 'EIO'});
+    await storage.append(first, 410);
+    vi.mocked(readdir).mockRejectedValueOnce(eio);
+    await expect(storage.append(next, 410)).rejects.toBe(eio);
+    const [sealed] = await readdir(directory);
+    expect(sealed).toMatch(/\.ndjson$/);
+    expect(await readFile(join(directory, sealed), 'utf8')).toBe(first);
+
+    vi.mocked(lstat).mockRejectedValueOnce(eio);
+    if (maintenance) {
+      await expect(storage.seal()).rejects.toBe(eio);
+      await storage.seal();
+    } else {
+      await expect(storage.append(next, 410)).rejects.toBe(eio);
+    }
+    expect(await readdir(directory)).toEqual([sealed]);
+
+    await storage.append(next, 410);
+    await storage.seal();
+    const files = await readdir(directory);
+    expect(files).toHaveLength(1);
+    expect((await stat(join(directory, files[0]))).size).toBe(410);
+    expect(await readFile(join(directory, files[0]), 'utf8')).toBe(next);
+  });
+
+  it('clamps an unsafe startup budget and leaves block and directory headroom with many small segments', async () => {
+    vi.stubEnv('BACKEND_BULK_CAPTURE_MAX_BYTES', String(64 * 1024 * 1024));
+    const segment = Buffer.alloc(16_385);
+    for (let offset = 0; offset < 3500; offset += 32) {
+      await Promise.all(Array.from({length: Math.min(32, 3500 - offset)}, (_, index) => {
+        const name = `capture-${1_800_000_000_000 + offset + index}-00000000-0000-0000-0000-000000000000.ndjson`;
+        return writeFile(join(directory, name), segment, {mode: 0o600});
+      }));
+    }
+    vi.spyOn(Date, 'now').mockReturnValue(1_800_000_005_000);
+    const {runBulkRequest} = await import('./runRequest');
+    await runBulkRequest(request, undefined, true);
+    await vi.waitFor(async () => expect(await records()).toHaveLength(1), {timeout: 5_000});
+    const sizes = await Promise.all((await readdir(directory)).map(async name => (await stat(join(directory, name))).size));
+    expect(sizes.filter(size => size === segment.length)).toHaveLength(Math.floor(31 * 1024 * 1024 / segment.length));
+    const allocated = sizes.reduce((total, size) => total + Math.ceil(size / 4096) * 4096, 1024 * 1024);
+    expect(allocated).toBeLessThanOrEqual(48 * 1024 * 1024);
+  });
+
   it('rotates mode-0600 UTF-8 files and evicts enough old segments to stay under the byte cap', async () => {
     const {BulkCaptureStorage} = await import('./bulkCaptureStorage');
     const storage = new BulkCaptureStorage(directory, 70, 55, 60_000);
