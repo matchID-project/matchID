@@ -1,7 +1,7 @@
 #######################
 # Step 1: Base target #
 #######################
-FROM node:24.22.2-alpine3.24 AS base
+FROM node:24.22.2-alpine3.24 AS development-base
 ARG http_proxy
 ARG https_proxy
 ARG no_proxy
@@ -33,7 +33,7 @@ RUN [ -z "${NPM_LATEST}" ] || npm i npm@latest -g
 ################################
 # Step 2: "development" target #
 ################################
-FROM base AS development
+FROM development-base AS development
 ARG app_ver
 ARG app_path
 ARG app_name
@@ -70,51 +70,55 @@ EXPOSE ${port}
 
 CMD ["npm","run", "dev", "--verbose"]
 
-##########################
-# Step 3: "build" target #
-##########################
-FROM development AS build
+FROM ghcr.io/rhanka/base/node-dev:26@sha256:c5040cd55a12d3a71cda6e9cdab192daf9df12f084959d41b5cde687e2fc5b51 AS production-build-base
+WORKDIR /app
+ARG http_proxy
+ARG https_proxy
+ARG no_proxy
+ARG npm_registry
+ARG npm_ssl
+ARG NPM_VERBOSE
 
-COPY src ./src
+RUN if [ -n "$http_proxy" ]; then \
+        npm config set proxy "$http_proxy" https-proxy "$https_proxy" noproxy "$no_proxy"; \
+    fi; \
+    if [ -n "$npm_registry" ]; then npm config set registry "$npm_registry"; fi; \
+    if [ -n "$npm_ssl" ]; then npm config set strict-ssl false; fi; \
+    if [ -n "$NPM_VERBOSE" ]; then npm config set loglevel verbose; fi
 
-COPY tsconfig.json ./
-COPY eslint.config.mjs ./
+COPY --chown=65532:65532 package.json package-lock.json ./
 
-RUN npm run build --verbose && tar czvf dist.tar.gz dist
+FROM production-build-base AS build
+RUN npm ci --no-audit
+COPY --chown=65532:65532 tsconfig*.json eslint.config.mjs ./
+COPY --chown=65532:65532 src ./src
+RUN npm run build
 
-###############################
-# Step 4: "production" target #
-###############################
-FROM node:24.22.2-alpine3.24 AS production
-ARG app_path
-ARG port
-ARG app_ver
+FROM production-build-base AS production-dependencies
 ARG NPM_AUDIT_DRY_RUN
-ARG DATA_DIR
+RUN npm ci --omit=dev --no-audit && \
+    (npm audit --omit=dev --audit-level=high --json --registry=https://registry.npmjs.org || [ "$NPM_AUDIT_DRY_RUN" = true ])
+
+FROM ghcr.io/rhanka/base/node:26@sha256:f1c4092f4e76e2aabea0e664a63e2f87be4939e8ac9d68e40d420adda87ccaf0 AS production
+# The pinned libstdc++ package includes a GDB Python auto-load script.
+USER 0:0
+RUN ["/usr/bin/node", "-e", "require('node:fs').rmSync('/usr/lib/libstdc++.so.6.0.36-gdb.py', { force: true })"]
+
+ARG app_path=deces-backend
+ARG port=8080
+ARG DATA_DIR=data
 ENV NODE_ENV=production
+WORKDIR /${app_path}
 
-WORKDIR /$app_path
+COPY package.json ./
+COPY --from=build /app/dist ./dist
+COPY --from=production-dependencies /app/node_modules ./node_modules
+COPY --chown=65532:65532 ${DATA_DIR}/ ./data/
 
-COPY package.json package-lock.json ./
-COPY tests ./tests
-COPY ${DATA_DIR} ./data
-
-# Install production dependencies and clean cache
-RUN npm ci --omit=dev && \
-    npm config set audit-level high && \
-    npm audit --json --registry=https://registry.npmjs.org || ${NPM_AUDIT_DRY_RUN:-false} && \
-    npm cache clean --force
-
-COPY --from=build /${app_path}/dist.tar.gz /${app_path}/
-
-RUN apk --no-cache add curl tar && \
-    tar -zxvf dist.tar.gz  && \
-    rm -rf dist.tar.gz && apk del tar
-
-HEALTHCHECK --interval=5m --timeout=2m --start-period=45s \
-   CMD curl -f --silent --retry 6 --max-time 5 --retry-delay 10 --retry-max-time 60 "http://localhost:8080/deces/api/v1/healthcheck" || bash -c 'kill -s 15 -1 && (sleep 10; kill -s 9 -1)'
-
-# Expose the listening port of your app
+USER 65532:65532
 EXPOSE ${port}
+HEALTHCHECK --interval=5m --timeout=5s --start-period=45s \
+    CMD ["node", "-e", "require('node:http').get('http://127.0.0.1:8080/deces/api/v1/healthcheck', res => process.exit(res.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
 
-CMD ["npm","run", "start"]
+ENTRYPOINT ["/usr/bin/node"]
+CMD ["dist/index.js"]

@@ -203,7 +203,10 @@ backend-stop:
 
 backend-test:
 	@echo Testing API parameters
-	@docker exec -i ${USE_TTY} ${APP_BACKEND} /bin/sh /deces-backend/tests/test_query_params.sh
+	@backend_ip=$$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ${APP_BACKEND}) && \
+		test -n "$$backend_ip" && \
+		BACKEND_TEST_HOST=$$backend_ip no_proxy=$$backend_ip NO_PROXY=$$backend_ip \
+		sh "${BACKEND_PATH}/tests/test_query_params.sh"
 
 db-json-fake:
 	@mkdir -p $(dir ${DB_JSON})
@@ -231,11 +234,15 @@ test-perf-v1:
 
 backend-perf-clinic:
 	@echo Start API in clinic mode
-	@export EXEC_ENV=production; export BACKEND_LOG_LEVEL=debug; \
-		${DC_BACKEND} run -v ${BACKEND_PATH}/clinic:/${APP_BACKEND}/clinic/ -d -e BACKEND_TMP_MAX='100000' --rm --name deces-backend --use-aliases backend /bin/sh -c "apk --no-cache add npm && npm install clinic && NO_INSIGHT=true ./node_modules/.bin/clinic doctor -- node dist/index.js && mkdir -p clinic && cp -r /${APP_BACKEND}/.clinic/* /${APP_BACKEND}/clinic"
+	@mkdir -p "${BACKEND_PATH}/clinic"
+	@export EXEC_ENV=build BACKEND_IMAGE_SUFFIX=-build BACKEND_LOG_LEVEL=debug; \
+		${DC_BACKEND} run --build --user 0:0 \
+			-v "${DATA_DIR}:/app/data" -v "${BACKEND_PATH}/clinic:/app/clinic" \
+			-d -e NODE_ENV=production -e BACKEND_TMP_MAX=100000 --rm --name deces-backend --use-aliases backend \
+			/bin/sh -c 'npm install --no-save clinic && exec env NO_INSIGHT=true ./node_modules/.bin/clinic doctor --dest /app/clinic -- node dist/index.js'
 	@timeout=${BULK_TIMEOUT} ; ret=1 ;\
 		until [ "$$timeout" -le 0 -o "$$ret" -eq "0"  ] ; do\
-			(docker exec -i ${USE_TTY} `docker ps -l --format "{{.Names}}" --filter name=deces-backend` curl -s --fail -X GET http://localhost:${BACKEND_PORT}/deces/api/v1/version > /dev/null) ;\
+			docker exec deces-backend node -e 'require("node:http").get("http://127.0.0.1:${BACKEND_PORT}/deces/api/v1/healthcheck", r => process.exit(r.statusCode === 200 ? 0 : 1)).on("error", () => process.exit(1))' ;\
 			ret=$$? ;\
 			if [ "$$ret" -ne "0" ] ; then\
 				echo -e "try still $$timeout seconds to start backend before timeout" ;\
@@ -246,9 +253,9 @@ backend-perf-clinic:
 
 backend-perf-clinic-stop:
 	@echo Stop backend development container
-	@docker exec `docker ps -l --format "{{.Names}}" --filter name=deces-backend` /bin/sh -c "kill -INT \`pidof node\`"
-	@docker logs --tail 5 `docker ps -l --format "{{.Names}}" --filter name=deces-backend` -f
-	@ls -R ${BACKEND_PATH}/clinic
+	@docker kill --signal=INT deces-backend
+	@docker wait deces-backend
+	@ls -R "${BACKEND_PATH}/clinic"
 
 # development mode
 backend-dev: ${WIKIDATA_LINKS} ${COMMUNES_JSON} ${DISPOSABLE_MAIL} ${DB_JSON} ${PROOFS} ${JOBS} backend-redis backend-smtp

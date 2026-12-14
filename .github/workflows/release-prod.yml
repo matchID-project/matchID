@@ -599,7 +599,11 @@ jobs:
           )"
           proofs_count="$(
             kubectl -n "$NAMESPACE" exec "$backend_pod" -c deces-backend -- \
-              sh -c 'find /data/proofs -type f -name "*.json" 2>/dev/null | wc -l'
+              node -e '
+                const { readdirSync } = require("node:fs");
+                const proofs = readdirSync("/data/proofs", { recursive: true, withFileTypes: true });
+                console.log(proofs.filter(entry => entry.isFile() && entry.name.endsWith(".json")).length);
+              '
           )"
           proofs_count="$(printf '%s' "$proofs_count" | tr -d '[:space:]')"
           echo "proofs_json_count=$proofs_count"
