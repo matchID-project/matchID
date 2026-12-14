@@ -83,6 +83,7 @@ export const runBulkRequest = async (
 ): Promise<estypes.MsearchResponse> => {
   const client = getClient();
   const sampled = csv && sampleBulkCapture(captureSelected);
+  const startedAt = (accessLog || sampled) ? performance.now() : undefined;
   let serialized: string | undefined;
   if (sampled) {
     // Match the client's precedence for searches and body. Transport metadata
@@ -103,7 +104,6 @@ export const runBulkRequest = async (
       // Leave the original request available to the engine.
     }
   }
-  const startedAt = (accessLog || sampled) ? performance.now() : undefined;
   let response: estypes.MsearchResponse;
   try {
     response = await client.msearch(bulkRequest);

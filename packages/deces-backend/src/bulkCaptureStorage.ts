@@ -7,9 +7,13 @@ const segmentName = /^capture-(\d{13})-[a-f0-9-]{36}\.ndjson$/;
 const maxSegments = 4096;
 const blockBytes = 4096;
 const directoryReserve = 1024 * 1024;
+export const maxSegmentBytes = 1024 * 1024;
+// Charge an open, pruned segment for its entire lifetime. One reader per pod
+// can hold one such segment. Keep a second segment's worth of headroom.
+const readerReserve = 2 * maxSegmentBytes;
 // The capture emptyDir is 64 MiB. Budget at most 75% including block rounding
 // for every segment (including the active one) and directory overhead.
-export const maxCaptureBytes = 48 * 1024 * 1024 - maxSegments * blockBytes - directoryReserve;
+export const maxCaptureBytes = 48 * 1024 * 1024 - maxSegments * blockBytes - directoryReserve - readerReserve;
 
 interface Segment {
   name: string;
@@ -52,7 +56,10 @@ export class BulkCaptureStorage {
       const stat = await lstat(join(this.directory, name)).catch(error => {
         if (error.code !== 'ENOENT') throw error;
       });
-      if (stat && stat.isFile()) segments.push({name, createdAt: Number(match[1]), bytes: stat.size});
+      if (!stat || !stat.isFile()) continue;
+      // Older configurations could produce segments outside the reader bound.
+      if (stat.size > maxSegmentBytes) await this.remove(name);
+      else segments.push({name, createdAt: Number(match[1]), bytes: stat.size});
     }
     this.segments = segments.sort((a, b) => a.createdAt - b.createdAt);
     this.bytes = this.segments.reduce((total, segment) => total + segment.bytes, 0);
@@ -85,7 +92,7 @@ export class BulkCaptureStorage {
   }
 
   async append(line: string, bytes: number): Promise<void> {
-    const limit = Math.min(this.segmentBytes, this.maxBytes);
+    const limit = Math.min(this.segmentBytes, this.maxBytes, maxSegmentBytes);
     if (bytes > limit) throw new Error('Capture record exceeds storage limit');
     const now = Date.now();
     if (!this.initialized || (this.active && (

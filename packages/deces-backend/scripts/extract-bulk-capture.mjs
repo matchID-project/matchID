@@ -6,16 +6,15 @@ import { StringDecoder } from 'node:string_decoder';
 import { debuglog, parseArgs, promisify } from 'node:util';
 
 const exec = promisify(execFile);
-const usage = 'Usage: node scripts/extract-bulk-capture.mjs --context CONTEXT [--delete] OUTPUT.ndjson';
+const usage = 'Usage: node scripts/extract-bulk-capture.mjs --context CONTEXT [--pass-env NAME[,NAME]] [--delete] OUTPUT.ndjson';
 const diagnosticMessage = 'Bulk capture export requires Node child process, stream and inspector diagnostics to be disabled.';
 const exportFailure = 'Bulk capture export failed or its verification did not pass.';
 const deleteFailure = 'Bulk capture deletion could not be confirmed. The verified export was retained.';
 const segmentName = /^capture-\d{13}-[a-f0-9-]{36}\.ndjson$/;
 const digest = /^[a-f0-9]{64}$/;
 const podName = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
-const maxSegmentBytes = 64 * 1024 * 1024;
+const maxSegmentBytes = 1024 * 1024;
 const maxRecordBytes = 256 * 1024;
-const kubectlEnv = {PATH: process.env.PATH, HOME: process.env.HOME, KUBECONFIG: process.env.KUBECONFIG};
 
 function diagnosticsEnabled(debuglog) {
   const flags = [process.env.NODE_OPTIONS, ...process.execArgv.filter(arg => !arg.includes('\n'))].join(' ');
@@ -25,10 +24,12 @@ function diagnosticsEnabled(debuglog) {
 
 // This exact script runs in the backend container. Segment names and hashes
 // are separate arguments and the directory comes from the backend environment.
-async function remoteMain(diagnosticsEnabled) {
+async function remoteMain(diagnosticsEnabled, maxBytes) {
   const { createHash } = require('node:crypto');
+  const { once } = require('node:events');
   const { constants } = require('node:fs');
-  const { lstat, open, readdir, unlink } = require('node:fs/promises');
+  const { lstat, open, readFile, readdir, stat, unlink } = require('node:fs/promises');
+  const { createServer } = require('node:net');
   const { isAbsolute, join } = require('node:path');
   const { pipeline } = require('node:stream/promises');
   const { debuglog } = require('node:util');
@@ -37,18 +38,70 @@ async function remoteMain(diagnosticsEnabled) {
   const [operation, name, expectedSize, expectedHash] = process.argv.slice(1);
   const directory = process.env.BACKEND_BULK_CAPTURE_DIR;
   const segmentName = /^capture-\d{13}-[a-f0-9-]{36}\.ndjson$/;
-  const maxBytes = 64 * 1024 * 1024;
   if (!directory && operation === 'list') {
     process.stdout.write('{"segments":[],"expired":0}');
     return;
   }
   if (!directory || !isAbsolute(directory)) throw new Error('Invalid capture directory');
 
+  function pidIsAlive(pid) {
+    if (!Number.isInteger(pid) || pid < 1 || pid > 0x7fffffff) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      if (error.code === 'ESRCH') return false;
+      if (error.code === 'EPERM') return true;
+      throw error;
+    }
+  }
+
+  async function withReaderLock(run) {
+    const lockPath = join(directory, '.reader.lock');
+    const {dev, ino} = await stat(directory, {bigint: true});
+    // The Linux abstract socket fences simultaneous stale-lock recovery and
+    // stays bound for the whole operation, including stalled stdout writes.
+    const gate = createServer(socket => socket.destroy());
+    gate.listen(`\0matchid-bulk-capture-${dev}-${ino}`);
+    await once(gate, 'listening');
+    try {
+      const existing = await lstat(lockPath).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (existing) {
+        if (!existing.isFile() || existing.size > 16) throw new Error('Invalid reader lock');
+        const pid = Number(await readFile(lockPath, 'utf8'));
+        // An empty lock can be left by a crash before writing the PID. Age
+        // also handles PID reuse once the socket confirms the reader is gone.
+        if (Date.now() - existing.mtimeMs < 60_000 && (!pid || pidIsAlive(pid))) {
+          throw new Error('Reader lock is busy');
+        }
+        await unlink(lockPath);
+      }
+      const lock = await open(lockPath, 'wx', 0o600);
+      try {
+        await lock.writeFile(`${process.pid}\n`);
+        await run();
+      } finally {
+        try {
+          await lock.close();
+        } finally {
+          await unlink(lockPath);
+        }
+      }
+    } finally {
+      await new Promise(resolve => gate.close(resolve));
+    }
+  }
+
   async function inspect(path, streamOutput = false) {
-    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
+    let file;
+    try {
+      // Check the bound before pinning the blocks of a legacy sealed file.
+      if ((await lstat(path)).size > maxBytes) throw new Error('Invalid segment');
+      file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    } catch (error) {
       if (error.code !== 'ENOENT') throw error;
-    });
-    if (!file) {
       if (streamOutput) process.stdout.write('0');
       return;
     }
@@ -83,46 +136,48 @@ async function remoteMain(diagnosticsEnabled) {
     }
   }
 
-  if (operation === 'list') {
-    const segments = [];
-    let expired = 0;
-    const names = (await readdir(directory)).filter(entry => segmentName.test(entry)).sort();
-    if (names.length > 4096) throw new Error('Too many segments');
-    for (const name of names) {
-      const segment = await inspect(join(directory, name));
-      if (segment) {
-        const {bytes, count, sha256} = segment;
-        segments.push({name, bytes, count, sha256});
-      } else expired++;
+  await withReaderLock(async () => {
+    if (operation === 'list') {
+      const segments = [];
+      let expired = 0;
+      const names = (await readdir(directory)).filter(entry => segmentName.test(entry)).sort();
+      if (names.length > 4096) throw new Error('Too many segments');
+      for (const name of names) {
+        const segment = await inspect(join(directory, name));
+        if (segment) {
+          const {bytes, count, sha256} = segment;
+          segments.push({name, bytes, count, sha256});
+        } else expired++;
+      }
+      process.stdout.write(JSON.stringify({segments, expired}));
+      return;
     }
-    process.stdout.write(JSON.stringify({segments, expired}));
-    return;
-  }
-  if (!segmentName.test(name)) throw new Error('Invalid segment name');
-  const path = join(directory, name);
-  if (operation === 'read') {
-    await inspect(path, true);
-  } else if (operation === 'delete') {
-    const segment = await inspect(path);
-    if (!segment) throw new Error('Segment missing');
-    const {bytes, sha256, stat} = segment;
-    if (bytes !== Number(expectedSize) || sha256 !== expectedHash) throw new Error('Segment changed');
-    const current = await lstat(path);
-    if (current.ino !== stat.ino || current.dev !== stat.dev || current.size !== stat.size ||
-      current.mtimeMs !== stat.mtimeMs || current.ctimeMs !== stat.ctimeMs) throw new Error('Segment changed');
-    await unlink(path);
-    process.stdout.write('1');
-  } else {
-    throw new Error('Invalid operation');
-  }
+    if (!segmentName.test(name)) throw new Error('Invalid segment name');
+    const path = join(directory, name);
+    if (operation === 'read') {
+      await inspect(path, true);
+    } else if (operation === 'delete') {
+      const segment = await inspect(path);
+      if (!segment) throw new Error('Segment missing');
+      const {bytes, sha256, stat} = segment;
+      if (bytes !== Number(expectedSize) || sha256 !== expectedHash) throw new Error('Segment changed');
+      const current = await lstat(path);
+      if (current.ino !== stat.ino || current.dev !== stat.dev || current.size !== stat.size ||
+        current.mtimeMs !== stat.mtimeMs || current.ctimeMs !== stat.ctimeMs) throw new Error('Segment changed');
+      await unlink(path);
+      process.stdout.write('1');
+    } else {
+      throw new Error('Invalid operation');
+    }
+  });
 }
 
-const remoteScript = `(${remoteMain})(${diagnosticsEnabled}).catch(() => {
+const remoteScript = `(${remoteMain})(${diagnosticsEnabled}, ${maxSegmentBytes}).catch(() => {
   process.exitCode = 1;
   process.stderr.write('Bulk capture remote operation failed.\\n');
 });`;
 
-async function copySegment(args, file, segment) {
+async function copySegment(args, file, segment, kubectlEnv) {
   const child = spawn('kubectl', [...args, 'read', segment.name, String(segment.bytes)], {
     env: kubectlEnv, stdio: ['ignore', 'pipe', 'ignore'],
   });
@@ -177,7 +232,7 @@ async function copySegment(args, file, segment) {
   }
 }
 
-async function exportSegments(output, snapshots) {
+async function exportSegments(output, snapshots, kubectlEnv) {
   const directory = await open(dirname(output), 'r');
   try {
     const file = await open(output, 'wx', 0o600);
@@ -191,7 +246,7 @@ async function exportSegments(output, snapshots) {
         const verifiedSegments = [];
         exported.push({args, segments: verifiedSegments});
         for (const segment of segments) {
-          const copied = await copySegment(args, file, segment);
+          const copied = await copySegment(args, file, segment, kubectlEnv);
           if (!copied) {
             totals.expiredSegments++;
             continue;
@@ -227,13 +282,16 @@ async function main() {
   }
   let values;
   let output;
+  let passEnv;
   try {
     const parsed = parseArgs({
-      options: {context: {type: 'string'}, delete: {type: 'boolean'}},
+      options: {context: {type: 'string'}, delete: {type: 'boolean'}, 'pass-env': {type: 'string', multiple: true}},
       allowPositionals: true,
     });
     ({values} = parsed);
     if (parsed.positionals.length !== 1 || !values.context) throw new Error('Invalid arguments');
+    passEnv = values['pass-env']?.flatMap(list => list.split(',')) ?? [];
+    if (passEnv.some(name => !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name))) throw new Error('Invalid environment name');
     [output] = parsed.positionals;
   } catch {
     console.error(usage);
@@ -241,6 +299,7 @@ async function main() {
     return;
   }
 
+  const kubectlEnv = Object.fromEntries(['PATH', 'HOME', 'KUBECONFIG', ...passEnv].map(name => [name, process.env[name]]));
   const base = ['--context', values.context, '--namespace', 'matchid-prod'];
   const snapshots = [];
   let exported;
@@ -263,7 +322,7 @@ async function main() {
       }
       snapshots.push({args, segments, expired});
     }
-    const result = await exportSegments(output, snapshots);
+    const result = await exportSegments(output, snapshots, kubectlEnv);
     exported = result.exported;
     const {bytes, records, captures, expiredSegments} = result;
     console.log(`records=${records} captures=${captures} bytes=${bytes} expiredSegments=${expiredSegments}`);

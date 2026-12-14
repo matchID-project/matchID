@@ -2,10 +2,11 @@ import { Client } from '@elastic/elasticsearch';
 import { BaseConnection, Serializer } from '@elastic/transport';
 import { lstat, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { finished } from 'node:stream/promises';
 import { gunzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SearchAccessLog } from './searchAccessLog';
 
 const {msearch, writeLog, registerWorker, addChunk} = vi.hoisted(() => ({
   msearch: vi.fn(), writeLog: vi.fn(), registerWorker: vi.fn(), addChunk: vi.fn(),
@@ -263,6 +264,24 @@ describe('bulk search capture', () => {
     expect(compressed ? gunzipSync(wire) : Buffer.from(wire)).toEqual(Buffer.from(body));
   });
 
+  it('includes array serialization in engineMs just as the unsampled engine timer does', async () => {
+    let clock = 100;
+    vi.spyOn(performance, 'now').mockImplementation(() => clock);
+    const serialize = client.serializer.ndserialize.bind(client.serializer);
+    vi.spyOn(client.serializer, 'ndserialize').mockImplementation(body => {
+      clock += 25;
+      return serialize(body);
+    });
+    wireRequest.mockImplementation(() => { clock += 6; });
+    const {runBulkRequest} = await import('./runRequest');
+    const accessLog: SearchAccessLog = {engine: 'surch', queryShape: 'bulk_csv'};
+    await runBulkRequest(request, accessLog, true, false);
+    await runBulkRequest(request, undefined, true, true);
+    await vi.waitFor(async () => expect(await records()).toHaveLength(1));
+    expect(accessLog.engineTimeMs).toBe(31);
+    expect((await records())[0].engineMs).toBe(accessLog.engineTimeMs);
+  });
+
   it('counts unavailable representations separately while still submitting the original request', async () => {
     vi.spyOn(client.serializer, 'ndserialize').mockImplementationOnce(() => { throw new Error(marker); });
     const {runBulkRequest} = await import('./runRequest');
@@ -453,9 +472,9 @@ describe('capture segment storage', () => {
     await runBulkRequest(request, undefined, true);
     await vi.waitFor(async () => expect(await records()).toHaveLength(1), {timeout: 5_000});
     const sizes = await Promise.all((await readdir(directory)).map(async name => (await stat(join(directory, name))).size));
-    expect(sizes.filter(size => size === segment.length)).toHaveLength(Math.floor(31 * 1024 * 1024 / segment.length));
+    expect(sizes.filter(size => size === segment.length)).toHaveLength(Math.floor(29 * 1024 * 1024 / segment.length));
     const allocated = sizes.reduce((total, size) => total + Math.ceil(size / 4096) * 4096, 1024 * 1024);
-    expect(allocated).toBeLessThanOrEqual(48 * 1024 * 1024);
+    expect(allocated + 2 * 1024 * 1024).toBeLessThanOrEqual(48 * 1024 * 1024);
   });
 
   it('rotates mode-0600 UTF-8 files and evicts enough old segments to stay under the byte cap', async () => {
@@ -494,6 +513,16 @@ describe('capture segment storage', () => {
     await writeFile(join(directory, 'capture-1800000000000-00000000-0000-0000-0000-000000000000.ndjson.open'), marker);
     const restarted = new BulkCaptureStorage(directory, 1000, 100, 1200);
     await restarted.seal();
+    expect(await readdir(directory)).toEqual([]);
+  });
+
+  it('prunes a legacy oversized sealed segment before it can be exported', async () => {
+    const {BulkCaptureStorage, maxCaptureBytes, maxSegmentBytes} = await import('./bulkCaptureStorage');
+    const createdAt = Date.now();
+    const legacy = `capture-${createdAt}-00000000-0000-0000-0000-000000000000.ndjson`;
+    await writeFile(join(directory, legacy), Buffer.alloc(maxSegmentBytes + 1), {mode: 0o600});
+    const storage = new BulkCaptureStorage(directory, maxCaptureBytes, maxSegmentBytes, 60_000);
+    await storage.seal();
     expect(await readdir(directory)).toEqual([]);
   });
 });

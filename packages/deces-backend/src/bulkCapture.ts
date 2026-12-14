@@ -1,10 +1,10 @@
 import type { estypes } from '@elastic/elasticsearch';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
-import { BulkCaptureStorage, maxCaptureBytes } from './bulkCaptureStorage';
+import { BulkCaptureStorage, maxCaptureBytes, maxSegmentBytes } from './bulkCaptureStorage';
 import { fuzzyTransform } from './masks';
 import { bulkSearchFields } from './models/requestInput';
-import { engineLabel, type QueryShape } from './searchAccessLog';
+import { classifySearchBody, engineLabel } from './searchAccessLog';
 
 export interface BulkCaptureOptions {
   estimatedLineBreaks?: number;
@@ -96,7 +96,7 @@ export const bulkCaptureEnabled = Boolean(directory && isAbsolute(directory) && 
 const maxBytes = Math.min(maxCaptureBytes,
   boundedInteger(process.env.BACKEND_BULK_CAPTURE_MAX_BYTES, maxCaptureBytes, Number.MAX_SAFE_INTEGER, 512));
 const segmentBytes = Math.min(maxBytes,
-  boundedInteger(process.env.BACKEND_BULK_CAPTURE_SEGMENT_BYTES, 1024 * 1024, 64 * 1024 * 1024, 512));
+  boundedInteger(process.env.BACKEND_BULK_CAPTURE_SEGMENT_BYTES, maxSegmentBytes, maxSegmentBytes, 512));
 const envelopeBytes = Math.min(segmentBytes,
   boundedInteger(process.env.BACKEND_BULK_CAPTURE_ENVELOPE_BYTES, 128 * 1024, 256 * 1024));
 const ttlSeconds = boundedInteger(process.env.BACKEND_BULK_CAPTURE_TTL_S, 7 * 24 * 60 * 60, 2_147_483_647);
@@ -166,67 +166,6 @@ const writeStats = async (): Promise<void> => {
 
 if (storage) setInterval(() => { void writeStats(); }, statsIntervalMs).unref();
 
-const clauseTypes = ['match', 'match_phrase', 'fuzzy', 'term', 'terms', 'prefix', 'range', 'geo_distance'];
-const placeField = /^(?:COMMUNE|CODE_POSTAL|CODE_INSEE|DEPARTEMENT|PAYS|GEOPOINT)_(?:NAISSANCE|DECES)(?:_|$)/;
-const clauseOptions = new Set(['_name', 'boost', 'distance', 'distance_type', 'validation_method', 'ignore_unmapped']);
-
-const effectiveShape = (body: unknown) => {
-  let fuzzy = false;
-  let place = false;
-  let name = false;
-  let date = false;
-  let matchAll = false;
-  let id = false;
-  let otherFilter = false;
-  const visitField = (field: string) => {
-    const fieldBase = field.split(/[.^]/, 1)[0];
-    if (/^(?:NOM|PRENOM|PRENOMS|PRENOM_NOM|PRENOMS_NOM)$/.test(fieldBase)) name = true;
-    else if (/^(?:DATE_NAISSANCE|DATE_DECES)(?:_NORM)?$/.test(fieldBase)) date = true;
-    else if (placeField.test(fieldBase)) place = true;
-    else if (fieldBase === 'UID') id = true;
-    else otherFilter = true;
-  };
-  const visit = (node: unknown, depth: number) => {
-    if (!node || typeof node !== 'object' || depth > 32) return;
-    if (Array.isArray(node)) {
-      node.forEach(clause => visit(clause, depth + 1));
-      return;
-    }
-    const query = node as Record<string, any>;
-    matchAll ||= Boolean(query.match_all);
-    id ||= Boolean(query.ids);
-    if (typeof query.exists?.field === 'string') visitField(query.exists.field);
-    if (query.multi_match) {
-      fuzzy ||= Boolean(query.multi_match.fuzziness);
-      const fields = query.multi_match.fields;
-      if (Array.isArray(fields) && fields.length) {
-        for (const field of fields) if (typeof field === 'string') visitField(field);
-      } else {
-        otherFilter = true;
-      }
-    }
-    for (const type of clauseTypes) {
-      const fields = query[type];
-      if (!fields || typeof fields !== 'object') continue;
-      fuzzy ||= type === 'fuzzy';
-      for (const field of Object.keys(fields)) {
-        if (clauseOptions.has(field)) continue;
-        visitField(field);
-        fuzzy ||= Boolean(fields[field]?.fuzziness);
-      }
-    }
-    const bool = query.bool;
-    if (bool) [bool.filter, bool.must, bool.must_not, bool.should].forEach(clause => visit(clause, depth + 1));
-    visit(query.function_score?.query, depth + 1);
-  };
-  visit((body as {query?: unknown})?.query, 0);
-  const base = otherFilter ? 'filtered' : name && date ? (place ? 'name_date_place' : 'name_date')
-    : name && !place ? 'name_only' : 'filtered';
-  const queryShape: QueryShape = id ? 'id_lookup' : matchAll && !name && !date && !place && !otherFilter
-    ? 'fulltext.match_all' : `${base}.${fuzzy ? 'fuzzy' : 'exact'}`;
-  return {queryShape, effective: {fuzzy, place}};
-};
-
 const parseQuery = (part: string): unknown => {
   try {
     return JSON.parse(part);
@@ -290,7 +229,7 @@ export const queueBulkCapture = (
           const relation = typeof total === 'object' ? total?.relation : undefined;
           const row = requested?.rows[index];
           return {
-            ...effectiveShape(parseQuery(parts[2 * index + 1])),
+            ...classifySearchBody(parseQuery(parts[2 * index + 1])),
             requestedOptions: row && {
               fuzzy: row.fuzzy === undefined ? true : Boolean(fuzzyTransform(row.fuzzy)),
               size: captureSize(row.size ?? 20),
