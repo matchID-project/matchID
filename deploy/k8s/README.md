@@ -256,3 +256,23 @@ Aligned with the poc-k8s intake (`requests/matchid.md`) :
 
 Totals : **425m / 2300m CPU, 864Mi / 1856Mi RAM**. Quota tuning per
 overlay is part of M1 (see `K8S_READINESS_AUDIT.md`).
+
+## Bulk-match replay capture
+
+The base backend Deployment mounts a dedicated `emptyDir` at
+`/var/run/matchid/bulk-capture` with a `64Mi` size limit. The mount is present
+only in the backend container. The production overlay sets
+`BACKEND_BULK_CAPTURE_RATIO=0` and leaves `BACKEND_BULK_CAPTURE_DIR` unset.
+To collect an authorized sample, configure the mount path as
+`BACKEND_BULK_CAPTURE_DIR` and set a nonzero ratio in the target Deployment.
+The default application byte budget is 32 MiB per pod. The pod's volume is
+ephemeral, so export from the existing pods before replacing them.
+
+The production backend Deployment and runtime image declare no
+Elasticsearch `DEBUG` setting, Node diagnostic preload, or OpenTelemetry
+provider or exporter. The Elasticsearch client transport can create spans
+and record exceptions when a provider is installed. Its debug logger can
+print request and response data when enabled. The Fluent Bit configuration
+forwards container logs to S3 and New Relic. Verify that the effective pod
+configuration, including injected environment, leaves payload logging and
+tracing disabled before collection. [Backend capture and export instructions](../../packages/deces-backend/README.md)
