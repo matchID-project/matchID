@@ -10,10 +10,12 @@ vi.setConfig({testTimeout: 15_000});
 const exec = promisify(execFile);
 const script = join(process.cwd(), 'scripts', 'extract-bulk-capture.mjs');
 const name = 'capture-1800000000000-00000000-0000-0000-0000-000000000000.ndjson';
+const newerName = name.replace('1800000000000', '1800000000001');
 const marker = 'synthetic-fragment';
+const secret = 'synthetic-extractor-environment-secret';
 const capture = JSON.stringify({v: 2, type: 'capture', body: `{}\n{"query":"${marker}"}\n`}) + '\n';
 const stats = JSON.stringify({v: 2, type: 'stats', eligible: 3}) + '\n';
-const diagnostics = 'Bulk capture export requires Node stream and inspector diagnostics to be disabled.\n';
+const diagnostics = 'Bulk capture export requires Node child process, stream and inspector diagnostics to be disabled.\n';
 const exportFailure = 'Bulk capture export failed or its verification did not pass.\n';
 const deleteFailure = 'Bulk capture deletion could not be confirmed. The verified export was retained.\n';
 let root: string;
@@ -33,10 +35,11 @@ const fs = require('node:fs');
 const { join } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const args = process.argv.slice(2);
-const root = process.env.FAKE_KUBECTL_ROOT;
-const fail = process.env.FAKE_KUBECTL_FAIL;
+const root = __dirname;
+const fail = fs.readFileSync(join(root, 'failure-mode'), 'utf8');
 const marker = 'synthetic-fragment';
 process.stderr.write(marker + '\\n');
+if (process.env.SYNTHETIC_SECRET !== undefined) process.exit(3);
 if (args.slice(0, 4).join() !== '--context,production-test,--namespace,matchid-prod') process.exit(2);
 if (args[4] === 'get' && args.slice(5, 8).join() === 'pods,-l,app.kubernetes.io/name=deces-backend') {
   fs.appendFileSync(join(root, 'kubectl.log'), 'get\\n');
@@ -47,6 +50,9 @@ if (args[4] === 'get' && args.slice(5, 8).join() === 'pods,-l,app.kubernetes.io/
   const file = join(root, pod, args[14] ?? '');
   fs.appendFileSync(join(root, 'kubectl.log'), pod + ' ' + operation + '\\n');
   if (pod === 'backend-a' && operation === fail) process.exit(42);
+  if (pod === 'backend-a' && operation === 'read' && fail === 'turnover' && args[14].includes('1800000000001')) {
+    fs.unlinkSync(file);
+  }
   if (pod === 'backend-a' && (fail === 'changed-' + operation)) {
     fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(marker, 'synthetic-replaced'));
   }
@@ -55,9 +61,9 @@ if (args[4] === 'get' && args.slice(5, 8).join() === 'pods,-l,app.kubernetes.io/
     env: {...process.env, BACKEND_BULK_CAPTURE_DIR: join(root, pod)},
   });
   if (fail === 'count' && pod === 'backend-a' && operation === 'list') {
-    const entries = JSON.parse(result.stdout);
-    entries[0].count++;
-    process.stdout.write(JSON.stringify(entries));
+    const manifest = JSON.parse(result.stdout);
+    manifest.segments[0].count++;
+    process.stdout.write(JSON.stringify(manifest));
   } else {
     process.stdout.write(result.stdout);
   }
@@ -73,7 +79,8 @@ afterEach(async () => {
   await rm(root, {recursive: true, force: true});
 });
 
-const run = async (options: {remove?: boolean; env?: NodeJS.ProcessEnv; failSync?: boolean} = {}) => {
+const run = async (options: {remove?: boolean; env?: NodeJS.ProcessEnv; failure?: string; failSync?: boolean} = {}) => {
+  await writeFile(join(root, 'failure-mode'), options.failure ?? '');
   const argv = ['--context', 'production-test', ...(options.remove ? ['--delete'] : []), output];
   const args = options.failSync ? ['--input-type=module', '-e', `
     import fs from 'node:fs/promises';
@@ -91,7 +98,7 @@ const run = async (options: {remove?: boolean; env?: NodeJS.ProcessEnv; failSync
     const {stdout, stderr} = await exec(process.execPath, args, {
       timeout: 12_000,
       env: {...process.env, NODE_DEBUG: '', NODE_OPTIONS: '', ...options.env,
-        PATH: root + delimiter + process.env.PATH, FAKE_KUBECTL_ROOT: root},
+        PATH: root + delimiter + process.env.PATH, SYNTHETIC_SECRET: secret},
     });
     return {code: 0, stdout, stderr};
   } catch (error) {
@@ -99,16 +106,32 @@ const run = async (options: {remove?: boolean; env?: NodeJS.ProcessEnv; failSync
   }
 };
 
-const summary = `records=3 captures=2 bytes=${Buffer.byteLength(capture + stats + capture)}\n`;
+const summary = `records=3 captures=2 bytes=${Buffer.byteLength(capture + stats + capture)} expiredSegments=0\n`;
 
 it.each([
   {NODE_DEBUG: 'stream'},
   {NODE_DEBUG: 'str*'},
+  {NODE_DEBUG: 'child_process'},
+  {NODE_DEBUG: 'child*'},
   {NODE_DEBUG: 'inspector'},
   {NODE_OPTIONS: '--inspect-port=0'},
   {NODE_OPTIONS: '--inspect=0 --inspect-publish-uid=http'},
 ])('refuses to open the export or run kubectl with diagnostic settings %o', async env => {
-  expect(await run({env})).toEqual({code: 1, stdout: '', stderr: diagnostics});
+  const result = await run({env});
+  expect(result).toEqual({code: 1, stdout: '', stderr: diagnostics});
+  expect(result.stdout + result.stderr).not.toContain(secret);
+  await expect(stat(log)).rejects.toMatchObject({code: 'ENOENT'});
+  await expect(stat(output)).rejects.toMatchObject({code: 'ENOENT'});
+});
+
+it('refuses wildcard diagnostics before kubectl or file access without exposing the environment', async () => {
+  const {code, stdout, stderr} = await run({env: {NODE_DEBUG: '*'}});
+  expect(code).toBe(1);
+  expect(stdout).toBe('');
+  // Node can emit module loader diagnostics before the script runs.
+  expect(stderr.endsWith(diagnostics)).toBe(true);
+  expect(stdout + stderr).not.toContain(secret);
+  expect(stdout + stderr).not.toContain(marker);
   await expect(stat(log)).rejects.toMatchObject({code: 'ENOENT'});
   await expect(stat(output)).rejects.toMatchObject({code: 'ENOENT'});
 });
@@ -130,8 +153,22 @@ it('deletes only verified sealed segments with --delete and preserves the durabl
   expect(await readFile(output, 'utf8')).toBe(capture + stats + capture);
 });
 
+it.each([false, true])('keeps verified segments on both sides of a retention race with delete=%s', async remove => {
+  await writeFile(join(root, 'backend-a', newerName), capture, {mode: 0o600});
+  expect(await run({remove, failure: 'turnover'})).toEqual({
+    code: 0,
+    stdout: summary.replace('expiredSegments=0', 'expiredSegments=1') + (remove ? 'deletedSegments=2\n' : ''),
+    stderr: '',
+  });
+  expect(await readFile(output, 'utf8')).toBe(capture + stats + capture);
+  expect(await readFile(log, 'utf8')).toBe('get\nbackend-a list\nbackend-b list\nbackend-a read\nbackend-a read\nbackend-b read\n' +
+    (remove ? 'backend-a delete\nbackend-b delete\n' : ''));
+  expect(await readdir(join(root, 'backend-a'))).toEqual(remove ? [name + '.open'] : [name, name + '.open']);
+  expect(await readdir(join(root, 'backend-b'))).toEqual(remove ? [] : [name]);
+});
+
 it.each(['changed-read', 'count', 'read'])('removes a partial export and never deletes after %s', async failure => {
-  expect(await run({remove: true, env: {FAKE_KUBECTL_FAIL: failure}})).toEqual({
+  expect(await run({remove: true, failure})).toEqual({
     code: 1, stdout: '', stderr: exportFailure,
   });
   await expect(stat(output)).rejects.toMatchObject({code: 'ENOENT'});
@@ -145,7 +182,7 @@ it('never requests deletion if the destination directory sync fails', async () =
 });
 
 it.each(['changed-delete', 'delete'])('retains the export and reports only confirmed deletions after %s', async failure => {
-  expect(await run({remove: true, env: {FAKE_KUBECTL_FAIL: failure}})).toEqual({
+  expect(await run({remove: true, failure})).toEqual({
     code: 1, stdout: summary + 'deletedSegments=1\n', stderr: deleteFailure,
   });
   expect(await readFile(output, 'utf8')).toBe(capture + stats + capture);
