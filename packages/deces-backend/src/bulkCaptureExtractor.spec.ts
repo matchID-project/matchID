@@ -1,9 +1,12 @@
-import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
-import { delimiter, join } from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { basename, delimiter, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { BulkCaptureStorage, maxCaptureBytes, maxSegmentBytes } from './bulkCaptureStorage';
 
 vi.setConfig({testTimeout: 15_000});
 
@@ -40,6 +43,9 @@ const fail = fs.readFileSync(join(root, 'failure-mode'), 'utf8');
 const marker = 'synthetic-fragment';
 process.stderr.write(marker + '\\n');
 if (process.env.SYNTHETIC_SECRET !== undefined) process.exit(3);
+const wantsCredentials = fail === 'credentials';
+if (process.env.SYNTHETIC_PROFILE !== (wantsCredentials ? 'test-profile' : undefined) ||
+    process.env.SYNTHETIC_TOKEN !== (wantsCredentials ? 'test-token' : undefined)) process.exit(3);
 if (args.slice(0, 4).join() !== '--context,production-test,--namespace,matchid-prod') process.exit(2);
 if (args[4] === 'get' && args.slice(5, 8).join() === 'pods,-l,app.kubernetes.io/name=deces-backend') {
   fs.appendFileSync(join(root, 'kubectl.log'), 'get\\n');
@@ -50,6 +56,7 @@ if (args[4] === 'get' && args.slice(5, 8).join() === 'pods,-l,app.kubernetes.io/
   const file = join(root, pod, args[14] ?? '');
   fs.appendFileSync(join(root, 'kubectl.log'), pod + ' ' + operation + '\\n');
   if (pod === 'backend-a' && operation === fail) process.exit(42);
+  if (operation === 'list' && fail === 'save-script') fs.writeFileSync(join(root, 'remote-script'), args[11]);
   if (pod === 'backend-a' && operation === 'read' && fail === 'turnover' && args[14].includes('1800000000001')) {
     fs.unlinkSync(file);
   }
@@ -79,9 +86,12 @@ afterEach(async () => {
   await rm(root, {recursive: true, force: true});
 });
 
-const run = async (options: {remove?: boolean; env?: NodeJS.ProcessEnv; failure?: string; failSync?: boolean} = {}) => {
+const run = async (options: {
+  remove?: boolean; env?: NodeJS.ProcessEnv; failure?: string; failSync?: boolean; passEnv?: string;
+} = {}) => {
   await writeFile(join(root, 'failure-mode'), options.failure ?? '');
-  const argv = ['--context', 'production-test', ...(options.remove ? ['--delete'] : []), output];
+  const argv = ['--context', 'production-test', ...(options.remove ? ['--delete'] : []),
+    ...(options.passEnv === undefined ? [] : ['--pass-env', options.passEnv]), output];
   const args = options.failSync ? ['--input-type=module', '-e', `
     import fs from 'node:fs/promises';
     import {syncBuiltinESMExports} from 'node:module';
@@ -98,7 +108,8 @@ const run = async (options: {remove?: boolean; env?: NodeJS.ProcessEnv; failure?
     const {stdout, stderr} = await exec(process.execPath, args, {
       timeout: 12_000,
       env: {...process.env, NODE_DEBUG: '', NODE_OPTIONS: '', ...options.env,
-        PATH: root + delimiter + process.env.PATH, SYNTHETIC_SECRET: secret},
+        PATH: root + delimiter + process.env.PATH, SYNTHETIC_SECRET: secret,
+        SYNTHETIC_PROFILE: 'test-profile', SYNTHETIC_TOKEN: 'test-token'},
     });
     return {code: 0, stdout, stderr};
   } catch (error) {
@@ -117,7 +128,7 @@ it.each([
   {NODE_OPTIONS: '--inspect-port=0'},
   {NODE_OPTIONS: '--inspect=0 --inspect-publish-uid=http'},
 ])('refuses to open the export or run kubectl with diagnostic settings %o', async env => {
-  const result = await run({env});
+  const result = await run({env, passEnv: 'SYNTHETIC_PROFILE,SYNTHETIC_TOKEN'});
   expect(result).toEqual({code: 1, stdout: '', stderr: diagnostics});
   expect(result.stdout + result.stderr).not.toContain(secret);
   await expect(stat(log)).rejects.toMatchObject({code: 'ENOENT'});
@@ -151,6 +162,98 @@ it('deletes only verified sealed segments with --delete and preserves the durabl
   expect(await readdir(join(root, 'backend-a'))).toEqual([name + '.open']);
   expect(await readdir(join(root, 'backend-b'))).toEqual([]);
   expect(await readFile(output, 'utf8')).toBe(capture + stats + capture);
+});
+
+it('passes only explicitly named credentials through discovery, reads and deletes', async () => {
+  expect(await run({remove: true, failure: 'credentials', passEnv: 'SYNTHETIC_PROFILE,SYNTHETIC_TOKEN'})).toEqual({
+    code: 0, stdout: summary + 'deletedSegments=2\n', stderr: '',
+  });
+});
+
+it.each(['', 'SYNTHETIC_PROFILE=test-profile', 'SYNTHETIC_PROFILE,', 'SYNTHETIC-PROFILE'])('rejects an invalid --pass-env list %j', async passEnv => {
+  expect(await run({passEnv})).toEqual({
+    code: 1, stdout: '',
+    stderr: 'Usage: node scripts/extract-bulk-capture.mjs --context CONTEXT [--pass-env NAME[,NAME]] [--delete] OUTPUT.ndjson\n',
+  });
+  await expect(stat(log)).rejects.toMatchObject({code: 'ENOENT'});
+  await expect(stat(output)).rejects.toMatchObject({code: 'ENOENT'});
+});
+
+it('recovers an old lock left before the reader wrote its PID', async () => {
+  const lock = join(root, 'backend-a', '.reader.lock');
+  await writeFile(lock, '', {mode: 0o600});
+  await utimes(lock, 0, 0);
+  expect(await run()).toEqual({code: 0, stdout: summary, stderr: ''});
+  await expect(stat(lock)).rejects.toMatchObject({code: 'ENOENT'});
+});
+
+it.runIf(process.platform === 'linux')('bounds allocated blocks while a stalled reader holds a pruned segment', async () => {
+  expect(await run({failure: 'save-script'})).toEqual({code: 0, stdout: summary, stderr: ''});
+  const remoteScript = await readFile(join(root, 'remote-script'), 'utf8');
+  const directory = join(root, 'bounded');
+  await mkdir(directory);
+  const createdAt = Date.now() - 10_000;
+  const segmentPath = (offset: number) => join(directory, `capture-${createdAt + offset}-${name.slice(22)}`);
+  const payload = Buffer.alloc(maxSegmentBytes, 97);
+  await writeFile(segmentPath(0), payload, {mode: 0o600});
+  const original = await stat(segmentPath(0));
+  const largeSegment = Buffer.alloc(8193);
+  const smallSegment = Buffer.alloc(4097);
+  // Fill the slots with files just past block boundaries, near the old cap.
+  for (let start = 1; start < 4096; start += 32) {
+    await Promise.all(Array.from({length: Math.min(32, 4096 - start)}, (_, index) => {
+      const offset = start + index;
+      return writeFile(segmentPath(offset), offset % 8 ? largeSegment : smallSegment, {mode: 0o600});
+    }));
+  }
+
+  const remoteArgs = ['-e', remoteScript, '--'];
+  const remoteEnv = {BACKEND_BULK_CAPTURE_DIR: directory};
+  const path = basename(segmentPath(0));
+  const readArgs = ['read', path, String(payload.length)];
+  const reader = spawn(process.execPath, [...remoteArgs, ...readArgs], {env: remoteEnv, stdio: ['ignore', 'pipe', 'ignore']});
+  reader.stdout.once('data', () => reader.stdout.pause());
+  const closed = once(reader, 'close');
+  const lock = join(directory, '.reader.lock');
+  const fdDirectory = `/proc/${reader.pid}/fd`;
+  const runRemote = (...args: string[]) => exec(process.execPath, [...remoteArgs, ...args], {env: remoteEnv, timeout: 5000});
+  try {
+    const descriptor = await vi.waitFor(async () => {
+      for (const fd of await readdir(fdDirectory)) {
+        const fdPath = join(fdDirectory, fd);
+        const info = await stat(fdPath).catch(() => undefined);
+        if (info?.ino === original.ino && info.dev === original.dev) return fdPath;
+      }
+      throw new Error('Reader has not opened the segment');
+    });
+    expect(await readFile(lock, 'utf8')).toBe(`${reader.pid}\n`);
+    await utimes(lock, 0, 0);
+    const hash = createHash('sha256').update(payload).digest('hex');
+    for (const args of [['list'], readArgs, ['delete', path, String(payload.length), hash]]) {
+      await expect(runRemote(...args)).rejects.toMatchObject({
+        code: 1, stdout: '', stderr: 'Bulk capture remote operation failed.\n',
+      });
+    }
+    await utimes(lock, new Date(), new Date());
+    const storage = new BulkCaptureStorage(directory, maxCaptureBytes, 64 * maxSegmentBytes, 60_000);
+    const line = 'a'.repeat(64 * 1024 - 1) + '\n';
+    for (let i = 0; i < 32; i++) await storage.append(line, line.length);
+    await storage.seal();
+    await expect(stat(segmentPath(0))).rejects.toMatchObject({code: 'ENOENT'});
+    const pinned = await stat(descriptor);
+    expect(pinned).toMatchObject({nlink: 0, size: maxSegmentBytes, blocks: original.blocks});
+    expect(pinned.blocks).toBeGreaterThan(0);
+    const linked = await Promise.all((await readdir(directory)).map(file => stat(join(directory, file))));
+    expect(Math.max(...linked.map(file => file.size))).toBe(maxSegmentBytes);
+    const blocks = linked.reduce((total, file) => total + file.blocks, pinned.blocks);
+    expect(blocks * 512 + 1024 * 1024).toBeLessThanOrEqual(48 * 1024 * 1024);
+  } finally {
+    reader.kill('SIGKILL');
+    await closed;
+  }
+  expect(await readFile(lock, 'utf8')).toBe(`${reader.pid}\n`);
+  expect((await runRemote(...readArgs)).stdout).toBe('0');
+  await expect(stat(lock)).rejects.toMatchObject({code: 'ENOENT'});
 });
 
 it.each([false, true])('keeps verified segments on both sides of a retention race with delete=%s', async remove => {
