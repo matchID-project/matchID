@@ -79,6 +79,12 @@ curl -sfL https://get.k3s.io | sh -                        # systemd service `k3
 sudo k3s kubectl apply -k deploy/k8s/overlays/local/
 ```
 
+Direct overlay applies and the Make apply targets use the content-version tag
+in `base/deces-ui.deployment.yaml`. The tag needs to be available from CD, or
+loaded into the local cluster for pre-publication testing. CD publishes the
+version printed by `make -s artifact-version-deces-ui` alongside its `dev`
+alias. Keep the base pin on a published hardened image when updating it.
+
 ## Kapsule tenant flow
 
 Once the `matchid-dev` and `matchid-prod` tenants land in `rhanka/k8s-ops`
@@ -160,10 +166,47 @@ queued and active work, and leave completed results available through their
 download retention window. Bulk files use an encryption IV generated at
 process startup. After rollout, verify a fresh bulk upload through download.
 
-Before the hardened-image cutover, check file-backed correction references in
-the current pod. For recoverable PDFs stored outside `/data/proofs`, copy each
-to `/data/proofs/<person ID>/` and update its correction JSON to reference
-`<person ID>/<filename>`. Confirm the JSON and PDFs reached the proofs backup.
+### Correction attachment cutover
+
+1. Block new `POST /deces/api/v1/id/{id}` requests at ingress, including
+   authenticated admin reviews, and suspend any clients with direct backend
+   access. Leave the old pod running and wait for every in-flight correction
+   and review to finish. Keep the block in place through retrieval verification.
+   The hardened backend also supports `CORRECTION_WRITES_PAUSED=true` in
+   `deces-backend-secrets` at process startup. It returns HTTP 503 for both
+   writes while reads stay available. Use the ingress block for the first
+   cutover so enabling maintenance cannot recreate the old pod.
+2. With writes drained, take the final inventory on the old pod. Use a
+   restricted directory for the inventory and a pre-migration copy of the
+   proofs tree. The tool reports counts on stderr and writes correction IDs
+   and SHA-256 hashes of recoverable or already stored PDFs to stdout.
+
+   ```sh
+   umask 077
+   kubectl -n matchid-prod exec -i "$OLD_POD" -c deces-backend -- node - inventory \
+     < deploy/k8s/scripts/migrate-legacy-proofs.cjs > proofs-before.jsonl
+   ```
+
+3. On that same pod, repeat the command with `node - migrate` and save stdout
+   as `proofs-after.jsonl`. The tool accepts legacy temporary uploads only from
+   the old Multer temp directory with the generated filename and a PDF header.
+   It copies recoverable PDFs under their person's directory and replaces each
+   correction JSON with its volume-relative reference. Compare the sorted
+   inventories to confirm every PDF retained its bytes. Review the skipped and
+   unavailable counts before proceeding. Unexpected losses hold the cutover.
+4. Run or wait for the proofs backup, then check the migrated tree against
+   the configured bucket and branch. From the backup environment, use
+   `rclone check /data/proofs "$target" --one-way --download` with the backup's
+   root-marker exclusions. Confirm that every referenced PDF and its correction
+   JSON match the backup.
+5. Roll out the hardened backend with writes still blocked. From the new pod
+   or its port-forward, fetch `/deces/api/v1/updates/proof/{personId}-{updateId}`
+   for each inventory entry. Require HTTP 200 and compare the downloaded SHA-256
+   to the recorded value. After those checks pass, restore correction and review
+   traffic and verify a new write. If using the backend flag, remove it from the
+   secret and restart the hardened pod before reopening traffic.
+
+Correction PDF uploads are limited to 100 MB (100,000,000 bytes) on the backend.
 
 Prod DNS cutover uses `CDN_DNS_TOKEN` with Cloudflare `Zone:DNS:Edit` and
 `Zone:Read` on `matchid.io`; `CDN_TOKEN` is kept for cache purge.

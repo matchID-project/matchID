@@ -1,6 +1,6 @@
 # Make targets for the matchID k8s scaffold.
-# Intentionally minimal — no cross-talk with the root Makefile, no
-# tags/version logic. Drive locally with:
+# Direct apply targets use the versioned UI image pinned in the base manifest.
+# Drive locally with:
 #   make -C deploy/k8s k3d-up
 #   make -C deploy/k8s apply-local
 #   make -C deploy/k8s port-forward
