@@ -45,25 +45,29 @@ replicas.
 | --- | --- | --- |
 | `BACKEND_BULK_CAPTURE_DIR` | Unset | Dedicated pod-local directory. The Kubernetes mount is `/var/run/matchid/bulk-capture`. |
 | `BACKEND_BULK_CAPTURE_RATIO` | `0` | Probability per CSV envelope, between 0 and 1. |
-| `BACKEND_BULK_CAPTURE_MAX_BYTES` | `33554432` | Total NDJSON bytes per pod, up to 64 MiB. The oldest segments are evicted. |
+| `BACKEND_BULK_CAPTURE_MAX_BYTES` | `32505856` (31 MiB) | Total NDJSON bytes per pod. Larger values are clamped to 31 MiB at startup. The oldest segments are evicted. |
 | `BACKEND_BULK_CAPTURE_SEGMENT_BYTES` | `1048576` | Rotation size, limited by the total-byte cap. |
 | `BACKEND_BULK_CAPTURE_ENVELOPE_BYTES` | `131072` | Maximum size of one fully encoded record, limited by the segment size and capped at 256 KiB. |
 | `BACKEND_BULK_CAPTURE_TTL_S` | `604800` | Segment lifetime in seconds from creation. |
 
 Limits accept positive integers, with a 512-byte minimum for the total and
-segment limits. Invalid values use the defaults. The writer
-creates mode-`0600` segments and retains up to 4096 per pod. Rotation and the
-30-second maintenance tick seal segments for export. The writer checks expiry
-on each append and maintenance tick. A pod replacement removes the
-`emptyDir`. If the backend process restarts inside the pod, it discards the
-previous process's unfinished segment. Use a directory owned by one backend
-process.
+segment limits. Invalid values use the defaults. The 31 MiB cap leaves room for
+up to 16 MiB of 4 KiB block rounding across 4,096 files, including the active
+segment, and 1 MiB for directory overhead on the 64 MiB volume. The writer
+creates mode-`0600` segments. Rotation and the 30-second maintenance tick seal
+segments for export. Appends and maintenance check expiry, and a failed scan
+blocks writes until a complete scan and prune succeed. A pod replacement
+removes the `emptyDir`. If the backend process restarts inside the pod, it
+discards the previous process's unfinished segment. Use a directory owned by
+one backend process.
 
 The CSV producer selects envelopes before collecting capture metadata. A busy
 worker skips a selected envelope when another capture or stats write is pending.
-The worker reuses the serialized NDJSON from the Elasticsearch transport and
-checks the encoded size before assembling the record. Write failures and
-oversized samples leave the matching response unaffected.
+For a selected array, the worker uses the Elasticsearch client's serializer
+once and supplies the resulting NDJSON to both the client and capture. Supplied
+NDJSON strings stay byte-exact. The worker checks the encoded size before
+assembling the record. Write failures and oversized samples leave the matching
+response unaffected.
 
 Version 2 NDJSON has two record types.
 
@@ -72,13 +76,17 @@ Version 2 NDJSON has two record types.
   Results include the hit total and relation, returned hit count, timeout flag,
   and failed shard count when supplied. `requestedOptions` holds allowlisted
   job and row options. `queryShape` and `effective` describe the emitted
-  clauses. The upload's `estimatedLineBreaks` includes header and quoted-field
-  line breaks and counts CR and LF separately. It is unsuitable for exact
-  job-size comparisons. Older queued chunks may lack some options.
+  clauses. A structured query with an additional filter such as sex, source,
+  or death age uses a `filtered.*` shape. The upload's `estimatedLineBreaks`
+  includes header and quoted-field line breaks and counts CR and LF separately.
+  It is unsuitable for exact job-size comparisons. Older queued chunks may lack
+  some options.
 - `stats` holds cumulative, content-free counts per process series. It records
   eligible envelopes, probability-selected samples, busy skips, oversize drops,
-  engine failures, successful capture writes and write errors.
+  engine failures, representation failures, successful capture writes and
+  write errors.
   Engine failures cover all eligible calls, including calls outside the sample.
+  Representation failures count successful sampled calls without replayable NDJSON.
   Write errors include stats and maintenance errors. When disk access recovers,
   the next stats record includes counters accrued during the outage.
 
@@ -102,12 +110,14 @@ file and verifies record counts, byte sizes and SHA-256 digests. It prints total
 and fixed diagnostics. Allow a maintenance tick for recent captures to seal,
 and export while the same pods and mount settings are still in place.
 
-Use `--delete` to remove exported segments after the local file and its
-parent directory have been synced. Each pod verifies the name, size and SHA-256
-of each segment before unlinking it. A concurrent retention pass can make a
-segment unavailable. Verification failures remove the partial local file, and
-deletion failures retain the verified local file. Start Node with stream
-debugging and inspector options disabled.
+When retention removes a segment during listing or before the exporter opens
+it, the exporter keeps the verified segments and reports the number that
+expired. Use `--delete` to remove only the segments included in the synced
+local export. Each pod verifies the name, size and SHA-256 before unlinking.
+Verification failures remove the partial local file, and deletion failures
+retain the verified local file. The exporter refuses Node child-process,
+stream and inspector diagnostics, and starts kubectl with only `PATH`, `HOME`
+and `KUBECONFIG` from the workstation environment.
 
 Capture bodies and exports contain personal data. Restrict access to backend
 pod execution and workstation exports. Production manifests forward application
