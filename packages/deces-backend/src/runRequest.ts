@@ -1,5 +1,6 @@
 import { estypes } from '@elastic/elasticsearch';
 import { performance } from 'node:perf_hooks';
+import { queueBulkCapture, recordBulkEngineFailure, sampleBulkCapture, type BulkCaptureMetadata } from './bulkCapture';
 import { getClient } from './elasticsearch';
 import loggerStream from './logger';
 import { BodyResponse, ScrolledResponse } from './models/body';
@@ -77,14 +78,44 @@ export const runRequest = async (body: BodyResponse|ScrolledResponse, scroll: st
   return response;
 };
 
-export const runBulkRequest = async (bulkRequest: any, accessLog?: SearchAccessLog): Promise<estypes.MsearchResponse> => {
+export const runBulkRequest = async (
+  bulkRequest: any, accessLog?: SearchAccessLog, csv?: true | (() => BulkCaptureMetadata), captureSelected?: boolean
+): Promise<estypes.MsearchResponse> => {
   const client = getClient();
-  const startedAt = accessLog && performance.now();
+  const sampled = csv && sampleBulkCapture(captureSelected);
+  const startedAt = (accessLog || sampled) ? performance.now() : undefined;
+  let serialized: string | undefined;
+  if (sampled) {
+    // Match the client's precedence for searches and body. Transport metadata
+    // can contain compressed bytes or omit the body entirely.
+    try {
+      const key = 'searches' in bulkRequest ? 'searches' : 'body';
+      const body = bulkRequest[key];
+      if (typeof body === 'string') {
+        serialized = body;
+      } else if (Array.isArray(body)) {
+        const ndjson = client.serializer.ndserialize(body);
+        if (typeof ndjson === 'string') {
+          bulkRequest = {...bulkRequest, [key]: ndjson};
+          serialized = ndjson;
+        }
+      }
+    } catch {
+      // Leave the original request available to the engine.
+    }
+  }
   let response: estypes.MsearchResponse;
   try {
     response = await client.msearch(bulkRequest);
   } catch (error) {
     recordEngineTime(accessLog, startedAt);
+    if (csv) {
+      recordBulkEngineFailure(Boolean(sampled));
+      // Engine errors may include the submitted searches.
+      const message = 'Elasticsearch bulk request failed';
+      log({msg: message});
+      throw new Error(message);
+    }
     const errorMessage = `Elasticsearch bulk request failed: ${error.message || error.toString()}`;
     log({
       elasticsearchError: error.toString(),
@@ -92,7 +123,11 @@ export const runBulkRequest = async (bulkRequest: any, accessLog?: SearchAccessL
     });
     throw new Error(errorMessage);
   }
+  const engineMs = sampled ? performance.now() - startedAt : undefined;
   recordEngineTime(accessLog, startedAt);
+  if (sampled) {
+    queueBulkCapture(serialized, response, typeof csv === 'function' ? csv : undefined, Date.now(), engineMs);
+  }
   if (accessLog && response?.responses?.length > 0) {
     let hits = 0;
     for (const item of response.responses) {

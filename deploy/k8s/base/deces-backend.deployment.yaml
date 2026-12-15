@@ -121,6 +121,8 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            - name: bulk-capture
+              mountPath: /var/run/matchid/bulk-capture
           # All k8s probes target the cheap /healthcheck so pod scheduling
           # never depends on ES/Redis. The deps-aware /readiness endpoint
           # is exercised by smoke steps in cd-k8s.yml instead.
@@ -159,3 +161,6 @@ spec:
       volumes:
         - name: data
           emptyDir: {}
+        - name: bulk-capture
+          emptyDir:
+            sizeLimit: 64Mi

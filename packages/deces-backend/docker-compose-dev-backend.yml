@@ -7,6 +7,7 @@ services:
       - ${BACKEND_PATH}/src:/${APP}/src/
       - ${BACKEND_PATH}/dist:/${APP}/dist/
       - ${BACKEND_PATH}/tests:/${APP}/tests/
+      - ${BACKEND_PATH}/scripts:/${APP}/scripts/:ro
       - ${DATA_DIR}:/${APP}/data/
       - /${APP}/node_modules
     ports:
