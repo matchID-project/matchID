@@ -357,10 +357,7 @@ apply-prod:
 	done; \
 	backend_image="matchid/deces-backend:$$backend_version"; \
 	for image in "$$backend_image" "matchid/deces-ui:$$ui_version"; do \
-	  if ! docker manifest inspect "$$image" >/dev/null; then \
-	    echo "Required image manifest unavailable: $$image" >&2; \
-	    exit 1; \
-	  fi; \
+	  bash scripts/inspect-registry-image.sh "$$image" >/dev/null; \
 	done; \
 	if [ -z "$${KUBECONFIG:-}" ]; then \
 	  echo "ERROR: KUBECONFIG not set for matchid-prod tenant"; \

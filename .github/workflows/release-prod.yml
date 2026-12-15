@@ -65,9 +65,6 @@ jobs:
       dataprep_version: ${{ steps.context.outputs.dataprep_version }}
       data_version: ${{ steps.context.outputs.data_version }}
       force_restore: ${{ steps.context.outputs.force_restore }}
-      deces_ui_image_version: ${{ steps.images.outputs.deces_ui_image_version }}
-      deces_backend_image_version: ${{ steps.images.outputs.deces_backend_image_version }}
-      deces_ui_image_digests: ${{ steps.images.outputs.deces_ui_image_digests }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -163,52 +160,6 @@ jobs:
             echo "force_restore=${FORCE_RESTORE}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Resolve and verify deploy images
-        id: images
-        if: steps.context.outputs.release_kind == 'app_and_data'
-        run: |
-          set -euo pipefail
-          backend_version=$(make -s artifact-version-deces-backend GIT_BRANCH=master)
-          ui_version=$(make -s artifact-version-deces-ui GIT_BRANCH=master)
-          for version in "$backend_version" "$ui_version"; do
-            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{6}$ ]] || {
-              echo "Expected a content version, got '${version}'" >&2
-              exit 1
-            }
-          done
-
-          backend="matchid/deces-backend:$backend_version"
-          ui="matchid/deces-ui:$ui_version"
-          for attempt in $(seq 1 30); do
-            if docker manifest inspect "$backend" >/dev/null &&
-              ui_manifest=$(docker buildx imagetools inspect "$ui" --format '{{json .Manifest}}'); then
-              break
-            fi
-            if [ "$attempt" -eq 30 ]; then
-              echo "Required image manifest unavailable: $backend or $ui" >&2
-              exit 1
-            fi
-            sleep 10
-          done
-          # CRI image IDs can identify the image index, platform manifest or image config.
-          ui_index_digest=$(jq -er '.digest | select(startswith("sha256:"))' <<< "$ui_manifest")
-          ui_platform_digests=$(jq -er '
-            if has("manifests") then [.manifests[] | select(.platform.os == "linux") | .digest]
-            else [.digest] end | select(length > 0) | .[]
-          ' <<< "$ui_manifest")
-          ui_digests=("$ui_index_digest")
-          while IFS= read -r digest; do
-            config_digest=$(docker buildx imagetools inspect "matchid/deces-ui@$digest" --raw |
-              jq -er '.config.digest | select(startswith("sha256:"))')
-            ui_digests+=("$digest" "$config_digest")
-          done <<< "$ui_platform_digests"
-          ui_digests_json=$(printf '%s\n' "${ui_digests[@]}" | jq -Rsc 'split("\n") | map(select(length > 0)) | unique')
-          {
-            echo "deces_ui_image_version=$ui_version"
-            echo "deces_backend_image_version=$backend_version"
-            echo "deces_ui_image_digests=$ui_digests_json"
-          } >> "$GITHUB_OUTPUT"
-
   ensure-matchid-backend-image-prod:
     name: ensure-matchid-backend-image-prod
     needs: release-context
@@ -222,7 +173,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.release-context.outputs.app_ref }}
+          ref: ${{ needs.release-context.outputs.app_sha }}
 
       - name: Resolve matchid-backend prod image
         id: resolve
@@ -265,7 +216,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ needs.release-context.outputs.app_ref }}
+          ref: ${{ needs.release-context.outputs.app_sha }}
 
       - name: Install deploy SSH key
         if: needs.release-context.outputs.should_run_full == 'true'
@@ -340,13 +291,14 @@ jobs:
             SCW_FLAVOR="${DATAPREP_SCW_FLAVOR_PROD}" SCW_VOLUME_SIZE="${DATAPREP_SCW_VOLUME_SIZE_PROD}" SCW_VOLUME_TYPE="${DATAPREP_SCW_VOLUME_TYPE_PROD}" \
             CHUNK_SIZE="${DATAPREP_CHUNK_SIZE_PROD}" ES_THREADS="${DATAPREP_ES_THREADS_PROD}" RECIPE_THREADS="${DATAPREP_RECIPE_THREADS_PROD}" ES_MEM="${DATAPREP_ES_MEM_PROD}" RECIPE_QUEUE="${DATAPREP_RECIPE_QUEUE_PROD}" \
             SLACK_TITLE="deces-dataprep - full" SLACK_WEBHOOK="${SLACK_WEBHOOK}" \
-            REMOTE_TOOLS_REPOSITORY=matchID REMOTE_TOOLS_BRANCH="${APP_REF}" REMOTE_TOOLS_PATH=matchID/matchID REMOTE_TOOLS_MAKE_PATH=matchID/matchID/packages/tools \
-            REMOTE_APP_REPOSITORY=matchID REMOTE_APP_BRANCH="${APP_REF}" REMOTE_APP_PATH=matchID/matchID REMOTE_APP_MAKE_PATH=matchID/matchID/packages/deces-dataprep \
+            REMOTE_GIT_COMMIT="${APP_SHA}" \
+            REMOTE_TOOLS_REPOSITORY=matchID REMOTE_TOOLS_PATH=matchID/matchID REMOTE_TOOLS_MAKE_PATH=matchID/matchID/packages/tools \
+            REMOTE_APP_REPOSITORY=matchID REMOTE_APP_PATH=matchID/matchID REMOTE_APP_MAKE_PATH=matchID/matchID/packages/deces-dataprep \
             DATAPREP_BACKEND_MAKEOVERRIDES="APP_VERSION=${DATAPREP_BACKEND_IMAGE_VERSION}" \
             SSHKEY_PRIVATE="${HOME}/.ssh/id_rsa_matchID" \
             CLOUD_SSHOPTS="-o ProxyJump=none"
         env:
-          APP_REF: ${{ needs.release-context.outputs.app_ref }}
+          APP_SHA: ${{ needs.release-context.outputs.app_sha }}
           DATAPREP_BACKEND_IMAGE_VERSION: ${{ needs.ensure-matchid-backend-image-prod.outputs.image_version }}
           remote_http_proxy: ${{ secrets.remote_http_proxy }}
           remote_https_proxy: ${{ secrets.remote_https_proxy }}
@@ -414,12 +366,82 @@ jobs:
           INPUT_DATAPREP_VERSION: ${{ needs.release-context.outputs.dataprep_version }}
           INPUT_DATA_VERSION: ${{ needs.release-context.outputs.data_version }}
 
+  verify-prod-images:
+    name: verify-prod-images
+    needs:
+      - release-context
+      - ensure-prod-snapshot
+    if: always() && needs.release-context.result == 'success' && needs.ensure-prod-snapshot.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      deces_ui_image_version: ${{ steps.images.outputs.deces_ui_image_version }}
+      deces_backend_image_version: ${{ steps.images.outputs.deces_backend_image_version }}
+      deces_ui_image_digests: ${{ steps.images.outputs.deces_ui_image_digests }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: deploy/k8s/scripts
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-context.outputs.app_sha }}
+          path: selected-app
+
+      - name: Resolve and verify deploy images
+        id: images
+        run: |
+          set -euo pipefail
+          backend_version=$(make -s -C selected-app artifact-version-deces-backend GIT_BRANCH=master)
+          ui_version=$(make -s -C selected-app artifact-version-deces-ui GIT_BRANCH=master)
+          for version in "$backend_version" "$ui_version"; do
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{6}$ ]] || {
+              echo "Expected a content version, got '${version}'" >&2
+              exit 1
+            }
+          done
+
+          backend="matchid/deces-backend:$backend_version"
+          ui="matchid/deces-ui:$ui_version"
+          for attempt in $(seq 1 30); do
+            if bash deploy/k8s/scripts/inspect-registry-image.sh "$backend" >/dev/null &&
+              ui_manifest=$(bash deploy/k8s/scripts/inspect-registry-image.sh "$ui"); then
+              break
+            fi
+            if [ "$attempt" -eq 30 ]; then
+              echo "Required registry image manifests unavailable: $backend or $ui" >&2
+              exit 1
+            fi
+            sleep 10
+          done
+          # CRI image IDs can identify the image index, platform manifest or image config.
+          ui_index_digest=$(jq -er '.digest | select(startswith("sha256:"))' <<< "$ui_manifest")
+          ui_platform_digests=$(jq -er '
+            if has("manifests") then [.manifests[] | select(.platform.os == "linux") | .digest]
+            else [.digest] end | select(length > 0) | .[]
+          ' <<< "$ui_manifest")
+          ui_digests=("$ui_index_digest")
+          while IFS= read -r digest; do
+            config_digest=$(docker buildx imagetools inspect "matchid/deces-ui@$digest" --raw |
+              jq -er '.config.digest | select(startswith("sha256:"))')
+            ui_digests+=("$digest" "$config_digest")
+          done <<< "$ui_platform_digests"
+          ui_digests_json=$(printf '%s\n' "${ui_digests[@]}" | jq -Rsc 'split("\n") | map(select(length > 0)) | unique')
+          {
+            echo "deces_ui_image_version=$ui_version"
+            echo "deces_backend_image_version=$backend_version"
+            echo "deces_ui_image_digests=$ui_digests_json"
+          } >> "$GITHUB_OUTPUT"
+
   deploy-prod:
     name: deploy-prod
     needs:
       - release-context
       - ensure-prod-snapshot
-    if: always() && needs.release-context.result == 'success' && needs.ensure-prod-snapshot.result == 'success'
+      - verify-prod-images
+    if: ${{ !cancelled() && needs.verify-prod-images.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -441,27 +463,38 @@ jobs:
         with:
           ref: ${{ needs.release-context.outputs.app_sha }}
 
+      - uses: actions/checkout@v4
+        with:
+          path: release-tools
+          sparse-checkout: deploy/k8s/scripts
+
       - name: Render production runtime
-        if: needs.release-context.outputs.release_kind == 'app_and_data'
         env:
-          DECES_BACKEND_IMAGE_VERSION: ${{ needs.release-context.outputs.deces_backend_image_version }}
-          DECES_UI_IMAGE_VERSION: ${{ needs.release-context.outputs.deces_ui_image_version }}
+          DECES_BACKEND_IMAGE_VERSION: ${{ needs.verify-prod-images.outputs.deces_backend_image_version }}
+          DECES_UI_IMAGE_VERSION: ${{ needs.verify-prod-images.outputs.deces_ui_image_version }}
         run: |
           set -euo pipefail
-          work_dir=$(mktemp -d "$RUNNER_TEMP/matchid-prod-k8s.XXXXXX")
-          trap 'rm -rf "$work_dir"' EXIT
-          cp -R deploy/k8s/base deploy/k8s/overlays "$work_dir/"
-          overlay_dir="$work_dir/overlays/$OVERLAY"
-          cat >> "$overlay_dir/kustomization.yaml" <<EOF
-          images:
-            - name: matchid/deces-backend
-              newTag: $DECES_BACKEND_IMAGE_VERSION
-            - name: matchid/deces-ui
-              newTag: $DECES_UI_IMAGE_VERSION
-          EOF
-          kubectl kustomize "$overlay_dir" > "$RUNNER_TEMP/matchid-prod-k8s-rendered.yaml"
+          manifest="$RUNNER_TEMP/matchid-prod-k8s-rendered.yaml"
+          bash release-tools/deploy/k8s/scripts/render-runtime.sh "$OVERLAY" \
+            "$DECES_BACKEND_IMAGE_VERSION" "$DECES_UI_IMAGE_VERSION" "$PWD/deploy/k8s" > "$manifest"
+          for app in deces-backend deces-ui; do
+            if [ "$app" = deces-backend ]; then
+              expected="matchid/$app:$DECES_BACKEND_IMAGE_VERSION"
+            else
+              expected="matchid/$app:$DECES_UI_IMAGE_VERSION"
+            fi
+            actual=$(APP="$app" yq -r '
+              select(.kind == "Deployment" and .metadata.name == strenv(APP))
+              | .spec.template.spec.containers[] | select(.name == strenv(APP)) | .image
+            ' "$manifest")
+            if [ "$actual" != "$expected" ]; then
+              echo "Expected $app Deployment image $expected, got '$actual'" >&2
+              exit 1
+            fi
+          done
 
       - name: Install kubeconfig
+        id: kubeconfig
         run: |
           set -euo pipefail
           if [ -z "${KUBE_CONFIG_DATA_PROD:-}" ]; then
@@ -474,6 +507,7 @@ jobs:
           echo "KUBECONFIG=$HOME/.kube/config" >> "$GITHUB_ENV"
           kubectl version --client=true
           kubectl get ns "$NAMESPACE"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
 
       - name: Ensure prod Elasticsearch PVC capacity
         run: |
@@ -572,7 +606,7 @@ jobs:
 
       - name: Apply runtime or restore job
         env:
-          DECES_BACKEND_IMAGE_VERSION: ${{ needs.release-context.outputs.deces_backend_image_version }}
+          DECES_BACKEND_IMAGE_VERSION: ${{ needs.verify-prod-images.outputs.deces_backend_image_version }}
           RELEASE_KIND: ${{ needs.release-context.outputs.release_kind }}
         run: |
           set -euo pipefail
@@ -595,8 +629,8 @@ jobs:
 
       - name: Wait for runtime and restore
         env:
-          DECES_UI_IMAGE_VERSION: ${{ needs.release-context.outputs.deces_ui_image_version }}
-          DECES_UI_IMAGE_DIGESTS: ${{ needs.release-context.outputs.deces_ui_image_digests }}
+          DECES_UI_IMAGE_VERSION: ${{ needs.verify-prod-images.outputs.deces_ui_image_version }}
+          DECES_UI_IMAGE_DIGESTS: ${{ needs.verify-prod-images.outputs.deces_ui_image_digests }}
           RELEASE_KIND: ${{ needs.release-context.outputs.release_kind }}
         run: |
           set -euo pipefail
@@ -877,7 +911,7 @@ jobs:
           fi
 
       - name: Diagnostics on failure
-        if: failure() || cancelled()
+        if: (failure() || cancelled()) && steps.kubeconfig.outputs.ready == 'true'
         run: |
           kubectl -n "$NAMESPACE" get pods -o wide || true
           kubectl -n "$NAMESPACE" get events --sort-by=.lastTimestamp | tail -100 || true
@@ -901,7 +935,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ needs.release-context.outputs.app_ref }}
+          ref: ${{ needs.release-context.outputs.app_sha }}
 
       - name: Write release metadata artifact
         env:

@@ -1,6 +1,6 @@
 import { app } from './server';
 import { finished } from 'stream';
-import { Person } from './models/entities';
+import { Modification, Person } from './models/entities';
 import { promisify } from 'util';
 import { parseString } from '@fast-csv/parse';
 import { writeToBuffer } from '@fast-csv/format';
@@ -184,6 +184,77 @@ describe('server.ts - Express application', () => {
       await tooMany.expect(413, { msg: 'Correction form exceeds multipart limits' });
       await correction().field('message', 'x'.repeat(16 * 1024 + 1))
         .expect(413, { msg: 'Correction form exceeds multipart limits' });
+    });
+
+    it('returns 413 for two PDFs and cleans up the first upload', async () => {
+      const personId = 'VhfumwT3QnUq';
+      const proofDir = join(process.env.PROOFS, personId);
+      const filesBefore = fs.existsSync(proofDir) ? fs.readdirSync(proofDir).sort() : [];
+      const correctionsBefore = (updatedFields[personId] ?? []).length;
+      const { body } = await server.post(apiPath('auth'))
+        .send({ user: 'user1@gmail.com', password: 'magicPass' }).expect(200);
+      const pdf = Buffer.from('%PDF-1.4\n');
+      await server.post(apiPath(`id/${personId}`)).auth(body.access_token, { type: 'bearer' })
+        .field('lastName', 'Example')
+        .attach('pdf', pdf, 'one.pdf')
+        .attach('pdf', pdf, 'two.pdf')
+        .expect(413, { msg: 'Correction form exceeds multipart limits' });
+      expect(fs.readdirSync(proofDir).sort()).toEqual(filesBefore);
+      expect((updatedFields[personId] ?? []).length).toBe(correctionsBefore);
+    });
+
+    it('reviews a person with over 64 historical corrections in bounded batches', async () => {
+      const personId = 'VhfumwT3QnUq';
+      const previousProofRoot = process.env.PROOFS;
+      const proofRoot = fs.mkdtempSync(join(previousProofRoot, 'review-test-'));
+      const proofDir = join(proofRoot, personId);
+      const previousUpdates = updatedFields[personId];
+      const updates: Modification[] = Array.from({ length: 66 }, (_, i) => ({
+        id: `correction-${i}`,
+        date: new Date(Date.UTC(2020, 0, 1, 0, 0, i)).toISOString(),
+        author: 'user1@gmail.com',
+        fields: { lastName: 'Example' },
+        proof: 'https://example.com/proof',
+        auth: -1,
+        review: { status: 'rejected', silent: true },
+      }));
+      const correctionPath = (update: Modification) => join(proofDir, `${update.date}_${personId}.json`);
+      const review = JSON.stringify({ status: 'validated', silent: true, proofScript: 'typed' });
+      try {
+        fs.mkdirSync(proofDir);
+        for (const update of updates) fs.writeFileSync(correctionPath(update), JSON.stringify(update));
+        process.env.PROOFS = proofRoot;
+        updatedFields[personId] = updates;
+        const { body } = await server.post(apiPath('auth'))
+          .send({ user: process.env.BACKEND_TOKEN_USER, password: process.env.BACKEND_TOKEN_PASSWORD }).expect(200);
+        const submit = () => server.post(apiPath(`id/${personId}`)).auth(body.access_token, { type: 'bearer' });
+        const firstPath = correctionPath(updates[0]);
+        const original = fs.readFileSync(firstPath, 'utf8');
+
+        await submit().field(updates[0].id, review).field('unknown', review).expect(406);
+        for (const invalid of ['{', 'null', '{"status":"constructor"}', '{"status":"closed","silent":"true"}',
+          '{"status":"closed","proofQuality":"unknown"}']) {
+          await submit().field(updates[0].id, review).field(updates[1].id, invalid).expect(400);
+        }
+        await submit().field(updates[0].id, review).field(updates[0].id, review).expect(400);
+        expect(updates[0].auth).toBe(-1);
+        expect(fs.readFileSync(firstPath, 'utf8')).toBe(original);
+
+        const firstBatch = submit();
+        for (const update of updates.slice(0, 64)) firstBatch.field(update.id, review);
+        expect((await firstBatch.expect(200)).body.validated).toBe(64);
+        expect((await submit().field(updates[64].id, review).expect(200)).body.validated).toBe(1);
+        expect((await submit().field(updates[64].id, review).expect(200)).body.noChange).toBe(1);
+        expect(updates.map(update => update.auth)).toEqual([...Array(65).fill(1), -1]);
+        expect(JSON.parse(fs.readFileSync(correctionPath(updates[64]), 'utf8')).review)
+          .toMatchObject({ status: 'validated', silent: true, proofScript: 'typed' });
+        expect(JSON.parse(fs.readFileSync(correctionPath(updates[65]), 'utf8'))).toEqual(updates[65]);
+      } finally {
+        process.env.PROOFS = previousProofRoot;
+        if (previousUpdates) updatedFields[personId] = previousUpdates;
+        else delete updatedFields[personId];
+        fs.rmSync(proofRoot, { recursive: true, force: true });
+      }
     });
   })
 

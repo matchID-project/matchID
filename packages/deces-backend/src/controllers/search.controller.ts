@@ -11,7 +11,7 @@ import { resultsHeader, jsonPath, prettyString } from '../processStream';
 import { runRequest } from '../runRequest';
 import { buildRequest } from '../buildRequest';
 import { RequestInput, RequestBody } from '../models/requestInput';
-import { StrAndNumber, Modification, UpdateRequest, UpdateUserRequest, Review, ReviewsStringified, statusAuthMap, PersonCompare } from '../models/entities';
+import { StrAndNumber, Modification, UpdateRequest, UpdateUserRequest, Review, statusAuthMap, PersonCompare } from '../models/entities';
 import { buildResult, Result, ErrorResponse } from '../models/result';
 import { format } from '@fast-csv/format';
 import { ScoreResult, personFromRequest } from '../score';
@@ -23,6 +23,32 @@ import { SearchAccessLog, startSearchAccessLog, startSearchRequestLog } from '..
 const maxProofBytes = 100_000_000;
 const isPathComponent = (value: string) =>
   value && value !== '.' && value !== '..' && !/[\/\\\x00]/.test(value);
+
+const reviewFieldValues = {
+  proofQuality: ['poor', 'good'],
+  proofScript: ['manuscript', 'typed', 'numerical'],
+  proofType: ['french death certificate', 'french birth certificate', 'other french document',
+    'foreign document', 'grave', 'other'],
+};
+const optionalReviewFields = [...Object.keys(reviewFieldValues), 'silent', 'message'];
+
+const parseReview = (json: unknown): Review | undefined => {
+  if (typeof json !== 'string') return;
+  let review: Review;
+  try {
+    review = JSON.parse(json);
+  } catch {
+    return;
+  }
+  if (!review || typeof review !== 'object' || Array.isArray(review) ||
+      typeof review.status !== 'string' || !Object.prototype.hasOwnProperty.call(statusAuthMap, review.status)) return;
+  if (Object.keys(review).some(key => key !== 'status' && !optionalReviewFields.includes(key))) return;
+  if (review.silent !== undefined && typeof review.silent !== 'boolean') return;
+  if (review.message !== undefined && typeof review.message !== 'string') return;
+  if (Object.entries(reviewFieldValues).some(([key, values]) =>
+    review[key] !== undefined && !values.includes(review[key]))) return;
+  return review;
+};
 
 /**
  * @swagger
@@ -300,15 +326,13 @@ export class SearchController extends Controller {
           this.setStatus(413);
           return { msg: 'PDF exceeds 100 MB' };
         }
-        if (['LIMIT_FIELD_COUNT', 'LIMIT_FIELD_VALUE', 'LIMIT_PART_COUNT'].includes(error.code)) {
+        if (['LIMIT_FIELD_COUNT', 'LIMIT_FIELD_VALUE', 'LIMIT_PART_COUNT', 'LIMIT_FILE_COUNT'].includes(error.code)) {
           this.setStatus(413);
           return { msg: 'Correction form exceeds multipart limits' };
         }
         throw error;
       }
       const date = new Date(Date.now()).toISOString()
-      const bytes = forge.random.getBytesSync(24);
-      const randomId = forge.util.bytesToHex(bytes);
       if (!isAdmin) {
         updateRequest = {...await request.body} as UpdateUserRequest;
         const [file] = (request.files as Express.Multer.File[]) ?? [];
@@ -326,7 +350,7 @@ export class SearchController extends Controller {
         }
         delete updateRequest.proof;
         const correctionData: Modification = {
-          id: randomId,
+          id: forge.util.bytesToHex(forge.random.getBytesSync(24)),
           date,
           proof,
           auth: 0,
@@ -351,50 +375,43 @@ export class SearchController extends Controller {
           this.setStatus(406);
           return { msg: "Id exists but no update to validate" }
         } else {
-          const checkedIds = {...await request.body} as ReviewsStringified;
-          const checks = Object.keys(checkedIds).length;
-          const count:any = {
+          const updates = new Map<string, Modification>(
+            updatedFields[id].map((update: Modification) => [update.id, update])
+          );
+          const submitted = Object.entries(request.body ?? {});
+          const invalidIds = submitted.filter(([id]) => !updates.has(id)).map(([id]) => id);
+          if (!submitted.length || invalidIds.length) {
+            this.setStatus(406);
+            return { msg: 'Invalid update ids', invalidIds };
+          }
+          const reviews = submitted.map(([id, value]) => ({ update: updates.get(id), review: parseReview(value) }));
+          if (reviews.some(({ review }) => !review)) {
+            this.setStatus(400);
+            return { msg: 'Invalid review value' };
+          }
+
+          const count = {
             rejected: 0,
             validated: 0,
             closed: 0,
             noChange: 0
           };
-          await Promise.all(updatedFields[id].map(async (update: any) => {
-            const review: Review = JSON.parse(checkedIds[update.id]);
+          await Promise.all(reviews.map(async ({ update, review }) => {
+            const auth = statusAuthMap[review.status];
+            const reviewChange = optionalReviewFields.some(k => review[k] !== update.review?.[k]);
+            if (update.auth === auth && !reviewChange) {
+              count.noChange++;
+              return;
+            }
             review.date = date;
-            if (review.status) {
-              const auth = statusAuthMap[review.status];
-              const reviewChange = update.review &&
-                ['proofQuality','proofScript','proofType','silent','message'].some(k => (review as any)[k] !== update.review[k])
-              if ((update.auth !== auth) || reviewChange) {
-                update.auth = auth;
-                count[review.status]++;
-                update.review = review;
-                await writeFile(join(proofDir, `${update.date as string}_${id}.json`), JSON.stringify(update));
-                if (!review.silent) {
-                  await sendUpdateConfirmation(update.author, review.status, review.message, id);
-                }
-              } else {
-                count.noChange++;
-              }
-              delete checkedIds[update.id];
+            await writeFile(join(proofDir, `${update.date}_${id}.json`), JSON.stringify({ ...update, auth, review }));
+            Object.assign(update, { auth, review });
+            count[review.status]++;
+            if (!review.silent) {
+              await sendUpdateConfirmation(update.author, review.status, review.message, id);
             }
           }));
-          if (Object.keys(checkedIds).length === checks) {
-            this.setStatus(406)
-            return { msg: "Update ids are all invalid"}
-          } else if (Object.keys(checkedIds).length > 0) {
-            return {
-              msg: "Partial validation could be achieved",
-              ...count,
-              invalidIds: Object.keys(checkedIds)
-            }
-          } else {
-            return {
-              msg: "All validations processed",
-              ...count
-            }
-          }
+          return { msg: 'All validations processed', ...count };
         }
       }
     } else {
