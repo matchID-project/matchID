@@ -99,6 +99,7 @@ RUN npm run build
 FROM build AS test
 ENV NODE_ENV=development
 COPY --chown=65532:65532 tests/clients_test.csv /deces-backend/tests/clients_test.csv
+COPY --chown=65532:65532 scripts ./scripts
 COPY --from=backend_test_data --chown=65532:65532 /communes.json /disposable-mail.txt /userDB.json /wikidata.json ./data/
 # Vitest compiles the source itself. Threads also avoid the fork worker's kill EACCES on Kiri.
 RUN mkdir -p data/jobs data/proofs && rm -rf dist
