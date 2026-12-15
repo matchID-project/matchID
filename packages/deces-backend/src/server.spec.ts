@@ -482,6 +482,7 @@ describe('server.ts - Express application', () => {
         .field('birthDate', 'Date')
         .field('chunkSize', 20)
         .attach('csv', buf, 'file.csv')
+        .expect(200)
       const { body : { id: jobId } }: { body: { id: string} } = res
 
       while (res.body.status === 'created' || res.body.status === 'wait' || res.body.msg === 'started') {
@@ -525,6 +526,7 @@ describe('server.ts - Express application', () => {
         .field('birthDate', 'Date')
         .field('chunkSize', 20)
         .attach('csv', buf, 'file.csv')
+        .expect(200)
       const { body : { id: jobId } }: { body: { id: string} } = res
 
       while (res.body.status === 'created' || res.body.status === 'wait' || res.body.status === 'active' || res.body.msg === 'started') {
@@ -535,6 +537,7 @@ describe('server.ts - Express application', () => {
       res = await server
         .get(apiPath(`search/csv/${jobId}`))
         .set('Authorization', `Bearer ${token.body.access_token as string}`)
+        .expect(200);
       await expectParsedCsv(res.text, { headers: true, delimiter: ';'}, (row: any) => {
           expect(row).to.include.all.keys('Prenom', 'name.first', 'Nom', 'name.last');
         }, (rowCount: number) => {
@@ -573,6 +576,7 @@ describe('server.ts - Express application', () => {
         .field('birthDate', 'Date')
         .field('sex', 'Sex')
         .attach('csv', buf, 'file.csv')
+        .expect(200)
       const { body : { id: jobId } }: { body: { id: string} } = res
       res = await server
         .get(apiPath(`search/csv/${jobId}?order=true`))
@@ -610,6 +614,7 @@ describe('server.ts - Express application', () => {
         .field('birthDate', 'Date')
         .field('sex', 'Sex')
         .attach('csv', buf, 'file.csv')
+        .expect(200)
       const { body : { id: jobId } }: { body: { id: string} } = res
       res = await server
         .get(apiPath(`search/csv/${jobId}`))
@@ -642,6 +647,7 @@ describe('server.ts - Express application', () => {
         .field('lastName', 'Nom')
         .field('birthDate', 'Date')
         .attach('csv', buf, 'file.csv')
+        .expect(200)
       const { body : { id: jobId } }: { body: { id: string} } = res
       res = await server
         .get(apiPath(`search/csv/${jobId}`))
@@ -676,6 +682,7 @@ describe('server.ts - Express application', () => {
         .field('birthDate', 'Date')
         .field('sex', 'Sexe')
         .attach('csv', buf, 'file.csv')
+        .expect(200)
       const { body : { id: jobId } }: { body: { id: string} } = res
       res = await server
         .get(apiPath(`search/csv/${jobId}`))
@@ -720,6 +727,7 @@ describe('server.ts - Express application', () => {
         .field('birthDate', 'Date')
         .field('sex', 'Sexe')
         .attach('csv', buf, 'file.csv')
+        .expect(200)
       const { body : { id: jobId } }: { body: { id: string} } = res
       res = await server
         .get(apiPath(`search/json/${jobId}`))
@@ -753,6 +761,7 @@ describe('server.ts - Express application', () => {
         .field('pruneScore', '0.1')
         .field('candidateNumber', '5')
         .attach('csv', buf, 'file.csv')
+        .expect(200)
       const { body : { id: jobId } }: { body: { id: string} } = res
       res = await server
         .get(apiPath(`search/json/${jobId}`))
@@ -794,6 +803,7 @@ describe('server.ts - Express application', () => {
         .field('lastName', 'Nom')
         .field('skipLines', skipLines)
         .attach('csv', buf, 'file.csv')
+        .expect(200)
       const { body : { id: jobId } }: { body: { id: string} } = res
       res = await server
         .get(apiPath(`search/json/${jobId}`))
@@ -826,6 +836,7 @@ describe('server.ts - Express application', () => {
         .field('lastName', 'Nom')
         .field('birthCity', 'Commune')
         .attach('csv', buf, 'file.csv')
+        .expect(200)
       const { body : { id: jobId } }: { body: { id: string} } = res
       res = await server
         .get(apiPath(`search/csv/${jobId}`))
@@ -858,6 +869,7 @@ describe('server.ts - Express application', () => {
         .field('lastName', 'Nom')
         .field('birthDate', 'Date')
         .attach('csv', buf, 'file.csv')
+        .expect(200)
       const { body : { id: jobId } }: { body: { id: string} } = res
       res = await server
         .get(apiPath(`search/csv/${jobId}?order=true`))
@@ -896,6 +908,7 @@ describe('server.ts - Express application', () => {
         .field('birthDate', 'Date')
         .field('chunkSize', 20)
         .attach('csv', buf, 'file.csv')
+        .expect(200)
       const { body : { id: jobId1 } }: { body: { id: string} } = res
       let statusJob1;
       buf  = await csv2Buffer('/deces-backend/tests/clients_test.csv', 500)
@@ -908,6 +921,7 @@ describe('server.ts - Express application', () => {
         .field('birthDate', 'Date')
         .field('chunkSize', 20)
         .attach('csv', buf, 'file.csv')
+        .expect(200)
       const { body : { id: jobId2 } }: { body: { id: string} } = res
       let statusJob2;
       while (['created', 'wait', 'started', 'active'].includes(res.body.status) || res.body.msg === 'started') {

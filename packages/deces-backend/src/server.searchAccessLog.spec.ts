@@ -1,21 +1,24 @@
 /* eslint max-classes-per-file: ["error", 2] -- The engine and BullMQ each expose constructors. */
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { Writable } from 'node:stream';
 import type { Response } from 'express';
+import { sign } from 'jsonwebtoken';
 import supertest from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QUERY_SHAPES } from './searchAccessLog';
 import { app } from './server';
 import { updatedFields } from './updatedIds';
 
-const { search, scroll, msearch, getAlias, writeLog } = vi.hoisted(() => {
+const { search, scroll, msearch, getAlias, writeLog, authenticate } = vi.hoisted(() => {
   vi.stubEnv('SEARCH_ENGINE_LABEL', undefined);
   return {
     search: vi.fn(), scroll: vi.fn(), msearch: vi.fn(), getAlias: vi.fn(), writeLog: vi.fn<(line: string) => void>(),
+    authenticate: vi.fn(),
   };
 });
 
@@ -30,7 +33,7 @@ vi.mock('@elastic/elasticsearch', () => {
   return { Client: ClientMock };
 });
 vi.mock('./authentification', () => ({
-  expressAuthentication: () => Promise.resolve({ user: 'test@example.test', scopes: ['admin'] }),
+  expressAuthentication: authenticate,
 }));
 vi.mock('./wikidata', () => ({ wikidata: {} }));
 vi.mock('./mail', async (importOriginal) => ({
@@ -67,14 +70,35 @@ const firstCompositePage = () => {
 };
 const lastCompositeAggregation = { bucketResults: { buckets: [] } };
 
-const loggedFields = () => {
+const accessRecord = () => {
   const lines = writeLog.mock.calls
     .map(([line]) => JSON.parse(line).backend as Record<string, unknown>)
     .filter(backend => backend.method !== undefined);
   expect(lines).toHaveLength(1);
   const shape = lines[0]['query-shape'];
   if (shape !== undefined) expect(QUERY_SHAPES).toContain(shape);
-  return Object.fromEntries(Object.entries(lines[0]).filter(([key]) => fields.includes(key)));
+  return lines[0];
+};
+
+const loggedFields = () => Object.fromEntries(Object.entries(accessRecord()).filter(([key]) => fields.includes(key)));
+const allLogs = () => writeLog.mock.calls.map(([line]) => JSON.parse(line).backend);
+const accessFields = (method: string, url: string, status: number) => ({
+  'remote-address': expect.any(String),
+  'server-date': expect.any(String),
+  'response-time': expect.any(Number),
+  method,
+  url,
+  'http-version': '1.1',
+  'status-code': status,
+  'content-length': expect.any(Number),
+});
+const authenticatedFields = {user: 'dc582314dadc583d', maildomain: 'example.test'};
+const useJwtAuth = async () => {
+  const actual = await vi.importActual<typeof import('./authentification')>('./authentification');
+  authenticate.mockImplementationOnce(actual.expressAuthentication);
+  const key = 'access-log-test-key';
+  vi.stubEnv('BACKEND_TOKEN_KEY', key);
+  return key;
 };
 
 describe('search fields in the JSON access log', () => {
@@ -84,6 +108,7 @@ describe('search fields in the JSON access log', () => {
     clock = 0;
     vi.spyOn(performance, 'now').mockImplementation(() => clock);
     writeLog.mockClear();
+    authenticate.mockReset().mockResolvedValue({user: 'test@example.test', scopes: ['admin']});
     msearch.mockReset();
     getAlias.mockReset();
     search.mockReset().mockImplementation(() => {
@@ -204,8 +229,10 @@ describe('search fields in the JSON access log', () => {
     await api.post(`${base}/search`).send({
       ...personalValues, fuzzy: false, sort: [{ deathDate: 'asc' }], page: 3, size: 12
     }).expect(200);
-    const logged = loggedFields();
+    const logged = accessRecord();
     expect(logged).toEqual({
+      ...accessFields('POST', `${base}/search`, 200),
+      ...authenticatedFields,
       'query-shape': 'name_date_place.exact.sorted', engine: 'es', 'engine-time-ms': 1.2, hits: 42, page: 3, size: 12
     });
     const serialized = JSON.stringify(logged);
@@ -229,8 +256,112 @@ describe('search fields in the JSON access log', () => {
   it('classifies an ID lookup without logging its ID', async () => {
     const id = 'private-person-id';
     await api.get(`${base}/id/${id}`).expect(200);
-    expect(loggedFields()).toEqual({ 'query-shape': 'id_lookup', engine: 'es', 'engine-time-ms': 1.2, hits: 42 });
-    expect(JSON.stringify(loggedFields())).not.toContain(id);
+    expect(accessRecord()).toEqual({
+      ...accessFields('GET', `${base}/id/:id`, 200),
+      'query-shape': 'id_lookup', engine: 'es', 'engine-time-ms': 1.2, hits: 42,
+    });
+    expect(JSON.stringify(accessRecord())).not.toContain(id);
+  });
+
+  it('logs the complete GET access record with a browser family and validated addresses', async () => {
+    const marker = 'PrivateSearchMarker';
+    await api.get(`${base}/search`).query({firstName: marker, birthDate: '17/04/1902'})
+      .set('Referer', `https://example.test/search?q=${marker}`)
+      .set('User-Agent', 'Mozilla/5.0 Chrome/137.0 Safari/537.36')
+      .set('X-Forwarded-For', '192.0.2.10, 2001:db8::11')
+      .auth('test-user', 'test-password')
+      .expect(200);
+    expect(accessRecord()).toEqual({
+      ...accessFields('GET', `${base}/search`, 200),
+      'remote-address': '192.0.2.10',
+      'forwarded-address': '192.0.2.10, 2001:db8::11',
+      'user-agent': 'Chrome',
+      ...authenticatedFields,
+      'query-shape': 'name_date.fuzzy', engine: 'es', 'engine-time-ms': 1.2, hits: 42, page: 1, size: 20,
+    });
+    expect(JSON.stringify(allLogs())).not.toMatch(/PrivateSearchMarker|1902|test-user|Mozilla/);
+  });
+
+  it('keeps a rejected Basic username and personal header text out of the whole access record', async () => {
+    await useJwtAuth();
+    const name = 'Private Person';
+    const url = 'https://example.test/search?q=PrivateQuery';
+    const marker = `${name} ${url}`;
+    await api.get(`${base}/queue/jobs`).query({jobId: marker}).auth(marker, 'password')
+      .set('Referer', url)
+      .set('User-Agent', `Firefox/137.0 ${marker}`)
+      .set('X-Forwarded-For', `${marker}, fe80::1%PrivateZone, 2001:db8::2, 999.1.2.3`)
+      .expect(422, {message: 'jwt malformed'});
+    expect(accessRecord()).toEqual({
+      ...accessFields('GET', `${base}/queue/:queueName`, 422),
+      'remote-address': '::ffff:127.0.0.1',
+      'forwarded-address': '2001:db8::2',
+      'user-agent': 'Firefox',
+    });
+    expect(JSON.stringify(allLogs())).not.toMatch(/Private|example\.test|999\.1\.2\.3|fe80/);
+  });
+
+  it.each(['Private Person https://example.test/?q=PrivateQuery', 'alice@example.test/path?q=PrivateQuery'])(
+    'keeps only the account hash for a JWT username without a valid mail domain', async user => {
+      const key = await useJwtAuth();
+      const token = sign({user, scopes: ['user']}, key);
+      await api.get(`${base}/search`).query({firstName: 'Ari'}).set('Authorization', `Bearer ${token}`).expect(200);
+      expect(accessRecord()).toEqual({
+        ...accessFields('GET', `${base}/search`, 200),
+        user: createHash('sha256').update(user).digest('hex').slice(0, 16),
+        'query-shape': 'name_only.fuzzy', engine: 'es', 'engine-time-ms': 1.2, hits: 42, page: 1, size: 20,
+      });
+      expect(JSON.stringify(allLogs())).not.toMatch(/Private|alice|example\.test/);
+    },
+  );
+
+  it.each(['nbf', 'exp'])('returns the fixed invalid %s claim diagnostic for a signed JWT', async claim => {
+    const key = await useJwtAuth();
+    // Signing a JSON string bypasses sign()'s claim type checks while still signing the same payload.
+    const token = sign(JSON.stringify({user: 'test@example.test', scopes: ['user'], [claim]: 'PrivateTimeClaim'}), key);
+    await api.get(`${base}/queue/jobs`).set('Authorization', `Bearer ${token}`)
+      .expect(422, {message: `invalid ${claim} value`});
+    expect(JSON.stringify(allLogs())).not.toContain('PrivateTimeClaim');
+  });
+
+  it('returns and logs field names and fixed codes for a rejected comparison cell', async () => {
+    const marker = 'PrivateCompareCell';
+    const {body} = await api.post(`${base}/compare`).send({
+      personA: {firstName: 'Example', sex: marker}, personB: {}, params: {},
+    }).expect(422);
+    const details = [{field: 'requestBody.personA.sex', code: 'INVALID_FIELD'}];
+    expect(body).toEqual({message: 'Validation Failed', code: 'VALIDATION_FAILED', details});
+    expect(allLogs()).toEqual([
+      {'server-date': expect.any(String), code: 'VALIDATION_FAILED', path: `${base}/compare`, details},
+      accessFields('POST', `${base}/compare`, 422),
+    ]);
+    expect(JSON.stringify({body, logs: allLogs()})).not.toContain(marker);
+  });
+
+  it('returns and logs a fixed 500 response for unexpected exceptions', async () => {
+    const marker = 'PrivateUnexpectedError';
+    search.mockResolvedValueOnce({get hits() { throw new Error(marker); }});
+    const {body} = await api.get(`${base}/search`).query({firstName: marker}).expect(500);
+    expect(body).toEqual({message: 'Internal Server Error', code: 'INTERNAL_SERVER_ERROR'});
+    expect(allLogs()).toEqual([
+      {'server-date': expect.any(String), code: 'INTERNAL_SERVER_ERROR', path: `${base}/search`},
+      {...accessFields('GET', `${base}/search`, 500),
+        ...authenticatedFields,
+        'query-shape': 'name_only.fuzzy', engine: 'es', 'engine-time-ms': 0, page: 1, size: 20},
+    ]);
+    expect(JSON.stringify({body, logs: allLogs()})).not.toContain(marker);
+  });
+
+  it.each([['get', 'search'], ['post', 'search'], ['get', 'agg'], ['post', 'agg']] as const)(
+    'returns field-only validation errors for %s /%s', async (method, route) => {
+    const marker = 'PrivateInvalidDate';
+    const params = {birthDate: marker, ...(route === 'agg' && {aggs: ['birthCity']})};
+    const validationRequest = api[method](`${base}/${route}`);
+    const {body, text} = await (method === 'get' ? validationRequest.query(params) : validationRequest.send(params)).expect(400);
+    expect(body).toEqual({msg: ['invalid birthDate'], details: [{field: 'birthDate', code: 'INVALID_FIELD'}]});
+    expect(text).not.toContain(marker);
+    expect(search).not.toHaveBeenCalled();
+    expect(JSON.stringify({body, logs: allLogs()})).not.toContain(marker);
   });
 
   it('classifies /updated as a batch of ID lookups and counts the returned hits', async () => {
@@ -374,13 +505,21 @@ describe('search fields in the JSON access log', () => {
   });
 
   it('omits hits after an engine error while recording time spent', async () => {
+    const marker = 'PrivateEngineRejection';
     search.mockImplementationOnce(() => {
       clock += 1.24;
-      return Promise.reject(new Error('engine unavailable'));
+      return Promise.reject(new Error(marker));
     });
     writeLog.mockImplementationOnce(() => { clock += 10; });
-    await api.get(`${base}/search`).query({ firstName: 'Ari' }).expect(200);
+    const result = await api.get(`${base}/search`).query({ firstName: marker }).expect(200);
     expect(loggedFields()).toEqual({ 'query-shape': 'name_only.fuzzy', engine: 'es', 'engine-time-ms': 1.2, page: 1, size: 20 });
+    expect(allLogs()[0]).toEqual({
+      'server-date': expect.any(String),
+      code: 'SEARCH_ENGINE_REQUEST_FAILED',
+      msg: 'Elasticsearch request failed during search',
+    });
+    expect(result.body.response.total).toBe(0);
+    expect(JSON.stringify({logs: allLogs(), response: result.body})).not.toContain(marker);
   });
 
   it('omits search fields on a non-search request', async () => {

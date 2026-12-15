@@ -35,6 +35,7 @@ export const getJobsFilteredData = async (accessToken) => {
         const progress = j.status && j.status === "completed" ?
             "100" : j.progress && j.progress.percentage ?
                 Math.round(j.progress.percentage) : 0
+        const expiresOn = j.finishedOn && j.finishedOn + (j.data.tmpfilePersistence || 3600000);
         tmpJobs.push({
             rows: j.data.totalRows,
             id: j.id,
@@ -46,8 +47,11 @@ export const getJobsFilteredData = async (accessToken) => {
             columns: validColumns.filter(c => j.data && j.data[c]),
             processing_rate: j.processedOn && Math.floor((progress / 100) * (j.data.totalRows / delay)),
             finishedOnTime: j.finishedOn ? dateTostr(new Date(j.finishedOn)) : 'en cours',
-            deletionTime: j.status === 'completed' ? dateTostr(new Date(j.finishedOn + (j.data.tmpfilePersistence || 3600000))) : (j.status === 'failed' ? dateTostr(new Date(j.finishedOn)) : 'en cours'),
-            link: (['active', 'created', 'waiting', 'wait'].includes(j.status) || j.status === 'completed' && j.finishedOn && (Date.now() < new Date(j.finishedOn + (j.data.tmpfilePersistence || 3600000)))) ? `/link?job=${j.data.randomKey}` : undefined,
+            deletionTime: j.filesDeletedOn ? dateTostr(new Date(j.filesDeletedOn)) : 'en attente',
+            link: j.data.randomKey && !j.filesDeletedOn
+                && (['active', 'created', 'waiting', 'wait', 'prioritized'].includes(j.status)
+                    || j.status === 'completed' && Date.now() < expiresOn)
+                ? `/link?job=${j.data.randomKey}` : undefined,
             progress: progress
         })});
     return tmpJobs.sort((a,b) => (b.date - a.date)).map(j => {

@@ -21,32 +21,31 @@ export const ageRangeTransformMask = (ageRangeString: string|number): number|str
     }
 }
 
-export const dateValidationMask = (dateString: string): boolean => {
-    return /^(|0000|1([8-9]\d{2})|2(0\d{2})|[0-3](\d(\/([0-1](\d(\/(1([8-9]\d{2})|2(0\d{2}))))))))$/.test(dateString);
-}
+export const dateValidationMask = (value: string): boolean =>
+    /^(?:(?:[0-3]\d\/[0-1]\d\/)?(?:0000|1[89]\d{2}|20\d{2}))?$/.test(value);
 
-export const dateRangeValidationMask = (dateRangeString: string): boolean => {
-    if (isDateRange(dateRangeString)) {
-        return dateRangeString.toString().split('-').every(d => dateValidationMask(d));
-    } else if (isDateLimit(dateRangeString)) {
-        return dateValidationMask(dateRangeString.toString().substring(1));
-    } else {
-        return dateValidationMask(dateRangeString.toString());
-    }
-}
+export const dateRangeValidationMask = (value: string): boolean => {
+    const range = isDateRange(value);
+    if (range) return [range[1], range[2]].every(dateValidationMask);
+    const limit = isDateLimit(value);
+    return limit ? Boolean(limit[2]) && dateValidationMask(limit[2]) : dateValidationMask(value);
+};
 
-const dateRangeRegexp = /^(\d{4}|\d{4}.?\d{2}.?\d{2}|\d{2}.?\d{2}.?\d{4})\-(\d{4}|\d{4}.?\d{2}.?\d{2}|\d{2}.?\d{2}.?\d{4})$/;
+const dateRangeRegexp = /^(\d{4}|\d{4}[./-]?\d{2}[./-]?\d{2}|\d{2}[./-]?\d{2}[./-]?\d{4})\s*-\s*(\d{4}|\d{4}[./-]?\d{2}[./-]?\d{2}|\d{2}[./-]?\d{2}[./-]?\d{4})$/;
 
-export const isDateRange = (dateRangeString: string): string[] => {
-  const l = dateRangeString.length;
-  return (((l === 9) || (l > 10)) && dateRangeString.indexOf('-'))  ? (dateRangeRegexp.exec(dateRangeString)) : undefined;
-}
+export const isDateRange = (value: string): string[] => dateRangeRegexp.exec(value);
 
-// const dateLimitRegexp = /^([\<\>])(\d{4}|\d{4}.?\d{2}.?\d{2}|\d{2}.?\d{2}.?\d{4})$/;
+export const isDateLimit = (value: string): string[] =>
+    ['<', '>'].includes(value[0]) ? [null, value[0], value.substring(1).trim()] : undefined;
 
-export const isDateLimit = (dateRangeString: string): string[] => {
-  return ['<','>'].indexOf(dateRangeString[0]) >= 0 ? [null,dateRangeString[0],dateRangeString.substring(1)] : undefined;
-}
+export const dateExpressionTransform = (value: string | number, input: string, output: string): string => {
+    const transform = (part: string) => /^\d{4}$/.test(part) ? part : dateTransform(part, input, output);
+    const date = value.toString().trim();
+    const range = isDateRange(date);
+    if (range) return transform(range[1]) + '-' + transform(range[2]);
+    const limit = isDateLimit(date);
+    return limit ? limit[1] + transform(limit[2]) : transform(date);
+};
 
 export const dateTransform = (dateString: string|number, dateFormatInput: string, dateFormatOutput?: string): string => {
   if (!dateString || dateString.toString().trim().length === 0) { return '' }
@@ -97,10 +96,7 @@ export const dateTransform = (dateString: string|number, dateFormatInput: string
     dateFormatOutput = dateFormatOutput.replace("DD", dd)
   }
   // remove default output format alphanumerical characters
-  dateFormatOutput = dateFormatOutput.replace("dd/", "00/")
-  dateFormatOutput = dateFormatOutput.replace("MM/", "00/")
-  dateFormatOutput = dateFormatOutput.replace("yyyy/", "0000/")
-  return dateFormatOutput
+  return dateFormatOutput.replace(/dd|MM/g, '00').replace('yyyy', '0000')
 }
 
 export const dateTransformMask = (dateString: string|number): string => {
@@ -111,17 +107,16 @@ export const dateTransformMask = (dateString: string|number): string => {
   }
 }
 
-export const dateRangeTransformMask = (dateRangeString: string): string|string[] => {
-  if (/[0-9\/]+\-[0-9\/]+/.test(dateRangeString) && dateRangeString.toString().split('-').length === 2) {
-    return dateRangeString.toString().split('-').map(d => dateTransformMask(d));
-  } else if (/\>[0-9\/]+/.test(dateRangeString)) {
-    return [dateTransformMask(dateRangeString.substring(1)), null];
-  } else if (/\<[0-9\/]+/.test(dateRangeString)) {
-    return [null, dateTransformMask(dateRangeString.substring(1))];
-  } else {
-    return dateTransformMask(dateRangeString);
+export const dateRangeTransformMask = (value: string): string|string[] => {
+  const range = isDateRange(value);
+  if (range) return [dateTransformMask(range[1]), dateTransformMask(range[2])];
+  const limit = isDateLimit(value);
+  if (limit) {
+    const date = dateTransformMask(limit[2]);
+    return limit[1] === '>' ? [date, null] : [null, date];
   }
-}
+  return dateTransformMask(value);
+};
 
 export const sexValidationMask = (sex: string): boolean => {
     return /^(F|M|H)?$/.test(sex);

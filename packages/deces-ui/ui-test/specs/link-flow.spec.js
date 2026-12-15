@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { test, expect } = require('@playwright/test');
 const { getOtp } = require('../helpers/maildev');
-const { uniqueEmail, seedSession, dropFile, waitForJobEnd } = require('../helpers/link-session');
+const { uniqueEmail, seedSession, dropFile, waitForJobEnd, expectNamedMatch } = require('../helpers/link-session');
 
 const csvFile = path.join(__dirname, '..', 'fixtures', 'wikidata-deces-2020-m01.csv');
 const csv = fs.readFileSync(csvFile, 'utf8');
@@ -118,7 +118,7 @@ test.describe('bulk matching flow (/link)', () => {
     await test.step('LK-015 / LK-208 the job ends on step 4 with the matched rows', async () => {
       expect(await waitForJobEnd(page)).toBe('results');
       await expect(page.getByText('Étape 4', { exact: true })).toBeVisible();
-      await expect(page.getByText('Costes').first()).toBeVisible();
+      await expectNamedMatch(page, 'Costes');
       await expect(stepCard(page, 3)).toContainText(/\d+\/\d+ identifications potentielles/);
     });
 
@@ -130,12 +130,15 @@ test.describe('bulk matching flow (/link)', () => {
       await expect(page.getByText('Statistiques d\'appariement')).toHaveCount(0);
     });
 
-    await test.step('LK-125 with a 100 % auto-validation threshold every identity is "à valider"', async () => {
+    await test.step('LK-125 a 100 % auto-validation threshold keeps only perfect scores validated', async () => {
       await page.locator('a[href="#options"]').click();
       await expect(page.getByText('Paramètres de validation')).toBeVisible();
       await page.locator('#autoCheckThreshold').fill('1');
-      await expect(page.locator('p strong:text-matches("identités à valider :")')).toBeVisible();
-      await expect(page.locator('p strong:text-matches("identités validées :")')).toHaveCount(0);
+      const pendingScores = tableRoot(page, 'à valider').locator('td.hcenter[title]');
+      await expect(pendingScores.first()).toBeVisible();
+      const checkedScores = tableRoot(page, 'validées').locator('td.hcenter[title]');
+      await expect(checkedScores.first()).toHaveText('100%');
+      await expect(checkedScores.filter({ hasNotText: /^\s*100%\s*$/ })).toHaveCount(0);
       await page.locator('a[href="#options"]').click();
     });
 
@@ -149,6 +152,7 @@ test.describe('bulk matching flow (/link)', () => {
 
     await test.step('LK-136 / LK-140 validating the selected group moves it to "validées"', async () => {
       const before = await count(page, 'à valider');
+      const checkedBefore = await count(page, 'validées');
       expect(before).toBeGreaterThan(1);
       const scoreTable = tableRoot(page, 'à valider').locator('table[style*="border-right"]');
       // the master table auto-selects its first group: all its candidates are highlighted
@@ -161,6 +165,7 @@ test.describe('bulk matching flow (/link)', () => {
       }
       await expect(page.locator('p strong:text-matches("identités validées :")')).toBeVisible();
       expect(await count(page, 'à valider')).toBeLessThan(before);
+      expect(await count(page, 'validées')).toBeGreaterThan(checkedBefore);
       await expect(tableRoot(page, 'validées').locator('span.rf-fi-checkbox-line.rf-color--bf').first()).toBeVisible();
     });
 
@@ -227,7 +232,7 @@ test.describe('bulk matching flow (/link)', () => {
         const fresh = await context.newPage();
         await fresh.goto(`/link?job=${key}`);
         expect(await waitForJobEnd(fresh)).toBe('results');
-        await expect(fresh.getByText('Costes').first()).toBeVisible();
+        await expectNamedMatch(fresh, 'Costes');
         expect(await fresh.evaluate(() => JSON.parse(localStorage.getItem('linkFileName') || 'null'))).toMatch(/\.csv$/);
       } finally {
         await context.close();

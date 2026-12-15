@@ -1,8 +1,13 @@
 import { Request, Response } from 'express';
-import { Readable, Transform, pipeline, finished } from 'stream';
+import { PassThrough, Readable, Transform } from 'stream';
+import type { TransformCallback } from 'stream';
+import { once } from 'node:events';
+import { pipeline } from 'node:stream/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import fs from 'fs';
 import { Queue, Worker, Job, QueueEvents } from 'bullmq';
-import { bulkSearchFields, RequestInput } from './models/requestInput';
+import { bulkSearchFields as validFields, RequestInput } from './models/requestInput';
+import type { Block } from './models/requestInput';
 import { buildRequest } from './buildRequest';
 import { runBulkRequest } from './runRequest';
 import { sendJobUpdate } from './mail';
@@ -13,22 +18,23 @@ import { ScoreParams } from './models/entities'
 import { createGzip, createGunzip } from 'node:zlib';
 import loggerStream from './logger';
 import crypto from 'crypto';
-import { promisify } from 'util';
-import { parse } from '@fast-csv/parse';
 import { format } from '@fast-csv/format';
 import iconv from 'iconv-lite';
 import { resolveConcreteIndex, getSearchIndex } from './elasticsearch';
 import type { SearchAccessLog } from './searchAccessLog';
+import { CsvFailure, csvFailureResponse, readCsvFailure } from './csvFailure';
+import type { CsvErrorCode } from './csvFailure';
+import { createCsvParser, isBlockJson, readCsvHeaders, resolveCsvDateFormat, resolveCsvEncoding } from './csvOptions';
 
 import timer from './timer';
-import { buildRedisConnectionOptions } from './redisClient';
+import { buildRedisConnectionOptions, getRedisClient } from './redisClient';
 import { bulkCaptureEnabled, captureBlock, selectBulkCapture, type BulkCaptureOptions } from './bulkCapture';
 
 const timerRunBulkRequest = timer(runBulkRequest, 'runBulkRequest', 1);
 const BULK_CHUNK_SIZE = 50;
-const DEFAULT_BULK_BLOCK = {scope: ['name', 'birthDate'], minimum_match: 1, should: true};
 
-export { bulkSearchFields as validFields };
+export { validFields };
+
 const validFieldsForColumnsCount = ['firstName', 'lastName', 'legalName', 'sex', 'birthDate', 'birthCity', 'birthLocationCode', 'birthPostalCode', 'birthDepartment', 'birthCountry',
 'birthGeoPoint', 'deathDate', 'deathCity', 'deathLocationCode', 'deathPostalCode', 'deathDepartment', 'deathCountry', 'deathGeoPoint', 'deathAge', 'lastSeenAliveDate']
 
@@ -40,6 +46,24 @@ const log = (json:any) => {
     }
   }));
 }
+
+const removeJobFile = async (file: string, reportFailure = true): Promise<boolean> => {
+  try {
+    await fs.promises.rm(file, {force: true});
+    return true;
+  } catch {
+    if (reportFailure) log({code: 'CSV_FILE_CLEANUP_FAILED'});
+    return false;
+  }
+};
+
+const jobFilePath = (id: string, extension: 'in' | 'out') => `${process.env.JOBS}/${id}.${extension}.enc`;
+
+const cleanupJobFiles = async (job: Job, files: 'input' | 'both', reportFailure = true): Promise<boolean> => {
+  const paths = [buildJobInput(job).file];
+  if (files === 'both') paths.push(jobFilePath(job.id, 'out'));
+  return (await Promise.all(paths.map(file => removeJobFile(file, reportFailure)))).every(Boolean);
+};
 
 const formatJob = (job:any) => {
   const duration: number = job && job.processedOn && job.finishedOn && (job.finishedOn - job.processedOn) / 1000;
@@ -55,21 +79,23 @@ const formatJob = (job:any) => {
 
 const encryptioniv = crypto.randomBytes(16);
 
-const finishedAsync:any = promisify(finished);
-const pipelineAsync:any = promisify(pipeline);
-
-const stopJob: string[] = [];
-const stopJobReason: StopJobReason[] = [];
+const runningJobs = new Map<string, AbortController>();
+const uploadingJobs = new Set<string>();
 const stopJobError = 'job has been stopped';
+export const isCancelled = (job: Job) => job?.data?.cancelled === true || job?.returnvalue === stopJobError;
 export const JOB_EVENTS_MAX_LEN = 100;
 export const CHUNK_EVENTS_MAX_LEN = 200;
 export const CHUNK_REMOVE_ON_COMPLETE = {
   age: 300,
   count: 50,
 };
+export const CHUNK_REMOVE_ON_FAIL = true;
+const chunkFailureTtl = 300;
+const chunkFailureLimit = 200;
 
 const jobQueue = new Queue('jobs', {
   connection: buildRedisConnectionOptions(),
+  defaultJobOptions: {stackTraceLimit: 0},
   streams: {
     events: {
       maxLen: JOB_EVENTS_MAX_LEN,
@@ -90,13 +116,19 @@ const chunkQueue = new Queue('chunks', {
   },
   defaultJobOptions: {
     removeOnComplete: CHUNK_REMOVE_ON_COMPLETE,
-    removeOnFail: true,
+    removeOnFail: CHUNK_REMOVE_ON_FAIL,
+    stackTraceLimit: 0,
   },
 });
+
+jobQueue.on('error', () => log({code: 'CSV_QUEUE_ERROR'}));
+chunkQueue.on('error', () => log({code: 'CHUNK_QUEUE_ERROR'}));
+chunkEvents.on('error', () => log({code: 'CHUNK_QUEUE_EVENTS_ERROR'}));
 
 const ToLinesStream = () => {
   let soFar: string;
   return new Transform({
+    readableObjectMode: true,
     transform(chunk, encoding, next) {
       const lines = ((soFar != null ? soFar: '') + chunk.toString()).split(/\r?\n/);
       soFar = lines.pop();
@@ -104,14 +136,13 @@ const ToLinesStream = () => {
       next();
     },
     flush(done) {
-      this.push(soFar != null ? soFar:'');
+      if (soFar) { this.push(soFar); }
       done();
     }
   });
 }
 
 const ToJsonStream = () => {
-  let soFar: string;
   let sourceHeader: boolean;
   return new Transform({
     objectMode: true,
@@ -125,7 +156,7 @@ const ToJsonStream = () => {
       cb();
     },
     flush(done: any) {
-      this.push(soFar != null ? soFar:']');
+      this.push(sourceHeader ? ']' : '[]');
       done();
     }
   });
@@ -138,8 +169,8 @@ const JsonStringifyStream = () => {
         try {
           this.push(JSON.stringify(row) + '\n');
           callback();
-        } catch(e) {
-          callback(e);
+        } catch {
+          callback(new CsvFailure('CSV_PROCESSING_FAILED'));
         }
       }
     });
@@ -150,11 +181,10 @@ const JsonParseStream = () => {
     objectMode: true,
     transform(row: any, encoding: string, callback: (e?: any) => void) {
         try {
-          // loggerStream.write(`jsonParse ${row}\n`);
           this.push(JSON.parse(row));
           callback();
-        } catch(e) {
-          callback(e)
+        } catch {
+          callback(new CsvFailure('CSV_PROCESSING_FAILED'));
         }
     }
   });
@@ -172,88 +202,88 @@ interface MapField {
 }
 
 export const processCsv =  async (job: Job<any>, jobFile: JobInput): Promise<any> => {
-  // const inputHeaders: string[] = [];
-  // let outputHeaders: any;
-  const mapField:MapField = {};
-  const jobId = crypto.createHash('sha256').update(job.data.randomKey).digest('hex');
-
-  bulkSearchFields.forEach(key => mapField[job.data[key] || key] = key );
-
-  const csvOptions: any = {
-    objectMode: true,
-    delimiter: job.data.sep,
-    headers: true,
-    ignoreEmpty: true,
-    encoding: 'utf8',
-    escape: job.data.escape,
-    quote: job.data.quote,
-    skipLines: job.data.skipLines,
-  };
-  const writeStream: any = fs.createWriteStream(`${process.env.JOBS}/${jobId}.out.enc`);
-  const gzipStream =  createGzip();
-  const encryptStream = crypto.createCipheriv('aes-256-cbc', pbkdf2(job.data.randomKey), encryptioniv);
-  const jsonStringStream: any = JsonStringifyStream();
-  const converterStream = iconv.decodeStream(job.data.encoding.replace('windows-','win'));
-  const processStream: any = new ProcessStream(job, mapField, {});
-  const csvStream: any = parse(csvOptions);
-  const gunzipStream: any = createGunzip();
-  const decryptStream: any = crypto.createDecipheriv('aes-256-cbc', pbkdf2(job.data.randomKey), encryptioniv);
-  const readStream: any = fs.createReadStream(jobFile.file)
-    .pipe(decryptStream)
-    .on('error', (e: any) => log({decryptProcessingError: e.toString(), jobId}))
-    .pipe(gunzipStream)
-    .on('error', (e: any) => log({gunzipProcessingError: e.toString(), jobId}))
-    .pipe(converterStream)
-    .on('error', (e: any) => log({decodingProcessingError: e.toString(), jobId}))
-    .pipe(csvStream)
-    .on('error', (e: any) => {
-      log({csvProcessingError: e.toString(), jobId})
-      readStream.close()
-      stopJob.push(job.id);
-      stopJobReason.push({id: job.id, msg: e.toString()})
-    })
-    .pipe(processStream)
-    .on('error', (e: any) => {
-      log({
-        matchingProcessingError: e.message || e.toString(),
-        errorStack: e.stack,
-        errorName: e.name,
-        errorMeta: e.meta ? JSON.stringify(e.meta) : undefined,
-        jobId
-      });
-      readStream.close()
-      stopJob.push(job.id);
-      stopJobReason.push({id: job.id, msg: e.message || e.toString()})
-    })
-    .pipe(jsonStringStream)
-    .on('error', (e: any) => log({stringifyProcessingError: e.toString(), jobId}))
-    .pipe(gzipStream)
-    .on('error', (e: any) => log({gzipProcessingError: e.toString(), jobId}))
-    .pipe(encryptStream)
-    .on('error', (e: any) => log({encryptProcessingError: e.toString(), jobId}))
-    .pipe(writeStream)
-    .on('error', (e: any) => log({writeProcessingError: e.toString(), jobId}));
-  setTimeout(() => {
-    // lazily removes inputfile index as soon as pipeline begins
-    fs.unlink(jobFile.file, (e: any) => { if (e) log({unlinkInputProcessingError: e, jobId}) });
-  }, 1000);
-  await finishedAsync(writeStream);
-  if (stopJob.includes(job.id)) {
-    return stopJobError;
-  }  else {
-    return;
+  const mapField: MapField = Object.create(null);
+  if (job.data.csvLifecycleVersion && job.data.mapField) {
+    Object.assign(mapField, job.data.mapField);
+  } else {
+    for (const key of validFields) {
+      const header = key === 'size' && job.data.size === 10 ? '10' : job.data[key] || key;
+      mapField[header] = key;
+    }
   }
-}
+
+  const controller = new AbortController();
+  runningJobs.set(job.id, controller);
+  let errorSource: NodeJS.EventEmitter;
+  let csvStream: ReturnType<typeof createCsvParser>;
+  let failure: unknown;
+  try {
+    if (isCancelled(job)) return stopJobError;
+    csvStream = createCsvParser(job.data);
+    csvStream.on('data-invalid', (_row, rowNumber) => {
+      csvStream.destroy(new CsvFailure('COLUMN_HEADER_MISMATCH', rowNumber));
+    });
+    const key = pbkdf2(job.data.randomKey);
+    const encoding = resolveCsvEncoding(job.data.encoding) ?? job.data.encoding;
+    const converterStream = iconv.decodeStream(encoding.replace('windows-', 'win'));
+    const matchingStream = new ProcessStream(job, mapField);
+    const streams = [
+      fs.createReadStream(jobFile.file),
+      crypto.createDecipheriv('aes-256-cbc', key, encryptioniv),
+      createGunzip(),
+      converterStream,
+      csvStream,
+      matchingStream,
+      JsonStringifyStream(),
+      createGzip(),
+      crypto.createCipheriv('aes-256-cbc', key, encryptioniv),
+      fs.createWriteStream(jobFilePath(job.id, 'out')),
+    ];
+    // Pipeline forwards errors to other streams. Record which stream emitted first.
+    for (const stream of streams as NodeJS.EventEmitter[]) {
+      stream.once('error', () => { errorSource ??= stream; });
+    }
+    await pipeline(streams, {signal: controller.signal});
+  } catch (error) {
+    failure = error;
+  } finally {
+    await cleanupJobFiles(job, failure || controller.signal.aborted || isCancelled(job) ? 'both' : 'input');
+    runningJobs.delete(job.id);
+  }
+  if (controller.signal.aborted || isCancelled(job)) return stopJobError;
+  if (failure instanceof CsvFailure) throw failure;
+  if (failure) {
+    // fast-csv syntax errors carry input text and have no reliable row position.
+    throw new CsvFailure(csvStream && errorSource === csvStream ? 'MALFORMED_CSV' : 'CSV_PROCESSING_FAILED');
+  }
+};
 
 interface BulkSearchParams extends ScoreParams {
   esIndex?: string;
+  blockDefault?: Block;
+  mappedJsonHeaders?: MapField;
 }
+
+const dateErrorCodes = new Map<string, CsvErrorCode>([
+  ['birthDate', 'INVALID_BIRTH_DATE'],
+  ['deathDate', 'INVALID_DEATH_DATE'],
+  ['lastSeenAliveDate', 'INVALID_LAST_SEEN_ALIVE_DATE'],
+]);
 
 export const buildBulkSearchRequest = (chunk: any[], params: BulkSearchParams): any => {
   const index = params.esIndex || getSearchIndex();
   return {searches: chunk.map((row: any) => {
-    const requestInput = new RequestInput({...row, dateFormat: params.dateFormatA});
-    return [{index}, buildRequest(requestInput)];
+    const rowNumber = row.metadata?.sourceLineNumber;
+    try {
+      const requestInput = new RequestInput({...row, dateFormat: params.dateFormatA, block: row.block ?? params.blockDefault});
+      if (rowNumber !== undefined) {
+        const invalidDate = requestInput.errors.find(({field}) => dateErrorCodes.has(field));
+        if (invalidDate) throw new CsvFailure(dateErrorCodes.get(invalidDate.field), rowNumber);
+      }
+      return [{index}, buildRequest(requestInput)];
+    } catch (error) {
+      throw error instanceof CsvFailure ? error : new CsvFailure('CHUNK_PROCESSING_FAILED', rowNumber);
+    }
   }).flat()};
 };
 
@@ -261,7 +291,7 @@ export const buildJobInput = (job: Job<any>): JobInput => {
   const jobId = String(job.id);
   return {
     id: jobId,
-    file: job.data.inputFile || `${process.env.JOBS}/${jobId}.in.enc`,
+    file: job.data.inputFile || jobFilePath(jobId, 'in'),
     size: Number(job.data.inputSize || job.data.totalRows || 0),
     priority: Number(job.opts.priority || job.data.priority || 0)
   };
@@ -272,254 +302,300 @@ export const processChunk = async (
   capture?: {selected?: boolean; job: () => BulkCaptureOptions},
 ): Promise<any[]> => {
   const bulkRequest = buildBulkSearchRequest(chunk, params);
-
-  try {
-    const result = await timerRunBulkRequest(bulkRequest, undefined, capture ? () => ({
-      job: {
-        ...capture.job(),
-        dateFormatA: params.dateFormatA,
-        candidateNumber,
-        pruneScore: params.pruneScore,
-      },
-      rows: chunk,
-    }) : true, capture?.selected);
-    if (result && result.responses && result.responses.length > 0) {
-      return result.responses.map((item: ResultRawES, idx: number) => {
-        if (item.hits.hits.length > 0) {
-          const scoredResults = scoreResults(chunk[idx], item.hits.hits.map(buildResultSingle), {...params})
-          if (scoredResults && scoredResults.length > 0) {
-            const selectedCanditates = scoredResults.slice(0, candidateNumber)
-            return selectedCanditates.map((selectedCanditate: any) => {
-              return {...chunk[idx], ...selectedCanditate}
-            })
-          } else {
-            return [{...chunk[idx]}]
-          }
-        } else {
-          return [{...chunk[idx]}]
-        }
-      })
-    } else {
-      return chunk.map(row => [{...row}]);
+  const resultRow = (row: any) => {
+    const output = {...row};
+    for (const [field, header] of Object.entries(params.mappedJsonHeaders ?? {})) {
+      if (field in output) output[field] = row.metadata.source[header];
     }
-  } catch (error) {
-    log({
-      processChunkError: error.message || error.toString(),
-      errorStack: error.stack,
+    return output;
+  };
+
+  const result = await timerRunBulkRequest(bulkRequest, undefined, capture ? () => ({
+    job: {
+      ...capture.job(),
+      dateFormatA: params.dateFormatA,
+      candidateNumber,
+      pruneScore: params.pruneScore,
+    },
+    rows: chunk,
+  }) : true, capture?.selected);
+  if (result && result.responses && result.responses.length > 0) {
+    return result.responses.map((item: ResultRawES, idx: number) => {
+      const row = chunk[idx];
+      try {
+        if (item.hits.hits.length > 0) {
+          const scoredResults = scoreResults(row, item.hits.hits.map(buildResultSingle), {...params});
+          if (scoredResults?.length > 0) {
+            const output = resultRow(row);
+            return scoredResults.slice(0, candidateNumber).map(candidate => ({...output, ...candidate}));
+          }
+        }
+        return [resultRow(row)];
+      } catch {
+        throw new CsvFailure('CHUNK_PROCESSING_FAILED', row?.metadata?.sourceLineNumber);
+      }
     });
-    throw error;
   }
+  return chunk.map(row => [resultRow(row)]);
 }
 
-new Worker('chunks', async (chunkJob: Job) => {
+const runCsvWorker = async <T>(run: () => Promise<T>, fallback: CsvErrorCode): Promise<T> => {
+  try {
+    return await run();
+  } catch (error) {
+    const failure = error instanceof CsvFailure ? error : new CsvFailure(fallback);
+    log({code: failure.code, row: failure.row});
+    throw failure;
+  }
+};
+
+const saveChunkFailure = `
+  if redis.call('EXISTS', KEYS[1]) == 0 then return end
+  redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[3])
+  redis.call('ZADD', KEYS[3], ARGV[2], KEYS[2])
+  redis.call('EXPIRE', KEYS[3], ARGV[3])
+  local excess = redis.call('ZCARD', KEYS[3]) - tonumber(ARGV[4])
+  if excess > 0 then
+    for _, key in ipairs(redis.call('ZRANGE', KEYS[3], 0, excess - 1)) do
+      redis.call('DEL', key)
+      redis.call('ZREM', KEYS[3], key)
+    end
+  end
+`;
+const chunkFailureKey = (id: string) => chunkQueue.toKey(`failure:${id}`);
+const chunkFailureIndex = () => chunkQueue.toKey('failure-index');
+const retainChunkFailure = async (chunkJob: Job, failure: CsvFailure) => {
+  try {
+    const redis = getRedisClient();
+    await redis.eval(saveChunkFailure, 3, jobQueue.toKey(chunkJob.id.replace(/-\d+$/, '')),
+      chunkFailureKey(chunkJob.id), chunkFailureIndex(),
+      JSON.stringify({code: failure.code, row: failure.row}), Date.now(), chunkFailureTtl, chunkFailureLimit);
+  } catch {
+    log({code: 'CHUNK_FAILURE_SAVE_FAILED'});
+  }
+};
+
+const takeChunkFailure = async (id: string): Promise<CsvFailure | undefined> => {
+  try {
+    const redis = getRedisClient();
+    const key = chunkFailureKey(id);
+    const [[error, stored]] = await redis.multi().getdel(key).zrem(chunkFailureIndex(), key).exec();
+    if (error) throw error;
+    if (typeof stored === 'string') {
+      const {code, row} = JSON.parse(stored);
+      return readCsvFailure(row === undefined ? code : `${code}:${row}`, 'CHUNK_PROCESSING_FAILED');
+    }
+  } catch {
+    log({code: 'CHUNK_FAILURE_READ_FAILED'});
+  }
+};
+
+const workerChunks = new Worker('chunks', (chunkJob: Job) => runCsvWorker(async () => {
   const {data} = chunkJob;
-  return await processChunk(data.chunk, data.candidateNumber, {
-    dateFormatA: data.dateFormatA,
-    pruneScore: data.pruneScore,
-    candidateNumber: data.candidateNumber,
-    esIndex: data.esIndex,
-  }, bulkCaptureEnabled ? {
-    selected: data.captureSelected,
-    // Chunks already queued may still use the original option fields.
-    job: () => ({
-      chunkSize: data.chunkSize ?? BULK_CHUNK_SIZE,
-      requestedChunkSize: data.requestedChunkSize,
-      ...data.captureJob,
-      estimatedLineBreaks: data.captureJob?.estimatedLineBreaks ?? data.captureJob?.totalRows,
-    }),
-  } : undefined);
-}, {
+  try {
+    return await processChunk(data.chunk, data.candidateNumber, {
+      dateFormatA: resolveCsvDateFormat(data),
+      pruneScore: data.pruneScore,
+      candidateNumber: data.candidateNumber,
+      esIndex: data.esIndex,
+      blockDefault: data.blockDefault,
+      mappedJsonHeaders: data.mappedJsonHeaders,
+    }, bulkCaptureEnabled ? {
+      selected: data.captureSelected,
+      // Older chunks can store these options outside the capture metadata.
+      job: () => ({
+        chunkSize: data.chunkSize ?? BULK_CHUNK_SIZE,
+        requestedChunkSize: data.requestedChunkSize,
+        ...data.captureJob,
+        estimatedLineBreaks: data.captureJob?.estimatedLineBreaks ?? data.captureJob?.totalRows,
+      }),
+    } : undefined);
+  } catch (error) {
+    const failure = error instanceof CsvFailure ? error : new CsvFailure('CHUNK_PROCESSING_FAILED');
+    if (chunkJob.attemptsMade + 1 >= (chunkJob.opts.attempts || 1)) {
+      await retainChunkFailure(chunkJob, failure);
+    }
+    throw failure;
+  }
+}, 'CHUNK_PROCESSING_FAILED'), {
   connection: buildRedisConnectionOptions(),
   concurrency: Number(process.env.BACKEND_CHUNK_CONCURRENCY || 1)
 })
 
-const workerJobs = new Worker('jobs', async (job: Job) => {
-  return await processCsv(job, buildJobInput(job));
-}, {
+const workerJobs = new Worker('jobs', (job: Job) =>
+  runCsvWorker(() => processCsv(job, buildJobInput(job)), 'CSV_PROCESSING_FAILED'), {
   connection: buildRedisConnectionOptions(),
   concurrency: Number(process.env.BACKEND_JOB_CONCURRENCY || 1)
 })
 
+workerChunks.on('error', () => log({code: 'CHUNK_WORKER_ERROR'}));
+workerJobs.on('error', () => log({code: 'CSV_WORKER_ERROR'}));
 
-const jsonFields: string[] = ['birthGeoPoint','deathGeoPoint','block'];
+const jsonErrorCodes = new Map<string, CsvErrorCode>([
+  ['birthGeoPoint', 'INVALID_BIRTH_GEOPOINT_JSON'],
+  ['deathGeoPoint', 'INVALID_DEATH_GEOPOINT_JSON'],
+  ['block', 'INVALID_BLOCK_JSON'],
+]);
+
+const parseCsvJson = (value: string, code: CsvErrorCode, row: number): unknown => {
+  try {
+    return JSON.parse(value);
+  } catch {
+    throw new CsvFailure(code, row);
+  }
+};
 
 interface Record {
   [Key: string]: any
 }
 
+const defaultBlock: Block = {scope: ['name', 'birthDate'], minimum_match: 1, should: true};
+
 export class ProcessStream extends Transform {
-  job: Job;
-  inputHeaders: string[];
-  outputHeaders: any;
-  mapField: MapField;
-  batch: any[];
-  batchSize: number;
-  batchNumber: number;
-  processedRows: number;
-  sourceLineNumber: number;
-  jobs: any[];
-  totalRows: number;
-  dateFormatA: string;
-  candidateNumber: number;
-  pruneScore: number;
-  esIndex: string;
+  private inputHeaders: string[];
+  private outputHeaders: {metadata: {mapping: MapField; header: string[]}};
+  private readonly batch: {source: Record; sourceLineNumber: number}[] = [];
+  private batchNumber = 0;
+  private sourceLineNumber = 1;
+  private readonly dateFormat: string;
+  private readonly esIndex: string;
+  private readonly mappedJsonHeaders: MapField = {};
+  private blockDefault = defaultBlock;
+  private hasBlockColumn = false;
+  private pendingProgress: {rows: number; percentage: number};
+  private writingProgress = false;
   private captureJob?: BulkCaptureOptions;
 
-  constructor(job: Job<any>, mapField: MapField, options: any = {}) {
-    // init Transform
-    options.objectMode = true; // forcing object mode
-    super({ objectMode: true, ...(options || {}) });
-    this.job = job;
-    this.mapField = mapField;
-    this.batch = [];
-    this.batchNumber = 0;
-    this.batchSize = BULK_CHUNK_SIZE;
-    this.processedRows = 0;
-    this.sourceLineNumber = 1;
-    this.totalRows = this.job.data.totalRows;
-    this.dateFormatA = this.job.data.dateFormatA;
-    this.pruneScore = this.job.data.pruneScore;
-    this.candidateNumber = this.job.data.candidateNumber;
-    this.esIndex = this.job.data.esIndex || getSearchIndex();
-    this.jobs = [];
+  constructor(private readonly job: Job, private readonly mapField: MapField, options: any = {}) {
+    super({...options, objectMode: true});
+    this.dateFormat = resolveCsvDateFormat(job.data);
+    this.esIndex = job.data.esIndex || getSearchIndex();
   }
 
-  _transform(record: Record, encoding: string, callback: (e?: any) => void): void {
-    if (stopJob.includes(this.job.id)) {
-      this.push(null);
+  _transform(record: Record, _encoding: string, callback: TransformCallback): void {
+    try {
+      if (this.sourceLineNumber === 1) this.configureHeaders(Object.keys(record));
+      this.batch.push({source: record, sourceLineNumber: this.sourceLineNumber++});
+    } catch (error) {
+      callback(error);
       return;
     }
-    if (! this.inputHeaders) {
-      this.inputHeaders = Object.keys(record);
-      this.outputHeaders = {
-        metadata: {
-          mapping: this.mapField,
-          header: [...Array(this.inputHeaders.length).keys()].map(idx => this.inputHeaders[idx])
-        }
+    if (this.batch.length === BULK_CHUNK_SIZE) {
+      this._flush(callback);
+    } else {
+      callback();
+    }
+  }
+
+  _flush(callback: TransformCallback): void {
+    if (this.batch.length) {
+      this.processBatch().then(() => callback(), callback);
+    } else {
+      callback();
+    }
+  }
+
+  private configureHeaders(header: string[]): void {
+    this.inputHeaders = header;
+    const block = this.job.data.block;
+    const blockColumn = this.job.data.csvLifecycleVersion && this.job.data.mapField
+      ? this.job.data.mapField[block] === 'block' : header.includes(block);
+    if (block && !blockColumn && (typeof block === 'object' || isBlockJson(block))) {
+      if (this.mapField[block] === 'block') delete this.mapField[block];
+      this.mapField.block = 'block';
+      this.blockDefault = (typeof block === 'object' ? block : parseCsvJson(block, 'INVALID_BLOCK_JSON', 1)) ?? defaultBlock;
+    }
+    for (const key of header) {
+      const field = this.mapField[key];
+      if (field === 'block') this.hasBlockColumn = true;
+      if (!jsonErrorCodes.has(key) && jsonErrorCodes.has(field)) this.mappedJsonHeaders[field] = key;
+    }
+    this.outputHeaders = {metadata: {mapping: this.mapField, header}};
+  }
+
+  private async processBatch(): Promise<void> {
+    const jobId = `${this.job.id}-${this.batchNumber++}`;
+    const chunk = this.batch.map(record => this.toRequest(record));
+    const rows = this.batch[this.batch.length - 1].sourceLineNumber;
+    const captureSelected = bulkCaptureEnabled ? selectBulkCapture() : undefined;
+    if (captureSelected && !this.captureJob) {
+      const mappedFields = this.inputHeaders.map(column => this.mapField[column])
+        .filter(field => validFields.some(known => known === field));
+      const requestedChunkSize = this.job.data.chunkSize;
+      this.captureJob = {
+        estimatedLineBreaks: this.job.data.totalRows,
+        mappedFields: [...new Set(mappedFields)],
+        unmappedColumns: this.inputHeaders.length - mappedFields.length,
+        chunkSize: BULK_CHUNK_SIZE,
+        requestedChunkSize: typeof requestedChunkSize === 'number' ||
+          (typeof requestedChunkSize === 'string' && requestedChunkSize.length <= 32 && requestedChunkSize.trim())
+          ? Number(requestedChunkSize) : undefined,
+        block: captureBlock(this.blockDefault),
       };
     }
+    const job = await chunkQueue.add(jobId, {
+      chunk,
+      dateFormat: this.dateFormat,
+      blockDefault: this.blockDefault,
+      mappedJsonHeaders: this.mappedJsonHeaders,
+      pruneScore: this.job.data.pruneScore,
+      candidateNumber: this.job.data.candidateNumber,
+      esIndex: this.esIndex,
+      ...(captureSelected !== undefined && {captureSelected}),
+      ...(captureSelected && {captureJob: this.captureJob}),
+    }, {attempts: 2, jobId, priority: this.job.opts.priority});
 
-    this.batch.push({source: record, sourceLineNumber: this.sourceLineNumber++});
-    if (this.shouldProcessBatch) {
-      this.processRecords(this.batchNumber - Number(process.env.BACKEND_CHUNK_CONCURRENCY))
-        .then(() => callback())
-        .catch(err => callback(err));
-      return;
-    }
-    callback();
-  }
-
-  _flush(callback: (e?: any) => void): void {
-      if (this.batch.length) {
-          this.processRecords(this.batchNumber)
-              .then(() => callback())
-              .catch(err => callback(err));
-          return;
+    let records: Record[][];
+    try {
+      records = await job.waitUntilFinished(chunkEvents);
+    } catch (error) {
+      throw await takeChunkFailure(jobId) ?? readCsvFailure(error instanceof Error ? error.message : undefined, 'CHUNK_PROCESSING_FAILED');
+    } finally {
+      try {
+        await job.remove();
+      } catch {
+        log({code: 'CHUNK_CLEANUP_FAILED'});
       }
-      this.flushRecords(this.batchNumber)
-          .then(() => callback())
-          .catch(err => callback(err));
-  }
+    }
+    this.batch.length = 0;
+    if (this.destroyed) return;
 
-  pushRecords(records: Record[]): void {
-    if (this.outputHeaders !== undefined) {
-      // add header to stream
+    if (this.outputHeaders) {
       this.push(this.outputHeaders);
       this.outputHeaders = undefined;
     }
-    (records as any).flat(1).forEach((r: any) => {
-      this.processedRows = r && r.metadata && r.metadata.sourceLineNumber || this.processedRows;
-      this.push(r);
-    });
-    this.job.updateProgress({rows: this.processedRows, percentage: this.processedRows / this.totalRows * 100})
+    for (const record of records.flat()) this.push(record);
+    this.pendingProgress = {rows, percentage: rows / this.job.data.totalRows * 100};
+    if (!this.writingProgress) void this.writeProgress();
   }
 
-  get shouldProcessBatch(): boolean {
-      return this.batch.length >= this.batchSize;
-  }
-
-  async processRecords(batchNumber: number): Promise<void> {
-    await this.processBatch();
-    await this.flushRecords(batchNumber);
-  }
-
-  async flushRecords(batchNumber: number): Promise<void> {
-    while((this.jobs.length > 0) && (Number(this.jobs[0].id.split("-")[1]) <= batchNumber)) {
-      const job = this.jobs.shift();
-      const records = await job.result;
-      this.pushRecords(records);
-    }
-  }
-
-  async processBatch(): Promise<void> {
-    const jobId = `${this.job.id}-${this.batchNumber++}`;
-    const captureSelected = bulkCaptureEnabled ? selectBulkCapture() : undefined;
-    if (captureSelected && !this.captureJob) {
-      const mappedFields = this.inputHeaders
-        .map(header => this.mapField[header])
-        .filter(field => bulkSearchFields.some(known => known === field));
-      const requestedChunkSize = this.job.data.chunkSize;
-      let block: unknown = DEFAULT_BULK_BLOCK;
-      if (this.job.data.block) {
-        try {
-          block = JSON.parse(this.job.data.block);
-        } catch {
-          // A malformed default can be unused when all rows supply a block.
-          block = undefined;
-        }
-      }
-      this.captureJob = {
-        estimatedLineBreaks: this.totalRows,
-        mappedFields: [...new Set(mappedFields)],
-        unmappedColumns: this.inputHeaders.length - mappedFields.length,
-        chunkSize: this.batchSize,
-        requestedChunkSize: typeof requestedChunkSize === 'number' || typeof requestedChunkSize === 'string'
-          ? Number(requestedChunkSize) : undefined,
-        block: captureBlock(block),
-      };
-    }
-    const job = await chunkQueue
-      .add(jobId, {
-        chunk: this.batch.map((r: any) => this.toRequest(r)),
-        dateFormatA: this.dateFormatA,
-        pruneScore: this.pruneScore,
-        candidateNumber: this.candidateNumber,
-        esIndex: this.esIndex,
-        ...(captureSelected !== undefined && {captureSelected}),
-        ...(captureSelected && {captureJob: this.captureJob}),
-      }, {
-        attempts: 2,
-        jobId,
-        priority: this.job.opts.priority
-      })
-    const result = await job.waitUntilFinished(chunkEvents);
-    this.jobs.push({id: jobId, result});
-    try {
-      await job.remove();
-    } catch (err: any) {
-      log({removeChunkJobError: err instanceof Error ? err.message : 'failed to remove chunk job', jobId});
-    }
-    this.batch = [];
-  }
-
-  toRequest(record: Record): any {
-    const request: any = {
-      metadata: {
-        source: {},
-        sourceLineNumber: record.sourceLineNumber
+  private async writeProgress(): Promise<void> {
+    this.writingProgress = true;
+    while (this.pendingProgress) {
+      const progress = this.pendingProgress;
+      this.pendingProgress = undefined;
+      try {
+        await this.job.updateProgress(progress);
+      } catch {
+        log({code: 'CSV_PROGRESS_UPDATE_FAILED'});
       }
     }
-    Object.values(record.source).forEach((value: string, idx: number) => {
-      if (this.mapField[this.inputHeaders[idx]]) {
-        request[this.mapField[this.inputHeaders[idx]]] = jsonFields.includes(this.inputHeaders[idx]) ? JSON.parse(value) : value;
+    this.writingProgress = false;
+  }
+
+  private toRequest({source, sourceLineNumber}: {source: Record; sourceLineNumber: number}): any {
+    const request: any = {metadata: {source, sourceLineNumber}};
+    for (const [header, value] of Object.entries<string>(source)) {
+      const field = this.mapField[header];
+      if (!field) continue;
+      const code = jsonErrorCodes.get(field);
+      if (!code) {
+        request[field] = value;
+      } else if (value.trim()) {
+        request[field] = parseCsvJson(value, code, sourceLineNumber);
       }
-      request.metadata.source[this.inputHeaders[idx]] = value;
-    });
-    request.block = request.block
-      ? request.block
-      : this.job.data.block
-      ? JSON.parse(this.job.data.block)
-      : DEFAULT_BULK_BLOCK;
+    }
+    if (!this.hasBlockColumn) request.block = this.blockDefault;
     return request;
   }
 }
@@ -528,8 +604,210 @@ interface Options {
   [Key: string]: any;
 }
 
-// Preserve the upload's progress estimate. CR and LF are counted separately,
-// including the header and any line breaks within quoted CSV fields.
+type TerminalState = 'completed' | 'failed';
+const csvLifecycleVersion = 1;
+const cleanupInProgress = new Set<string>();
+
+export const readCsvJob = async (queue: Queue, id: string) => {
+  const initial = await queue.getJob(id);
+  const status = await initial?.getState();
+  // Terminal membership is irreversible. A cancellation that won before it is visible in the next hash read.
+  const job = status === 'completed' || status === 'failed' ? await queue.getJob(id) : initial;
+  return {job, status};
+};
+
+const patchCsvJobData = `
+  if redis.call('HGET', KEYS[1], 'data') ~= ARGV[1] then return -1 end
+  if ARGV[3] == 'active' then
+    if not redis.call('LPOS', KEYS[2], ARGV[4]) then return 0 end
+  elseif ARGV[3] ~= '' and not redis.call('ZSCORE', KEYS[2], ARGV[4]) then
+    return 0
+  end
+  redis.call('HSET', KEYS[1], 'data', ARGV[2])
+  return 1
+`;
+
+// Merge with current Redis data and check the BullMQ state in the same write.
+const patchJobData = async (id: string, state: 'active' | TerminalState | '',
+  patch: (data: Options) => Options | undefined): Promise<Options | undefined> => {
+  const redis = getRedisClient();
+  const key = jobQueue.toKey(id);
+  for (;;) {
+    const raw = await redis.hget(key, 'data');
+    if (!raw) return;
+    const data = JSON.parse(raw);
+    const changes = patch(data);
+    if (!changes) return;
+    const updated = {...data, ...changes};
+    const result = await redis.eval(patchCsvJobData, 2, key, state ? jobQueue.toKey(state) : key,
+      raw, JSON.stringify(updated), state, id);
+    if (result !== -1) return result === 1 ? updated : undefined;
+  }
+};
+
+const notifyJob = async (data: Options, event: 'completed' | 'failed' | 'deleted') => {
+  const messages = {
+    completed: "L'appariement est terminé",
+    failed: "Le traitement a échoué",
+    deleted: "Le fichier a été supprimé",
+  };
+  await sendJobUpdate(data.user, messages[event], data.randomKey);
+  if (data.webhook) await sendWebhook(data.webhook, event, data.randomKey);
+};
+
+// A failed unlink is retried after pipeline teardown, when no stream still owns a file.
+const confirmJobCleanup = async (job: Job, status: TerminalState, reportFailure = true): Promise<boolean> => {
+  if (job.data.filesDeletedOn || cleanupInProgress.has(job.id)) return false;
+  cleanupInProgress.add(job.id);
+  const files = [buildJobInput(job).file, jobFilePath(job.id, 'out')];
+  let unlinked = false;
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const removed = await Promise.all(files.map(async file => {
+        try {
+          await fs.promises.unlink(file);
+          unlinked = true;
+          return true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return true;
+          if (reportFailure) log({code: 'CSV_FILE_CLEANUP_FAILED'});
+          return false;
+        }
+      }));
+      if (removed.every(Boolean)) {
+        const data = await patchJobData(job.id, status, current => current.filesDeletedOn ? undefined : {
+          filesDeletedOn: Date.now(),
+          filesDeletionSource: unlinked ? 'unlink' : 'backfill',
+        });
+        if (data?.csvLifecycleVersion === csvLifecycleVersion && status === 'completed' &&
+          !data.cancelled && job.returnvalue !== stopJobError) {
+          await notifyJob(data, 'deleted');
+        }
+        return Boolean(data);
+      }
+      if (attempt < 2) await delay(100 * (attempt + 1), undefined, {ref: false});
+    }
+    throw new Error('CSV_FILE_CLEANUP_FAILED');
+  } finally {
+    cleanupInProgress.delete(job.id);
+  }
+};
+
+const jobExpiry = (job: Job, data: Options): number => {
+  const persistence = Number(data.tmpfilePersistence);
+  return (job.finishedOn ?? job.timestamp) + (persistence > 0 && Number.isFinite(persistence) ? persistence : 8 * 60 * 60_000);
+};
+
+const finishJob = async (job: Job, status: TerminalState) => {
+  if (!job) return;
+  try {
+    const data = await patchJobData(job.id, status, current =>
+      current.cancelled || current.csvOutcome === 'cancelled' || current.csvTerminalClaimed || job.returnvalue === stopJobError
+        ? undefined : {csvOutcome: status, csvTerminalClaimed: true});
+    if (status === 'failed' || !data) {
+      // A failed worker event can also be emitted for a retry.
+      if (await job.getState() === status && (status === 'failed' || isCancelled(await jobQueue.getJob(job.id)))) {
+        await confirmJobCleanup(job, status).catch(() => log({code: 'CSV_CLEANUP_STATUS_UPDATE_FAILED'}));
+      }
+    } else {
+      const expiresIn = jobExpiry(job, data) - Date.now();
+      // Longer retentions are handled by the periodic reconciler.
+      if (expiresIn <= 2_147_483_647) {
+        setTimeout(() => {
+          void confirmJobCleanup(job, 'completed').catch(() => log({code: 'CSV_CLEANUP_STATUS_UPDATE_FAILED'}));
+        }, Math.max(1, expiresIn)).unref();
+      }
+    }
+    if (data) await notifyJob(data, status);
+  } catch {
+    log({code: 'CSV_TERMINAL_UPDATE_FAILED'});
+  }
+};
+
+workerJobs.on('completed', (job: Job) => finishJob(job, 'completed'));
+workerJobs.on('failed', (job: Job) => finishJob(job, 'failed'));
+
+// The volume survives restarts. Each pass advances a bounded window over the history and volume.
+export const createCsvFileReconciler = () => {
+  const offsets = {completed: 0, failed: 0};
+  let directory: fs.Dir;
+  let directoryDone = false;
+  return async (): Promise<boolean> => {
+    if (!process.env.JOBS) return false;
+    let confirmed = 0;
+    let orphaned = 0;
+    let errors = 0;
+    const pageSize = 100;
+    try {
+      for (const status of ['completed', 'failed'] as const) {
+        const offset = offsets[status];
+        if (offset < 0) continue;
+        const jobs = await jobQueue.getJobs(status, offset, offset + pageSize - 1, true);
+        offsets[status] = jobs.length < pageSize ? -1 : offset + pageSize;
+        for (const job of jobs) {
+          try {
+            if (job.data.csvLifecycleVersion === csvLifecycleVersion && !job.data.csvOutcome) {
+              await patchJobData(job.id, status, current => current.csvOutcome ? undefined : {
+                csvOutcome: current.cancelled || isCancelled(job) ? 'cancelled' : status,
+              });
+            }
+            if (job.data.filesDeletedOn) continue;
+            if (status === 'completed' && !isCancelled(job) && Date.now() < jobExpiry(job, job.data)) continue;
+            if (await confirmJobCleanup(job, status)) confirmed++;
+          } catch {
+            errors++;
+          }
+        }
+      }
+      if (!directoryDone) {
+        directory ??= await fs.promises.opendir(process.env.JOBS);
+        for (let index = 0; index < pageSize; index++) {
+          const entry = await directory.read();
+          if (!entry) {
+            await directory.close();
+            directory = undefined;
+            directoryDone = true;
+            break;
+          }
+          const id = /^([a-f0-9]{64})\.(?:in|out)\.enc$/.exec(entry.name)?.[1];
+          if (!entry.isFile() || !id || uploadingJobs.has(id)) continue;
+          try {
+            if (!await jobQueue.getJob(id) && !uploadingJobs.has(id)) {
+              if (await removeJobFile(`${process.env.JOBS}/${entry.name}`, false)) orphaned++;
+              else errors++;
+            }
+          } catch {
+            errors++;
+          }
+        }
+      }
+    } catch {
+      errors++;
+      await directory?.close().catch(() => {});
+      directory = undefined;
+      directoryDone = true;
+      offsets.completed = offsets.failed = -1;
+    }
+    log({code: 'CSV_FILE_RECONCILIATION', confirmed, orphaned, errors});
+    const more = !directoryDone || offsets.completed >= 0 || offsets.failed >= 0;
+    if (!more) {
+      offsets.completed = offsets.failed = 0;
+      directoryDone = false;
+    }
+    return more;
+  };
+};
+
+export const startCsvFileReconciliation = (): void => {
+  const reconcile = createCsvFileReconciler();
+  const run = async () => {
+    const more = await reconcile();
+    setTimeout(() => { void run(); }, more ? 1000 : 5 * 60_000).unref();
+  };
+  void run();
+};
+
+// The progress estimate counts CR and LF separately, including inside quoted fields.
 export const countEstimatedLineBreaks = (buffer: Buffer): number => {
   let count = 0;
   for (const separator of ['\r', '\n']) {
@@ -542,53 +820,51 @@ export const countEstimatedLineBreaks = (buffer: Buffer): number => {
   return count;
 };
 
-workerJobs.on('completed', async (job: Job) => {
-    await sendJobUpdate(job.data.user, "L'appariement est terminé", job.data.randomKey);
-    if (job.data.webhook) {
-      await sendWebhook(job.data.webhook, 'completed', job.data.randomKey);
-    }
-    if (!stopJob.includes(job.id)) {
-      setTimeout(async () => {
-        fs.unlink(`${process.env.JOBS}/${job.id}.out.enc`, (err: Error) => {if (err) log({unlinkOutputDeleteError: err});});
-        await sendJobUpdate(job.data.user, "Le fichier a été supprimé", job.data.randomKey);
-        if (job.data.webhook) {
-          await sendWebhook(job.data.webhook, 'deleted', job.data.randomKey);
-        }
-      }, Number(job.data.tmpfilePersistence || "28800000")) // Delete results after 8 hour
-    }
-});
-
-workerJobs.on('failed', async (job: Job) => {
-    await sendJobUpdate(job.data.user, "Le traitement a échoué", job.data.randomKey);
-    if (job.data.webhook) {
-      await sendWebhook(job.data.webhook, 'failed', job.data.randomKey);
-    }
-});
-
 export const csvHandle = async (request: Request, options: Options, accessLog?: SearchAccessLog): Promise<any> => {
   // Use hash key index
   const jobId = crypto.createHash('sha256').update(options.randomKey).digest('hex');
-  const gzipStream =  createGzip();
-  const encryptStream =  crypto.createCipheriv('aes-256-cbc', pbkdf2(options.randomKey), encryptioniv);
-  const writeStream: any = fs.createWriteStream(`${process.env.JOBS}/${jobId}.in.enc`)
   const jobsActive = await jobQueue.getJobs(['active', 'prioritized', 'wait'], 0, 100, true);
-  const jobsUser = jobsActive.filter((job: any) => job.data.user === options.user);
+  const jobsUser = jobsActive.filter(job => job.data.user === options.user && !isCancelled(job));
   if ((jobsUser && jobsUser.length === 0) || (options.user === process.env.BACKEND_TOKEN_USER)) {
-    const readStream = new Readable().on('data', (buffer: Buffer) => {
+    const readStream = Readable.from([(request.files as Express.Multer.File[])[0].buffer]).on('data', (buffer: Buffer) => {
       options.totalRows += countEstimatedLineBreaks(buffer);
     });
-    pipelineAsync(readStream, gzipStream, encryptStream, writeStream);
-    readStream.push((request.files as any)[0].buffer);
-    readStream.push(null);
-    await finishedAsync(writeStream);
-    const inputFile = `${process.env.JOBS}/${jobId}.in.enc`;
-    const priority = Math.round(options.totalRows/1000)+1;
-    // Matching runs in the queue worker. Only index resolution runs in this request.
-    const esIndex = await resolveConcreteIndex(undefined, accessLog);
-    await jobQueue.add(jobId,
-      {...options, inputFile, inputSize: options.totalRows, priority, esIndex},
-      {jobId, priority}
-    )
+    const inputFile = jobFilePath(jobId, 'in');
+    uploadingJobs.add(jobId);
+    try {
+      let esIndex: string;
+      try {
+        await pipeline(
+          readStream,
+          createGzip(),
+          crypto.createCipheriv('aes-256-cbc', pbkdf2(options.randomKey), encryptioniv),
+          fs.createWriteStream(inputFile),
+        );
+        // Matching runs in the queue worker. Only index resolution runs in this request.
+        esIndex = await resolveConcreteIndex(undefined, accessLog);
+      } catch {
+        await removeJobFile(inputFile);
+        const failure = new CsvFailure('CSV_PROCESSING_FAILED');
+        log({code: failure.code});
+        request.res.status(500).send(csvFailureResponse(failure));
+        return;
+      }
+      const priority = Math.round(options.totalRows/1000)+1;
+      try {
+        await jobQueue.add(jobId,
+          {...options, csvLifecycleVersion, inputFile, inputSize: options.totalRows, priority, esIndex},
+          {jobId, priority}
+        );
+      } catch {
+        // A lost acknowledgement may leave a valid job. Remove the file only after a successful lookup.
+        if (!await jobQueue.getJob(jobId)) {
+          await removeJobFile(inputFile);
+          throw new CsvFailure('CSV_PROCESSING_FAILED');
+        }
+      }
+    } finally {
+      uploadingJobs.delete(jobId);
+    }
     await sendJobUpdate(options.user, "L'appariement a bien commencé", options.randomKey);
     if (options.webhook) {
       await sendWebhook(options.webhook, 'started', options.randomKey);
@@ -600,113 +876,167 @@ export const csvHandle = async (request: Request, options: Options, accessLog?: 
   }
 }
 
-export const returnBulkResults = async (response: Response, id: string, outputFormat: string, order: string): Promise<void> => {
+const streamDownload = async (
+  response: Response, streams: Readable[], contentType: string, job: Job
+): Promise<void> => {
+  const output = new PassThrough();
+  const controller = new AbortController();
+  const disconnect = () => controller.abort();
+  response.once('close', disconnect);
+  const finished = pipeline([...streams, output], {signal: controller.signal});
+  // The iterator observes stream errors. Handle the pipeline rejection while the iterator drains.
+  void finished.catch(() => {});
+  const setHeaders = () => {
+    response.setHeader('Content-Type', contentType);
+    response.setHeader('Job', JSON.stringify(formatJob(job)));
+  };
+  try {
+    for await (const chunk of output) {
+      if (!response.headersSent) setHeaders();
+      if (!response.write(chunk)) await once(response, 'drain', {signal: controller.signal});
+    }
+    await finished;
+    if (!response.headersSent) setHeaders();
+    response.end();
+  } finally {
+    response.off('close', disconnect);
+    controller.abort();
+    await finished.catch(() => {});
+  }
+};
+
+const decryptedCsvFile = (file: string, key: string) => {
+  const decipher = crypto.createDecipheriv('aes-256-cbc', pbkdf2(key), encryptioniv);
+  return [fs.createReadStream(file), decipher, createGunzip()] as const;
+};
+
+export const readStoredCsvHeaders = async (job: Job, status: string): Promise<string[]> => {
+  if (status === 'completed') {
+    try {
+      const [file, decipher, unzip] = decryptedCsvFile(jobFilePath(job.id, 'out'), job.data.randomKey);
+      const lines = ToLinesStream();
+      const finished = pipeline(file, decipher, unzip.setEncoding('utf8'), lines).catch(() => {});
+      try {
+        for await (const line of lines) {
+          const header: unknown = JSON.parse(String(line))?.metadata?.header;
+          return Array.isArray(header) ? header.filter(value => typeof value === 'string') : [];
+        }
+        return [];
+      } finally {
+        lines.destroy();
+        await finished;
+      }
+    } catch {
+      return [];
+    }
+  }
+  try {
+    const encoding = resolveCsvEncoding(job.data.encoding);
+    if (!encoding) return [];
+    const [file, decipher, unzip] = decryptedCsvFile(buildJobInput(job).file, job.data.randomKey);
+    const finished = pipeline(file, decipher, unzip).catch(() => {});
+    try {
+      return await readCsvHeaders(unzip, {...job.data, encoding});
+    } finally {
+      unzip.destroy();
+      await finished;
+    }
+  } catch {
+    return [];
+  }
+};
+
+export const returnBulkResults = async (response: Response, id: string, outputFormat: 'csv' | 'json', order: string): Promise<void> => {
   const jobId = crypto.createHash('sha256').update(id).digest('hex');
-  const job: any = await jobQueue.getJob(jobId);
-  const jobsActive = await jobQueue.getJobs(['active'], 0, 100, true);
-  const jobStatus = await job.getState();
+  const {job, status: jobStatus} = await readCsvJob(jobQueue, jobId);
+  if (job && isCancelled(job)) {
+    response.status(400).send({msg: 'Job was cancelled'});
+    return;
+  }
   if (job && jobStatus === 'completed') {
     try {
-      if (stopJob.includes(job.id)) {
-        if (stopJobReason.map(reason => reason.id).includes(job.id)) {
-          response.status(400).send({msg: stopJobReason.find(reason => reason.id === job.id).msg});
-          return
-          // return {msg: stopJobReason.find(reason => reason.id === job.id).msg}
-        } else {
-          response.status(400).send({msg: `Job ${id} was cancelled`});
-          return
-          // return {msg: `Job ${id} was cancelled`};
-        }
-      }
-      const size = fs.statSync(`${process.env.JOBS}/${jobId}.out.enc`).size;
+      const file = jobFilePath(jobId, 'out');
+      const {size} = await fs.promises.stat(file);
       let sourceHeader: any;
       let mapping: any;
-      const decryptStream = crypto.createDecipheriv('aes-256-cbc', pbkdf2(id), encryptioniv);
-      const dataStream = fs.createReadStream(`${process.env.JOBS}/${jobId}.out.enc`)
-        .pipe(decryptStream)
-        .on('error', (e: any) => log({decryptGetResultsError: e, jobId}))
-        .pipe(createGunzip())
-        .on('error', (e: any) => log({gunzipGetResultsError: e, jobId}))
+      const resultStreams = () => {
+        const [input, decipher, unzip] = decryptedCsvFile(file, id);
+        return [input, decipher, unzip.setEncoding('utf8'), ToLinesStream()];
+      };
       if (size === 0) {
-        // return {msg: 'Empty results'}
         response.send({msg: 'Empty results'})
       } else if (outputFormat === 'json') {
-        response.setHeader('Content-Type', 'application/json');
-        response.setHeader('Job', JSON.stringify(formatJob(job)));
-        dataStream
-          .pipe(ToLinesStream())
-          .on('error', (e: any) => log({toLinesStream: e.toString(), jobId}))
-          .pipe(ToJsonStream())
-          .on('error', (e: any) => log({toJsonStream: e.toString(), jobId}))
-          .pipe(response)
-        await finishedAsync(dataStream);
-      } else if (outputFormat === 'csv') {
-        response.setHeader('Content-Type', 'text/csv');
-        response.setHeader('Job', JSON.stringify(formatJob(job)));
-        // pipe csvstream write to res
-        dataStream
-          .pipe(ToLinesStream())
-          .on('error', (e: any) => log({toLinesGetResultsError: e, jobId}))
-          .pipe(JsonParseStream())
-          .on('error', (e: any) => log({jsonParseGetResultsError: e.toString(), jobId}))
-          .pipe(new Transform({
+        await streamDownload(response, [...resultStreams(), ToJsonStream()], 'application/json', job);
+      } else {
+        await streamDownload(response, [
+          ...resultStreams(),
+          JsonParseStream(),
+          new Transform({
             objectMode: true,
-            transform(row: any, encoding: string, cb: any) {
-              if (sourceHeader === undefined) {
-                sourceHeader = row.metadata.header;
-                // write header, bypassing fast-csv methods
-                const mapped = [...sourceHeader, 'sourceLineNumber', ...resultsHeader.map(h => h.label.replace(/\.location/, ''))]
-                if (order) {
-                  mapping = resultsHeader.map((el, start) => {
-                    if (el.id && row.metadata.header.some((x:any) => (row.metadata.mapping[x] && row.metadata.mapping[x] === el.id))) {
-                      return { start, end: row.metadata.header.findIndex((x:any) => (row.metadata.mapping[x] && row.metadata.mapping[x] === el.id)) }
-                    }
-                  }).filter((x:any) => x)
-                  mapping.forEach((item: any, initial: number) => {
-                    mapped.splice(item.end + initial - (initial%2), 0, mapped[sourceHeader.length + item.start + 1])
-                    mapped.splice(sourceHeader.length + item.start + 2, 1)
-                  })
+            transform: (row: any, encoding: string, cb: TransformCallback) => {
+              let mapped: string[];
+              try {
+                if (sourceHeader === undefined) {
+                  sourceHeader = row.metadata.header;
+                  // Write the header without fast-csv's header inference.
+                  mapped = [...sourceHeader, 'sourceLineNumber', ...resultsHeader.map(h => h.label.replace(/\.location/, ''))];
+                  if (order) {
+                    mapping = resultsHeader.map((el, start) => {
+                      if (el.id && row.metadata.header.some((x:any) => (row.metadata.mapping[x] && row.metadata.mapping[x] === el.id))) {
+                        return { start, end: row.metadata.header.findIndex((x:any) => (row.metadata.mapping[x] && row.metadata.mapping[x] === el.id)) };
+                      }
+                    }).filter((x:any) => x);
+                  }
+                } else {
+                  if (!row.score) row.sex = '';
+                  mapped = [...sourceHeader.map((key: string) => row.metadata.source[key]),
+                    row.metadata.sourceLineNumber,
+                    ...resultsHeader.map(key => prettyString(jsonPath(row, key.label)))];
                 }
-                this.push(mapped)
-              } else {
-                if (!row.score) row.sex = '';
-                const mapped = [...sourceHeader.map((key: string) => row.metadata.source[key]),
-                  row.metadata.sourceLineNumber,
-                  ...resultsHeader.map(key => prettyString(jsonPath(row, key.label)))];
-                if (order) {
+                if (mapping) {
                   mapping.forEach((item: any, initial: number) => {
-                    mapped.splice(item.end + initial - (initial%2), 0, mapped[sourceHeader.length + item.start + 1])
-                    mapped.splice(sourceHeader.length + item.start + 2, 1)
-                  })
+                    mapped.splice(item.end + initial - (initial%2), 0, mapped[sourceHeader.length + item.start + 1]);
+                    mapped.splice(sourceHeader.length + item.start + 2, 1);
+                  });
                 }
-                this.push(mapped);
+              } catch {
+                cb(new CsvFailure('CSV_PROCESSING_FAILED'));
+                return;
               }
-              cb();
+              cb(null, mapped);
             }
-          }))
-          .on('error', (e: any) => log({addHeaderGetResultsError: e, jobId}))
-          .pipe(format({
+          }),
+          format({
             headers: false,
             writeHeaders: false,
             delimiter: job.data.sep
-          }))
-          .on('error', (e: any) => log({formatCsvGetResultsError: e, jobId}))
-          .pipe(response)
-          .on('error', (e: any) => log({httpGetResultsError: e, jobId}));
-        await finishedAsync(dataStream);
-      } else {
-        response.send({msg: 'Not available format'})
+          }),
+        ], 'text/csv', job);
       }
-    } catch(e) {
-      response.send({msg: 'Job succeeded but results expired'})
+    } catch (error) {
+      if (response.destroyed) return;
+      if (response.headersSent) {
+        log({code: 'CSV_RESULTS_READ_FAILED'});
+        response.destroy();
+      } else if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        response.send({msg: 'Job succeeded but results expired'});
+      } else {
+        const failure = new CsvFailure('CSV_RESULTS_READ_FAILED');
+        log({code: failure.code});
+        response.status(400).send({status: 'failed', ...csvFailureResponse(failure)});
+      }
     }
   } else if (job && jobStatus === 'failed') {
-    response.status(400).send({status: jobStatus, msg: job.stacktrace.join(' ')});
+    const failure = readCsvFailure(job.failedReason, 'CSV_PROCESSING_FAILED');
+    response.status(400).send({status: jobStatus, ...csvFailureResponse(failure)});
     return
   } else if (job && jobStatus === 'active') {
     response.send({status: 'active', id, progress: job.progress});
   } else if (job && ['wait', 'prioritized'].includes(jobStatus)) {
-    const jobsWaiting = await jobQueue.getJobs(['wait', 'prioritized'], 0, 100, true);
+    const [jobsWaiting, jobsActive] = await Promise.all([
+      jobQueue.getJobs(['wait', 'prioritized'], 0, 100, true),
+      jobQueue.getJobs(['active'], 0, 100, true),
+    ]);
     const remainingRowsActive = jobsActive.map((val: any) => {
       const remainingRows = ((100.0 - val.progress.percentage) * val.progress.rows) / val.progress.percentage
       return {priority: val.opts.priority, progress: val.progress.percentage, remainingRows, rows: val.progress.rows}
@@ -731,39 +1061,25 @@ export const returnBulkResults = async (response: Response, id: string, outputFo
   }
 }
 
-export const deleteThreadJob = async (response: Response, id: string): Promise<void> => {
+export const deleteThreadJob = async (response: Response, id: string, user: {user: string; scopes: string[]}): Promise<void> => {
   const jobId = crypto.createHash('sha256').update(id).digest('hex');
-  let job: any= await jobQueue.getJob(jobId)
-  if (!job) {
-    job = await jobQueue.getJob(id)
+  const job = await jobQueue.getJob(jobId) ?? await jobQueue.getJob(id);
+  if (!job || (job.data.user !== user?.user && !user?.scopes?.includes('admin'))) {
+    response.send({msg: 'no job found'});
+    return;
   }
-  const jobStatus = await job.getState();
-  if (job && jobStatus === 'active') {
-    stopJob.push(job.id);
-    setTimeout(() => {
-      job.remove()
-      // lazily remove encrypted files
-      fs.unlink(`${process.env.JOBS}/${jobId}.out.enc`, (e) => {
-        if (e) {
-          log({unlinkOutputDeleteError: e, jobId})
-        }
-      });
-      fs.unlink(`${process.env.JOBS}/${jobId}.in.enc`, (e) => {
-        if (e) {
-          log({unlinkInputDeleteError: e, jobId})
-        }
-      });
-    }, 2000);
-    response.send({msg: `Job ${id} cancelled`})
-  } else if (job) {
-    if (stopJob.includes(job.id)) {
-      response.send({msg: `Job ${id} already cancelled`})
-    } else {
-      response.send({msg: `job is ${jobStatus as string}`})
-    }
-  } else {
-    response.send({msg: 'no job found'})
+  const cancelled = await patchJobData(job.id, 'active', data => data.cancelled || data.csvOutcome
+    ? undefined : {cancelled: true, csvOutcome: 'cancelled'});
+  if (cancelled) {
+    runningJobs.get(job.id)?.abort();
+    response.send({msg: 'Job cancelled'});
+    return;
   }
+  const {job: current, status} = await readCsvJob(jobQueue, job.id);
+  if (current && (status === 'failed' || (status === 'completed' && isCancelled(current)))) {
+    await confirmJobCleanup(current, status).catch(() => log({code: 'CSV_CLEANUP_STATUS_UPDATE_FAILED'}));
+  }
+  response.send({msg: isCancelled(current) ? 'Job already cancelled' : `job is ${status ?? 'unknown'}`});
 }
 
 interface JobInput {
@@ -771,11 +1087,6 @@ interface JobInput {
   file: string;
   size: number;
   priority: number
-}
-
-interface StopJobReason {
-  id: string;
-  msg: string;
 }
 
 interface Json {
