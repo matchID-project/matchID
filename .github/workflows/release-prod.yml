@@ -190,12 +190,23 @@ jobs:
             fi
             sleep 10
           done
-          # containerd may report either the index or the platform manifest digest.
-          ui_digests=$(jq -ce '[.digest, .manifests[]?.digest] | map(select(type == "string" and startswith("sha256:"))) | select(length > 0)' <<< "$ui_manifest")
+          # CRI image IDs can identify the image index, platform manifest or image config.
+          ui_index_digest=$(jq -er '.digest | select(startswith("sha256:"))' <<< "$ui_manifest")
+          ui_platform_digests=$(jq -er '
+            if has("manifests") then [.manifests[] | select(.platform.os == "linux") | .digest]
+            else [.digest] end | select(length > 0) | .[]
+          ' <<< "$ui_manifest")
+          ui_digests=("$ui_index_digest")
+          while IFS= read -r digest; do
+            config_digest=$(docker buildx imagetools inspect "matchid/deces-ui@$digest" --raw |
+              jq -er '.config.digest | select(startswith("sha256:"))')
+            ui_digests+=("$digest" "$config_digest")
+          done <<< "$ui_platform_digests"
+          ui_digests_json=$(printf '%s\n' "${ui_digests[@]}" | jq -Rsc 'split("\n") | map(select(length > 0)) | unique')
           {
             echo "deces_ui_image_version=$ui_version"
             echo "deces_backend_image_version=$backend_version"
-            echo "deces_ui_image_digests=$ui_digests"
+            echo "deces_ui_image_digests=$ui_digests_json"
           } >> "$GITHUB_OUTPUT"
 
   ensure-matchid-backend-image-prod:
@@ -601,8 +612,8 @@ jobs:
                 [.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running"
                   and any(.spec.containers[]; .name == "deces-ui" and .image == $image))
                   | .status.containerStatuses[]? | select(.name == "deces-ui" and .ready and .state.running != null)
-                  | .imageID as $id | select(any($digests[]; . as $digest | $id == $digest or ($id | endswith("@" + $digest))))
-                  | $id] | select(length > 0) | .[]'
+                  | (.imageID // "" | split("@") | last | split("://") | last) as $digest
+                  | select($digests | index($digest)) | .imageID] | select(length > 0) | .[]'
             kubectl -n "$NAMESPACE" rollout status deploy/deces-backend --timeout=10m
             kubectl -n "$NAMESPACE" rollout status ds/matchid-log-forwarder --timeout=5m
           fi
