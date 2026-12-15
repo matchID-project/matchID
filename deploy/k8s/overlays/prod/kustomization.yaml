@@ -6,7 +6,6 @@ namespace: matchid-prod
 resources:
   - ../../base
   - backend-data.pvc.yaml
-  - elasticsearch-restore.job.yaml
   - log-forwarder.configmap.yaml
   - log-forwarder.daemonset.yaml
 
