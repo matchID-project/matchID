@@ -2,6 +2,7 @@
 const path = require('path');
 const { test, expect } = require('@playwright/test');
 const { getOtp } = require('../helpers/maildev');
+const { waitForJobEnd, expectNamedMatch } = require('../helpers/link-session');
 
 const csvFile = path.join(__dirname, '..', 'fixtures', 'wikidata-deces-2020-m01.csv');
 
@@ -35,13 +36,8 @@ test.describe('bulk matching (/link)', () => {
 
     await test.step('start the job and wait for matched rows', async () => {
       await page.locator('button.rf-btn:has-text("Valider")').first().click();
-      const outcome = await page.waitForFunction(() => {
-        const text = document.body.innerText;
-        if (text.includes('Le traitement a échoué')) return 'failed';
-        return text.includes('Costes') ? 'matched' : false;
-      }, null, { timeout: 60_000, polling: 1_000 });
-      expect(await outcome.jsonValue()).toBe('matched');
-      await expect(page.getByText('Costes').first()).toBeVisible();
+      expect(await waitForJobEnd(page)).toBe('results');
+      await expectNamedMatch(page, 'Costes');
     });
   });
 });

@@ -3,9 +3,10 @@ import { Person, Location, Name, RequestField, ScoreParams } from './models/enti
 import { distance } from 'fastest-levenshtein';
 import damlev from 'damlev';
 import * as fuzz from "fuzzball";
-import { dateTransformMask, isDateRange, isDateLimit, dateTransform } from './masks';
+import { dateTransformMask, isDateRange, isDateLimit, dateTransform, dateExpressionTransform } from './masks';
 import soundex from '@jollie/soundex-fr';
 import loggerStream from './logger';
+import { safeCsvRow } from './csvFailure';
 import timer from './timer';
 import { communesDict, cityNorm, applyRegex, normalize } from './communes';
 
@@ -561,13 +562,14 @@ const scoreDateRaw = (dateRangeA: any, dateStringB: string, foreignDate: boolean
         const dr = isDateRange(dateRangeA) || isDateLimit(dateRangeA);
         if (dr) {
             if (['>','<'].indexOf(dr[1])>=0) {
-                return ((dr[1] === '>') ? (dr[2] <= dateStringB) : (dr[2] >= dateStringB)) ? uncertainDateScore : minDateScore;
+                return (dr[1] === '>' ? dr[2].padEnd(8, '0') <= dateStringB : dr[2].padEnd(8, '9') >= dateStringB)
+                    ? uncertainDateScore : minDateScore;
             } else {
                 const dateArrayA = [dr[1],dr[2]];
                 if (dateArrayA[0] === dateArrayA[1]) {
                     return scoreDateRaw(dateArrayA[0], dateStringB, foreignDate, event, explain);
                 }
-                return ((dateArrayA[0] <= dateStringB) && (dateArrayA[1] >= dateStringB))
+                return ((dateArrayA[0].padEnd(8, '0') <= dateStringB) && (dateArrayA[1].padEnd(8, '9') >= dateStringB))
                     ? uncertainDateScore
                     : (/(^0000|0000$)/.test(dateStringB) ? uncertainDateScore : minDateScore);
             }
@@ -613,16 +615,7 @@ let scoreDate = (dateRangeA: any, dateStringB: string, dateFormatA: string, date
     }
     let dateRangeATransformed = dateRangeA;
     dateStringB = dateFormatB ? dateTransform(dateStringB, dateFormatB, "yyyyMMdd") : dateStringB;
-    if (dateFormatA) {
-        const dr = isDateRange(dateRangeA);
-        if (!dr) {
-          const dl = isDateLimit(dateRangeA);
-          dateRangeATransformed = dl ? `${dl[1]}${dateTransform(dl[2], dateFormatA, "yyyyMMdd")}`
-            : dateTransform(dateRangeA, dateFormatA, "yyyyMMdd");
-        } else {
-            dateRangeATransformed = `${dateTransform(dr[1], dateFormatA, "yyyyMMdd")}-${dateTransform(dr[2], dateFormatA, "yyyyMMdd")}`;
-        }
-    }
+    if (dateFormatA) dateRangeATransformed = dateExpressionTransform(dateRangeA, dateFormatA, "yyyyMMdd");
     return 0.01 * Math.round((scoreDateRaw(dateRangeATransformed, dateStringB, foreignDate, event, explain) ** datePenalty) * 100);
 }
 
@@ -770,7 +763,7 @@ export const personFromRequest = (item: RequestBody): Person => {
         ...item.birthCountry && { country: item.birthCountry },
         ...item.birthGeoPoint && { latitude: item.birthGeoPoint.latitude, longitude: item.birthGeoPoint.longitude }
     }}}},
-    ...(item.deathDate || item.deathCity || item.deathLocationCode || item.deathDepartment || item.deathCountry ) && { death: {
+    ...(item.deathDate || item.lastSeenAliveDate || item.deathCity || item.deathLocationCode || item.deathDepartment || item.deathCountry ) && { death: {
       // deathDate has priority over lastSeenAliveDate
       ...item.lastSeenAliveDate && { date: `>${item.lastSeenAliveDate}`},
       ...item.deathDate && { date: item.deathDate as string },
@@ -808,16 +801,12 @@ export const scoreResults = (request: RequestBody, results: Person[], params: Sc
                         ((result.scores.birthDate && result.scores.birthDate.score === 1) ? 1 : 0) +
                         ((result.scores.birthLocation && result.scores.birthLocation.score >= perfectScoreThreshold) ? 1 : 0)
                     result.scores.score =  round(scoreReduce(result.scores, true) ** (requestMeaningArgsNumber/(0.5 * perfectScores + Object.keys(result.scores).length || 1)));
-                } catch(err) {
+                } catch {
                     loggerStream.write(JSON.stringify({
                         backend: {
                             "server-date": new Date(Date.now()).toISOString(),
-                            error: {
-                                name: err.name,
-                                message: err.message,
-                                stack: err.stack,
-                                request
-                            }
+                            code: 'SCORING_FAILED',
+                            row: safeCsvRow(request.metadata?.sourceLineNumber)
                         }
                     }));
                     result.scores = {};

@@ -15,22 +15,6 @@ export const getClient = (): Client => {
   if (!esClientInstance) {
     esClientInstance = new Client(config);
 
-    const logError = (error: Error, context: string): void => {
-      loggerStream.write(JSON.stringify({
-        backend: {
-          "server-date": new Date(Date.now()).toISOString(),
-          elasticsearchError: error.message || error.toString(),
-          elasticsearchStack: error.stack,
-          msg: `Elasticsearch ${context} error`
-        }
-      }));
-    };
-
-    process.on('unhandledRejection', (error: Error) => {
-      if (error.message.includes('elasticsearch')) {
-        logError(error, 'unhandled');
-      }
-    });
   }
   return esClientInstance;
 };
@@ -48,12 +32,10 @@ export const checkClientHealth = async (): Promise<boolean> => {
     const esClient = getClient();
     await esClient.ping();
     return true;
-  } catch (error) {
+  } catch {
     loggerStream.write(JSON.stringify({
       backend: {
         "server-date": new Date(Date.now()).toISOString(),
-        elasticsearchError: error instanceof Error ? error.message || error.toString() : String(error),
-        elasticsearchStack: error instanceof Error ? error.stack : undefined,
         msg: "Elasticsearch health check failed"
       }
     }));
@@ -84,13 +66,11 @@ export const resolveConcreteIndex = async (index = getSearchIndex(), accessLog?:
       concreteIndices.sort();
       return concreteIndices[concreteIndices.length - 1];
     }
-  } catch (error) {
+  } catch {
     loggerStream.write(JSON.stringify({
       backend: {
         "server-date": new Date(Date.now()).toISOString(),
-        elasticsearchError: error instanceof Error ? error.message || error.toString() : String(error),
-        elasticsearchStack: error instanceof Error ? error.stack : undefined,
-        msg: `Elasticsearch alias resolution failed for ${index}; using configured index`
+        msg: "Elasticsearch alias resolution failed; using configured index"
       }
     }));
   }

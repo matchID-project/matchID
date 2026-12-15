@@ -6,9 +6,10 @@ vi.mock('bullmq', () => ({
       add: vi.fn(),
       getJobs: vi.fn(),
       getJob: vi.fn(),
+      on: vi.fn(),
     };
   }),
-  QueueEvents: vi.fn(),
+  QueueEvents: class { on = vi.fn(); },
   Worker: vi.fn(function () {
     return {
       on: vi.fn(),

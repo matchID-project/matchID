@@ -146,8 +146,9 @@ export const hitCount = (response?: Pick<estypes.SearchResponse, '_shards' | 'hi
   return Number.isFinite(value) ? value : undefined;
 };
 
-export const recordEngineTime = (accessLog: SearchAccessLog | undefined, startedAt: number | undefined): void => {
-  if (accessLog && startedAt !== undefined) {
-    accessLog.engineTimeMs = (accessLog.engineTimeMs ?? 0) + (performance.now() - startedAt);
-  }
+export const recordEngineTime = (accessLog: SearchAccessLog | undefined, startedAt: number | undefined): number | undefined => {
+  if (startedAt === undefined) return undefined;
+  const elapsed = performance.now() - startedAt;
+  if (accessLog) accessLog.engineTimeMs = (accessLog.engineTimeMs ?? 0) + elapsed;
+  return elapsed;
 };

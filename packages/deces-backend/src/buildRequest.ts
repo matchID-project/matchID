@@ -1,18 +1,8 @@
-import loggerStream from './logger';
 import { Sort } from './models/entities';
 import { RequestInput } from './models/requestInput';
 import { BodyResponse, ScrolledResponse } from './models/body';
 import { fuzzyTermQuery, matchQuery, prefixQuery } from './queries';
-import { isDateRange, isDateLimit, sortTransformationMask } from './masks';
-
-const log = (json:any) => {
-  loggerStream.write(JSON.stringify({
-    "backend": {
-      "server-date": new Date(Date.now()).toISOString(),
-      ...json
-    }
-  }));
-}
+import { sortTransformationMask } from './masks';
 
 const buildMatch = (requestInput: RequestInput) => {
   if (requestInput.block) {
@@ -38,11 +28,13 @@ const buildAdaptativeBlockMatch = (searchInput: RequestInput) => {
     if (searchInput.name.value.legal) {
       queryShould = [...queryShould, matchQuery('NOM', searchInput.name.value.legal as string, false, false)]
     }
-    if (searchInput.birthDate && searchInput.birthDate.value && (typeof(searchInput.birthDate.mask.transform(searchInput.birthDate.value, searchInput.dateFormat)) === 'string')) {
-      if (isDateRange(searchInput.birthDate.value as string) || isDateLimit(searchInput.birthDate.value as string)) {
+    const birthDate = searchInput.birthDate;
+    if (birthDate?.value) {
+      const value = birthDate.mask.transform(birthDate.value) as string | string[];
+      if (Array.isArray(value)) {
         queryMust = [
           ...queryMust,
-          searchInput.birthDate.query(searchInput.birthDate.field, searchInput.birthDate.mask.transform(searchInput.birthDate.value, searchInput.dateFormat) as string, false, true)
+          birthDate.query(birthDate.field, value, false, true)
         ];
       } else {
         queryMust = [
@@ -50,8 +42,8 @@ const buildAdaptativeBlockMatch = (searchInput: RequestInput) => {
           {
             bool: {
               should: [
-                fuzzyTermQuery(searchInput.birthDate.field as string, searchInput.birthDate.mask.transform(searchInput.birthDate.value, searchInput.dateFormat) as string, 1, false),
-                prefixQuery(searchInput.birthDate.field as string, (searchInput.birthDate.mask.transform(searchInput.birthDate.value, searchInput.dateFormat) as string).substring(0,4), false, false)
+                fuzzyTermQuery(birthDate.field as string, value, 1, false),
+                prefixQuery(birthDate.field as string, value.substring(0,4), false, false)
               ],
 
               minimum_should_match: 1
@@ -59,21 +51,21 @@ const buildAdaptativeBlockMatch = (searchInput: RequestInput) => {
           }
         ];
         queryShould = [...queryShould,
-          matchQuery(searchInput.birthDate.field as string, searchInput.birthDate.mask.transform(searchInput.birthDate.value, searchInput.dateFormat) as string, false, false),
+          matchQuery(birthDate.field as string, value, false, false),
         ];
       }
-    } else {
-      log({error: "Bad birthDate parsing"});
     }
-    if (searchInput.deathDate && searchInput.deathDate.value) {
-      if (isDateRange(searchInput.deathDate.value as string) || isDateLimit(searchInput.deathDate.value as string)) {
+    const deathDate = searchInput.deathDate;
+    if (deathDate?.value) {
+      const value = deathDate.mask.transform(deathDate.value) as string | string[];
+      if (Array.isArray(value)) {
         queryMust = [
           ...queryMust,
-          searchInput.deathDate.query(searchInput.deathDate.field, searchInput.deathDate.mask.transform(searchInput.deathDate.value, searchInput.dateFormat) as string, false, true)
+          deathDate.query(deathDate.field, value, false, true)
         ];
       } else {
         /* dont add must query for death date as it will slow down query, but rank first strict matching*/
-        queryShould = [...queryShould, matchQuery(searchInput.deathDate.field as string, searchInput.deathDate.mask.transform(searchInput.deathDate.value, searchInput.dateFormat) as string, false, false)]
+        queryShould = [...queryShould, matchQuery(deathDate.field as string, value, false, false)]
       }
     }
     return {
