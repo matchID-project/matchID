@@ -38,6 +38,9 @@ REMOTE_APP_BRANCH ?= ${GIT_BRANCH}
 REMOTE_APP_PATH ?= ${APP_GROUP}/${REMOTE_APP_REPOSITORY}
 REMOTE_APP_MAKE_PATH ?= ${REMOTE_APP_PATH}
 REMOTE_CONFIG_TARGET ?= config
+REMOTE_GIT_COMMIT ?=
+REMOTE_GIT_ALLOW_GENERATED_FILES ?= false
+EXPECTED_DATAPREP_VERSION ?=
 
 export DOCKER_USERNAME=$(shell echo ${APP_GROUP} | tr '[:upper:]' '[:lower:]')
 export DC_DIR=${APP_PATH}
@@ -955,7 +958,9 @@ config-rclone: ${CONFIG_RCLONE_FILE}
 
 rclone-get-catalog: ${CONFIG_RCLONE_FILE} ${DATA_DIR}
 	@echo getting ${STORAGE_BUCKET} catalog from ${RCLONE_PROVIDER} API
-	@${RCLONE} -q ${RCLONE_OPTS} ls ${RCLONE_PROVIDER}:${STORAGE_BUCKET} | awk '{print $$NF}' | egrep '^${FILES_PATTERN}$$' | sort > ${CATALOG}
+	@set -o pipefail; \
+	${RCLONE} -q ${RCLONE_OPTS} ls ${RCLONE_PROVIDER}:${STORAGE_BUCKET} | awk '{print $$NF}' | \
+		{ grep -E '^${FILES_PATTERN}$$' || [ $$? -eq 1 ]; } | sort > "${CATALOG}"
 
 datagouv-to-rclone: rclone-get-catalog datagouv-get-files
 	@for file in $$(ls ${DATA_DIR} | egrep '^${FILES_PATTERN}$$' | grep -v tmp.list);do\
@@ -1207,7 +1212,7 @@ datagouv-get-files: ${DATAGOUV_CATALOG}
 		echo no new file downloaded from datagouv;\
 	fi
 
-remote-config-proxy: ${CONFIG_DIR} ${CLOUD_FIRST_USER_FILE}
+remote-config-proxy: $(if ${REMOTE_GIT_COMMIT},remote-checkouts-preflight) ${CONFIG_DIR} ${CLOUD_FIRST_USER_FILE}
 	@if [ ! -f "${CONFIG_REMOTE_PROXY_FILE}" ]; then\
 		if [ ! -z "${remote_http_proxy}" ]; then\
 			H=$$(tr -d '\r\n[:space:]' < ${CLOUD_HOST_FILE});\
@@ -1237,7 +1242,32 @@ remote-config-proxy: ${CONFIG_DIR} ${CLOUD_FIRST_USER_FILE}
 		touch ${CONFIG_REMOTE_PROXY_FILE};\
 	fi;
 
-${CONFIG_REMOTE_FILE}: cloud-instance-up remote-config-proxy ${CONFIG_DIR}
+define check-worker-checkout
+	@set -e; \
+	H=$$(tr -d '\r\n[:space:]' < ${CLOUD_HOST_FILE}); \
+	U=$$(tr -d '\r\n[:space:]' < ${CLOUD_USER_FILE}); \
+	ssh ${SSHOPTS} $$U@$$H "$$(printf 'bash -s -- %q %q %q %q %q %q' \
+		"${GIT_ROOT}/$(1)" "$(2)" "${REMOTE_GIT_COMMIT}" "$(3)" "$(4)" "$(5)")" < "${TOOLS_PATH}/git-checkout-commit.sh"
+endef
+
+REMOTE_APP_SEPARATE = $(and $(filter-out ${CLOUD_CLI},${APP}),$(filter-out ${REMOTE_TOOLS_PATH},${REMOTE_APP_PATH}))
+
+.PHONY: remote-checkouts-preflight remote-tools-checkout remote-app-checkout remote-checkouts-verify
+remote-checkouts-preflight: cloud-instance-up
+	$(call check-worker-checkout,${REMOTE_TOOLS_REPOSITORY},${REMOTE_TOOLS_PATH},${REMOTE_GIT_ALLOW_GENERATED_FILES},check,$(if ${REMOTE_APP_SEPARATE},,${EXPECTED_DATAPREP_VERSION}))
+	$(if ${REMOTE_APP_SEPARATE},$(call check-worker-checkout,${REMOTE_APP_REPOSITORY},${REMOTE_APP_PATH},${REMOTE_GIT_ALLOW_GENERATED_FILES},check,${EXPECTED_DATAPREP_VERSION}))
+
+remote-tools-checkout: cloud-instance-up remote-config-proxy
+	$(call check-worker-checkout,${REMOTE_TOOLS_REPOSITORY},${REMOTE_TOOLS_PATH},${REMOTE_GIT_ALLOW_GENERATED_FILES},checkout,$(if ${REMOTE_APP_SEPARATE},,${EXPECTED_DATAPREP_VERSION}))
+
+remote-app-checkout: remote-tools-checkout
+	$(if ${REMOTE_APP_SEPARATE},$(call check-worker-checkout,${REMOTE_APP_REPOSITORY},${REMOTE_APP_PATH},${REMOTE_GIT_ALLOW_GENERATED_FILES},checkout,${EXPECTED_DATAPREP_VERSION}))
+
+remote-checkouts-verify: remote-deploy
+	$(call check-worker-checkout,${REMOTE_TOOLS_REPOSITORY},${REMOTE_TOOLS_PATH},true,verify,$(if ${REMOTE_APP_SEPARATE},,${EXPECTED_DATAPREP_VERSION}))
+	$(if ${REMOTE_APP_SEPARATE},$(call check-worker-checkout,${REMOTE_APP_REPOSITORY},${REMOTE_APP_PATH},true,verify,${EXPECTED_DATAPREP_VERSION}))
+
+${CONFIG_REMOTE_FILE}: cloud-instance-up remote-config-proxy ${CONFIG_DIR} $(if ${REMOTE_GIT_COMMIT},$(if $(filter-out ${CLOUD_CLI},${APP}),remote-app-checkout,remote-tools-checkout))
 		@\
 		if [ ! -f "${CONFIG_REMOTE_FILE}" ];then\
 			H=$$(tr -d '\r\n[:space:]' < ${CLOUD_HOST_FILE});\
@@ -1251,7 +1281,7 @@ ${CONFIG_REMOTE_FILE}: cloud-instance-up remote-config-proxy ${CONFIG_DIR}
 			if [ -n "${REMOTE_TOOLS_BRANCH}" ];then\
 				REMOTE_TOOLS_BRANCH_OPT="--branch ${REMOTE_TOOLS_BRANCH}";\
 			fi;\
-			if ! ssh ${SSHOPTS} $$U@$$H test -d ${REMOTE_TOOLS_PATH}/.git;then\
+			if [ -z "${REMOTE_GIT_COMMIT}" ] && ! ssh ${SSHOPTS} $$U@$$H test -d ${REMOTE_TOOLS_PATH}/.git;then\
 				ssh ${SSHOPTS} $$U@$$H git clone -q $$REMOTE_TOOLS_BRANCH_OPT ${GIT_ROOT}/${REMOTE_TOOLS_REPOSITORY} ${REMOTE_TOOLS_PATH};\
 			fi;\
 			ssh ${SSHOPTS} $$U@$$H make -C ${REMOTE_TOOLS_MAKE_PATH} config-init http_proxy=${remote_http_proxy} https_proxy=${remote_https_proxy};\
@@ -1300,7 +1330,7 @@ ${CONFIG_APP_FILE}: ${CONFIG_REMOTE_FILE}
 				if [ -n "${REMOTE_APP_BRANCH}" ];then\
 					REMOTE_APP_BRANCH_OPT="--branch ${REMOTE_APP_BRANCH}";\
 				fi;\
-				if ! ssh ${SSHOPTS} $$U@$$H test -d ${REMOTE_APP_PATH}/.git;then\
+				if [ -z "${REMOTE_GIT_COMMIT}" ] && ! ssh ${SSHOPTS} $$U@$$H test -d ${REMOTE_APP_PATH}/.git;then\
 					ssh ${SSHOPTS} $$U@$$H git clone -q $$REMOTE_APP_BRANCH_OPT ${GIT_ROOT}/${REMOTE_APP_REPOSITORY} ${REMOTE_APP_PATH};\
 				fi;\
 				ssh ${SSHOPTS} $$U@$$H make -C ${REMOTE_APP_MAKE_PATH} ${REMOTE_CONFIG_TARGET};\
@@ -1308,7 +1338,7 @@ ${CONFIG_APP_FILE}: ${CONFIG_REMOTE_FILE}
 			touch ${CONFIG_APP_FILE};\
 		fi
 
-remote-actions: remote-deploy
+remote-actions: $(if ${REMOTE_GIT_COMMIT},remote-checkouts-verify,remote-deploy)
 		@\
 		H=$$(tr -d '\r\n[:space:]' < ${CLOUD_HOST_FILE});\
 		U=$$(tr -d '\r\n[:space:]' < ${CLOUD_USER_FILE});\
