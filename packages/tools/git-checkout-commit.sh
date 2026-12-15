@@ -60,8 +60,13 @@ is_generated_dataprep_path() {
         ${entries[0]} == "${file}deces-dataprep" &&
         "$(readlink -f -- "${entries[0]}")" == "$(pwd -P)/packages/deces-dataprep/projects/deces-dataprep" ]]
       ;;
+    packages/dataprep-backend/log/*)
+      local timestamp='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{6})?'
+      [[ ${file#packages/dataprep-backend/log/} =~ ^${timestamp}-[[:alnum:]_-]+\.(log|reject\.csv)$ &&
+        -f "$file" && ! -L "$file" ]]
+      ;;
     data/|packages/tools/configured/|packages/tools/data/|packages/deces-dataprep/data/|\
-    packages/dataprep-backend/log/|packages/dataprep-backend/upload/|\
+    packages/dataprep-backend/upload/|\
     packages/dataprep-backend/models/|packages/dataprep-backend/backup/)
       return 0
       ;;
@@ -89,6 +94,17 @@ check_untracked_files() {
   done
 }
 
+check_dataprep_version() {
+  if [ -n "$expected_dataprep_version" ]; then
+    local actual_dataprep_version
+    actual_dataprep_version=$(cd packages/deces-dataprep && bash ./version.sh)
+    if [ "$actual_dataprep_version" != "$expected_dataprep_version" ]; then
+      printf 'Expected worker dataprep version %s, got %s\n' "$expected_dataprep_version" "$actual_dataprep_version" >&2
+      return 1
+    fi
+  fi
+}
+
 if [ ! -e "$path/.git" ]; then
   case "$operation" in
     check) exit 0 ;;
@@ -102,7 +118,12 @@ check_tracked_files
 check_untracked_files
 
 case "$operation" in
-  check) exit 0 ;;
+  check)
+    if [ "$(git rev-parse --verify HEAD 2>/dev/null)" = "$commit" ]; then
+      check_dataprep_version
+    fi
+    exit 0
+    ;;
   checkout)
     git fetch --no-tags "$repo" "$commit"
     git checkout --no-overwrite-ignore --detach "$commit"
@@ -118,10 +139,4 @@ if [ "$(git rev-parse HEAD)" != "$commit" ]; then
   exit 1
 fi
 
-if [ -n "$expected_dataprep_version" ]; then
-  actual_dataprep_version=$(cd packages/deces-dataprep && bash ./version.sh)
-  if [ "$actual_dataprep_version" != "$expected_dataprep_version" ]; then
-    printf 'Expected worker dataprep version %s, got %s\n' "$expected_dataprep_version" "$actual_dataprep_version" >&2
-    exit 1
-  fi
-fi
+check_dataprep_version

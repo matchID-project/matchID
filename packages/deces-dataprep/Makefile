@@ -49,6 +49,7 @@ export BACKUP_CHECK=${PWD}/backup-check
 export REPOSITORY_CHECK=${PWD}/repository-check
 export RECIPE_RUN_MARKER ?= ${PWD}/recipe-run
 export S3_PULL_MARKER ?= ${PWD}/s3-pull
+SNAPSHOT_INPUT_DIR = ${DATA_DIR}/snapshot-inputs
 export DATAPREP_PROJECT_NAME ?= deces-dataprep
 export DATAPREP_PROJECTS_PATH ?= ${APP_PATH}/projects
 export DATAPREP_PROJECT_SOURCE_PATH ?= ${DATAPREP_PROJECTS_PATH}/${DATAPREP_PROJECT_NAME}
@@ -200,12 +201,28 @@ datagouv-to-upload: FORCE
 FORCE:
 
 ${DATA_TAG}: FORCE config
+ifneq (${EXPECTED_DATA_VERSION},)
+	@set -eo pipefail; \
+	if [ "${DATAPREP_VERSION}" != "${EXPECTED_DATAPREP_VERSION}" ]; then\
+		printf 'Expected worker dataprep version %s, got %s\n' "${EXPECTED_DATAPREP_VERSION}" "${DATAPREP_VERSION}" >&2; exit 1;\
+	fi;\
+	unexpected=$$(find "${SNAPSHOT_INPUT_DIR}" -mindepth 1 -maxdepth 1 ! -type f -print -quit);\
+	if [ -n "$$unexpected" ]; then\
+		printf 'Unexpected snapshot input: %s\n' "$$unexpected" >&2; exit 1;\
+	fi;\
+	version=$$(find "${SNAPSHOT_INPUT_DIR}" -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | sha1sum | cut -c1-8);\
+	if [ "$$version" != "${EXPECTED_DATA_VERSION}" ]; then\
+		printf 'Expected staged data version %s, got %s\n' "${EXPECTED_DATA_VERSION}" "$$version" >&2; exit 1;\
+	fi;\
+	printf '%s\n' "$$version" > "${DATA_TAG}"
+else
 	@if [ -n "${DATA_VERSION_OVERRIDE}" ]; then\
 		printf '%s\n' "${DATA_VERSION_OVERRIDE}" > ${DATA_TAG};\
 	else\
 		env -u MAKEFLAGS -u MFLAGS APP_VERSION=data-version DECES_BACKEND_APP_VERSION=data-version \
 			${MAKE} -C ${MONOREPO_ROOT} data-version ${MAKEOVERRIDES} > /dev/null;\
 	fi
+endif
 
 data-tag: ${DATA_TAG}
 
@@ -291,7 +308,8 @@ dataprep-backend-recipe-run:
 		CHUNK_SIZE=${CHUNK_SIZE} RECIPE=${RECIPE} RECIPE_THREADS=${RECIPE_THREADS} RECIPE_QUEUE=${RECIPE_QUEUE} \
 		ES_PRELOAD='${ES_PRELOAD}' ES_THREADS=${ES_THREADS} \
 		STORAGE_BUCKET=${STORAGE_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY} \
-		${DATAPREP_BACKEND_MAKEOVERRIDES} APP=backend
+		${DATAPREP_BACKEND_MAKEOVERRIDES} APP=backend \
+		$(if ${EXPECTED_DATA_VERSION},DATAGOUV_CONNECTOR=upload UPLOAD="${SNAPSHOT_INPUT_DIR}" FILES_TO_PROCESS='${FILES_TO_PROCESS}')
 
 dataprep-backend-logs:
 	@(docker logs --tail=200 matchid-backend 2>/dev/null || docker logs --tail=200 matchid-backend-dev)
@@ -326,7 +344,7 @@ backend-clean-logs:
 watch-run:
 	@timeout=${TIMEOUT} ; LOG_FILE=""; \
 	until [ "$$timeout" -le 0 ] || [ -n "$$LOG_FILE" ]; do \
-		LOG_FILE=$$(find ${DATAPREP_BACKEND_PATH}/log/ -iname '*${RECIPE}*' | sort | tail -1); \
+		LOG_FILE=$$(find ${DATAPREP_BACKEND_PATH}/log/ -maxdepth 1 -type f -name '*-${RECIPE}.log' | sort | tail -1); \
 		if [ -z "$$LOG_FILE" ]; then \
 			echo -en "\rwaiting for dataprep log $$timeout"; \
 			((timeout--)); sleep 1; \
@@ -346,7 +364,7 @@ watch-run:
 				grep -i Ooops $$LOG_FILE | wc -l | awk '($$1>${ERR_MAX}){exit 1}' || exit 0;\
 				sleep 10 ;\
 			fi ; ((timeout--)); done ;
-	@LOG_FILE=$$(find ${DATAPREP_BACKEND_PATH}/log/ -iname '*${RECIPE}*' | sort | tail -1);\
+	@LOG_FILE=$$(find ${DATAPREP_BACKEND_PATH}/log/ -maxdepth 1 -type f -name '*-${RECIPE}.log' | sort | tail -1);\
 	((egrep -i 'end : run|Ooops' $$LOG_FILE | tail -5) && exit 1) || \
 	egrep 'end : run.*successfully' $$LOG_FILE
 
@@ -458,7 +476,33 @@ clean: down
 all-step0: config
 
 # first step should be 1h30 to 10 hours if not already runned (can't be travis-ed)
+ifneq (${EXPECTED_DATA_VERSION},)
+# Release Prod has already synced the source bucket. Download only the verified catalog.
+.PHONY: snapshot-stage
+snapshot-stage: config
+	@set -e; \
+	mkdir -p "${DATA_DIR}"; \
+	stage=$$(mktemp -d "${DATA_DIR}/snapshot-stage.XXXXXX"); \
+	trap 'rm -rf "$$stage"' EXIT; \
+	LC_ALL=C ${MAKE} -C ${MONOREPO_TOOLS_PATH} catalog-tag ${MAKEOVERRIDES} \
+		STORAGE_BUCKET=${STORAGE_BUCKET} CATALOG="$$stage/catalog" CATALOG_TAG="$$stage/version" \
+		FILES_PATTERN='${FILES_TO_PROCESS}'; \
+	version=$$(cat "$$stage/version"); \
+	if [ ! -s "$$stage/catalog" ] || [ "$$version" != "${EXPECTED_DATA_VERSION}" ]; then\
+		printf 'Expected source data version %s, got %s\n' "${EXPECTED_DATA_VERSION}" "$$version" >&2; exit 1;\
+	fi; \
+	mkdir "$$stage/inputs"; \
+	while IFS= read -r file; do\
+		${MAKE} -C ${MONOREPO_TOOLS_PATH} storage-pull ${MAKEOVERRIDES} \
+			STORAGE_BUCKET=${STORAGE_BUCKET} FILE="$$file" DATA_DIR="$$stage/inputs"; \
+	done < "$$stage/catalog"; \
+	mv -T "$$stage/inputs" "${SNAPSHOT_INPUT_DIR}"
+
+all-step1: snapshot-stage
+	@${MAKE} recipe-run ${MAKEOVERRIDES}
+else
 all-step1: full
+endif
 
 # second step is backup
 all-step2: ${BACKUP_METHOD}-push
@@ -468,9 +512,9 @@ all: all-step0 all-step1 watch-run all-step2
 
 # launch remote
 
-remote-config: config data-tag
+remote-config: config $(if ${EXPECTED_DATA_VERSION},,data-tag)
 	@${MAKE} -C ${MONOREPO_TOOLS_PATH} remote-config\
-		APP=${APP} APP_VERSION=${DATAPREP_VERSION} CLOUD_TAG=data:$$(cat ${DATA_TAG})-prep:${DATAPREP_VERSION}\
+		APP=${APP} APP_VERSION=${DATAPREP_VERSION} CLOUD_TAG=data:$(if ${EXPECTED_DATA_VERSION},${EXPECTED_DATA_VERSION},$$(cat ${DATA_TAG}))-prep:${DATAPREP_VERSION}\
 		REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_BUCKET=${STORAGE_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
         SCW_IMAGE_ID=${SCW_IMAGE_ID} SCW_FLAVOR=${SCW_FLAVOR} SCW_VOLUME_SIZE=${SCW_VOLUME_SIZE} SCW_VOLUME_TYPE=${SCW_VOLUME_TYPE} \
 		GIT_BRANCH=${GIT_BRANCH} ${MAKEOVERRIDES}
@@ -481,13 +525,14 @@ remote-deploy:
 		REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_BUCKET=${STORAGE_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
 		${MAKEOVERRIDES}
 
-remote-step1: data-tag
+remote-step1: $(if ${EXPECTED_DATA_VERSION},,data-tag)
 	@${MAKE} -C ${MONOREPO_TOOLS_PATH} remote-actions\
 		APP=${APP} APP_VERSION=${DATAPREP_VERSION} GIT_BRANCH=${GIT_BRANCH} \
 		ACTIONS="all-step1"\
 		REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_BUCKET=${STORAGE_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
 		CHUNK_SIZE=${CHUNK_SIZE} ES_THREADS=${ES_THREADS} RECIPE_THREADS=${RECIPE_THREADS} ES_MEM=${ES_MEM} RECIPE_QUEUE=${RECIPE_QUEUE} \
-		DATA_VERSION_OVERRIDE=$$(cat ${DATA_TAG}) DECES_BACKEND_APP_VERSION=data-version BACKUP_METHOD=${BACKUP_METHOD} ${MAKEOVERRIDES}
+		$(if ${EXPECTED_DATA_VERSION},,DATA_VERSION_OVERRIDE=$$(cat ${DATA_TAG})) \
+		DECES_BACKEND_APP_VERSION=data-version BACKUP_METHOD=${BACKUP_METHOD} ${MAKEOVERRIDES}
 
 remote-watch:
 	@${MAKE} -C ${MONOREPO_TOOLS_PATH} remote-actions\
@@ -495,12 +540,13 @@ remote-watch:
 		ACTIONS="watch-run"\
 		${MAKEOVERRIDES}
 
-remote-step2: data-tag
+remote-step2: $(if ${EXPECTED_DATA_VERSION},,data-tag)
 	@${MAKE} -C ${MONOREPO_TOOLS_PATH} remote-actions\
 		APP=${APP} APP_VERSION=${DATAPREP_VERSION} GIT_BRANCH=${GIT_BRANCH} \
 		ACTIONS="all-step2"\
 		REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_BUCKET=${STORAGE_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
-		DATA_VERSION_OVERRIDE=$$(cat ${DATA_TAG}) DECES_BACKEND_APP_VERSION=data-version BACKUP_METHOD=${BACKUP_METHOD} ${MAKEOVERRIDES}
+		$(if ${EXPECTED_DATA_VERSION},,DATA_VERSION_OVERRIDE=$$(cat ${DATA_TAG})) \
+		DECES_BACKEND_APP_VERSION=data-version BACKUP_METHOD=${BACKUP_METHOD} ${MAKEOVERRIDES}
 
 remote-clean:
 	@${MAKE} -C ${MONOREPO_TOOLS_PATH} remote-clean\
@@ -522,7 +568,9 @@ remote-all:
 		${MAKE} remote-clean-stale ${MAKEOVERRIDES}; \
 		trap cleanup EXIT; \
 		${MAKE} remote-config ${MAKEOVERRIDES} REMOTE_GIT_ALLOW_GENERATED_FILES=false; \
-		${MAKE} remote-deploy remote-step1 remote-watch remote-step2 ${MAKEOVERRIDES} REMOTE_GIT_ALLOW_GENERATED_FILES=true; \
+		for step in remote-deploy remote-step1 remote-watch remote-step2; do\
+			${MAKE} "$$step" ${MAKEOVERRIDES} REMOTE_GIT_ALLOW_GENERATED_FILES=true; \
+		done; \
 		trap - EXIT; \
 		cleanup;\
 	fi

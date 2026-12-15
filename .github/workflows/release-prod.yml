@@ -309,7 +309,7 @@ jobs:
             CHUNK_SIZE="${DATAPREP_CHUNK_SIZE_PROD}" ES_THREADS="${DATAPREP_ES_THREADS_PROD}" RECIPE_THREADS="${DATAPREP_RECIPE_THREADS_PROD}" ES_MEM="${DATAPREP_ES_MEM_PROD}" RECIPE_QUEUE="${DATAPREP_RECIPE_QUEUE_PROD}" \
             SLACK_TITLE="deces-dataprep - full" SLACK_WEBHOOK="${SLACK_WEBHOOK}" \
             REMOTE_GIT_COMMIT="${APP_SHA}" \
-            EXPECTED_DATAPREP_VERSION="${EXPECTED_DATAPREP_VERSION}" DATA_VERSION_OVERRIDE="${DATA_VERSION}" \
+            EXPECTED_DATAPREP_VERSION="${EXPECTED_DATAPREP_VERSION}" EXPECTED_DATA_VERSION="${EXPECTED_DATA_VERSION}" \
             REMOTE_TOOLS_REPOSITORY=matchID REMOTE_TOOLS_PATH=matchID/matchID REMOTE_TOOLS_MAKE_PATH=matchID/matchID/packages/tools \
             REMOTE_APP_REPOSITORY=matchID REMOTE_APP_PATH=matchID/matchID REMOTE_APP_MAKE_PATH=matchID/matchID/packages/deces-dataprep \
             DATAPREP_BACKEND_MAKEOVERRIDES="APP_VERSION=${DATAPREP_BACKEND_IMAGE_VERSION}" \
@@ -318,7 +318,7 @@ jobs:
         env:
           APP_SHA: ${{ needs.release-context.outputs.app_sha }}
           EXPECTED_DATAPREP_VERSION: ${{ steps.full_snapshot.outputs.dataprep_version }}
-          DATA_VERSION: ${{ steps.full_snapshot.outputs.data_version }}
+          EXPECTED_DATA_VERSION: ${{ steps.full_snapshot.outputs.data_version }}
           DATAPREP_BACKEND_IMAGE_VERSION: ${{ needs.ensure-matchid-backend-image-prod.outputs.image_version }}
           remote_http_proxy: ${{ secrets.remote_http_proxy }}
           remote_https_proxy: ${{ secrets.remote_https_proxy }}
