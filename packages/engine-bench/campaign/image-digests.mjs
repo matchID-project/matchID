@@ -2,7 +2,7 @@
 // image-digests.mjs — identité d'une image lue DANS son archive `docker save`.
 // Référence : revue globale R3 (identité des images sur la VM).
 //
-//   node image-digests.mjs <archive.tar> [--json <fichier>]
+//   node image-digests.mjs <archive.tar> [--json <fichier>] [--allow-legacy]
 //
 // Pourquoi lire l'archive et pas `docker image inspect` : l'identifiant rendu
 // par le magasin d'images dépend du magasin. Avec le magasin containerd,
@@ -211,7 +211,9 @@ async function main() {
   process.stdout.write(sortie);
   const manquants = [];
   if (!identite.config_digest) manquants.push('config_digest');
-  if (!identite.manifest_digest) manquants.push('manifest_digest');
+  if (!identite.manifest_digest && !(args.includes('--allow-legacy') && identite.layout === 'historique')) {
+    manquants.push('manifest_digest');
+  }
   if (!identite.diff_ids.length) manquants.push('diff_ids');
   if (manquants.length) {
     process.stderr.write(`image-digests: champs introuvables dans ${chemin} : ${manquants.join(', ')}\n`);

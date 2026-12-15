@@ -841,13 +841,31 @@ collect_images_reuse() {
   if [ "$NEW_SURCH" = 1 ] && [ "$H_SURCH_PRESENT" = 1 ]; then
     # Nouvelle image surch : docker save de la référence épinglée, identité lue
     # dans l'archive (comme collect_images), entrée ajoutée aux reprises.
-    local file info src
+    local file info src docker_api layers
+    local -a save_platform=(--platform linux/amd64) archive_options=()
     src=$SURCH_IMAGE_REF
     docker tag "$src" "$SURCH_TAG" || die "docker tag $src $SURCH_TAG en échec"
     file="$BUNDLE/inputs/images/$(printf '%s' "$SURCH_TAG" | tr '/:@' '___').tar"
-    timeout 1800 docker save --platform linux/amd64 -o "$file" "$SURCH_TAG" || die "docker save en échec : $SURCH_TAG"
+    if [ "$BUILD_H" = 1 ]; then
+      docker_api=$(docker version --format '{{.Server.APIVersion}}') || die "Docker API version unavailable"
+      if [[ "$docker_api" =~ ^1\.([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -lt 48 ]; then
+        [ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$src")" = linux/amd64 ] \
+          || die "Run H requires the pinned linux/amd64 image"
+        save_platform=()
+        archive_options=(--allow-legacy)
+        log "Run H image export: Docker API $docker_api, platform checked against the archive"
+      fi
+    fi
+    timeout 1800 docker save "${save_platform[@]}" -o "$file" "$SURCH_TAG" || die "docker save en échec : $SURCH_TAG"
+    info=$(node "$B/image-digests.mjs" "$file" "${archive_options[@]}") || die "identité illisible dans l'archive de $SURCH_TAG (image-digests.mjs)"
+    if [ "${#archive_options[@]}" -ne 0 ]; then
+      layers=$(docker image inspect --format '{{json .RootFS.Layers}}' "$src") || die "Pinned image layers unavailable"
+      jq -e --argjson layers "$layers" '
+        .platform == {os:"linux", architecture:"amd64"}
+        and .config_digest == .config_sha256 and .diff_ids == $layers' <<< "$info" >/dev/null \
+        || die "Run H archive differs from the pinned linux/amd64 image"
+    fi
     record "$file"
-    info=$(node "$B/image-digests.mjs" "$file") || die "identité illisible dans l'archive de $SURCH_TAG (image-digests.mjs)"
     IMAGES_JSON=$(jq -c --arg ref "$SURCH_IMAGE_REF" --arg tag "$SURCH_TAG" --arg digest "$SURCH_DIGEST" \
       --arg id "$(docker image inspect --format '{{.Id}}' "$src")" --arg file "images/$(basename "$file")" \
       --argjson bytes "$(stat -c %s "$file")" --arg sha256 "$(sha "$file")" --argjson info "$info" \
