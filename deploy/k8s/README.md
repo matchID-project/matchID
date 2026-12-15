@@ -94,12 +94,18 @@ Once the `matchid-dev` and `matchid-prod` tenants land in `rhanka/k8s-ops`
 export KUBECONFIG=/path/to/matchid-dev.kubeconfig
 kubectl apply -k deploy/k8s/overlays/dev/
 kubectl -n matchid-dev wait --for=condition=available --timeout=10m deploy/deces-backend deploy/deces-ui
-
-export KUBECONFIG=/path/to/matchid-prod.kubeconfig
-make -C deploy/k8s prod-runtime-secrets NAMESPACE=matchid-prod
-make -C deploy/k8s prod-restore-secrets NAMESPACE=matchid-prod SNAPSHOT_NAME=<snapshot>
-kubectl apply -k deploy/k8s/overlays/prod/
 ```
+
+For a manual production runtime update, drain bulk work as described in the
+first cutover step below, then run the image-verified apply target.
+
+```bash
+export KUBECONFIG=/path/to/matchid-prod.kubeconfig
+make -C deploy/k8s apply-prod
+```
+
+Use the full Release Prod workflow for snapshot restore and the correction
+attachment cutover.
 
 The `dev` and `prod` overlays assume:
 

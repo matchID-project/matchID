@@ -29,7 +29,7 @@ export FILE_FRONTEND_DIST_APP_VERSION = $(APP)-$(APP_VERSION)-frontend-dist.tar.
 export FILE_FRONTEND_DIST_LATEST_VERSION = $(APP)-latest-frontend-dist.tar.gz
 
 package_tag := $(shell sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' ${FRONTEND_PATH}/package.json | head -n 1)
-version_hash := $(shell cd ${FRONTEND_PATH} && cat tagfiles.version | xargs -I '{}' find {} -type f -not -name '*.tar.gz' | sort | xargs cat | sha1sum - | sed 's/\(......\).*/\1/')
+version_hash := $(shell cd ${FRONTEND_PATH} && export LC_ALL=C && cat tagfiles.version | xargs -I '{}' find {} -type f -not -name '*.tar.gz' | sort | xargs cat | sha1sum - | sed 's/\(......\).*/\1/')
 export APP_VERSION ?= ${package_tag}-${version_hash}
 
 # Test configuration variables
@@ -80,7 +80,7 @@ version:
 	@echo ${APP_VERSION}
 
 version-files:
-	@cd ${FRONTEND_PATH} && cat tagfiles.version | xargs -I '{}' find {} -type f -not -name '*.tar.gz' | sort
+	@cd ${FRONTEND_PATH} && export LC_ALL=C && cat tagfiles.version | xargs -I '{}' find {} -type f -not -name '*.tar.gz' | sort
 endif
 
 # Frontend targets

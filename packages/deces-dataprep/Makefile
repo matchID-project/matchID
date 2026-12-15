@@ -510,13 +510,16 @@ remote-clean-stale:
 		CLOUD_APP=deces-dataprep SCW_STALE_NAME_PREFIX=matchID-deces-dataprep- \
 		SCW_STALE_MAX_AGE_SECONDS=${SCW_STALE_MAX_AGE_SECONDS} ${MAKEOVERRIDES}
 
+# Check the worker before configuration creates local files. Later stages on
+# that worker still require the reviewed SHA and unchanged tracked files.
 remote-all:
 	@if [ ! -f "no-remote" ];then\
 		set -e; \
 		cleanup() { ${MAKE} remote-clean ${MAKEOVERRIDES} || true; }; \
 		${MAKE} remote-clean-stale ${MAKEOVERRIDES}; \
 		trap cleanup EXIT; \
-		${MAKE} remote-config remote-deploy remote-step1 remote-watch remote-step2 ${MAKEOVERRIDES}; \
+		${MAKE} remote-config ${MAKEOVERRIDES} REMOTE_GIT_ALLOW_GENERATED_FILES=false; \
+		${MAKE} remote-deploy remote-step1 remote-watch remote-step2 ${MAKEOVERRIDES} REMOTE_GIT_ALLOW_GENERATED_FILES=true; \
 		trap - EXIT; \
 		cleanup;\
 	fi
