@@ -34,19 +34,6 @@ patches:
     target:
       kind: Deployment
       name: deces-backend
-  - patch: |-
-      - op: replace
-        path: /spec/template/spec/volumes
-        value:
-          - name: data
-            persistentVolumeClaim:
-              claimName: deces-backend-data
-          - name: userdb
-            secret:
-              secretName: deces-backend-userdb
-    target:
-      kind: Deployment
-      name: deces-backend
   - path: deces-ui.prod.yaml
     target:
       kind: Deployment

@@ -133,6 +133,14 @@ describe('search fields in the JSON access log', () => {
     expect(loggedFields()['query-shape']).toBe('name_date.fuzzy.sorted');
   });
 
+  it('classifies a surname and birth year with an emitted source filter as filtered', async () => {
+    await api.get(`${base}/search`).query({
+      lastName: 'Example', birthDate: '1987', source: '2021-m02', fuzzy: 'false',
+    }).expect(200);
+    expect(JSON.stringify(search.mock.calls[0][0].body.query)).toContain('"SOURCE"');
+    expect(loggedFields()['query-shape']).toBe('filtered.exact');
+  });
+
   it.each([
     [{ sex: 'F' }, { match: { SEXE: 'F' } }],
     [{ birthDate: '1902' }, { prefix: { DATE_NAISSANCE: '1902' } }],
