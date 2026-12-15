@@ -958,7 +958,9 @@ config-rclone: ${CONFIG_RCLONE_FILE}
 
 rclone-get-catalog: ${CONFIG_RCLONE_FILE} ${DATA_DIR}
 	@echo getting ${STORAGE_BUCKET} catalog from ${RCLONE_PROVIDER} API
-	@${RCLONE} -q ${RCLONE_OPTS} ls ${RCLONE_PROVIDER}:${STORAGE_BUCKET} | awk '{print $$NF}' | egrep '^${FILES_PATTERN}$$' | sort > ${CATALOG}
+	@set -o pipefail; \
+	${RCLONE} -q ${RCLONE_OPTS} ls ${RCLONE_PROVIDER}:${STORAGE_BUCKET} | awk '{print $$NF}' | \
+		{ grep -E '^${FILES_PATTERN}$$' || [ $$? -eq 1 ]; } | sort > "${CATALOG}"
 
 datagouv-to-rclone: rclone-get-catalog datagouv-get-files
 	@for file in $$(ls ${DATA_DIR} | egrep '^${FILES_PATTERN}$$' | grep -v tmp.list);do\
@@ -1252,8 +1254,8 @@ REMOTE_APP_SEPARATE = $(and $(filter-out ${CLOUD_CLI},${APP}),$(filter-out ${REM
 
 .PHONY: remote-checkouts-preflight remote-tools-checkout remote-app-checkout remote-checkouts-verify
 remote-checkouts-preflight: cloud-instance-up
-	$(call check-worker-checkout,${REMOTE_TOOLS_REPOSITORY},${REMOTE_TOOLS_PATH},${REMOTE_GIT_ALLOW_GENERATED_FILES},check)
-	$(if ${REMOTE_APP_SEPARATE},$(call check-worker-checkout,${REMOTE_APP_REPOSITORY},${REMOTE_APP_PATH},${REMOTE_GIT_ALLOW_GENERATED_FILES},check))
+	$(call check-worker-checkout,${REMOTE_TOOLS_REPOSITORY},${REMOTE_TOOLS_PATH},${REMOTE_GIT_ALLOW_GENERATED_FILES},check,$(if ${REMOTE_APP_SEPARATE},,${EXPECTED_DATAPREP_VERSION}))
+	$(if ${REMOTE_APP_SEPARATE},$(call check-worker-checkout,${REMOTE_APP_REPOSITORY},${REMOTE_APP_PATH},${REMOTE_GIT_ALLOW_GENERATED_FILES},check,${EXPECTED_DATAPREP_VERSION}))
 
 remote-tools-checkout: cloud-instance-up remote-config-proxy
 	$(call check-worker-checkout,${REMOTE_TOOLS_REPOSITORY},${REMOTE_TOOLS_PATH},${REMOTE_GIT_ALLOW_GENERATED_FILES},checkout,$(if ${REMOTE_APP_SEPARATE},,${EXPECTED_DATAPREP_VERSION}))
