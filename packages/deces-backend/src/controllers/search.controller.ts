@@ -102,7 +102,7 @@ export class SearchController extends Controller {
       const requestInput = new RequestInput({q, firstName, lastName, legalName, sex, birthDate, birthCity, birthPostalCode, birthLocationCode, birthDepartment, birthCountry, birthGeoPoint, deathDate, deathCity, deathPostalCode, deathLocationCode, deathDepartment, deathCountry, deathGeoPoint, deathAge, lastSeenAliveDate, source, scroll, scrollId, size, page, fuzzy, sort});
       if (requestInput.errors.length) {
         this.setStatus(400);
-        return  { msg: requestInput.errors };
+        return requestInput.validationResponse;
       }
       if ((firstName || lastName || legalName || sex || birthDate || birthCity || birthLocationCode || birthDepartment || birthCountry || birthGeoPoint || deathDate || deathCity || deathLocationCode || deathDepartment || deathCountry || deathGeoPoint || deathAge) && q) {
         this.setStatus(400);
@@ -146,7 +146,7 @@ export class SearchController extends Controller {
       const requestInput = new RequestInput(requestBody);
       if (requestInput.errors.length) {
         this.setStatus(400);
-        return  { msg: requestInput.errors };
+        return requestInput.validationResponse;
       }
       if (accept === 'text/csv') {
         requestInput.scroll = '1m'

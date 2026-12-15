@@ -10,6 +10,15 @@ import { generateRoutes, generateSpec, ExtendedRoutesConfig, ExtendedSpecConfig 
     outputDirectory: './src/api',
     noImplicitAdditionalProperties: "silently-remove-extras",
     controllerPathGlobs: ['./src/controllers/**/*controller.ts'],
+    // A CSV result has a text/csv download and an application/json polling response.
+    specMerging: 'recursive',
+    spec: {
+      paths: {
+        '/search/csv/{jobId}': {
+          get: {responses: {'200': {content: {'text/csv': {schema: {type: 'string'}}}}}},
+        },
+      },
+    },
     securityDefinitions: {
       jwt: {
         type: "oauth2",
@@ -32,8 +41,7 @@ import { generateRoutes, generateSpec, ExtendedRoutesConfig, ExtendedSpecConfig 
     bodyCoercion: true
   };
 
-  await generateSpec(specOptions);
-
-  await generateRoutes(routeOptions);
+  const metadata = await generateSpec(specOptions);
+  await generateRoutes(routeOptions, undefined, undefined, metadata);
 
 })();

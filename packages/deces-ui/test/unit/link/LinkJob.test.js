@@ -72,23 +72,25 @@ describe('LinkJob (upload, polling, results)', () => {
       expect(form.get('csv').name).toBe('clients.csv');
     });
 
-    it('LK-087 pins the defaults: dateFormat "dd/MM/yyyy" and the literal "undefined" persistence; the quote is not sent', async () => {
+    it('LK-087 defaults to "dd/MM/yyyy" and omits unset retention and quote', async () => {
       prepareSession({ options: { dateFormat: undefined, tmpfilePersistence: undefined, quote: '"' } });
       const post = vi.spyOn(axios, 'post').mockReturnValue(new Promise(() => {}));
       render(LinkJob);
       await vi.waitFor(() => expect(post).toHaveBeenCalled());
       const form = post.mock.calls[0][1];
       expect(form.get('dateFormat')).toBe('dd/MM/yyyy');
-      expect(form.get('tmpfilePersistence')).toBe('undefined');
+      expect(form.has('tmpfilePersistence')).toBe(false);
       expect(form.has('quote')).toBe(false);
     });
 
     it('LK-088 a Gedcom upload sends the generated TSV instead of the file', async () => {
-      prepareSession({ options: { type: 'gedcom', sep: '\t', csv: 'gedcom_id\tnom\n@i1@\tDupont' } });
+      prepareSession({ options: { type: 'gedcom', sep: '\t', tmpfilePersistence: undefined, csv: 'gedcom_id\tnom\n@i1@\tDupont' } });
       const post = vi.spyOn(axios, 'post').mockReturnValue(new Promise(() => {}));
       render(LinkJob);
       await vi.waitFor(() => expect(post).toHaveBeenCalled());
-      const blob = post.mock.calls[0][1].get('csv');
+      const form = post.mock.calls[0][1];
+      expect(form.has('tmpfilePersistence')).toBe(false);
+      const blob = form.get('csv');
       expect(blob.name).toBe('blob');
       expect(await blob.text()).toBe('gedcom_id\tnom\n@i1@\tDupont');
     });
@@ -331,8 +333,11 @@ describe('LinkJob (upload, polling, results)', () => {
       expect(text()).toContain('Les résultats ont expiré, merci de relancer le traitement');
     });
 
-    it('LK-101 "Erreur {status}" with the column header mismatch message', async () => {
-      await failWith('poll', httpError(400, { msg: 'Error: column header mismatch expected: 3 columns got: 6' }));
+    it.each([
+      {code: 'COLUMN_HEADER_MISMATCH', msg: 'CSV columns differ from the header'},
+      {msg: 'Error: column header mismatch expected: 3 columns got: 6'},
+    ])('LK-101 shows the column count correction for %j', async error => {
+      await failWith('poll', httpError(400, error));
       expect(text()).toContain('Le traitement a échoué');
       expect(text()).toContain('Erreur 400');
       expect(text()).toContain('le nombre de colonnes n\'est pas conforme à l\'entête CSV');

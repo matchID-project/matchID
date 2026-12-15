@@ -72,4 +72,15 @@ async function waitForJobEnd(page) {
   return /** @type {any} */ (await outcome.jsonValue());
 }
 
-module.exports = { apiPath, uniqueEmail, loginByApi, seedSession, dropFile, waitForJobEnd };
+/** @param {import('@playwright/test').Page} page @param {string} name */
+async function expectNamedMatch(page, name) {
+  const options = page.locator('a[href="#options"]');
+  await options.click();
+  const filter = page.getByLabel('Rechercher dans les résultats (filtre)');
+  await filter.fill(name);
+  await expect(page.getByRole('cell', { name, exact: true }).first()).toBeVisible();
+  await filter.clear();
+  await options.click();
+}
+
+module.exports = { apiPath, uniqueEmail, loginByApi, seedSession, dropFile, waitForJobEnd, expectNamedMatch };

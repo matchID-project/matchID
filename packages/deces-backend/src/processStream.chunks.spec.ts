@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import express from 'express';
+import { Readable } from 'node:stream';
 
 const bullMocks = vi.hoisted(() => ({
   queueCalls: [] as [string, any][],
@@ -8,7 +9,7 @@ const bullMocks = vi.hoisted(() => ({
   getJobs: vi.fn(),
   getJob: vi.fn(),
   jobFromId: vi.fn(),
-  chunkEventsInstance: { tag: 'chunkEvents' },
+  chunkEventsInstance: { tag: 'chunkEvents', on: vi.fn() },
 }));
 
 vi.mock('bullmq', () => ({
@@ -19,6 +20,8 @@ vi.mock('bullmq', () => ({
       getJobCounts: bullMocks.getJobCounts,
       getJobs: bullMocks.getJobs,
       getJob: bullMocks.getJob,
+      on: vi.fn(),
+      close: vi.fn(),
     };
   }),
   QueueEvents: vi.fn(function () {
@@ -36,6 +39,17 @@ vi.mock('bullmq', () => ({
 
 vi.mock('./mail', () => ({
   sendJobUpdate: vi.fn(),
+}));
+
+vi.mock('./redisClient', async importOriginal => ({
+  ...await importOriginal<typeof import('./redisClient')>(),
+  getRedisClient: () => ({
+    multi: () => ({
+      getdel() { return this; },
+      zrem() { return this; },
+      exec: () => Promise.resolve([[null, null]]),
+    }),
+  }),
 }));
 
 vi.mock('./webhook', () => ({
@@ -58,10 +72,21 @@ import loggerStream from './logger';
 import {
   CHUNK_EVENTS_MAX_LEN,
   CHUNK_REMOVE_ON_COMPLETE,
+  CHUNK_REMOVE_ON_FAIL,
   JOB_EVENTS_MAX_LEN,
   ProcessStream,
 } from './processStream';
 import { JobsController } from './controllers/job.controller';
+
+const streamRows = async (name: string) => {
+  const stream = new ProcessStream({
+    id: 'parent-job',
+    data: {totalRows: 1, candidateNumber: 1, esIndex: 'deces-test'},
+    opts: {priority: 1},
+    updateProgress: vi.fn(),
+  } as any, {Prenom: 'firstName'});
+  return Readable.from([{Prenom: name}]).pipe(stream).toArray();
+};
 
 describe('BullMQ Redis memory bounds (streams.events.maxLen & chunks cleanup)', () => {
   const startupQueueCalls = [...bullMocks.queueCalls];
@@ -82,12 +107,14 @@ describe('BullMQ Redis memory bounds (streams.events.maxLen & chunks cleanup)', 
     expect(jobsCall[1].streams).toEqual({ events: { maxLen: JOB_EVENTS_MAX_LEN } });
     expect(jobsCall[1].defaultJobOptions?.removeOnComplete).toBeUndefined();
     expect(jobsCall[1].defaultJobOptions?.removeOnFail).toBeUndefined();
+    expect(jobsCall[1].defaultJobOptions?.stackTraceLimit).toBe(0);
 
     expect(chunksCall).toBeDefined();
     expect(chunksCall[1].streams).toEqual({ events: { maxLen: CHUNK_EVENTS_MAX_LEN } });
     expect(chunksCall[1].defaultJobOptions).toEqual({
       removeOnComplete: CHUNK_REMOVE_ON_COMPLETE,
-      removeOnFail: true,
+      removeOnFail: CHUNK_REMOVE_ON_FAIL,
+      stackTraceLimit: 0,
     });
     expect(chunksCall[1].defaultJobOptions.removeOnComplete).not.toBe(true);
   });
@@ -102,24 +129,12 @@ describe('BullMQ Redis memory bounds (streams.events.maxLen & chunks cleanup)', 
       remove,
     });
 
-    const stream = new ProcessStream(
-      {
-        id: 'parent-job',
-        data: { totalRows: 1, candidateNumber: 1, esIndex: 'deces-test' },
-        opts: { priority: 1 },
-      } as any,
-      { Prenom: 'firstName' },
-    );
-    stream.inputHeaders = ['Prenom'];
-    stream.batch = [{ source: { Prenom: 'Jean' }, sourceLineNumber: 1 }];
-
-    await stream.processBatch();
+    const records = await streamRows('Jean');
 
     expect(waitUntilFinished).toHaveBeenCalledWith(bullMocks.chunkEventsInstance);
     expect(bullMocks.jobFromId).not.toHaveBeenCalled();
     expect(remove).toHaveBeenCalledTimes(1);
-    expect(stream.jobs).toEqual([{ id: 'parent-job-0', result: expectedResult }]);
-    expect(stream.batch).toEqual([]);
+    expect(records.slice(1)).toEqual(expectedResult[0]);
   });
 
   it('keeps the chunk result when job.remove() rejects after completion', async () => {
@@ -131,26 +146,12 @@ describe('BullMQ Redis memory bounds (streams.events.maxLen & chunks cleanup)', 
       remove: vi.fn().mockRejectedValue(new Error('already removed')),
     });
 
-    const stream = new ProcessStream(
-      {
-        id: 'parent-job',
-        data: { totalRows: 1, candidateNumber: 1, esIndex: 'deces-test' },
-        opts: { priority: 1 },
-      } as any,
-      { Prenom: 'firstName' },
-    );
-    stream.inputHeaders = ['Prenom'];
-    stream.batch = [{ source: { Prenom: 'Marie' }, sourceLineNumber: 1 }];
-
-    await stream.processBatch();
-
-    expect(stream.jobs).toEqual([{ id: 'parent-job-0', result: expectedResult }]);
-    expect(stream.batch).toEqual([]);
-    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('removeChunkJobError'));
+    expect((await streamRows('Marie')).slice(1)).toEqual(expectedResult[0]);
+    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('CHUNK_CLEANUP_FAILED'));
     logSpy.mockRestore();
   });
 
-  it('propagates waitUntilFinished rejection without calling job.remove()', async () => {
+  it('redacts an unknown waitUntilFinished failure and attempts cleanup', async () => {
     const remove = vi.fn().mockResolvedValue(undefined);
     bullMocks.chunkAdd.mockResolvedValue({
       id: 'parent-job-0',
@@ -158,19 +159,8 @@ describe('BullMQ Redis memory bounds (streams.events.maxLen & chunks cleanup)', 
       remove,
     });
 
-    const stream = new ProcessStream(
-      {
-        id: 'parent-job',
-        data: { totalRows: 1, candidateNumber: 1, esIndex: 'deces-test' },
-        opts: { priority: 1 },
-      } as any,
-      { Prenom: 'firstName' },
-    );
-    stream.inputHeaders = ['Prenom'];
-    stream.batch = [{ source: { Prenom: 'Paul' }, sourceLineNumber: 1 }];
-
-    await expect(stream.processBatch()).rejects.toThrow('chunk failed');
-    expect(remove).not.toHaveBeenCalled();
+    await expect(streamRows('Paul')).rejects.toThrow('CHUNK_PROCESSING_FAILED');
+    expect(remove).toHaveBeenCalledOnce();
   });
 
   it('passes skipMetasUpdate: true in JobsController so read endpoints never reset opts.maxLenEvents', async () => {

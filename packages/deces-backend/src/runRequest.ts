@@ -48,10 +48,10 @@ export const runRequest = async (body: BodyResponse|ScrolledResponse, scroll: st
       operation = 'invalid_body_type';
       throw new Error('Invalid request body type');
     }
-  } catch (error) {
+  } catch {
     recordEngineTime(accessLog, startedAt);
     log({
-      elasticsearchError: error.toString(),
+      code: 'SEARCH_ENGINE_REQUEST_FAILED',
       msg: `Elasticsearch request failed during ${operation}`
     });
 
@@ -64,8 +64,8 @@ export const runRequest = async (body: BodyResponse|ScrolledResponse, scroll: st
         max_score: 0,
         hits: []
       },
-      status: error.statusCode || 500,
-      statusText: error.message || 'Internal Server Error',
+      status: 500,
+      statusText: 'Elasticsearch request failed',
       error: true
     };
   }
@@ -107,24 +107,16 @@ export const runBulkRequest = async (
   let response: estypes.MsearchResponse;
   try {
     response = await client.msearch(bulkRequest);
-  } catch (error) {
+  } catch {
     recordEngineTime(accessLog, startedAt);
+    const message = 'Elasticsearch bulk request failed';
     if (csv) {
       recordBulkEngineFailure(Boolean(sampled));
-      // Engine errors may include the submitted searches.
-      const message = 'Elasticsearch bulk request failed';
       log({msg: message});
-      throw new Error(message);
     }
-    const errorMessage = `Elasticsearch bulk request failed: ${error.message || error.toString()}`;
-    log({
-      elasticsearchError: error.toString(),
-      msg: 'Elasticsearch bulk request failed'
-    });
-    throw new Error(errorMessage);
+    throw new Error(message);
   }
-  const engineMs = sampled ? performance.now() - startedAt : undefined;
-  recordEngineTime(accessLog, startedAt);
+  const engineMs = recordEngineTime(accessLog, startedAt);
   if (sampled) {
     queueBulkCapture(serialized, response, typeof csv === 'function' ? csv : undefined, Date.now(), engineMs);
   }

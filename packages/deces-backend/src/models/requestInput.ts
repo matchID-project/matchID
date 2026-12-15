@@ -1,4 +1,4 @@
-import { isDateRange, isDateLimit, dateTransform } from '../masks';
+import { dateExpressionTransform } from '../masks';
 import {
   fullTextWithQuery,
   nameWithQuery,
@@ -217,6 +217,11 @@ interface RequestInputParams {
   dateFormat?: any;
 }
 
+export interface InvalidRequestField {
+  field: string;
+  code: 'INVALID_FIELD';
+}
+
 export class RequestInput {
   [key: string]: any; // Index signature
   fullText?: RequestField;
@@ -254,7 +259,12 @@ export class RequestInput {
   block?: Block;
   dateFormat?: string;
   metadata?: any;
-  errors: string[] = [];
+  errors: InvalidRequestField[] = [];
+
+  get validationResponse(): {msg: string[]; details: InvalidRequestField[]} {
+    return {msg: this.errors.map(({field}) => `invalid ${field}`), details: this.errors};
+  }
+
   constructor(params: RequestInputParams) {
     this.size = params.size !== undefined ? params.size : 20;
     this.page = params.page ? params.page : 1;
@@ -266,38 +276,11 @@ export class RequestInput {
     this.block = params.block;
     this.id = params.id;
     this.dateFormat = params.dateFormat;
-    let birthDateTransformed;
-    if (params.birthDate) {
-      if (!this.dateFormat) {
-        birthDateTransformed = params.birthDate.toString();
-      } else {
-        const dr = isDateRange(params.birthDate.toString());
-        if (!dr) {
-          const dl = isDateLimit(params.birthDate.toString());
-          birthDateTransformed = dl ? `${dl[1]}${dateTransform(dl[2], params.dateFormat, "dd/MM/yyyy")}`
-            : dateTransform(params.birthDate.toString(), params.dateFormat, "dd/MM/yyyy");
-        } else {
-          birthDateTransformed = `${dateTransform(dr[1], params.dateFormat, "dd/MM/yyyy")}-${dateTransform(dr[2], params.dateFormat, "dd/MM/yyyy")}`;
-        }
-      }
-    }
-    let deathDateTransformed
-    if (params.lastSeenAliveDate) {
-      deathDateTransformed = params.dateFormat ? `>${dateTransform(params.lastSeenAliveDate.toString(), params.dateFormat, "dd/MM/yyyy")}` : `>${params.lastSeenAliveDate}`;
-    } else if (params.deathDate) {
-      if (!params.dateFormat) {
-        deathDateTransformed = params.deathDate.toString();
-      } else {
-        const dr = isDateRange(params.deathDate.toString());
-        if (!dr) {
-          const dl = isDateLimit(params.deathDate.toString());
-          deathDateTransformed = dl ? `${dl[1]}${dateTransform(dl[2], params.dateFormat, "dd/MM/yyyy")}`
-            : dateTransform(params.deathDate.toString(), params.dateFormat, "dd/MM/yyyy");
-        } else {
-          deathDateTransformed = `${dateTransform(dr[1], params.dateFormat, "dd/MM/yyyy")}-${dateTransform(dr[2], params.dateFormat, "dd/MM/yyyy")}`;
-        }
-      }
-    }
+    const dateFormat = this.dateFormat || 'dd/MM/yyyy';
+    const normalize = (date: string | number) => dateExpressionTransform(date.toString(), dateFormat, 'dd/MM/yyyy');
+    const birthDateTransformed = params.birthDate ? normalize(params.birthDate) : undefined;
+    const deathDateTransformed = params.lastSeenAliveDate ? '>' + normalize(params.lastSeenAliveDate)
+      : params.deathDate ? normalize(params.deathDate) : undefined;
     this.source = sourceWithQuery(params.source);
 
     this.fuzzy = fuzzyWithQuery(params.fuzzy)
@@ -325,12 +308,11 @@ export class RequestInput {
     this.deathCountry = deathCountryWithQuery(params.deathCountry, transformedFuzzy);
     this.deathGeoPoint = deathGeoPointWithQuery(params.deathGeoPoint);
 
-    Object.keys(this).map(field => {
-      if (this[field] && this[field].mask && this[field].mask.validation) {
-        if (!this[field].mask.validation(this[field].value)) {
-          this.errors.push(`invalid ${field} value: ${this[field].value as string}`);
-        }
+    for (const field of Object.keys(this)) {
+      const input = this[field];
+      if (input?.mask?.validation && !input.mask.validation(input.value)) {
+        this.errors.push({field: field === 'deathDate' && params.lastSeenAliveDate ? 'lastSeenAliveDate' : field, code: 'INVALID_FIELD'});
       }
-    });
+    }
   }
 }

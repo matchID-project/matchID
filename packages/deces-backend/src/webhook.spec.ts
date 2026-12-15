@@ -6,6 +6,7 @@ vi.mock('@braintree/sanitize-url', () => ({ sanitizeUrl: vi.fn((url: string) => 
 
 import { sanitizeUrl } from '@braintree/sanitize-url';
 import * as webhookModule from './webhook';
+import loggerStream from './logger';
 const { sendWebhook, validateWebhookUrl, requestChallenge, validateChallenge, webhookRegistry, isWebhookValidated } = webhookModule;
 
 describe('webhook.ts - sendWebhook', () => {
@@ -29,6 +30,23 @@ describe('webhook.ts - sendWebhook', () => {
   it('should return false when url is undefined', async () => {
     const res = await sendWebhook(undefined, 'started', '1');
     expect(res).toBe(false);
+  });
+
+  it('should use fixed diagnostics when webhook transport exceptions contain a hostname', async () => {
+    const marker = 'private-host-marker';
+    const url = `https://${marker}.example.test`;
+    const log = vi.spyOn(loggerStream, 'write').mockImplementation(() => {});
+    vi.spyOn(axios, 'post').mockRejectedValue(new Error(`DNS lookup failed for ${url}`));
+    requestChallenge(url);
+    const challenge = await validateChallenge(url);
+    expect(challenge).toEqual({status: 'failed', msg: 'Challenge validation failed'});
+    webhookRegistry.get(url).status = 'validated';
+    await expect(sendWebhook(url, 'failed', 'job-key')).resolves.toBe(false);
+    expect(log.mock.calls.map(([line]) => JSON.parse(line).backend)).toEqual([
+      {'server-date': expect.any(String), code: 'WEBHOOK_CHALLENGE_FAILED'},
+      {'server-date': expect.any(String), code: 'WEBHOOK_DELIVERY_FAILED'},
+    ]);
+    expect(JSON.stringify({challenge, logs: log.mock.calls})).not.toContain(marker);
   });
 
   it('should POST event and jobId', async () => {

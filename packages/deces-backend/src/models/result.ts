@@ -1,3 +1,4 @@
+import type { InvalidRequestField } from './requestInput';
 import { Person } from './entities';
 import { RequestInput } from './requestInput';
 import { scoreResults } from '../score';
@@ -114,6 +115,7 @@ interface ResTypeAgg {
  */
 export interface Result {
   msg?: string|string[];
+  details?: InvalidRequestField[];
   request?: RequestType;
   response?: ResType;
 }
@@ -133,6 +135,7 @@ export interface Result {
  */
 export interface ResultAgg {
   msg?: string|string[];
+  details?: InvalidRequestField[];
   request?: RequestType;
   response?: ResTypeAgg;
 }
@@ -234,7 +237,7 @@ export const buildResult = (result: ResultRawES, requestInput: RequestInput): Re
     }
   }
   const composedResult: Result =  {
-    request: filteredRequest,
+    ...(result.error ? {msg: result.statusText} : {request: filteredRequest}),
     response: {
       total: result.hits.total.value,
       maxScoreES: result.hits.max_score,
@@ -328,6 +331,7 @@ export const buildResultSingle = (item: ResultRawHit): Person|undefined => {
  */
 export interface ErrorResponse {
   msg: string|string[]
+  details?: InvalidRequestField[];
 }
 
 /**

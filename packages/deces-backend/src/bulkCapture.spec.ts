@@ -135,19 +135,23 @@ describe('bulk search capture', () => {
       waitUntilFinished: () => chunkWorker({data}),
       remove: vi.fn(),
     }));
-    backendResponse.mockReturnValueOnce({responses: [success]});
+    backendResponse.mockReturnValueOnce({responses: Array(50).fill(success)}).mockReturnValue({responses: [success]});
     const stream = new ProcessStream({
-      id: 'unsampled', data: {totalRows: 2, candidateNumber: 1}, opts: {}, updateProgress: vi.fn(),
+      id: 'unsampled', data: {totalRows: 52, candidateNumber: 1}, opts: {}, updateProgress: vi.fn(),
     } as any, {name: 'lastName'});
     stream.resume();
+    for (let row = 0; row < 50; row++) stream.write({name: marker});
     stream.end({name: marker});
     await finished(stream);
-    const [, queued] = addChunk.mock.calls[0];
-    expect(queued.captureSelected).toBe(false);
-    expect(queued).not.toHaveProperty('captureJob');
-    expect(msearch.mock.calls[0]).toHaveLength(1);
-    expect(random).toHaveBeenCalledTimes(1);
-    expect(await readdir(directory)).toEqual([]);
+    const [[, unsampled], [, sampled]] = addChunk.mock.calls;
+    expect(unsampled.captureSelected).toBe(false);
+    expect(unsampled).not.toHaveProperty('captureJob');
+    expect(msearch.mock.calls[0][0].searches).toHaveLength(100);
+    expect(sampled.captureSelected).toBe(true);
+    expect(sampled.captureJob).toMatchObject({mappedFields: ['lastName'], chunkSize: 50});
+    expect(random).toHaveBeenCalledTimes(2);
+    await vi.waitFor(async () => expect(await records()).toHaveLength(1));
+    expect((await records())[0].items).toBe(1);
   });
 
   it('captures transport bytes, effective clauses and safe metrics from the CSV worker', async () => {
@@ -157,19 +161,21 @@ describe('bulk search capture', () => {
       waitUntilFinished: () => chunkWorker({data: JSON.parse(JSON.stringify(data))}),
       remove: vi.fn(),
     }));
+    const mapField = {
+      'omitted-first-header': 'firstName', 'omitted-name-header': 'lastName', 'omitted-date-header': 'birthDate',
+      'omitted-city-header': 'birthCity', 'omitted-fuzzy-header': 'fuzzy', 'omitted-size-header': 'size', block: 'block',
+    };
     const stream = new ProcessStream({
       id: 'omitted-job',
       data: {
-        totalRows: 122, chunkSize: '30', candidateNumber: '2', pruneScore: 0.1, dateFormatA: 'yyyy-MM-dd',
+        totalRows: 122, chunkSize: '30', candidateNumber: '2', pruneScore: 0.1, dateFormat: 'yyyy-MM-dd',
+        csvLifecycleVersion: 1, csvMappingsVerified: true, mapField,
         block: JSON.stringify({scope: ['name', 'birthDate', 'omitted-job-scope'], minimum_match: 1, should: true}),
         fileName: 'omitted-file.csv', user: 'omitted-user@example.org', ip: '192.0.2.1',
       },
       opts: {priority: 1},
       updateProgress: vi.fn(),
-    } as any, {
-      'omitted-first-header': 'firstName', 'omitted-name-header': 'lastName', 'omitted-date-header': 'birthDate',
-      'omitted-city-header': 'birthCity', 'omitted-fuzzy-header': 'fuzzy', 'omitted-size-header': 'size', block: 'block',
-    });
+    } as any, mapField);
     backendResponse.mockReturnValue({responses: [success, {took: 5, hits: {hits: []}, status: 200}]});
     const serialize = vi.spyOn(Serializer.prototype, 'ndserialize');
     const adaptiveRow = {
@@ -331,7 +337,7 @@ describe('bulk search capture', () => {
     await chunkWorker({data: {chunk: [{lastName: marker}], captureJob: {totalRows: 42}, candidateNumber: 1}});
     await vi.waitFor(async () => expect(await records()).toHaveLength(1));
     const [entry] = await records();
-    expect(entry.requestedOptions).toEqual({chunkSize: 50, estimatedLineBreaks: 42, candidateNumber: 1});
+    expect(entry.requestedOptions).toEqual({chunkSize: 50, estimatedLineBreaks: 42, candidateNumber: 1, dateFormatA: 'dd/MM/yyyy'});
   });
 
   it('counts busy skips, oversize drops, engine failures and disk errors without exposing content', async () => {
@@ -360,8 +366,13 @@ describe('bulk search capture', () => {
     expect(metadata).not.toHaveBeenCalled();
     expect(append).toHaveBeenCalledTimes(2);
 
+    const accessLog: SearchAccessLog = {engine: 'surch', queryShape: 'bulk_csv'};
+    const clock = vi.spyOn(performance, 'now').mockReturnValueOnce(100).mockReturnValueOnce(106);
     msearch.mockRejectedValueOnce(new Error(marker));
-    await expect(runBulkRequest(request, undefined, true)).rejects.toThrow(/^Elasticsearch bulk request failed$/);
+    await expect(runBulkRequest(request, accessLog, true)).rejects.toThrow(/^Elasticsearch bulk request failed$/);
+    expect(accessLog.engineTimeMs).toBe(6);
+    expect(clock).toHaveBeenCalledTimes(2);
+    clock.mockRestore();
     expect(writeLog).toHaveBeenCalledTimes(1);
     expect(writeLog.mock.calls[0][0]).not.toContain(marker);
 
