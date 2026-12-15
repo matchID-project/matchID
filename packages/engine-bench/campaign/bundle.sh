@@ -1,0 +1,1401 @@
+#!/usr/bin/env bash
+# bundle.sh — construit le bundle de campagne v1 (images, scripts, outillage,
+# corpus) et son manifeste d'empreintes.
+# Référence : tmp/studies/es-to-rust/global-campaign-v1.md §3 (B2), §1 et §4.
+#
+#   ./bundle.sh                        bundle complet dans
+#                                      $BENCH_CACHE/campaign-v1/bundle/
+#   ./bundle.sh --skip-images          sans docker save (répétition locale)
+#   ./bundle.sh --skip-toolchain       sans téléchargement node/tsx
+#   ./bundle.sh --no-upload            ne pousse rien (pas de bucket)
+#   ./bundle.sh --with-refs            ajoute packages/engine-bench/refs/
+#                                      (référentiels locaux, hors git)
+#   ./bundle.sh --surch-env f.json     env SURCH_* validé par l'équipe surch (B12)
+#   ./bundle.sh --require=a            n'exige que les images de la VM A
+#                                      (défaut a,b : le backend est exigé)
+#   ./bundle.sh --reuse=<bundle>       reprend d'un bundle publié (copie, pas
+#                                      le bundle courant) les archives d'images,
+#                                      toolchain.tar.zst et l'identité des
+#                                      images, octet pour octet : ni docker save
+#                                      ni npm. Pas de poussée : la liste des
+#                                      objets nouveaux ou changés est écrite
+#                                      dans upload-delta.txt (bundle 17).
+#   ./bundle.sh --user-data=b          ne régénère que ce user-data ; l'autre
+#                                      est repris tel quel de --reuse
+#   ./bundle.sh --reuse=<bundle> --new-surch --require=c --user-data=c
+#                                      VM C (run-c-readme.md) : ES, backend,
+#                                      images auxiliaires et outillage repris
+#                                      octet pour octet ; SEULE l'image surch
+#                                      change : tirée par digest
+#                                      (SURCH_IMAGE_REF=…@sha256:…), sauvée et
+#                                      identifiée dans son archive ; rôles des
+#                                      images étendus à c (alpine:3 : a, b, c)
+#   S3_PREFIX=campaign-v1-d ./bundle.sh --reuse=<bundle> --new-surch --require=d --user-data=d \
+#        --realq=<échantillon.ndjson> --base-prefix=campaign-v1 …
+#                                      VM D (run-d-readme.md) : comme C, plus
+#                                      l'échantillon de requêtes réelles
+#                                      (inputs/private/realq/, mode 600, jamais
+#                                      scanné ni imprimé), images étendues à d
+#   ./bundle.sh --reuse=<base-bundle> --new-surch --base-prefix=campaign-v1 \
+#        --require=h --user-data=h --no-upload
+#                                      Run H uses G_BODIES_FILE and H_EXTRA_BODIES_FILE.
+#                                      --h-draft allows missing H inputs for local review.
+#   S3_PREFIX=campaign-v1-c ./bundle.sh --reuse=<bundle> --base-prefix=campaign-v1 …
+#                                      run C (préfixe NEUF) : seuls les objets
+#                                      nouveaux ou changés (upload-delta.txt)
+#                                      vont sous S3_PREFIX ; les objets repris
+#                                      restent sous le préfixe de base, que le
+#                                      user-data désigne (S3_BASE_PREFIX,
+#                                      TOOLCHAIN_KEY, CORPUS_KEY) : la VM lit la
+#                                      base puis le delta par-dessus, et
+#                                      manifest-verify juge chaque empreinte
+#
+# Revue globale appliquée ici : R3 (identité des images lue dans l'archive,
+# `--platform linux/amd64`, image exigée absente = sortie 1), R4 (l'outillage
+# part dans le bucket à `$S3_PREFIX/toolchain.tar.zst`, plus dans le user-data),
+# R6 (scan de secrets par valeurs puis par noms, `ACCESS_KEY_ID` inclus),
+# R19 (commit de l'image et commit du harnais séparés, `*.py` exclu).
+#
+# Le bundle est la seule source de vérité des images et des scripts de la
+# campagne : une autre session a déjà fait un `docker prune` sur la workstation
+# (§2), donc les tarballs comptent plus que le cache docker local.
+#
+# Règles tenues : Node 22 et Bash seulement, aucune dépendance npm ajoutée au
+# dépôt (tsx est installé DANS le bundle, hors dépôt), aucun `.env` lu ni
+# recopié, `~/src/surch` lu en lecture seule via `git archive`, rien écrit dans
+# /tmp (tout le provisoire va dans $BENCH_CACHE).
+#
+# Arborescence produite :
+#   bundle/manifest.json          empreintes, images (avec digests d'archive),
+#                                 commits image et harnais, corpus, env
+#   bundle/toolchain.tar.zst      outillage téléchargé par la VM (curl sigv4)
+#   bundle/inputs/manifest-verify.mjs
+#   bundle/inputs/image-digests.mjs   identité lue dans une archive docker save
+#   bundle/inputs/scripts/        scripts engine-bench + campagne (à plat)
+#   bundle/inputs/fixtures/       tranche, mapping et rejeu de référence
+#   bundle/inputs/surch/          sous-ensemble surch au commit du harnais, sans *.py
+#   bundle/inputs/matchid/        packages/deces-backend/src (buildRequest.ts)
+#   bundle/inputs/oracle/         b1_oracle (L0)
+#   bundle/inputs/images/*.tar    docker save --platform linux/amd64
+#   bundle/inputs/toolchain/      node 22, tsx empaqueté, s5cmd + wrappers
+# Le corpus (2,09 Go) n'est pas copié dans le bundle : il est poussé tel quel
+# depuis son emplacement d'origine, et vérifié par son empreinte.
+set -euo pipefail
+
+B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+MATCHID_SRC=$(cd -- "$B/../../.." && pwd)
+SURCH_SRC=${SURCH_SRC:-$HOME/src/surch}
+
+# Commit de l'IMAGE surch (§1, §0 : candidat gelé) — le tag local garde
+# `sha-<court>` : `vm-surch-ci.sh:50` en dérive le chemin S3 du snapshot.
+# Addendum `addendum-image-25eca75.md`, DERNIÈRE section (2026-12-07, « NEW
+# CANDIDATE ») : e6d4355b (main 4a578ce) remplace 25eca75 et ff64f63 partout.
+# L'image est gelée à la création de la VM A, et jusqu'à la fin de la campagne.
+SURCH_IMAGE_COMMIT=${SURCH_IMAGE_COMMIT:-4a578ce48d089e908959acb196cd06e659dc34cd}
+# Commit du HARNAIS surch (revue R19, addendum) : d209516 passe
+# SURCH_POSTINGS_DISK=1 et SURCH_SOURCE_COMPRESS=1 au conteneur restauré.
+SURCH_HARNESS_COMMIT=${SURCH_HARNESS_COMMIT:-d209516bf63a5aee64b46b669856eecbe0767596}
+SURCH_IMAGE_REF=${SURCH_IMAGE_REF:-ghcr.io/rhanka/surch@sha256:e6d4355bb5002e98b39a59f5468fa92a555e8e860421e4f333089adb0df635ad}
+SURCH_DIGEST=${SURCH_DIGEST:-sha256:e6d4355bb5002e98b39a59f5468fa92a555e8e860421e4f333089adb0df635ad}
+ES_IMAGE_REF=docker.elastic.co/elasticsearch/elasticsearch:8.6.1@sha256:159534b0af912835c708face6c4620029adbbd0d27c8cccd34968d2dba8d74b8
+ES_DIGEST=sha256:159534b0af912835c708face6c4620029adbbd0d27c8cccd34968d2dba8d74b8
+BACKEND_IMAGE=${BENCH_BACKEND_IMAGE:-matchid/deces-backend:engine-bench-ref10k}
+# Étiquettes locales des images tirées par digest : `docker load` restitue une
+# référence utilisable par les runners, et le manifeste garde le digest d'origine.
+ES_TAG=campaign-v1/es:8.6.1
+SURCH_TAG=${SURCH_TAG:-campaign-v1/surch:sha-4a578ce}
+AUX_IMAGES="redis:7.2-alpine curlimages/curl:8.10.1 alpine:3"
+# Rôles qui exigent chaque image (revue R3) : VM A n'a pas besoin de l'image du
+# backend, VM B si. Une image manquante pour un rôle demandé fait sortir en 1.
+REQUIRE=${REQUIRE:-a,b}
+NODE_VERSION=${NODE_VERSION:-22.22.1}
+TSX_SPEC=${TSX_SPEC:-tsx@4}
+CORPUS=${CORPUS:-$HOME/surch-bench-data/deces-28M.ndjson.zst}
+CORPUS_DOCS=${CORPUS_DOCS:-28917511}
+S3_PREFIX_GIVEN=${S3_PREFIX:-}
+S3_PREFIX=${S3_PREFIX:-campaign-v1}
+# run C : préfixe où vivent déjà les objets repris (bundle 17, `campaign-v1`).
+# Vide = un seul préfixe (tout est sous S3_PREFIX, comme les bundles 16 et 17).
+S3_BASE_PREFIX=${S3_BASE_PREFIX:-}
+S3_ENDPOINT=${S3_ENDPOINT:-https://s3.fr-par.scw.cloud}
+S3_REGION=${S3_REGION:-fr-par}
+# Les quatre référentiels que deces-backend charge depuis /refs (même liste que
+# le préflight de run-b.sh et `ensure_refs` de stack.sh).
+REFS_FILES="wikidata.json communes.json disposable-mail.txt userDB.json"
+# Source des référentiels (hors git) ; surchargeable par la recette.
+REFS_SRC=${REFS_SRC:-$MATCHID_SRC/packages/engine-bench/refs}
+SCAN_TARGETS=()
+
+SKIP_IMAGES=0
+SKIP_TOOLCHAIN=0
+SKIP_CORPUS=0
+UPLOAD=1
+WITH_REFS=0
+SURCH_ENV_FILE=
+REUSE_DIR=
+USER_DATA_ROLES=a,b
+NEW_SURCH=0
+# Durée de la VM C (couche 3, depuis le début du boot) : run-c-readme.md.
+RUN_MAX_C=${RUN_MAX_C:-18900}
+# VM D (run-d-readme.md) : même budget que C.
+RUN_MAX_D=${RUN_MAX_D:-18900}
+# VM E (run-e-readme.md) : 8 h.
+RUN_MAX_E=${RUN_MAX_E:-28800}
+# VM G : restauration/ingestion, quatre budgets de mesure et emballage.
+RUN_MAX_G=${RUN_MAX_G:-21600}
+G_IMAGE_COMMIT=47f387d2cd4bc8c8e2bbadfdee017770afd315b9
+G_BODIES_FILE=${G_BODIES_FILE:-}
+BUILD_G=0
+BUILD_H=0
+H_DRAFT=0
+H_MISSING=()
+H_SURCH_PRESENT=1
+H_EXTRA_BODIES_FILE=${H_EXTRA_BODIES_FILE:-}
+RUN_MAX_H=${RUN_MAX_H:-12000}
+# VM D : échantillon de requêtes réelles (données personnelles : préfixe privé du
+# bucket seulement, jamais dans le dépôt).
+REALQ_FILE=
+
+for arg in "$@"; do
+  case "$arg" in
+    --skip-images) SKIP_IMAGES=1 ;;
+    --skip-toolchain) SKIP_TOOLCHAIN=1 ;;
+    --skip-corpus) SKIP_CORPUS=1 ;;
+    --no-upload) UPLOAD=0 ;;
+    --h-draft) H_DRAFT=1 ;;
+    --with-refs) WITH_REFS=1 ;;
+    --surch-env=*) SURCH_ENV_FILE=${arg#*=} ;;
+    --require=*) REQUIRE=${arg#*=} ;;
+    --reuse=*) REUSE_DIR=${arg#*=} ;;
+    --user-data=*) USER_DATA_ROLES=${arg#*=} ;;
+    --new-surch) NEW_SURCH=1 ;;
+    --base-prefix=*) S3_BASE_PREFIX=${arg#*=} ;;
+    --realq=*) REALQ_FILE=${arg#*=} ;;
+    -h|--help) awk 'NR > 1 && !/^#/ {exit} NR > 1 {print}' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) printf 'usage : %s --help\n' "$0" >&2; exit 2 ;;
+  esac
+done
+
+log() { printf '[bundle %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+die() { log "FAIL: $*"; exit 1; }
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+# run-c : rôles a, b, c (liste non vide, sans doublon ni inconnu).
+roles_valides() {
+  local liste=$1 r vus=,
+  [ -n "$liste" ] || return 1
+  for r in ${liste//,/ }; do
+    case "$r" in a|b|c|d|e|g|h) ;; *) return 1 ;; esac
+    case "$vus" in *",$r,"*) return 1 ;; esac
+    vus="$vus$r,"
+  done
+  return 0
+}
+roles_valides "$USER_DATA_ROLES" || die "--user-data=$USER_DATA_ROLES : liste de a, b, c, d, e, g, h attendue"
+roles_valides "$REQUIRE" || die "--require=$REQUIRE : liste de a, b, c, d, e, g, h attendue"
+case ",$REQUIRE,$USER_DATA_ROLES," in
+  *,h,*)
+    [ "$REQUIRE,$USER_DATA_ROLES,$NEW_SURCH,$UPLOAD,$SKIP_CORPUS" = h,h,1,0,0 ] && [ "$S3_BASE_PREFIX" = campaign-v1 ] \
+      || die "Run H requires --require=h --user-data=h --new-surch --base-prefix=campaign-v1 --no-upload and the corpus"
+    [ "${S3_PREFIX_GIVEN:-campaign-v1-h}" = campaign-v1-h ] || die "Unexpected Run H prefix"
+    BUILD_H=1
+    S3_PREFIX=campaign-v1-h
+    SURCH_IMAGE_COMMIT=f4451bde08bf7a19874e55498ef0dfb75de0bcad
+    SURCH_DIGEST=sha256:c39f7dce1d053ae865fea05007c78d1d97a6bbbf9caef8c0dfdda5dc99ab446a
+    SURCH_IMAGE_REF=ghcr.io/rhanka/surch:sha-$SURCH_IMAGE_COMMIT@$SURCH_DIGEST
+    SURCH_TAG=campaign-v1/surch:sha-${SURCH_IMAGE_COMMIT:0:7}
+    [ "$(stat -c %a -- "$G_BODIES_FILE" 2>/dev/null)" = 600 ] || die "Run H requires the Run G bodies in a mode-600 file"
+    node "$B/h-legs.mjs" check-g "$G_BODIES_FILE" || die "Invalid Run G bodies"
+    if [ -n "$H_EXTRA_BODIES_FILE" ]; then
+      node "$B/h-legs.mjs" check "$G_BODIES_FILE" "$H_EXTRA_BODIES_FILE" >/dev/null || die "Invalid Run H sample"
+    else
+      [ "$H_DRAFT" = 1 ] || die "Run H requires H_EXTRA_BODIES_FILE"
+      H_MISSING+=(private_parity_and_fuzzy_sample)
+    fi
+    [[ "$RUN_MAX_H" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$RUN_MAX_H" -le 12000 ] || die "Run H timer exceeds 12000 seconds"
+    ;;
+  *,g,*)
+    BUILD_G=1
+    S3_PREFIX=${S3_PREFIX_GIVEN:-campaign-v1-g}
+    [ -s "$G_BODIES_FILE" ] || die "G_BODIES_FILE absent ou vide (VM G)"
+    node "$B/g-cpu.mjs" check "$G_BODIES_FILE" || die "G_BODIES_FILE invalide"
+    [[ "$RUN_MAX_G" =~ ^[1-9][0-9]*$ ]] || die "RUN_MAX_G doit être un entier positif"
+    ;;
+esac
+[ "$H_DRAFT" = 0 ] || [ "$BUILD_H" = 1 ] || die "--h-draft is only for Run H"
+if [ -n "$REALQ_FILE" ]; then
+  [ -s "$REALQ_FILE" ] || die "--realq=$REALQ_FILE : échantillon absent ou vide"
+fi
+if [ "$NEW_SURCH" = 1 ] && [ -z "$REUSE_DIR" ]; then die "--new-surch exige --reuse=<bundle> (seule l'image surch change)"; fi
+# run C : un préfixe de base n'a de sens qu'avec --reuse (les objets repris y
+# sont déjà) et que s'il diffère du préfixe de la VM. Les clés S3 tolèrent peu
+# de caractères : on n'en accepte pas d'autres.
+if [ -n "$S3_BASE_PREFIX" ]; then
+  [ -n "$REUSE_DIR" ] || die "--base-prefix exige --reuse=<bundle> (les objets repris vivent sous le préfixe de base)"
+  [ "$S3_BASE_PREFIX" != "$S3_PREFIX" ] || die "--base-prefix=$S3_BASE_PREFIX = S3_PREFIX : un seul préfixe, ne pas passer --base-prefix"
+  [[ "$S3_BASE_PREFIX" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] && [[ "$S3_PREFIX" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] \
+    || die "préfixes S3 illisibles (S3_PREFIX=$S3_PREFIX, --base-prefix=$S3_BASE_PREFIX) : lettres, chiffres, . _ - et / seulement"
+fi
+
+# ---- cache et arborescence -------------------------------------------------
+if [ -z "${BENCH_CACHE:-}" ]; then
+  command -v node >/dev/null || die "node est nécessaire pour résoudre BENCH_CACHE"
+  BENCH_CACHE=$(node "$B/../chemins.mjs" --cache)
+fi
+mkdir -p "$BENCH_CACHE" && chmod 700 "$BENCH_CACHE"
+BUNDLE_FINAL=${BUNDLE:-$BENCH_CACHE/campaign-v1/bundle}
+# W1-12 : on construit dans `bundle.new/` et on renomme à la fin. La version
+# revue faisait `rm -rf "$BUNDLE"` AVANT de regarder si les images étaient là :
+# sur une station dont le magasin docker a été purgé, le seul exemplaire des
+# images (les tarballs de la passe précédente) était détruit avant l'échec.
+BUNDLE=$BUNDLE_FINAL.new
+STAGE=$BENCH_CACHE/campaign-v1/stage
+ENTRIES=$BENCH_CACHE/campaign-v1/entries.jsonl
+log "bundle   $BUNDLE_FINAL (construction dans $BUNDLE)"
+log "cache    $BENCH_CACHE"
+
+for tool in git tar jq sha256sum docker; do
+  command -v "$tool" >/dev/null || die "commande manquante : $tool"
+done
+
+if [ "$BUILD_G" = 1 ]; then
+  # Le tag ne sert qu'à résoudre le digest OCI. Le tirage, le contrôle de
+  # révision et l'archive partent ensuite de la référence épinglée.
+  G_IMAGE=ghcr.io/rhanka/surch:sha-$G_IMAGE_COMMIT
+  SURCH_DIGEST=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$G_IMAGE" | jq -er '.digest') \
+    || die "résolution du digest OCI impossible pour $G_IMAGE"
+  [[ "$SURCH_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || die "digest OCI illisible pour $G_IMAGE"
+  SURCH_IMAGE_REF=ghcr.io/rhanka/surch@$SURCH_DIGEST
+  SURCH_IMAGE_COMMIT=$G_IMAGE_COMMIT
+  SURCH_TAG=campaign-v1/surch:sha-${G_IMAGE_COMMIT:0:7}
+  if ! docker image inspect --format '{{.Id}}' "$SURCH_IMAGE_REF" >/dev/null 2>&1; then
+    docker pull --platform linux/amd64 "$SURCH_IMAGE_REF" >&2 || die "tirage de $SURCH_IMAGE_REF impossible"
+  fi
+fi
+
+# ---- 0. --reuse : bundle 17 (VM B arrêtée au préflight, référentiels absents) --
+# Le bundle 16 était complet sauf `refs/`. Le reconstruire en entier refaisait
+# `docker save` (le magasin local ne porte plus les étiquettes de campagne) et
+# `npm install tsx@4` : d'autres octets, d'autres empreintes, donc 830 Mo
+# d'images et l'outillage à repousser, et une image dont l'archive n'est plus
+# celle de la VM A. `--reuse` reprend ces pièces telles quelles, après
+# vérification de leurs empreintes contre le manifeste repris, et refuse si
+# celui-ci ne désigne pas exactement les mêmes images.
+if [ -n "$REUSE_DIR" ]; then
+  [ -d "$REUSE_DIR" ] || die "--reuse : dossier introuvable : $REUSE_DIR"
+  REUSE_DIR=$(cd -- "$REUSE_DIR" && pwd)
+  [ -s "$REUSE_DIR/manifest.json" ] || die "--reuse : manifeste absent de $REUSE_DIR"
+  [ "$REUSE_DIR" != "$(cd -- "$(dirname -- "$BUNDLE_FINAL")" 2>/dev/null && pwd)/$(basename -- "$BUNDLE_FINAL")" ] \
+    || die "--reuse ne peut pas désigner le bundle publié lui-même ($BUNDLE_FINAL), remplacé en fin de construction : en faire d'abord une copie (cp -al)"
+  [ "$SKIP_IMAGES" = "0" ] && [ "$SKIP_TOOLCHAIN" = "0" ] \
+    || die "--reuse exclut --skip-images et --skip-toolchain (les pièces reprises sont celles de la VM)"
+  if [ "$NEW_SURCH" = 1 ]; then
+    # run-c : ES, backend et outillage identiques ; l'image surch DOIT changer
+    # (sinon --reuse simple), et son étiquette aussi (deux images, un nom = la VM
+    # mesurerait l'une sous le nom de l'autre).
+    jq -e --arg sd "$SURCH_DIGEST" --arg st "$SURCH_TAG" --arg ei "$ES_IMAGE_REF" --arg bi "$BACKEND_IMAGE" '
+        .surch.pinnedDigest != $sd and .surch.tag != $st and .es.image == $ei and .backend.image == $bi
+        and (.payload.sha256 // "") != "" and ((.images // []) | length) > 0' \
+        "$REUSE_DIR/manifest.json" >/dev/null \
+      || die "--reuse --new-surch : ES ou backend différents, outillage absent, ou image/étiquette surch inchangées (SURCH_DIGEST, SURCH_TAG) : réutilisation refusée"
+    # Le digest annoncé n'est pas cru : l'image doit être présente SOUS sa
+    # référence épinglée (docker pull par digest vérifie le contenu), pas
+    # seulement sous une étiquette locale.
+    [[ "$SURCH_IMAGE_REF" == *@"$SURCH_DIGEST" ]] \
+      || die "--new-surch : SURCH_IMAGE_REF ($SURCH_IMAGE_REF) ne se termine pas par @SURCH_DIGEST ($SURCH_DIGEST)"
+    if ! docker image inspect --format '{{.Id}}' "$SURCH_IMAGE_REF" >/dev/null 2>&1; then
+      if [ "$BUILD_H" = 1 ] && [ "$H_DRAFT" = 1 ]; then
+        H_SURCH_PRESENT=0
+        H_MISSING+=(pinned_surch_image)
+      else
+        die "--new-surch : image absente sous sa référence épinglée — \`docker pull $SURCH_IMAGE_REF\` d'abord (le digest est vérifié par le registre, jamais cru sur parole)"
+      fi
+    fi
+  else
+  jq -e --arg si "$SURCH_IMAGE_REF" --arg sd "$SURCH_DIGEST" --arg st "$SURCH_TAG" \
+        --arg sc "$SURCH_IMAGE_COMMIT" --arg ei "$ES_IMAGE_REF" --arg bi "$BACKEND_IMAGE" '
+      .surch.image == $si and .surch.pinnedDigest == $sd and .surch.tag == $st
+      and .surch.imageCommit == $sc and .es.image == $ei and .backend.image == $bi
+      and (.payload.sha256 // "") != "" and ((.images // []) | length) > 0' \
+      "$REUSE_DIR/manifest.json" >/dev/null \
+    || die "--reuse : le manifeste de $REUSE_DIR ne désigne pas les mêmes images (surch, ES, backend) ou n'a ni images ni outillage : réutilisation refusée"
+  fi
+  REUSE_MANIFEST_SHA=$(sha "$REUSE_DIR/manifest.json")
+  log "réutilisation : $REUSE_DIR (manifeste $REUSE_MANIFEST_SHA)"
+fi
+
+# ---- 1. répertoires --------------------------------------------------------
+roles_intersect() {
+  # roles_intersect "a,b" "b" → 0 si un rôle commun
+  local a=$1 b=$2 r
+  for r in ${b//,/ }; do
+    case ",$a," in *",$r,"*) return 0 ;; esac
+  done
+  return 1
+}
+
+CORE_IMAGE_ROLES=a,b,c
+BACKEND_IMAGE_ROLES=b,c
+if [ "$BUILD_G" = 1 ]; then
+  CORE_IMAGE_ROLES+=,g
+  BACKEND_IMAGE_ROLES+=,g
+fi
+
+image_source() {
+  # image_source <référence par digest> <étiquette de campagne>
+  # Affiche la référence réellement inspectable, ou échoue.
+  # W1-12 (complément) : `docker save` d'une étiquette ne conserve AUCUN
+  # RepoDigest dans l'archive (`RepoDigests: null`, vérifié sur les tarballs de
+  # la passe 1). La marche à suivre « charger les tarballs de la passe
+  # précédente » ne satisfait donc pas un `inspect <ref>@sha256:…` : sans ce
+  # repli sur l'étiquette, le précontrôle refusait de reconstruire un bundle
+  # réparable alors que l'image était bien présente. Le digest épinglé reste
+  # inscrit dans le manifeste, et c'est l'identité lue DANS l'archive qui fait
+  # foi (`image_identity` côté VM compare les digests d'archive, pas les
+  # RepoDigests).
+  local ref=$1 tag=$2
+  if docker image inspect --format '{{.Id}}' "$ref" >/dev/null 2>&1; then printf '%s\n' "$ref"; return 0; fi
+  if docker image inspect --format '{{.Id}}' "$tag" >/dev/null 2>&1; then printf '%s\n' "$tag"; return 0; fi
+  return 1
+}
+
+precheck_images() {
+  # W1-12 : refuser AVANT tout `rm`, avec la marche à suivre. Les huit
+  # références de la campagne peuvent être absentes du magasin docker local
+  # (purge d'une autre session) ; les tarballs de la passe précédente sont
+  # alors la seule source, et il ne faut pas les détruire.
+  [ "$SKIP_IMAGES" = "1" ] && { log "précontrôle des images : sauté (--skip-images)"; return 0; }
+  [ -n "$REUSE_DIR" ] && { log "précontrôle des images : sauté (--reuse : archives reprises de $REUSE_DIR)"; return 0; }
+  local -a refs=()
+  local ref rest tag roles missing=''
+  refs+=("$SURCH_IMAGE_REF|$SURCH_TAG|$CORE_IMAGE_ROLES")
+  refs+=("$ES_IMAGE_REF|$ES_TAG|$CORE_IMAGE_ROLES")
+  local aux
+  for aux in $AUX_IMAGES; do
+    refs+=("$aux|$aux|$CORE_IMAGE_ROLES")
+  done
+  refs+=("$BACKEND_IMAGE|$BACKEND_IMAGE|$BACKEND_IMAGE_ROLES")
+  for ref in "${refs[@]}"; do
+    local image=${ref%%|*} r
+    rest=${ref#*|}; tag=${rest%%|*}; r=${rest##*|}
+    roles_intersect "$r" "$REQUIRE" || continue
+    image_source "$image" "$tag" >/dev/null 2>&1 || missing="$missing $image($r)"
+  done
+  if [ -n "$missing" ]; then
+    # exec-rehearsal (R21) : backticks échappés. Non échappés, la marche à
+    # suivre EXÉCUTAIT `docker pull` (substitution de commande) en composant
+    # le message d'erreur : un tirage réseau non demandé, sorties mêlées au message.
+    die "images exigées par --require=$REQUIRE absentes du magasin docker ET rien n'a été supprimé :$missing
+  marche à suivre : charger les tarballs de la passe précédente
+  (\`for t in ${BUNDLE_FINAL:-<bundle>}/inputs/images/*.tar; do docker load -i \"\$t\"; done\`)
+  ou re-tirer par digest (\`docker pull $SURCH_IMAGE_REF\`, ES et images auxiliaires idem)."
+  fi
+  log "précontrôle des images : toutes présentes pour --require=$REQUIRE"
+}
+
+check_surch_revision() {
+  # fix3 : le digest épinglé et le commit inscrit au manifeste doivent désigner
+  # la MÊME image. L'étiquette OCI `org.opencontainers.image.revision` de
+  # l'image présente localement le dit ; un écart arrête tout AVANT le moindre
+  # `rm` (une campagne mesurant une image sous le nom d'une autre est perdue).
+  # Image absente (--skip-images sur une station purgée) : rien à comparer, dit.
+  local src rev
+  [ "$H_SURCH_PRESENT" = 1 ] || return 0
+  if [ "$NEW_SURCH" = 1 ] || [ "$BUILD_G" = 1 ]; then
+    # run C : la référence ÉPINGLÉE seule (tirée par digest, vérifiée plus haut),
+    # jamais le repli sur l'étiquette locale : une image seulement étiquetée n'a
+    # rien prouvé.
+    src=$SURCH_IMAGE_REF
+  else
+    src=$(image_source "$SURCH_IMAGE_REF" "$SURCH_TAG" 2>/dev/null) || { log "révision surch : image absente localement, contrôle non fait"; SURCH_REVISION_LABEL=; return 0; }
+  fi
+  rev=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$src" 2>/dev/null || true)
+  [ "$rev" = "<no value>" ] && rev=
+  SURCH_REVISION_LABEL=$rev
+  if [ -z "$rev" ]; then
+    # run C : une image NOUVELLE sans étiquette de révision ne se rattache à
+    # aucun commit ; le manifeste ne peut pas dire ce qui est mesuré. Refus.
+    if [ "$NEW_SURCH" = 1 ] || [ "$BUILD_G" = 1 ]; then
+      die "étiquette OCI org.opencontainers.image.revision absente de $src — impossible de prouver que le digest est le commit $SURCH_IMAGE_COMMIT : refusé"
+    fi
+    log "révision surch : étiquette OCI absente de $src (contrôle non concluant)"
+    return 0
+  fi
+  [ "$rev" = "$SURCH_IMAGE_COMMIT" ] \
+    || die "image surch $src : révision OCI $rev ≠ SURCH_IMAGE_COMMIT $SURCH_IMAGE_COMMIT (digest et commit ne désignent pas la même image)"
+  log "révision surch : $rev = SURCH_IMAGE_COMMIT ($src)"
+}
+SURCH_REVISION_LABEL=
+check_surch_revision
+
+prepare() {
+  # Repartir de zéro côté construction seulement : `$BUNDLE_FINAL` n'est
+  # remplacé qu'à la fin (W1-12).
+  rm -rf "$BUNDLE" "$STAGE"
+  mkdir -p "$BUNDLE/inputs"/{scripts,fixtures,surch,matchid,oracle,images,toolchain} "$STAGE" "$BUNDLE/inputs/compose"
+  chmod 700 "$BUNDLE" "$STAGE"
+  : > "$ENTRIES"
+}
+precheck_images
+prepare
+
+record() {
+  # record <chemin absolu> : inscrit l'entrée (chemin relatif à inputs/)
+  local abs=$1 rel
+  rel=${abs#"$BUNDLE/inputs/"}
+  [ "$rel" != "$abs" ] || die "record hors de inputs/ : $abs"
+  jq -nc --arg path "$rel" --argjson bytes "$(stat -c %s "$abs")" --arg sha256 "$(sha "$abs")" \
+    '{path:$path, bytes:$bytes, sha256:$sha256}' >> "$ENTRIES"
+}
+record_tree() {
+  # record_tree <dossier> : inscrit tous les fichiers du dossier, triés
+  local dir=$1 f
+  find "$dir" -type f -print0 | sort -z | while IFS= read -r -d '' f; do record "$f"; done
+}
+
+# ---- 2. scripts engine-bench + campagne ------------------------------------
+# Les scripts de campagne ne sont pas encore commités (aucun commit dans cette
+# voie) : `git archive HEAD` les ignorerait. On copie donc l'arbre de travail
+# et le manifeste note la provenance exacte (`source`).
+collect_scripts() {
+  log "scripts : engine-bench + campagne (arbre de travail)"
+  local src=$MATCHID_SRC/packages/engine-bench f
+  for f in "$src"/*.mjs "$src"/*.sh; do
+    [ -f "$f" ] || continue
+    # exec-rehearsal (L2) : les *.sh d'engine-bench (stack.sh) partaient en 644 ;
+    # run-b.sh les lance désormais par bash, et le bit suit les scripts de
+    # campagne (755) pour un appel direct à la main sur la VM.
+    case "$f" in
+      *.sh) install -m 755 "$f" "$BUNDLE/inputs/scripts/$(basename "$f")" ;;
+      *) install -m 644 "$f" "$BUNDLE/inputs/scripts/$(basename "$f")" ;;
+    esac
+  done
+  for f in "$B/"./*.sh "$B"/*.mjs; do
+    [ -f "$f" ] || continue
+    case "$(basename "$f")" in
+      bundle.sh) continue ;;  # le constructeur du bundle ne part pas dans le bundle
+      # W1-14 : les recettes et le banc de répétition restent sur la station.
+      *.test.sh|*.test.mjs|*.rehearsal.sh|fake-s3.mjs|test-fakes.sh) continue ;;
+      *) install -m 755 "$f" "$BUNDLE/inputs/scripts/$(basename "$f")" ;;
+    esac
+  done
+  # Une seule copie de manifest-verify.mjs : à la racine d'inputs/ (bootstrap.sh
+  # l'appelle par $IN/scripts/manifest-verify.mjs, on garde le chemin unique).
+  [ -f "$BUNDLE/inputs/scripts/manifest-verify.mjs" ] || die "manifest-verify.mjs absent du bundle"
+  if [ -f "$src/compose.yml" ]; then
+    install -m 644 "$src/compose.yml" "$BUNDLE/inputs/compose/compose.yml"
+  fi
+  # exec-rehearsal (L2) : sur la VM B, run-b.sh tourne depuis inputs/scripts/
+  # et y trouve stack.sh, replay.mjs, compare.mjs (scripts aplatis). stack.sh
+  # lit la pile externe dans `$B/campaign/compose.ext.yml` : sans ce fichier,
+  # `ext-up` mourait (« compose externe absent ») et la parité de B n'avait
+  # aucune pile backend. Il n'était pas dans le bundle du tout.
+  [ -f "$B/compose.ext.yml" ] || die "compose.ext.yml absent de $B (pile backend externe de la VM B)"
+  # exec-rehearsal (L2) : run-b.sh lit `$B/expected-files-b.txt` pour décider
+  # DONE ou PARTIAL. La boucle ci-dessus ne prend que *.sh et *.mjs : la liste
+  # ne partait pas, et sur la VM B le contrôle de complétude ne voyait rien.
+  local liste
+  for liste in "$B"/expected-files-*.txt; do
+    [ -f "$liste" ] || continue
+    install -m 644 "$liste" "$BUNDLE/inputs/scripts/$(basename "$liste")"
+  done
+  [ -f "$BUNDLE/inputs/scripts/expected-files-b.txt" ] || die "expected-files-b.txt absent de $B (contrat de preuve de la VM B)"
+  if roles_intersect "$REQUIRE,$USER_DATA_ROLES" c; then
+    [ -f "$BUNDLE/inputs/scripts/expected-files-c.txt" ] || die "expected-files-c.txt absent de $B (contrat de preuve de la VM C)"
+    [ -f "$BUNDLE/inputs/scripts/run-c.sh" ] && [ -f "$BUNDLE/inputs/scripts/load-merge.mjs" ] \
+      || die "run-c.sh ou load-merge.mjs absent du bundle (VM C)"
+    # bundle 19 : garde des corpus rejoués (préfixes de date, lecture seule) et
+    # cas de parité qu'elle relit.
+    [ -f "$BUNDLE/inputs/scripts/corpus-guard.mjs" ] && [ -f "$BUNDLE/inputs/scripts/cas.mjs" ] \
+      || die "corpus-guard.mjs ou cas.mjs absent du bundle (VM C, garde des corpus rejoués)"
+  fi
+  if roles_intersect "$REQUIRE,$USER_DATA_ROLES" d; then
+    # run-d : runner (bibliothèques run-c.sh et run-b.sh), contrat, requêtes
+    # réelles, sonde S3, garde des corpus et cas de parité.
+    local f
+    for f in run-d.sh run-c.sh run-b.sh expected-files-d.txt realq.mjs s3probe.mjs corpus-guard.mjs load-merge.mjs; do
+      [ -f "$BUNDLE/inputs/scripts/$f" ] || die "$f absent du bundle (VM D)"
+    done
+    [ -f "$BUNDLE/inputs/scripts/cas.mjs" ] || die "cas.mjs absent du bundle (VM D, cas de parité)"
+  fi
+  # run-e : classe synthétique prefix-oob (aucune valeur personnelle), livrée
+  # avec les scripts ; runner run-e.sh (bibliothèque run-d.sh).
+  local oob
+  for oob in "$B"/realq-*.ndjson; do
+    [ -f "$oob" ] || continue
+    install -m 644 "$oob" "$BUNDLE/inputs/scripts/$(basename "$oob")"
+  done
+  if roles_intersect "$REQUIRE,$USER_DATA_ROLES" e; then
+    local fe
+    for fe in run-e.sh run-d.sh run-c.sh run-b.sh expected-files-e.txt realq.mjs s3probe.mjs corpus-guard.mjs load-merge.mjs realq-prefix-oob.ndjson; do
+      [ -f "$BUNDLE/inputs/scripts/$fe" ] || die "$fe absent du bundle (VM E)"
+    done
+    [ -f "$BUNDLE/inputs/scripts/cas.mjs" ] || die "cas.mjs absent du bundle (VM E, cas de parité)"
+  fi
+  if [ "$BUILD_G" = 1 ] || [ "$BUILD_H" = 1 ]; then
+    local fg
+    for fg in run-g.sh run-e.sh run-d.sh run-c.sh run-b.sh expected-files-g.txt g-cpu.mjs realq.mjs; do
+      [ -f "$BUNDLE/inputs/scripts/$fg" ] || die "$fg absent du bundle (VM G)"
+    done
+  fi
+  if [ "$BUILD_H" = 1 ]; then
+    local fh
+    for fh in run-h.sh h-runner.sh h-legs.mjs timed-search.mjs expected-files-h.txt; do
+      [ -s "$BUNDLE/inputs/scripts/$fh" ] || die "Missing Run H file: $fh"
+    done
+  fi
+  install -D -m 644 "$B/compose.ext.yml" "$BUNDLE/inputs/scripts/campaign/compose.ext.yml"
+  if [ -f "$src/surch.Dockerfile" ]; then
+    install -m 644 "$src/surch.Dockerfile" "$BUNDLE/inputs/compose/surch.Dockerfile"
+  fi
+  if [ -f "$src/README.md" ]; then
+    install -m 644 "$src/README.md" "$BUNDLE/inputs/compose/README-engine-bench.md"
+  fi
+  # Fixtures de référence (tranche 10 000, rejeu backend, mapping) : voir §3 B2.
+  if [ -d "$src/fixtures" ]; then
+    cp -a "$src/fixtures/." "$BUNDLE/inputs/fixtures/"
+  fi
+  # refs/ est hors git (userDB, disposable-mail) : jamais inclus par défaut.
+  # bundle 17 : l'ancienne copie (`cp -a refs/. refs.tmp/` puis
+  # `mv refs.tmp/. refs/`) n'avait jamais tourné : `mv` refuse une source en
+  # `/.` (« ressource occupée »), l'échec, au milieu d'une liste `&&`,
+  # n'arrêtait pas `set -e`, et `refs/` partait VIDE (fichiers restés dans
+  # refs.tmp/, hors manifeste). On copie désormais les quatre fichiers que lit
+  # le backend, et eux seuls, puis on exige qu'ils soient non vides.
+  if [ "$WITH_REFS" = "1" ]; then
+    [ -d "$REFS_SRC" ] || die "--with-refs demandé mais $REFS_SRC absent"
+    local ref
+    install -d -m 755 "$BUNDLE/inputs/refs"
+    for ref in $REFS_FILES; do
+      [ -s "$REFS_SRC/$ref" ] || die "--with-refs : référentiel absent ou vide : $REFS_SRC/$ref"
+      install -m 644 "$REFS_SRC/$ref" "$BUNDLE/inputs/refs/$ref"
+    done
+    log "référentiels : $(for ref in $REFS_FILES; do printf '%s(%s) ' "$ref" "$(stat -c %s "$BUNDLE/inputs/refs/$ref")"; done)"
+  fi
+  record_tree "$BUNDLE/inputs/scripts"
+  record_tree "$BUNDLE/inputs/fixtures"
+  record_tree "$BUNDLE/inputs/compose"
+  if [ "$WITH_REFS" = "1" ]; then
+    record_tree "$BUNDLE/inputs/refs"
+  fi
+  return 0
+}
+
+# ---- 3. sources matchID (deces-backend) ------------------------------------
+collect_matchid_src() {
+  log "matchID : packages/deces-backend/src via git archive HEAD"
+  local dirty
+  dirty=$(git -C "$MATCHID_SRC" status --porcelain -- packages/deces-backend/src | wc -l)
+  [ "$dirty" -eq 0 ] || die "packages/deces-backend/src n'est pas propre : le bundle doit partir d'un arbre connu"
+  git -C "$MATCHID_SRC" archive HEAD packages/deces-backend/src | tar -x -C "$BUNDLE/inputs/matchid"
+  [ -f "$BUNDLE/inputs/matchid/packages/deces-backend/src/buildRequest.ts" ] \
+    || die "buildRequest.ts absent de l'archive"
+  record_tree "$BUNDLE/inputs/matchid"
+}
+
+# ---- 4. sous-ensemble surch au commit du harnais ---------------------------
+collect_surch() {
+  log "surch : sous-ensemble au commit du harnais $SURCH_HARNESS_COMMIT (git archive)"
+  [ -d "$SURCH_SRC/.git" ] || die "dépôt surch introuvable : $SURCH_SRC"
+  git -C "$SURCH_SRC" cat-file -e "$SURCH_HARNESS_COMMIT^{commit}" 2>/dev/null \
+    || die "commit $SURCH_HARNESS_COMMIT absent de $SURCH_SRC"
+  # `*.py` exclu du sous-ensemble (revue R19) : la campagne n'ajoute aucun
+  # Python, `scripts/matchid` en contient un (oracle Elasticsearch) que rien
+  # n'appelle ici.
+  git -C "$SURCH_SRC" archive "$SURCH_HARNESS_COMMIT" -- \
+      deploy/bench-local \
+      scripts/matchid \
+      scripts/bench/deces-backend-load.ts \
+      tests/matchid_compat/deces/mapping_real.json \
+      tests/matchid_compat/replays/deces_backend.json \
+      tests/matchid_compat/deces/slice-10000-backend.ndjson.gz \
+    | tar -x --exclude='*.py' -C "$BUNDLE/inputs/surch"
+  for need in deploy/bench-local/fair-ab.sh deploy/bench-local/vm-surch-ci.sh \
+              scripts/bench/deces-backend-load.ts scripts/matchid/gen-deces-backend-load.ts \
+              tests/matchid_compat/deces/mapping_real.json \
+              tests/matchid_compat/replays/deces_backend.json; do
+    [ -s "$BUNDLE/inputs/surch/$need" ] || die "pièce surch absente : $need"
+  done
+  local py
+  py=$(find "$BUNDLE/inputs/surch" -name '*.py' | head -3)
+  [ -z "$py" ] || die "fichier Python dans le sous-ensemble surch : $py"
+  record_tree "$BUNDLE/inputs/surch"
+}
+
+# ---- 5. b1_oracle (bâti par L0) --------------------------------------------
+collect_oracle() {
+  local oracle=${ORACLE:-$BENCH_CACHE/cargo/release/b1_oracle} attest sha want schema delai
+  [ -x "$oracle" ] || die "b1_oracle absent : $oracle (L0 doit l'avoir bâti)"
+  log "oracle : $oracle"
+  install -m 755 "$oracle" "$BUNDLE/inputs/oracle/b1_oracle"
+  record "$BUNDLE/inputs/oracle/b1_oracle"
+  # exec-rehearsal (R9) : run-b.sh lit l'attestation À CÔTÉ du binaire
+  # (`inputs/oracle/b1_oracle.patch.json`, écrite par oracle-build.sh). Sans
+  # elle, C2 reste OPEN (délai interne de 5 s non prouvé). Elle n'entre dans le
+  # bundle que si elle décrit CE binaire (même sha256) et le délai de 120 s ;
+  # sinon le bundle part sans elle, et le dit.
+  attest=${ORACLE_ATTESTATION:-$(dirname -- "$oracle")/b1_oracle.patch.json}
+  if [ ! -s "$attest" ]; then
+    log "ATTENTION oracle sans attestation ($attest absent) : C2 restera OPEN sur la VM B (lancer campaign/oracle-build.sh)"
+    return 0
+  fi
+  sha=$(sha256sum "$oracle" | cut -d' ' -f1)
+  want=$(jq -r '.binary_sha256 // ""' "$attest" 2>/dev/null || true)
+  schema=$(jq -r '.schema // ""' "$attest" 2>/dev/null || true)
+  delai=$(jq -r '.search_timeout_s // 0' "$attest" 2>/dev/null || true)
+  if [ "$schema" != "bench.oracle-patch.v1" ] || [ "$want" != "$sha" ] || [ "$delai" != "120" ]; then
+    log "ATTENTION attestation d'oracle refusée (schéma '$schema', délai ${delai}s, empreinte ${want:-absente} ≠ binaire $sha) : non embarquée"
+    return 0
+  fi
+  install -m 644 "$attest" "$BUNDLE/inputs/oracle/b1_oracle.patch.json"
+  record "$BUNDLE/inputs/oracle/b1_oracle.patch.json"
+  log "oracle attesté : délai ${delai}s, binaire $sha"
+}
+
+# ---- 6. outillage : node 22, tsx empaqueté, s5cmd --------------------------
+collect_toolchain() {
+  local tc=$BUNDLE/inputs/toolchain tarball cache_tarball
+  log "outillage : node $NODE_VERSION, tsx ($TSX_SPEC), s5cmd"
+  mkdir -p "$tc/bin" "$tc/tsx"
+
+  # node : tarball officiel linux-x64, gardé dans le cache pour être rejouable.
+  cache_tarball=$BENCH_CACHE/campaign-v1/node-v$NODE_VERSION-linux-x64.tar.xz
+  if [ ! -s "$cache_tarball" ]; then
+    timeout 600 curl -fsSL --retry 3 \
+      -o "$cache_tarball.part" \
+      "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-x64.tar.xz" \
+      || die "téléchargement de node v$NODE_VERSION impossible"
+    mv "$cache_tarball.part" "$cache_tarball"
+  fi
+  timeout 300 tar -xf "$cache_tarball" -C "$tc"
+  mv "$tc/node-v$NODE_VERSION-linux-x64" "$tc/node"
+
+  # tsx : installé DANS le bundle (aucune dépendance ajoutée au dépôt), avec ses
+  # propres dépendances (esbuild) puisqu'il tourne seul sur la VM.
+  if ! npm install --silent --no-audit --no-fund --prefix "$tc/tsx" "$TSX_SPEC" >/dev/null 2>&1; then
+    die "installation de $TSX_SPEC dans le bundle impossible"
+  fi
+  [ -f "$tc/tsx/node_modules/tsx/dist/cli.mjs" ] || die "tsx/dist/cli.mjs absent après installation"
+
+  # s5cmd : binaire public unique, copié tel quel depuis la workstation.
+  command -v s5cmd >/dev/null || die "s5cmd absent de la workstation"
+  install -m 755 "$(command -v s5cmd)" "$tc/bin/s5cmd"
+
+  # wrappers : un seul répertoire dans PATH, aucune hypothèse sur le cwd
+  cat > "$tc/bin/tsx" <<'W'
+#!/usr/bin/env bash
+# tsx du bundle : node + tsx/dist/cli.mjs, sans npx ni npm sur la VM.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+exec "$here/node/bin/node" "$here/tsx/node_modules/tsx/dist/cli.mjs" "$@"
+W
+  chmod 755 "$tc/bin/tsx"
+  cat > "$tc/bin/node" <<'W'
+#!/usr/bin/env bash
+# node du bundle (même binaire que node/bin/node, exposé dans bin/).
+set -euo pipefail
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+exec "$here/node/bin/node" "$@"
+W
+  chmod 755 "$tc/bin/node"
+
+  NODE_VERSION_RESOLVED=$("$tc/bin/node" --version | sed 's/^v//')
+  TSX_VERSION=$("$tc/bin/node" -e 'console.log(require(process.argv[1]).version)' "$tc/tsx/node_modules/tsx/package.json")
+  S5CMD_VERSION=$(timeout 30 "$tc/bin/s5cmd" version 2>/dev/null | head -1 | awk '{print $NF}')
+  log "outillage résolu : node $NODE_VERSION_RESOLVED, tsx $TSX_VERSION, s5cmd ${S5CMD_VERSION:-?}"
+
+  # Objet `$S3_PREFIX/toolchain.tar.zst` : la VM le télécharge par curl sigv4
+  # puis vérifie l'empreinte reçue dans le user-data (revue R4 : 55 Mo ne
+  # passent plus par `write_files`). Une seule empreinte suffit (2 700 fichiers
+  # dedans) : lister node fichier par fichier ferait 2 700 entrées pour la même
+  # preuve.
+  tarball=$BUNDLE/toolchain.tar.zst
+  timeout 600 tar --zstd -cf "$tarball" -C "$tc" .
+  PAYLOAD_BYTES=$(stat -c %s "$tarball")
+  PAYLOAD_SHA=$(sha "$tarball")
+  log "outillage : $tarball ($PAYLOAD_BYTES octets, sha256 $PAYLOAD_SHA)"
+  # Le contenu dépaqueté ne reste pas dans inputs/ : il doublerait la poussée
+  # S3 pour la même charge utile, et la VM le dépaquette depuis le tarball.
+  rm -rf "$tc"
+  rmdir "$BUNDLE/inputs/toolchain" 2>/dev/null || true
+}
+
+# --reuse : même toolchain.tar.zst, donc même TOOLCHAIN_SHA256 dans le user-data
+# et aucun objet à repousser. Lien dur si possible (même système de fichiers).
+collect_toolchain_reuse() {
+  local src=$REUSE_DIR/toolchain.tar.zst want got
+  want=$(jq -r '.payload.sha256 // ""' "$REUSE_DIR/manifest.json")
+  [ -s "$src" ] || die "--reuse : toolchain.tar.zst absent de $REUSE_DIR"
+  got=$(sha "$src")
+  [ "$got" = "$want" ] || die "--reuse : toolchain.tar.zst ($got) ≠ manifeste repris ($want)"
+  cp -l "$src" "$BUNDLE/toolchain.tar.zst" 2>/dev/null || cp -p "$src" "$BUNDLE/toolchain.tar.zst" \
+    || die "--reuse : copie de toolchain.tar.zst impossible"
+  PAYLOAD_BYTES=$(stat -c %s "$BUNDLE/toolchain.tar.zst")
+  PAYLOAD_SHA=$want
+  NODE_VERSION_RESOLVED=$(jq -r '.toolchain.node // empty' "$REUSE_DIR/manifest.json")
+  TSX_VERSION=$(jq -r '.toolchain.tsx // empty' "$REUSE_DIR/manifest.json")
+  S5CMD_VERSION=$(jq -r '.toolchain.s5cmd // empty' "$REUSE_DIR/manifest.json")
+  rmdir "$BUNDLE/inputs/toolchain" 2>/dev/null || true
+  log "outillage repris : $PAYLOAD_BYTES octets, sha256 $PAYLOAD_SHA (node $NODE_VERSION_RESOLVED, tsx $TSX_VERSION)"
+}
+
+# ---- 7. images -------------------------------------------------------------
+IMAGES_JSON='[]'
+MISSING_IMAGES=''
+
+collect_images() {
+  log "images : docker save --platform linux/amd64 + identité lue dans l'archive"
+  local surch_src es_src
+  surch_src=$(image_source "$SURCH_IMAGE_REF" "$SURCH_TAG") \
+    || die "image surch absente : $SURCH_IMAGE_REF ni $SURCH_TAG (docker pull par digest, ou docker load des tarballs)"
+  es_src=$(image_source "$ES_IMAGE_REF" "$ES_TAG") \
+    || die "image ES absente : $ES_IMAGE_REF ni $ES_TAG (docker pull par digest, ou docker load des tarballs)"
+  docker tag "$surch_src" "$SURCH_TAG"
+  docker tag "$es_src" "$ES_TAG"
+
+  # Rôles : VM A = surch, ES, alpine (le `du` du run-a) ; VM B ajoute le backend
+  # et les images du compose externe (redis, curl). analysis-b : alpine:3 sert
+  # aussi le `chown` du volume surch sur B et C (--pull=never) ; VM C = B.
+  local -a plan=(
+    "$SURCH_TAG|$SURCH_IMAGE_REF|$SURCH_DIGEST|$CORE_IMAGE_ROLES"
+    "$ES_TAG|$ES_IMAGE_REF|$ES_DIGEST|$CORE_IMAGE_ROLES"
+  )
+  local aux
+  for aux in $AUX_IMAGES; do
+    plan+=("$aux|$aux||$CORE_IMAGE_ROLES")
+  done
+  plan+=("$BACKEND_IMAGE|$BACKEND_IMAGE||$BACKEND_IMAGE_ROLES")
+
+  local item tag source pinned digest roles file missing='' info
+  local -a required_missing=()
+  local ndjson=$BENCH_CACHE/campaign-v1/images.ndjson
+  : > "$ndjson"
+  for item in "${plan[@]}"; do
+    tag=${item%%|*}
+    source=$(printf '%s' "$item" | cut -d'|' -f2)
+    digest=$(printf '%s' "$item" | cut -d'|' -f3)
+    roles=$(printf '%s' "$item" | cut -d'|' -f4)
+    # W1-12 (complément) : la référence épinglée si elle est là, sinon
+    # l'étiquette de campagne (une archive `docker save` ne restitue aucun
+    # RepoDigest).
+    pinned=$source
+    source=$(image_source "$pinned" "$tag" 2>/dev/null) || source=
+    if [ -z "$source" ]; then
+      missing="$missing $pinned($roles)"
+      jq -nc --arg ref "$pinned" --arg tag "$tag" --arg roles "$roles" \
+        '{ref:$ref, tag:$tag, roles:($roles|split(",")), missing:true}' >> "$ndjson"
+      if roles_intersect "$roles" "$REQUIRE"; then required_missing+=("$pinned"); fi
+      continue
+    fi
+    file="$BUNDLE/inputs/images/$(printf '%s' "$tag" | tr '/:@' '___').tar"
+    # `--platform linux/amd64` : la workstation a un magasin containerd et
+    # l'image ES n'a pas de contenu arm64 local ; sans ce drapeau, l'archive
+    # n'est pas celle que la VM exécutera (revue R3).
+    timeout 1800 docker save --platform linux/amd64 -o "$file" "$tag" || die "docker save en échec : $tag"
+    record "$file"
+    info=$(node "$B/image-digests.mjs" "$file") \
+      || die "identité illisible dans l'archive de $tag (image-digests.mjs)"
+    jq -nc --arg ref "$source" --arg tag "$tag" --arg digest "$digest" \
+      --arg id "$(docker image inspect --format '{{.Id}}' "$source")" \
+      --arg file "images/$(basename "$file")" --arg roles "$roles" \
+      --argjson bytes "$(stat -c %s "$file")" --arg sha256 "$(sha "$file")" \
+      --argjson info "$info" \
+      '{ref:$ref, tag:$tag, digest:(if $digest == "" then null else $digest end), id:$id,
+        file:$file, roles:($roles|split(",")), bytes:$bytes, sha256:$sha256,
+        archive:{layout:$info.layout, platform:$info.platform,
+                 config_digest:$info.config_digest, manifest_digest:$info.manifest_digest,
+                 diff_ids:$info.diff_ids}}' >> "$ndjson"
+  done
+  IMAGES_JSON=$(jq -sc '.' "$ndjson") || die "lecture de $ndjson impossible"
+  if [ -n "$missing" ]; then
+    MISSING_IMAGES=$(printf '%s' "$missing" | sed 's/^ //')
+    log "AVERTISSEMENT images absentes localement, non embarquées :$missing"
+  fi
+  if [ "${#required_missing[@]}" -gt 0 ]; then
+    die "images exigées par --require=$REQUIRE absentes : ${required_missing[*]}"
+  fi
+}
+
+# --reuse : les archives `docker save` du bundle repris, octet pour octet, et
+# leur entrée `images[]` (identité d'archive comprise) recopiée sans recalcul.
+# Chaque archive est d'abord revérifiée contre le manifeste repris.
+collect_images_reuse() {
+  log "images : archives reprises de $REUSE_DIR (aucun docker save, empreintes inchangées)"
+  local rel want bytes file n=0
+  while IFS=$'\t' read -r rel want bytes; do
+    [ -n "$rel" ] || continue
+    file=$REUSE_DIR/inputs/$rel
+    [ -s "$file" ] || die "--reuse : archive absente : $file"
+    [ "$(stat -c %s "$file")" = "$bytes" ] || die "--reuse : taille de $rel ≠ manifeste repris ($bytes)"
+    [ "$(sha "$file")" = "$want" ] || die "--reuse : empreinte de $rel ≠ manifeste repris ($want)"
+    mkdir -p "$(dirname -- "$BUNDLE/inputs/$rel")"
+    cp -l "$file" "$BUNDLE/inputs/$rel" 2>/dev/null || cp -p "$file" "$BUNDLE/inputs/$rel" \
+      || die "--reuse : copie de $rel impossible"
+    record "$BUNDLE/inputs/$rel"
+    n=$((n + 1))
+  done < <(jq -r --argjson neuf "$NEW_SURCH" '.surch.tag as $old | .images[] | select(.missing != true)
+      | select($neuf == 0 or .tag != $old) | [.file, .sha256, (.bytes | tostring)] | @tsv' "$REUSE_DIR/manifest.json")
+  [ "$n" -gt 0 ] || die "--reuse : aucune archive d'image dans le manifeste repris"
+  IMAGES_JSON=$(jq -c --argjson neuf "$NEW_SURCH" '.surch.tag as $old | [.images[] | select($neuf == 0 or .tag != $old)]' "$REUSE_DIR/manifest.json") \
+    || die "--reuse : images[] illisible"
+  if [ "$NEW_SURCH" = 1 ] && [ "$H_SURCH_PRESENT" = 1 ]; then
+    # Nouvelle image surch : docker save de la référence épinglée, identité lue
+    # dans l'archive (comme collect_images), entrée ajoutée aux reprises.
+    local file info src
+    src=$SURCH_IMAGE_REF
+    docker tag "$src" "$SURCH_TAG" || die "docker tag $src $SURCH_TAG en échec"
+    file="$BUNDLE/inputs/images/$(printf '%s' "$SURCH_TAG" | tr '/:@' '___').tar"
+    timeout 1800 docker save --platform linux/amd64 -o "$file" "$SURCH_TAG" || die "docker save en échec : $SURCH_TAG"
+    record "$file"
+    info=$(node "$B/image-digests.mjs" "$file") || die "identité illisible dans l'archive de $SURCH_TAG (image-digests.mjs)"
+    IMAGES_JSON=$(jq -c --arg ref "$SURCH_IMAGE_REF" --arg tag "$SURCH_TAG" --arg digest "$SURCH_DIGEST" \
+      --arg id "$(docker image inspect --format '{{.Id}}' "$src")" --arg file "images/$(basename "$file")" \
+      --argjson bytes "$(stat -c %s "$file")" --arg sha256 "$(sha "$file")" --argjson info "$info" \
+      --argjson extra "$( { roles_intersect "$REQUIRE,$USER_DATA_ROLES" d && printf 'd\n'; roles_intersect "$REQUIRE,$USER_DATA_ROLES" e && printf 'e\n'; } | jq -R . | jq -sc . )" \
+      '. + [{ref:$ref, tag:$tag, digest:$digest, id:$id, file:$file, roles:(["a","b","c"] + $extra), bytes:$bytes, sha256:$sha256,
+             archive:{layout:$info.layout, platform:$info.platform, config_digest:$info.config_digest,
+                      manifest_digest:$info.manifest_digest, diff_ids:$info.diff_ids}}]' <<< "$IMAGES_JSON") \
+      || die "--new-surch : entrée d'image illisible"
+    log "image surch nouvelle : $SURCH_TAG ← $SURCH_IMAGE_REF ($(stat -c %s "$file") octets, config $(jq -r '.config_digest' <<< "$info"))"
+  fi
+  if roles_intersect "$REQUIRE,$USER_DATA_ROLES" c; then
+    # run-c : la VM C charge ce que charge B (bootstrap : .roles contient
+    # VM_ROLE), plus alpine:3 (chown du volume surch, --pull=never).
+    IMAGES_JSON=$(jq -c 'map(if (.roles | index("b")) != null or .tag == "alpine:3" or (.ref // "") == "alpine:3"
+                            then .roles = ((.roles + ["b","c"]) | unique) else . end)' <<< "$IMAGES_JSON") \
+      || die "--reuse : rôles des images illisibles"
+    log "rôles des images étendus à c : $(jq -r 'map("\(.tag)=\(.roles | join(","))") | join(" ")' <<< "$IMAGES_JSON")"
+  fi
+  if [ "$BUILD_H" = 1 ] && [ "$H_SURCH_PRESENT" = 0 ]; then
+    IMAGES_JSON=$(jq -c --arg ref "$SURCH_IMAGE_REF" --arg tag "$SURCH_TAG" --arg digest "$SURCH_DIGEST" \
+      '. + [{ref:$ref,tag:$tag,digest:$digest,roles:["h"],missing:true}]' <<< "$IMAGES_JSON")
+  fi
+  local role_de
+  for role_de in d e g h; do
+    roles_intersect "$REQUIRE,$USER_DATA_ROLES" "$role_de" || continue
+    # run-d, run-e : la VM charge ce que charge C : les images de B, alpine:3
+    # (chown du volume surch, --pull=never) et surch.
+    IMAGES_JSON=$(jq -c --arg r "$role_de" 'map(if (.roles | index("b")) != null or (.roles | index("c")) != null or (.roles | index("d")) != null or .tag == "alpine:3" or (.ref // "") == "alpine:3"
+                            then .roles = ((.roles + [$r]) | unique) else . end)' <<< "$IMAGES_JSON") \
+      || die "--reuse : rôles des images illisibles ($role_de)"
+    log "rôles des images étendus à $role_de : $(jq -r 'map("\(.tag)=\(.roles | join(","))") | join(" ")' <<< "$IMAGES_JSON")"
+  done
+  MISSING_IMAGES=$(jq -r '(.imagesMissing // []) | join(" ")' "$REUSE_DIR/manifest.json")
+  if [ "$H_SURCH_PRESENT" = 0 ]; then MISSING_IMAGES="${MISSING_IMAGES:+$MISSING_IMAGES }$SURCH_IMAGE_REF"; fi
+  log "images reprises : $n archive(s)"
+}
+
+# ---- 8. corpus -------------------------------------------------------------
+CORPUS_SHA=''
+CORPUS_BYTES=0
+collect_corpus() {
+  [ -s "$CORPUS" ] || die "corpus introuvable : $CORPUS"
+  log "corpus : empreinte de $CORPUS (2,09 Go, une passe)"
+  CORPUS_SHA=$(sha "$CORPUS")
+  CORPUS_BYTES=$(stat -c %s "$CORPUS")
+  log "corpus sha256 $CORPUS_SHA, $CORPUS_BYTES octets, $CORPUS_DOCS docs (plan §1)"
+}
+
+# ---- 9. manifeste ----------------------------------------------------------
+surch_env_json() {
+  # B12 est répondu (addendum surch, 2026-12-05) : les valeurs sont inscrites
+  # sous leurs NOMS DE VARIABLE DE CONTENEUR, avec leur statut. Ce n'est plus
+  # « déduit des valeurs par défaut du harnais » (revue R19).
+  if [ -n "$SURCH_ENV_FILE" ]; then
+    [ -s "$SURCH_ENV_FILE" ] || die "fichier --surch-env introuvable : $SURCH_ENV_FILE"
+    # fix3 : conditions de mesure confirmées par surch le 2026-12-07 — les
+    # bascules restent à leur défaut, donc ABSENTES.
+    # run-c : SURCH_SOURCE_FETCH_PROFILE* reste absente pour les deux moteurs.
+    if jq -e 'keys | any(test("^SURCH_(FUZZY_UNION|ORDERED_SORT|SOURCE_FETCH_PROFILE)"))' "$SURCH_ENV_FILE" >/dev/null 2>&1; then
+      die "--surch-env pose SURCH_FUZZY_UNION*, SURCH_ORDERED_SORT* ou SURCH_SOURCE_FETCH_PROFILE* : interdit (défauts exigés, addendum 2026-12-07)"
+    fi
+    jq -e 'type == "object" and all(.[]; type == "string")' "$SURCH_ENV_FILE" >/dev/null 2>&1 \
+      || die "--surch-env : objet { NOM: \"valeur\" } attendu (valeurs en chaînes)"
+    jq -c --arg src "campaign-v1 B12 (--surch-env $(basename "$SURCH_ENV_FILE"), sha256 $(sha "$SURCH_ENV_FILE"))" \
+      '{values: ., source:$src, status:"confirmed",
+            unset_required:["SURCH_FUZZY_UNION","SURCH_ORDERED_SORT","SURCH_SOURCE_FETCH_PROFILE"]}' "$SURCH_ENV_FILE"
+    return 0
+  fi
+  jq -nc '{
+    values: {
+      SURCH_ELASTIC_PRODUCT_COMPAT: "1",
+      SURCH_SOURCE_COMPRESS: "1",
+      SURCH_POSTINGS_DISK: "1",
+      SURCH_FLUSH_BUDGET_BYTES: "268435456",
+      SURCH_MERGE_FANIN: "8",
+      SURCH_DENSIFY_BUDGET_DOCS: "1000000",
+      SURCH_MERGE_MAX_DOCS: "7000000",
+      SURCH_DATA_DIR: "<volume monté sur /tmp>/data (indexation, restauration)",
+      SURCH_PORT: "9200 (conteneur restauré)"
+    },
+    image_env: { MALLOC_CONF: "background_thread:true,dirty_decay_ms:0,muzzy_decay_ms:0 (valeur de l'"'"'image)" },
+    unset_required: ["SURCH_FUZZY_UNION", "SURCH_ORDERED_SORT", "SURCH_SOURCE_FETCH_PROFILE"],
+    unset_reason: "defaults enable the merged fuzzy dictionaries and the ordered term-walk sort (addendum-image-25eca75.md, Measurement conditions confirmed by surch, 2026-12-07)",
+    source: "campaign-v1/addendum-surch-inputs.md (run 28.9M validé + vm-surch-ci.sh@d209516:81-82) + addendum-image-25eca75.md (2026-12-07)",
+    status: "confirmed by surch (addendum)"
+  }'
+}
+
+# ---- VM D : échantillon de requêtes réelles -----------------------------------
+# Données personnelles (noms saisis) : copié en mode 600 sous inputs/private/,
+# empreinté dans le manifeste comme tout intrant, jamais scanné ni imprimé
+# (le scan de secrets ne lit pas inputs/private). Il ne part que dans le préfixe
+# privé du bucket de campagne (supprimé à la clôture), jamais dans le dépôt.
+collect_realq() {
+  [ -n "$REALQ_FILE" ] || return 0
+  local dest=$BUNDLE/inputs/private/realq/es-requests.ndjson
+  install -d -m 700 "$BUNDLE/inputs/private" "$BUNDLE/inputs/private/realq"
+  install -m 600 "$REALQ_FILE" "$dest"
+  record "$dest"
+  log "requêtes réelles : échantillon $(wc -l < "$dest") ligne(s), $(stat -c %s "$dest") octets, sha256 $(sha "$dest") (inputs/private/realq/, mode 600)"
+}
+
+collect_g_bodies() {
+  [ "$BUILD_G" = 1 ] || [ "$BUILD_H" = 1 ] || return 0
+  local dest=$BUNDLE/inputs/private/realq/g-bodies.ndjson
+  install -d -m 700 "$BUNDLE/inputs/private" "$BUNDLE/inputs/private/realq"
+  install -m 600 "$G_BODIES_FILE" "$dest"
+  record "$dest"
+  log "Run G sample: $(wc -l < "$dest") rows under inputs/private/realq/ (mode 600)"
+  if [ "$BUILD_H" = 1 ] && [ -n "$H_EXTRA_BODIES_FILE" ]; then
+    dest=$BUNDLE/inputs/private/realq/h-extra-bodies.ndjson
+    install -m 600 "$H_EXTRA_BODIES_FILE" "$dest"
+    record "$dest"
+  fi
+}
+
+manifest_surch_env() {
+  surch_env_json | jq -c --argjson g "$(( BUILD_G + BUILD_H ))" '
+    if $g == 0 then . else
+      .values = ({RUST_LOG:"warn,surch_api=info"} + .values) |
+      .values += {SURCH_POSTINGS_DISK:"1", SURCH_IDMAP_DISK:"1",
+                  SURCH_PREFIX_DISK:"1", SURCH_SOURCE_COMPRESS:"1"}
+    end'
+}
+
+write_manifest() {
+  log "manifeste : $BUNDLE/manifest.json"
+  local surch_id es_id backend_id surch_digest es_digest files_json
+  surch_id=$(docker image inspect --format '{{.Id}}' "$SURCH_IMAGE_REF" 2>/dev/null || echo absent)
+  es_id=$(docker image inspect --format '{{.Id}}' "$ES_IMAGE_REF" 2>/dev/null || echo absent)
+  backend_id=$(docker image inspect --format '{{.Id}}' "$BACKEND_IMAGE" 2>/dev/null || echo absent)
+  surch_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$SURCH_IMAGE_REF" 2>/dev/null || echo "$SURCH_DIGEST")
+  es_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$ES_IMAGE_REF" 2>/dev/null || echo "$ES_DIGEST")
+  local reuse_json=null
+  if [ -n "$REUSE_DIR" ]; then
+    # Identité des images : celle du manifeste repris, pas celle du magasin
+    # docker de la station (purgé des étiquettes de campagne).
+    if [ "$NEW_SURCH" = 1 ]; then
+      surch_id=$(docker image inspect --format '{{.Id}}' "$SURCH_IMAGE_REF" 2>/dev/null || echo absent)
+      surch_digest=$SURCH_DIGEST
+    else
+    surch_id=$(jq -r '.surch.id' "$REUSE_DIR/manifest.json")
+    surch_digest=$(jq -r '.surch.digest' "$REUSE_DIR/manifest.json")
+    fi
+    es_id=$(jq -r '.es.id' "$REUSE_DIR/manifest.json")
+    es_digest=$(jq -r '.es.digest' "$REUSE_DIR/manifest.json")
+    backend_id=$(jq -r '.backend.id' "$REUSE_DIR/manifest.json")
+    [ "$NEW_SURCH" = 1 ] || SURCH_REVISION_LABEL=$(jq -r '.surch.revisionLabel // ""' "$REUSE_DIR/manifest.json")
+    reuse_json=$(jq -c --arg sha "$REUSE_MANIFEST_SHA" --argjson neuf "$NEW_SURCH" \
+      --arg base "$S3_BASE_PREFIX" --arg prefix "$S3_PREFIX" \
+      '{fromManifestSha256:$sha, fromGeneratedAt:.generatedAt,
+        reused:(if $neuf == 1
+                then ["images except surch (archives and images[] entries)","toolchain.tar.zst","image identity (es/backend id, digest)"]
+                else ["images (archives and images[] entries)","toolchain.tar.zst","image identity (surch/es/backend id, digest, revisionLabel)"] end)}
+       + (if $neuf == 1 then {newSurch:{previousTag:.surch.tag, previousDigest:.surch.pinnedDigest}} else {} end)
+       + (if $base == "" then {} else {s3Layers:{prefix:$prefix, basePrefix:$base,
+            rule:"objects unchanged since the reused manifest stay under basePrefix; new or changed ones (upload-delta.txt) go under prefix; the VM reads basePrefix/inputs then prefix/inputs over it, and checks every sha256 against this manifest"}} end)' \
+      "$REUSE_DIR/manifest.json")
+  fi
+  # La liste des fichiers passe par un fichier, pas par un argument : plusieurs
+  # centaines d'entrées dépassent la longueur d'argument tolérée par le système.
+  files_json=$BENCH_CACHE/campaign-v1/files.json
+  jq -s 'sort_by(.path)' "$ENTRIES" > "$files_json"
+  jq -n \
+    --slurpfile fj "$files_json" \
+    --arg campaign campaign-v1 \
+    --arg generatedAt "$(date -u +%FT%TZ)" \
+    --arg matchidCommit "$(git -C "$MATCHID_SRC" rev-parse HEAD)" \
+    --arg matchidBranch "$(git -C "$MATCHID_SRC" rev-parse --abbrev-ref HEAD)" \
+    --arg benchSource "worktree packages/engine-bench" \
+    --argjson h "$BUILD_H" --argjson draft "$H_DRAFT" \
+    --argjson hMissing "$(printf '%s\n' "${H_MISSING[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')" \
+    --arg surchImageCommit "$SURCH_IMAGE_COMMIT" \
+    --arg surchHarnessCommit "$SURCH_HARNESS_COMMIT" \
+    --arg surchTag "$SURCH_TAG" \
+    --arg surchPinnedDigest "$SURCH_DIGEST" --arg surchRevision "${SURCH_REVISION_LABEL:-}" \
+    --arg surchImage "$SURCH_IMAGE_REF" --arg surchId "$surch_id" --arg surchDigest "$surch_digest" \
+    --arg esImage "$ES_IMAGE_REF" --arg esId "$es_id" --arg esDigest "$es_digest" \
+    --arg backendImage "$BACKEND_IMAGE" --arg backendId "$backend_id" \
+    --argjson payloadBytes "${PAYLOAD_BYTES:-0}" --arg payloadSha "${PAYLOAD_SHA:-}" \
+    --arg corpusPath "corpus/deces-28M.ndjson.zst" --argjson corpusBytes "$CORPUS_BYTES" \
+    --arg corpusSha "$CORPUS_SHA" --argjson corpusDocs "$CORPUS_DOCS" --arg corpusSource "$CORPUS" \
+    --arg nodeVersion "${NODE_VERSION_RESOLVED:-$NODE_VERSION}" \
+    --arg tsxVersion "${TSX_VERSION:-unknown}" \
+    --arg s5cmdVersion "${S5CMD_VERSION:-unknown}" \
+    --argjson files "$(cat "$files_json")" \
+    --argjson images "$IMAGES_JSON" \
+    --arg missingImages "${MISSING_IMAGES:-}" \
+    --argjson surchEnv "$(manifest_surch_env)" \
+    --arg mappingSha "$(sha "$BUNDLE/inputs/surch/tests/matchid_compat/deces/mapping_real.json")" \
+    --argjson reuse "$reuse_json" \
+    '{
+      campaign: $campaign,
+      generatedAt: $generatedAt,
+      matchid: { commit: $matchidCommit, branch: $matchidBranch, benchSource: $benchSource },
+      surch: { imageCommit: $surchImageCommit, harnessCommit: $surchHarnessCommit, tag: $surchTag,
+               image: $surchImage, id: $surchId, digest: $surchDigest,
+               pinnedDigest: $surchPinnedDigest,
+               revisionLabel: (if $surchRevision == "" then null else $surchRevision end),
+               env: $surchEnv },
+      es: { image: $esImage, id: $esId, digest: $esDigest, heap: "2304m (MEM_LIMIT 4608m / 2, fair-ab.sh)" },
+      backend: { image: $backendImage, id: $backendId },
+      corpus: { path: $corpusPath, bytes: $corpusBytes, sha256: $corpusSha, docs: $corpusDocs, source: $corpusSource },
+      mapping: { path: "surch/tests/matchid_compat/deces/mapping_real.json", sha256: $mappingSha },
+      toolchain: { node: $nodeVersion, tsx: $tsxVersion, s5cmd: $s5cmdVersion },
+      payload: { path: "toolchain.tar.zst", bytes: $payloadBytes, sha256: $payloadSha },
+      images: $images,
+      imagesMissing: (if $missingImages == "" then [] else ($missingImages | split(" ")) end),
+      files: $files,
+      totals: { files: ($files | length), bytes: ($files | map(.bytes) | add // 0) }
+    } + (if $reuse == null then {} else {reuse: $reuse} end)
+      + (if $h == 1 then {runH:{draft:($draft == 1), missing:$hMissing}} else {} end)' > "$BUNDLE/manifest.json"
+  chmod 644 "$BUNDLE/manifest.json"
+  jq -r '"manifeste : \(.totals.files) fichiers, \(.totals.bytes) octets, \(.images | map(select(.missing != true)) | length) image(s), corpus \(.corpus.sha256)"' \
+    "$BUNDLE/manifest.json" >&2
+}
+
+# ---- 10. poussée S3 (facultative) ------------------------------------------
+write_upload_delta() {
+  # --reuse : seuls les objets NOUVEAUX ou CHANGÉS par rapport au manifeste
+  # repris partent au bucket (le reste y est déjà, mêmes octets). Une ligne par
+  # objet, clé relative à $S3_PREFIX/ ; le manifeste en dernier (la VM le lit
+  # d'abord : il ne doit annoncer que des objets déjà poussés).
+  local delta=$BUNDLE/upload-delta.txt gone
+  jq -r --slurpfile prev "$REUSE_DIR/manifest.json" '
+      ($prev[0].files | map({(.path): .sha256}) | add) as $old
+      | .files[] | select($old[.path] != .sha256) | "inputs/" + .path' \
+    "$BUNDLE/manifest.json" > "$delta" || die "liste des objets à pousser impossible"
+  jq -e --slurpfile prev "$REUSE_DIR/manifest.json" '.payload.sha256 != $prev[0].payload.sha256' "$BUNDLE/manifest.json" >/dev/null \
+    && printf 'toolchain.tar.zst\n' >> "$delta"
+  jq -e --slurpfile prev "$REUSE_DIR/manifest.json" '.corpus.sha256 != $prev[0].corpus.sha256' "$BUNDLE/manifest.json" >/dev/null \
+    && printf 'corpus/deces-28M.ndjson.zst\n' >> "$delta"
+  if [ "$H_DRAFT" = 0 ]; then
+    printf 'manifest.json\n' >> "$delta"
+  else
+    mv "$delta" "$BUNDLE/draft-delta.txt"
+    return 0
+  fi
+  gone=$(jq -r --slurpfile prev "$REUSE_DIR/manifest.json" '
+      (.files | map(.path)) as $now | $prev[0].files[] | select(.path as $p | $now | index($p) | not) | .path' \
+    "$BUNDLE/manifest.json")
+  [ -z "$gone" ] || log "ATTENTION objets du manifeste repris absents du nouveau (à retirer du bucket) : $(printf '%s' "$gone" | tr '\n' ' ')"
+  log "objets à pousser (--reuse) : $(wc -l < "$delta") sous s3://…/$S3_PREFIX/ — $delta"
+  [ -z "$S3_BASE_PREFIX" ] || log "objets repris : restent sous s3://…/$S3_BASE_PREFIX/ (user-data : S3_BASE_PREFIX, TOOLCHAIN_KEY, CORPUS_KEY)"
+}
+
+upload() {
+  if [ -n "$REUSE_DIR" ]; then
+    write_upload_delta
+    if [ "$H_DRAFT" = 1 ]; then
+      UPLOAD_STATUS="Run H draft: local review only"
+      return 0
+    fi
+    log "poussée S3 : sautée (--reuse) — pousser seulement les objets de upload-delta.txt"
+    UPLOAD_STATUS="not pushed (--reuse): push the objects listed in upload-delta.txt, manifest.json last"
+    return 0
+  fi
+  if [ "$UPLOAD" != "1" ]; then
+    log "poussée S3 : sautée (--no-upload)"
+    return 0
+  fi
+  if [ -z "${S3_ENV_FILE:-}" ] && [ -s /etc/bench/s3.env ]; then
+    S3_ENV_FILE=/etc/bench/s3.env
+  fi
+  if [ -z "${S3_ENV_FILE:-}" ]; then
+    log "poussée S3 : sautée (aucun secret S3 fourni ; B13 pas encore livré)"
+    UPLOAD_STATUS="unverified: no bucket (B13 pending)"
+    return 0
+  fi
+  # shellcheck disable=SC1090
+  . "$S3_ENV_FILE"
+  : "${BENCH_S3_ACCESS_KEY:?nom absent du secret : BENCH_S3_ACCESS_KEY}"
+  : "${BENCH_S3_SECRET_KEY:?nom absent du secret : BENCH_S3_SECRET_KEY}"
+  : "${BENCH_S3_BUCKET:?nom absent du secret : BENCH_S3_BUCKET}"
+  export AWS_ACCESS_KEY_ID=$BENCH_S3_ACCESS_KEY AWS_SECRET_ACCESS_KEY=$BENCH_S3_SECRET_KEY
+  export AWS_REGION=$S3_REGION AWS_DEFAULT_REGION=$S3_REGION
+  # W1-12 : le binaire du bundle n'existe plus à ce stade (`collect_toolchain`
+  # supprime `inputs/toolchain/` pour ne pas pousser deux fois la même charge
+  # utile) : le s5cmd de la station de travail est le seul disponible.
+  local s5cmd
+  s5cmd=$(command -v s5cmd || true)
+  [ -n "$s5cmd" ] || die "s5cmd absent du PATH de la station (il est nécessaire à la poussée)"
+  log "poussée S3 : s3://$BENCH_S3_BUCKET/$S3_PREFIX/ (s5cmd $s5cmd)"
+  timeout 900 "$s5cmd" --endpoint-url "$S3_ENDPOINT" cp "$BUNDLE/manifest.json" "s3://$BENCH_S3_BUCKET/$S3_PREFIX/manifest.json"
+  # W1-01 : pas de `--recursive` (drapeau inexistant chez s5cmd ; un joker de
+  # source est déjà récursif). Cette ligne était la seconde occurrence du bug
+  # qui empêchait aussi le démarrage de la VM.
+  timeout 3600 "$s5cmd" --endpoint-url "$S3_ENDPOINT" cp "$BUNDLE/inputs/*" "s3://$BENCH_S3_BUCKET/$S3_PREFIX/inputs/" >/dev/null
+  # L'outillage n'est plus livré dans le user-data : la VM le télécharge ici,
+  # par curl sigv4, puis vérifie l'empreinte du user-data (revue R4).
+  if [ -s "$BUNDLE/toolchain.tar.zst" ]; then
+    timeout 1800 "$s5cmd" --endpoint-url "$S3_ENDPOINT" cp "$BUNDLE/toolchain.tar.zst" \
+      "s3://$BENCH_S3_BUCKET/$S3_PREFIX/toolchain.tar.zst" >/dev/null
+  fi
+  timeout 3600 "$s5cmd" --endpoint-url "$S3_ENDPOINT" cp "$CORPUS" "s3://$BENCH_S3_BUCKET/$S3_PREFIX/corpus/deces-28M.ndjson.zst"
+  # Le plan exige `s5cmd ls` de mêmes tailles que les locales : on compare le
+  # total d'octets du préfixe inputs/ et l'objet manifeste, objet par objet
+  # serait 60 requêtes pour la même information. L'outillage est comparé seul.
+  # Taille = avant-dernière colonne de `s5cmd ls` (date, heure, [classe], taille,
+  # clé) : `-s` est `--storage-class` en v2.2.2, pas la taille (bundle 16).
+  local s5="$s5cmd --endpoint-url $S3_ENDPOINT"
+  local local_bytes remote_bytes manifest_bytes manifest_remote payload_bytes payload_remote
+  local_bytes=$(find "$BUNDLE/inputs" -type f -printf '%s\n' | awk '{s+=$1} END{print s+0}')
+  remote_bytes=$(timeout 300 $s5 ls "s3://$BENCH_S3_BUCKET/$S3_PREFIX/inputs/*" | awk '{s+=$(NF-1)} END{print s+0}')
+  manifest_bytes=$(stat -c %s "$BUNDLE/manifest.json")
+  manifest_remote=$(timeout 120 $s5 ls "s3://$BENCH_S3_BUCKET/$S3_PREFIX/manifest.json" | awk 'NR==1{print $(NF-1)}')
+  payload_bytes=0
+  payload_remote=0
+  if [ -s "$BUNDLE/toolchain.tar.zst" ]; then
+    payload_bytes=$(stat -c %s "$BUNDLE/toolchain.tar.zst")
+    payload_remote=$(timeout 120 $s5 ls "s3://$BENCH_S3_BUCKET/$S3_PREFIX/toolchain.tar.zst" | awk 'NR==1{print $(NF-1)}')
+  fi
+  if [ "$local_bytes" != "$remote_bytes" ] || [ "$manifest_bytes" != "$manifest_remote" ] \
+     || [ "$payload_bytes" != "$payload_remote" ]; then
+    UPLOAD_STATUS="MISMATCH local $local_bytes/$manifest_bytes/$payload_bytes, distant $remote_bytes/$manifest_remote/$payload_remote"
+    log "poussée S3 : ECART de tailles — ${UPLOAD_STATUS}"
+    return 1
+  fi
+  UPLOAD_STATUS="pushed and size-checked (inputs $remote_bytes octets, manifeste $manifest_remote octets, outillage $payload_remote octets)"
+  log "poussée S3 : ${UPLOAD_STATUS}"
+}
+
+# ---- 10bis. user-data des VM (revue W1-21) ---------------------------------
+# run C (--base-prefix) : préfixe où la VM trouve l'outillage et le corpus. Repris
+# à l'identique du bundle de --reuse = préfixe de base ; changés = S3_PREFIX
+# (ils sont alors dans upload-delta.txt). Même règle que write_upload_delta.
+layer_of_payload() {
+  if jq -e --slurpfile prev "$REUSE_DIR/manifest.json" '.payload.sha256 == $prev[0].payload.sha256' "$BUNDLE/manifest.json" >/dev/null 2>&1; then
+    printf '%s\n' "$S3_BASE_PREFIX"
+  else
+    printf '%s\n' "$S3_PREFIX"
+  fi
+}
+layer_of_corpus() {
+  if jq -e --slurpfile prev "$REUSE_DIR/manifest.json" '.corpus.sha256 == $prev[0].corpus.sha256' "$BUNDLE/manifest.json" >/dev/null 2>&1; then
+    printf '%s\n' "$S3_BASE_PREFIX"
+  else
+    printf '%s\n' "$S3_PREFIX"
+  fi
+}
+
+write_user_data() {
+  # Le contrat du user-data n'était écrit nulle part : rien ne disait si
+  # `VM_ROLE` & co. étaient exportés, alors que `stop.sh` et `pack.sh` en
+  # dépendent (W1-03). Ce fichier EST le user-data : les exports d'abord, puis
+  # le corps de bootstrap.sh. Son sha256 part dans la requête k8s et le ledger.
+  local role body manifest_sha run_max first=
+  [ -s "$BUNDLE/manifest.json" ] || die "manifeste absent : user-data impossible à écrire"
+  manifest_sha=$(sha "$BUNDLE/manifest.json")
+  for role in a b c d e g h; do
+    if ! roles_intersect "$USER_DATA_ROLES" "$role"; then
+      # bundle 17 : la VM A est terminée, son user-data n'est pas régénéré. Il
+      # est repris tel quel (octets et sha256 inchangés) : il épingle le
+      # manifeste du bundle repris, donc une VM A lancée avec lui s'arrêterait
+      # à l'étape inputs (empreinte du manifeste différente), sans mesurer.
+      if [ "$BUILD_H" = 0 ] && [ -n "$REUSE_DIR" ] && [ -s "$REUSE_DIR/user-data-$role.sh" ]; then
+        cp -p "$REUSE_DIR/user-data-$role.sh" "$BUNDLE/user-data-$role.sh"
+        [ -s "$REUSE_DIR/user-data-$role.sh.sha256" ] && cp -p "$REUSE_DIR/user-data-$role.sh.sha256" "$BUNDLE/user-data-$role.sh.sha256"
+        log "user-data $role : repris tel quel de $REUSE_DIR (sha256 $(sha "$BUNDLE/user-data-$role.sh"), épingle le manifeste repris)"
+      else
+        log "user-data $role : non écrit (--user-data=$USER_DATA_ROLES)"
+      fi
+      continue
+    fi
+    first=${first:-$role}
+    case "$role" in a) run_max=25200 ;; b) run_max=27000 ;; c) run_max=$RUN_MAX_C ;; d) run_max=$RUN_MAX_D ;; e) run_max=$RUN_MAX_E ;; g) run_max=$RUN_MAX_G ;; h) run_max=$RUN_MAX_H ;; esac
+    body=$BUNDLE/user-data-$role.sh
+    {
+      printf '#!/usr/bin/env bash\n'
+      printf '# user-data de la VM %s — campaign v1, généré par bundle.sh le %s\n' "$role" "$(date -u +%FT%TZ)"
+      printf '# Les variables sont EXPORTÉES : bootstrap.sh, run-%s.sh, pack.sh et stop.sh en dépendent.\n' "$role"
+      printf '# Aucune valeur de secret ici : /etc/bench/s3.env est livré séparément (mode 600).\n'
+      if [ "$H_DRAFT" = 1 ]; then
+        printf '%s\n' 'if [ "${1:-}" != --dry-run ] || [ "$#" -ne 1 ]; then' \
+          '  printf "%s\n" "Run H draft: local dry-run only" >&2' '  exit 2' 'fi'
+      fi
+      printf 'export VM_ROLE=%s\n' "$role"
+      printf 'export MANIFEST_SHA256=%s\n' "$manifest_sha"
+      printf 'export TOOLCHAIN_SHA256=%s\n' "${PAYLOAD_SHA:-}"
+      printf 'export S3_PREFIX=%s\n' "$S3_PREFIX"
+      if [ -n "$S3_BASE_PREFIX" ]; then
+        # run C : objets repris sous le préfixe de base (jamais réécrits) ; les
+        # objets nouveaux ou changés sous S3_PREFIX (upload-delta.txt).
+        printf 'export S3_BASE_PREFIX=%s\n' "$S3_BASE_PREFIX"
+        printf 'export TOOLCHAIN_KEY=%s/toolchain.tar.zst\n' "$(layer_of_payload)"
+        printf 'export CORPUS_KEY=%s/corpus/deces-28M.ndjson.zst\n' "$(layer_of_corpus)"
+      fi
+      printf 'export S3_ENDPOINT=%s\n' "$S3_ENDPOINT"
+      printf 'export S3_REGION=%s\n' "$S3_REGION"
+      printf 'export RUN_MAX_S=%s\n' "$run_max"
+      if [ "$role" = g ]; then
+        local setting
+        for setting in G_ENVELOPES G_ES_ENVELOPES G_SURCH_ENVELOPES G_TIMEOUT_MS G_BUDGET_S G_IDLE_S G_PACK_RESERVE_S; do
+          if [ -n "${!setting:-}" ]; then printf 'export %s=%q\n' "$setting" "${!setting}"; fi
+        done
+      fi
+      printf '\n# ---- corps de bootstrap.sh (inchangé) ----\n'
+      sed '1{/^#!/d}' "$B/bootstrap.sh"
+    } > "$body.part" || die "écriture de $body impossible"
+    mv "$body.part" "$body"
+    chmod 644 "$body"
+    sha "$body" > "$body.sha256"
+    log "user-data $role : $body ($(stat -c %s "$body") octets, sha256 $(sha "$body"))"
+  done
+  [ -n "${PAYLOAD_SHA:-}" ] || log "AVERTISSEMENT TOOLCHAIN_SHA256 vide (--skip-toolchain) : user-data incomplet pour une vraie VM"
+  # Contrôle immédiat : le user-data régénéré doit au moins se décrire.
+  BENCH_ROOT=$BENCH_CACHE/campaign-v1/userdata-dry VM_ROLE=$first bash "$BUNDLE/user-data-$first.sh" --dry-run >/dev/null \
+    || die "user-data-$first.sh ne passe pas --dry-run"
+  log "user-data : user-data-$first.sh contrôlé par --dry-run (BENCH_ROOT jetable)"
+}
+
+# ---- 11. scan de secrets ---------------------------------------------------
+# Deux couches (revue R6).
+#   1. VALEURS : les valeurs vivantes des clés S3 sont écrites dans un fichier
+#      de motifs mode 600, `grep -rlF -f` les cherche dans les fichiers texte,
+#      puis le fichier est supprimé. Seuls chemins et nombre de correspondances
+#      sont affichés, jamais une valeur.
+#   2. NOMS : motif historique (`ACCESS_KEY=`, `SECRET_KEY=`), complété par
+#      `ACCESS_KEY_ID` (manquait : `AWS_ACCESS_KEY_ID=…` passait) et par les
+#      clés privées.
+SECRET_RE='(ACCESS_KEY|SECRET_KEY|ACCESS_KEY_ID)=[A-Za-z0-9+/]{8,}|BEGIN [A-Z ]*PRIVATE KEY'
+
+scan_secret_values() {
+  # Renvoie 1 si une valeur vivante apparaît. Sans secret lisible (station de
+  # travail sans /etc/bench/s3.env), la couche est sautée et c'est dit.
+  local envfile=${S3_ENV_FILE:-/etc/bench/s3.env} pat hits rc=0 f n
+  if [ ! -s "$envfile" ]; then
+    log "scan par valeur : sauté (aucun secret S3 lisible sur cette machine)"
+    return 0
+  fi
+  pat=$BENCH_CACHE/campaign-v1/.secret-values
+  ( umask 077
+    # shellcheck disable=SC1090
+    . "$envfile"
+    [ -n "${BENCH_S3_ACCESS_KEY:-}" ] && printf '%s\n' "$BENCH_S3_ACCESS_KEY"
+    [ -n "${BENCH_S3_SECRET_KEY:-}" ] && printf '%s\n' "$BENCH_S3_SECRET_KEY"
+  ) > "$pat" 2>/dev/null || true
+  if [ ! -s "$pat" ]; then
+    rm -f "$pat"
+    log "scan par valeur : sauté (noms du secret absents de $envfile)"
+    return 0
+  fi
+  hits=$(grep -rIlF -f "$pat" "${SCAN_TARGETS[@]}" 2>/dev/null || true)
+  if [ -n "$hits" ]; then
+    log "VALEUR DE SECRET DANS LE BUNDLE (chemins et comptes seulement) :"
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      n=$(grep -cF -f "$pat" "$f" 2>/dev/null || echo 1)
+      printf '  %s (%s ligne(s))\n' "$f" "$n" >&2
+    done <<< "$hits"
+    rc=1
+  fi
+  rm -f "$pat"
+  return "$rc"
+}
+
+scan_secrets() {
+  log "scan de secrets : valeurs vivantes puis motif de noms, clé privée, .env"
+  local rc=0 hits
+  # bundle 17 : `inputs/refs/` (référentiels hors git, --with-refs) est scanné
+  # comme le reste ; il n'existait pas dans la liste.
+  SCAN_TARGETS=("$BUNDLE/inputs/scripts" "$BUNDLE/inputs/surch" "$BUNDLE/inputs/fixtures"
+                "$BUNDLE/inputs/compose" "$BUNDLE/manifest.json")
+  [ -d "$BUNDLE/inputs/refs" ] && SCAN_TARGETS+=("$BUNDLE/inputs/refs")
+  scan_secret_values || rc=1
+  # Seuls les fichiers texte sont scannés : les tarballs binaires donneraient
+  # des correspondances sans signification.
+  hits=$(grep -rIl -E "$SECRET_RE" "${SCAN_TARGETS[@]}" 2>/dev/null || true)
+  if [ -n "$hits" ]; then
+    log "SECRET(S) DANS LE BUNDLE (motif de noms) :"; printf '%s\n' "$hits" >&2; rc=1
+  fi
+  local envfiles
+  envfiles=$(find "$BUNDLE" -name '.env' -o -name '*.env' | head -5)
+  if [ -n "$envfiles" ]; then
+    log "FICHIER D'ENV DANS LE BUNDLE :"; printf '%s\n' "$envfiles" >&2; rc=1
+  fi
+  if [ "$rc" -eq 0 ]; then
+    log "scan de secrets : 0 correspondance"
+  fi
+  return "$rc"
+}
+
+# ---- 12. exécution ---------------------------------------------------------
+collect_scripts
+collect_matchid_src
+collect_surch
+collect_oracle
+collect_realq
+collect_g_bodies
+if [ -n "$REUSE_DIR" ]; then
+  collect_toolchain_reuse
+elif [ "$SKIP_TOOLCHAIN" = "1" ]; then
+  log "outillage : sauté (--skip-toolchain)"
+else
+  collect_toolchain
+fi
+if [ -n "$REUSE_DIR" ]; then
+  collect_images_reuse
+elif [ "$SKIP_IMAGES" = "1" ]; then
+  log "images : sautées (--skip-images)"
+else
+  collect_images
+fi
+if [ "$SKIP_CORPUS" = "1" ]; then
+  log "corpus : sauté (--skip-corpus)"
+  CORPUS_SHA=${CORPUS_SHA:-unverified}
+  CORPUS_BYTES=${CORPUS_BYTES:-0}
+else
+  collect_corpus
+fi
+write_manifest
+write_user_data
+if [ "$BUILD_H" = 1 ]; then
+  jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_H" '{
+    role:"h", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-h",
+    host:"bench-engine-2026-12-h", zone:"fr-par-1", interval_s:120, run_max_s:$budget,
+    no_marker_before_t0_s:($budget+1500)
+  }' > "$BUNDLE/collector-h.json"
+fi
+scan_secrets || die "le bundle contient un secret : rien n'est poussé"
+upload
+
+log "vérification du manifeste"
+# Le corpus reste hors du bundle (2,09 Go poussés tels quels depuis son
+# emplacement d'origine) : la workstation le saute, la VM le vérifie avec la
+# même commande sans option (bootstrap.sh, étape 6).
+VERIFY_ROLE=$REQUIRE
+if [ "$H_DRAFT" = 1 ] && [ "$H_SURCH_PRESENT" = 0 ]; then VERIFY_ROLE=; fi
+node "$B/manifest-verify.mjs" "$BUNDLE" "$BUNDLE/manifest.json" --no-corpus \
+  --require-images="$VERIFY_ROLE" --json "$BENCH_CACHE/campaign-v1/manifest-check.json" | tail -3
+[ "${PIPESTATUS[0]}" -eq 0 ] || die "manifest-verify : écart (voir $BENCH_CACHE/campaign-v1/manifest-check.json)"
+# bundle 17 : un bundle --with-refs qui n'empreinte pas les quatre référentiels
+# (non vides) ne part pas — c'est exactement ce qui a arrêté la première VM B.
+if [ "$WITH_REFS" = "1" ]; then
+  for ref in $REFS_FILES; do
+    jq -e --arg p "refs/$ref" '.files | any(.path == $p and .bytes > 0 and (.sha256 | length) == 64)' \
+      "$BUNDLE/manifest.json" >/dev/null || die "manifeste sans refs/$ref (non vide, empreinté)"
+  done
+  log "manifeste : les $(echo $REFS_FILES | wc -w) référentiels sont empreintés (refs/)"
+fi
+
+# W1-12 : bascule seulement une fois tout vérifié. `bundle/` n'est remplacé
+# qu'ici : une construction ratée laisse la passe précédente intacte.
+rm -rf "$BUNDLE_FINAL"
+mv "$BUNDLE" "$BUNDLE_FINAL" || die "bascule $BUNDLE → $BUNDLE_FINAL impossible"
+BUNDLE=$BUNDLE_FINAL
+log "bundle publié : $BUNDLE ($(du -sh "$BUNDLE" | cut -f1))"
+for _r in ${USER_DATA_ROLES//,/ }; do
+  log "user-data : $BUNDLE/user-data-$_r.sh (sha256 $(cat "$BUNDLE/user-data-$_r.sh.sha256" 2>/dev/null || echo ?)) — à coller dans la requête k8s"
+done
+log "poussée : ${UPLOAD_STATUS:-not attempted}"

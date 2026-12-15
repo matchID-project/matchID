@@ -14,7 +14,10 @@
 //                            client ne réessaie que sur 5xx ou coupure) ;
 //   - `upstreamErrors == 0`  aucune coupure de connexion vers le moteur ;
 //   - `dsl.*`                les deux backends ont envoyé le même DSL (mêmes
-//                            méthodes, mêmes chemins, mêmes empreintes de corps).
+//                            méthodes, mêmes chemins, mêmes empreintes de corps) ;
+//   - `prefixes`             (run-c) longueurs des clauses `prefix` envoyées au
+//                            moteur, par champ : aucun préfixe de date hors des
+//                            bornes `index_prefixes` (4 à 6) ne doit passer.
 //
 // Il tourne dans l'image backend (aucune image de plus) :
 //   entrypoint: ["node", "/proxy/proxy.mjs"]
@@ -76,11 +79,63 @@ function percentile(values, p) {
 
 const round = (value) => (value === null || value === undefined ? null : Math.round(value * 1000) / 1000);
 
+// run-c (image surch M3 508ff2a) : un préfixe de date hors des bornes
+// `index_prefixes` (4 à 6 caractères sur DATE_NAISSANCE / DATE_DECES) retombe
+// sur le balayage `_source` et tue surch à 28,9 M sous 4608 MiB. Le proxy compte
+// les longueurs des clauses `prefix` que le backend envoie VRAIMENT au moteur
+// (`prefixes` du relevé), sans rien changer au relais.
+const PREFIX_SCAN_MAX = Number(process.env.PROXY_PREFIX_SCAN_MAX || 8 * 1024 * 1024);
+
+/**
+ * Clauses `prefix` d'un corps `_search` / `_msearch` (JSON ou NDJSON) :
+ * `[{ field, length }]`. Corps illisible, trop gros ou autre chemin : `[]`.
+ */
+export function prefixClauses(body, path = '') {
+  if (!/_m?search\b/.test(String(path)) || !body || body.length === 0 || body.length > PREFIX_SCAN_MAX) return [];
+  const texte = Buffer.isBuffer(body) ? body.toString('utf8') : String(body);
+  const documents = [];
+  try {
+    documents.push(JSON.parse(texte));
+  } catch {
+    for (const ligne of texte.split('\n')) {
+      if (!ligne.trim()) continue;
+      try {
+        documents.push(JSON.parse(ligne));
+      } catch {
+        /* ligne NDJSON illisible : ignorée */
+      }
+    }
+  }
+  const out = [];
+  const marcher = (noeud, profondeur) => {
+    if (profondeur > 64 || noeud === null || typeof noeud !== 'object') return;
+    if (Array.isArray(noeud)) {
+      for (const element of noeud) marcher(element, profondeur + 1);
+      return;
+    }
+    for (const [cle, valeur] of Object.entries(noeud)) {
+      if (cle === 'prefix' && valeur && typeof valeur === 'object' && !Array.isArray(valeur)) {
+        for (const [champ, spec] of Object.entries(valeur)) {
+          const brut = spec && typeof spec === 'object' ? (spec.value ?? spec.prefix) : spec;
+          if (typeof brut === 'string' || typeof brut === 'number') out.push({ field: champ, length: String(brut).length });
+        }
+      } else {
+        marcher(valeur, profondeur + 1);
+      }
+    }
+  };
+  for (const document of documents) marcher(document, 0);
+  return out;
+}
+
 /** Fabrique un enregistreur : une instance par pile, testable en isolation. */
 export function createRecorder({ stack = STACK, upstream = UPSTREAM } = {}) {
   const records = [];
   const startedAt = new Date().toISOString();
   let dropped = 0;
+  // Décompte cumulé des clauses `prefix` (champ → longueur → n) : il survit à
+  // la rotation de `records` (MAX_RECORDS).
+  const prefixes = new Map();
 
   return {
     stack,
@@ -91,10 +146,16 @@ export function createRecorder({ stack = STACK, upstream = UPSTREAM } = {}) {
         dropped += 1;
       }
       records.push(record);
+      for (const { field, length } of record.prefixes || []) {
+        const parLongueur = prefixes.get(field) || new Map();
+        parLongueur.set(length, (parLongueur.get(length) || 0) + 1);
+        prefixes.set(field, parLongueur);
+      }
     },
     reset() {
       records.length = 0;
       dropped = 0;
+      prefixes.clear();
     },
     size() {
       return records.length;
@@ -169,6 +230,11 @@ export function createRecorder({ stack = STACK, upstream = UPSTREAM } = {}) {
         dropped,
         byPath,
         dsl: { count: dsl.length, total: records.length, multiset: dsl },
+        prefixes: Object.fromEntries(
+          [...prefixes.entries()]
+            .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+            .map(([field, parLongueur]) => [field, Object.fromEntries([...parLongueur.entries()].sort((a, b) => a[0] - b[0]))]),
+        ),
         sample: records.slice(0, 10).map(({ seq, at, method, path, status, ms, reqBytes, bodySha }) => ({
           seq,
           at,
@@ -254,6 +320,7 @@ export function createProxyServer({ recorder = createRecorder(), prefix = PREFIX
         ms: 0,
         respBytes: 0,
         upstreamError: null,
+        prefixes: prefixClauses(body, path),
       };
 
       const finish = (extra = {}) => {

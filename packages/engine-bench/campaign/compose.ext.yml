@@ -1,0 +1,202 @@
+# B8 — pile backend « externe » : un deces-backend complet (init, redis, puits
+# SMTP, proxy enregistreur, backend) branché sur un MOTEUR QUI VIT AILLEURS.
+#
+# Le moteur (Elasticsearch ou surch) est lancé par `run-b.sh` avec `docker run`
+# sur le réseau `bench-net` : cette pile ne le crée pas, elle le rejoint. C'est
+# ce qui permet de mesurer le backend contre un moteur isolé (cpuset, mémoire,
+# redémarrage à froid) sans que compose ne le recrée entre deux phases.
+#
+#   moteur   bench-es / bench-surch   (réseau externe ${EXT_NETWORK})
+#      ▲  http://<moteur>:9200
+#   proxy    proxy.mjs                (alias `elasticsearch` sur le réseau interne)
+#      ▲  http://elasticsearch:9200   (URL codée en dur dans deces-backend)
+#   backend  deces-backend            (API publiée sur 127.0.0.1:${EXT_API_PORT})
+#   redis, smtp-sink, init            (réseau interne seulement)
+#
+# Deux piles (es / surch) tournent en même temps : chacune a son projet
+# (`engine-bench-ext-<side>`) et son réseau interne, et l'alias `elasticsearch`
+# n'existe QUE sur le réseau interne. Deux proxys ne se disputent donc jamais le
+# même nom sur `bench-net`, et un backend ne peut pas joindre le moteur de
+# l'autre côté.
+#
+# Ces indices viennent de `stack.sh ext-up <side> <moteur> <réseau> <index>` :
+#   EXT_SIDE (es|surch), EXT_ENGINE, EXT_NETWORK, EXT_INDEX, EXT_API_PORT.
+# Les fichiers montés (proxy.mjs, smtp-sink.mjs, /refs) sont donnés en chemins
+# ABSOLUS par `stack.sh` : un chemin relatif dépendrait du `--project-directory`,
+# et deux piles lancées depuis deux répertoires ne monteraient pas les mêmes
+# fichiers — donc ne seraient plus comparables.
+#
+# Lancé par `./stack.sh ext-up …` uniquement : un `docker compose up` nu échoue
+# volontairement (`:?` ci-dessous, et les secrets viennent de packages/engine-bench/.env).
+
+name: engine-bench-ext-${EXT_SIDE:?stack.sh ext-up pose EXT_SIDE (es|surch)}
+
+x-backend-env: &backend-env
+  NODE_ENV: production
+  APP: deces-backend
+  APP_VERSION: ${BENCH_BACKEND_VERSION:-ref10k}
+  BACKEND_PORT: "8080"
+  APP_DNS: deces.local
+  APP_URL: http://deces.local
+  # Le backend code en dur http://elasticsearch:9200 (src/elasticsearch.ts) :
+  # ce nom est porté par le proxy de CETTE pile, sur le réseau interne.
+  ES_URL: http://elasticsearch:9200
+  ES_INDEX: ${EXT_INDEX:-deces}
+  BACKEND_PROXY_PATH: /deces/api/v1
+  BACKEND_LOG_LEVEL: info
+  BACKEND_LOG_TIMER: "60"
+  # Valeurs de l'overlay prod (deploy/k8s/overlays/prod) : 6 jobs, 3 lots.
+  BACKEND_JOB_CONCURRENCY: "6"
+  BACKEND_CHUNK_CONCURRENCY: "3"
+  BACKEND_TMPFILE_PERSISTENCE: "3600000"
+  # Quota anonyme de prod levé (sinon un rejeu de 10 000 cas serait banni dès le
+  # 151e appel, des deux côtés et avec les mêmes 422 : un faux vert).
+  BACKEND_TMP_MAX: ${BENCH_TMP_MAX:-1000000}
+  BACKEND_TMP_DURATION: "14400"
+  BACKEND_TMP_WINDOW: "86400"
+  API_SSL: "0"
+  SMTP_HOST: smtp-sink
+  SMTP_PORT: "1025"
+  SMTP_TLS_SELFSIGNED: "1"
+  API_EMAIL: bench@example.invalid
+  # Mêmes référentiels, même source, lecture seule, des deux côtés.
+  COMMUNES_JSON: /refs/communes.json
+  DISPOSABLE_MAIL: /refs/disposable-mail.txt
+  DB_JSON: /refs/userDB.json
+  WIKIDATA_LINKS: /refs/wikidata.json
+  JOBS: /data/jobs
+  PROOFS: /data/proofs
+  REDIS_PORT: "6379"
+  REDIS_HOST: redis
+  BACKEND_TOKEN_KEY: ${BENCH_TOKEN_KEY:?lancez ./stack.sh, il génère packages/engine-bench/.env}
+  BACKEND_TOKEN_USER: ${BENCH_TOKEN_USER:?lancez ./stack.sh, il génère packages/engine-bench/.env}
+  BACKEND_TOKEN_PASSWORD: ${BENCH_TOKEN_PASSWORD:?lancez ./stack.sh, il génère packages/engine-bench/.env}
+
+x-backend-image: &backend-image
+  image: ${BENCH_BACKEND_IMAGE:-matchid/deces-backend:engine-bench-ref10k}
+  restart: "no"
+
+services:
+  # `processStream.ts:489` ouvre `${JOBS}/<jobId>.in.enc` sans créer le
+  # répertoire : sans /data/jobs, le premier envoi de fichier tue le backend.
+  init:
+    <<: *backend-image
+    container_name: engine-bench-ext-${EXT_SIDE:?}-init
+    entrypoint: ["sh", "-c", "mkdir -p /data/jobs /data/proofs && ls -ld /data/jobs /data/proofs"]
+    volumes:
+      - backend-data:/data
+    networks:
+      - interne
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: engine-bench-ext-${EXT_SIDE:?}-redis
+    restart: "no"
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --dir
+      - /data
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - redis-data:/data
+    networks:
+      - interne
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  smtp-sink:
+    <<: *backend-image
+    container_name: engine-bench-ext-${EXT_SIDE:?}-smtp
+    entrypoint: ["node", "/bench/smtp-sink.mjs"]
+    environment:
+      SMTP_SINK_PORT: "1025"
+    volumes:
+      - ${BENCH_EXT_SMTP_SRC:?stack.sh ext-up pose BENCH_EXT_SMTP_SRC}:/bench/smtp-sink.mjs:ro
+    networks:
+      - interne
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"require('net').connect(1025,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))\""]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  # Proxy enregistreur : seul service à voir le moteur. Il porte l'alias
+  # `elasticsearch` sur le réseau interne (donc jamais sur bench-net) et joint
+  # le moteur par son nom de conteneur sur le réseau externe.
+  proxy:
+    <<: *backend-image
+    container_name: engine-bench-ext-${EXT_SIDE:?}-proxy
+    entrypoint: ["node", "/bench/proxy.mjs"]
+    environment:
+      PROXY_PORT: "9200"
+      PROXY_UPSTREAM: http://${EXT_ENGINE:?stack.sh ext-up pose EXT_ENGINE (nom du conteneur moteur)}:9200
+      PROXY_STACK: ${EXT_SIDE:?}
+      PROXY_PREFIX: /__bench_proxy
+    volumes:
+      - ${BENCH_EXT_PROXY_SRC:?stack.sh ext-up pose BENCH_EXT_PROXY_SRC}:/bench/proxy.mjs:ro
+    networks:
+      interne:
+        aliases:
+          - elasticsearch
+      externe:
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200/__bench_proxy/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  backend:
+    <<: *backend-image
+    container_name: engine-bench-ext-${EXT_SIDE:?}-backend
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      proxy:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      smtp-sink:
+        condition: service_started
+    environment:
+      <<: *backend-env
+    volumes:
+      - backend-data:/data
+      - ${BENCH_REFS_DIR:?stack.sh ext-up pose BENCH_REFS_DIR}:/refs:ro
+    networks:
+      - interne
+    ports:
+      - "127.0.0.1:${EXT_API_PORT:?stack.sh ext-up pose EXT_API_PORT}:8080"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -fsS http://localhost:8080/deces/api/v1/healthcheck || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+networks:
+  # Réseau propre à la pile : c'est là que vit l'alias `elasticsearch`, et donc
+  # là qu'un backend ne peut joindre que SON moteur.
+  interne:
+    name: engine-bench-ext-${EXT_SIDE:?}-net
+  # Réseau où tourne le moteur, créé par `run-b.sh` (jamais par cette pile).
+  externe:
+    name: ${EXT_NETWORK:?stack.sh ext-up pose EXT_NETWORK (réseau du moteur)}
+    external: true
+
+volumes:
+  redis-data:
+  backend-data:

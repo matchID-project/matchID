@@ -17,6 +17,10 @@
 #   ./stack.sh status    état des conteneurs, moteurs, compteurs
 #   ./stack.sh counts    /deces/_count des deux moteurs
 #   ./stack.sh replay [--smoke|profil.json]  rejeu API (lot 4) dans $OUT/api-10k
+#   ./stack.sh ext-up <es|surch> <conteneur-moteur> <réseau> [index]
+#                        backend externe branché sur un moteur lancé ailleurs
+#                        (campaign/compose.ext.yml, B8) ; ext-down <es|surch>
+#                        arrête cette pile, volumes compris
 #   ./stack.sh env       écrit $BENCH_CACHE/bench.env (OUT, CARGO_TARGET_DIR)
 #   ./stack.sh logs [s]  journaux du projet compose
 #   ./stack.sh down      arrête la pile (volumes conservés) · reset : volumes
@@ -632,8 +636,99 @@ cmd_logs() { ensure_env; "${COMPOSE[@]}" logs --no-color --tail "${2:-200}" ${1:
 cmd_down() { ensure_env; "${COMPOSE[@]}" down --remove-orphans; }
 cmd_reset() { ensure_env; "${COMPOSE[@]}" down --remove-orphans --volumes; say "volumes du projet supprimés"; }
 
+# --- piles backend externes (campaign/compose.ext.yml, B8) -----------------
+# Un backend complet (init, redis, smtp-sink, proxy, deces-backend) branché sur
+# un moteur que quelqu'un d'autre a lancé — run-b.sh le fait avec `docker run`
+# sur `bench-net`. La pile ne crée donc jamais de moteur : elle le rejoint par
+# son nom de conteneur, et c'est le proxy qui porte l'alias `elasticsearch`
+# attendu par deces-backend.
+EXT_COMPOSE="$B/campaign/compose.ext.yml"
+EXT_STATE_DIR="${EXT_STATE_DIR:-$BENCH_CACHE/campaign-v1}"
+
+# Le port d'API est celui du plan : 18080 (es) et 18081 (surch). Il valide le
+# côté au passage.
+ext_side_port() {
+  case "$1" in
+    es)    printf '%s\n' "$BENCH_ES_API_PORT" ;;
+    surch) printf '%s\n' "$BENCH_SURCH_API_PORT" ;;
+    *)     die "côté inconnu : $1 (attendu es|surch)" ;;
+  esac
+}
+
+# Toute la configuration de la pile passe par l'environnement : les fichiers
+# montés sont des chemins absolus (un chemin relatif dépendrait du répertoire
+# de lancement), et EXT_SIDE/EXT_API_PORT sont posés ici pour que `up` et
+# `down` lisent exactement le même projet.
+ext_compose() {
+  local side="$1"
+  shift
+  EXT_SIDE="$side" EXT_API_PORT="$(ext_side_port "$side")" \
+  BENCH_EXT_PROXY_SRC="$B/proxy.mjs" \
+  BENCH_EXT_SMTP_SRC="$B/smtp-sink.mjs" \
+  docker compose --project-name "engine-bench-ext-$side" \
+    --project-directory "$B/campaign" \
+    --env-file "$B/.env" \
+    -f "$EXT_COMPOSE" "$@"
+}
+
+cmd_ext_up() {
+  local side="${1:-}" moteur="${2:-}" reseau="${3:-}" index="${4:-deces}"
+  if [ -z "$side" ] || [ -z "$moteur" ] || [ -z "$reseau" ]; then
+    die "usage : ext-up <es|surch> <conteneur-moteur> <réseau> [index]"
+  fi
+  ext_side_port "$side" >/dev/null
+  ensure_env
+  [ -f "$EXT_COMPOSE" ] || die "compose externe absent : $EXT_COMPOSE"
+  # Échouer ici plutôt que de laisser le proxy répondre 502 en boucle.
+  docker network inspect "$reseau" >/dev/null 2>&1 || die "réseau docker absent : $reseau (le moteur doit y tourner)"
+  docker inspect "$moteur" >/dev/null 2>&1 || die "conteneur moteur absent : $moteur"
+  docker inspect --format '{{.State.Running}}' "$moteur" | grep -qx true \
+    || die "conteneur moteur arrêté : $moteur"
+  mkdir -p "$EXT_STATE_DIR"
+  chmod 700 "$EXT_STATE_DIR"
+  # État non secret, relu par ext-down : sans lui, `down` ne saurait plus quel
+  # réseau externe déclarer (compose analyse le fichier avant d'arrêter).
+  ( umask 077
+    cat > "$EXT_STATE_DIR/ext-$side.env" <<EXTE
+export EXT_SIDE="$side"
+export EXT_ENGINE="$moteur"
+export EXT_NETWORK="$reseau"
+export EXT_INDEX="$index"
+export EXT_API_PORT="$(ext_side_port "$side")"
+EXTE
+  )
+  export EXT_ENGINE="$moteur" EXT_NETWORK="$reseau" EXT_INDEX="$index"
+  step "pile backend externe $side : moteur $moteur ($reseau), index $index"
+  ext_compose "$side" up -d --remove-orphans
+  wait_ready "http://127.0.0.1:$(ext_side_port "$side")" "ext-$side" 240
+}
+
+cmd_ext_down() {
+  local side="${1:-}"
+  [ -n "$side" ] || die "usage : ext-down <es|surch>"
+  ext_side_port "$side" >/dev/null
+  ensure_env
+  local etat="$EXT_STATE_DIR/ext-$side.env"
+  [ -f "$etat" ] || die "état absent : $etat (ext-up n'a pas été lancé depuis ce cache)"
+  # shellcheck disable=SC1090
+  . "$etat"
+  export EXT_SIDE EXT_ENGINE EXT_NETWORK EXT_INDEX EXT_API_PORT
+  step "arrêt de la pile backend externe $side (volumes compris)"
+  ext_compose "$side" down --remove-orphans --volumes
+  rm -f "$etat"
+  # La barrière du plan : après ext-down, plus aucun conteneur ni volume du
+  # projet. Un `down` partiel laisserait le backend d'une phase précédente
+  # joignable, donc un moteur mesuré par deux clients.
+  local restants volumes
+  restants=$(docker ps -a --filter "label=com.docker.compose.project=engine-bench-ext-$side" --format '{{.Names}}')
+  [ -z "$restants" ] || die "conteneurs restants dans engine-bench-ext-$side : $restants"
+  volumes=$(docker volume ls --filter "label=com.docker.compose.project=engine-bench-ext-$side" --format '{{.Name}}')
+  [ -z "$volumes" ] || die "volumes restants dans engine-bench-ext-$side : $volumes"
+  say "ok : aucun conteneur, aucun volume du projet engine-bench-ext-$side"
+}
+
 usage() {
-  sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 cmd="${1:-up}"
@@ -652,6 +747,8 @@ case "$cmd" in
   build-backend) ensure_env; build_backend ;;
   build-surch)   ensure_env; build_surch ;;
   logs)          cmd_logs "${1:-}" "${2:-}" ;;
+  ext-up)        cmd_ext_up "${1:-}" "${2:-}" "${3:-}" "${4:-}" ;;
+  ext-down)      cmd_ext_down "${1:-}" ;;
   down)          cmd_down ;;
   reset)         cmd_reset ;;
   env)           ensure_env; say "environnement partagé écrit dans $BENCH_CACHE/bench.env" ;;

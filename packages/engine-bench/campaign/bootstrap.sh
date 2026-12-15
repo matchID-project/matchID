@@ -1,0 +1,1001 @@
+#!/usr/bin/env bash
+# bootstrap.sh — charge utile cloud-init d'une VM de campagne (campaign v1).
+# Référence : tmp/studies/es-to-rust/global-campaign-v1.md §3 (B1) et §4, et
+# revue globale R3, R4, R6, R8, R10, R11.
+#
+# Une VM de campagne ne reçoit aucune connexion : elle démarre, se prépare,
+# exécute `run-<role>.sh` et s'éteint. Ce script est donc le seul point
+# d'entrée, et il doit pouvoir être rejoué sans dommage (cloud-init peut le
+# relancer, une reprise après incident aussi) : chaque étape est marquée dans
+# `$RUN/steps/` et sautée si sa marque existe, sauf `--force`.
+#
+#   VM_ROLE=a bash bootstrap.sh             prépare puis exécute scripts/run-a.sh
+#   VM_ROLE=a bash bootstrap.sh --dry-run   affiche les étapes, ne touche à rien
+#   bash bootstrap.sh --emit-helpers=<dir>  écrit stop.sh et le modèle de curlrc
+#   bash bootstrap.sh --check-s3env         teste l'attente de /etc/bench/s3.env
+#   BENCH_ROOT=<dir> bash bootstrap.sh --image-check
+#                                           contrôle l'identité des images du
+#                                           manifeste (mode de recette, sans
+#                                           root ni docker load)
+#   bash bootstrap.sh --force               refait toutes les étapes
+#
+# Charge utile du user-data (revue R4 : ni binaire, ni secret) :
+#   - ce script, `VM_ROLE`, `RUN_MAX_S` ;
+#   - `MANIFEST_SHA256` et `TOOLCHAIN_SHA256`, empreintes attendues ;
+#   - `S3_PREFIX`, `S3_ENDPOINT`, `S3_REGION`.
+# Contrat d'export (revue W1-21) : ces variables sont EXPORTÉES par le
+# user-data, sinon `run-*.sh` et `stop.sh` ne les voient pas. `bundle.sh` écrit
+# le fichier exact à coller (`user-data-<role>.sh`) et son sha256 ; il commence
+# par `export VM_ROLE=… MANIFEST_SHA256=… TOOLCHAIN_SHA256=… S3_PREFIX=…`.
+# `bootstrap.sh` réécrit de toute façon `$RUN/bench.env` (mode 600) à l'étape
+# `layout`, et c'est ce fichier que lisent `stop.sh`, `pack.sh` et `run-a.sh` :
+# le user-data n'est donc plus la seule source du rôle.
+# L'outillage (node 22, tsx, s5cmd, 55 Mo) n'est plus livré dans le user-data :
+# il est téléchargé depuis le bucket par le curl d'Ubuntu (`--aws-sigv4`, clés
+# dans un fichier de configuration mode 600 sous $RUN, jamais en argv), puis
+# vérifié par `TOOLCHAIN_SHA256`. Le user-data d'une VM Scaleway reste ainsi à
+# quelques kilo-octets, loin de la limite des clouds (16–256 Ko).
+#
+# Ce que k8s doit fournir à côté de ce script (campaign-v1/k8s-request.md,
+# contrat de la revue R6) :
+#   - `/etc/bench/s3.env`, mode 600, root : noms BENCH_S3_ACCESS_KEY,
+#     BENCH_S3_SECRET_KEY, BENCH_S3_BUCKET (+ BENCH_S3_ENDPOINT facultatif),
+#     livré APRÈS le boot (`install -m 600`), pas par `write_files` ; bootstrap
+#     l'attend 15 min puis s'arrête par stop.sh avec la raison `s3env-missing` ;
+#   - le bucket, la clé et le minuteur de destruction (B13).
+#
+# Ordre des étapes (revue R11) : arborescence, minuteur, paquets, secret S3,
+# outillage, entrées, images, exécution. `stop.sh` est écrit et le minuteur de
+# la couche 3 armé avant tout accès réseau, et un trap ERR passe par `stop.sh` :
+# une étape ratée pousse un PARTIAL nommant l'étape, puis éteint.
+#
+# Aucun chemin n'est écrit hors de /srv/bench, et rien n'est écrit dans /tmp
+# (TMPDIR et XDG_RUNTIME_DIR pointent sur /srv/bench/run, ce dernier pour que le
+# verrou de fair-ab.sh, `${XDG_RUNTIME_DIR:-/tmp}/fair-ab.lock`, ne tombe pas
+# dans le répertoire mondial).
+# `-E` (errtrace) est indispensable : tout le travail se fait dans des
+# fonctions (`run_one` → `step_*`), et sans `-E` le trap ERR ne se déclenche
+# PAS pour une commande ratée dans une fonction (revue W1-02). Sans lui, une
+# étape ratée sortait sans `stop.sh`, sans PARTIAL, sans BOOT.json.
+set -Eeuo pipefail
+
+# cloud-init ne pose pas HOME (`cloud-final.service` n'a pas de `User=`, et
+# systemd ne renseigne HOME que pour ces unités) : `fair-ab.sh@d209516:32` lit
+# `${HOME}` sous `set -u` et meurt sur `HOME: unbound variable` (revue W1-05).
+# On le pose ici, avant tout appel, et `bench.env` le transmet aux runners.
+export HOME=${HOME:-/root}
+
+ROOT=${BENCH_ROOT:-/srv/bench}
+IN=$ROOT/in
+OUT=$ROOT/out
+RUN=$ROOT/run
+STATE=$RUN/steps
+PAYLOAD=${PAYLOAD:-$RUN/toolchain.tar.zst}
+S3_ENV_FILE=${S3_ENV_FILE:-/etc/bench/s3.env}
+S3_ENDPOINT=${S3_ENDPOINT:-https://s3.fr-par.scw.cloud}
+S3_REGION=${S3_REGION:-fr-par}
+S3_PREFIX=${S3_PREFIX:-campaign-v1}
+# run C (run-c-readme.md) : préfixe NEUF pour la VM (manifeste, objets nouveaux
+# ou changés, résultats) ; les objets repris tels quels restent sous le préfixe
+# de base, jamais réécrits. Vide = un seul préfixe (VM A et B). Les clés de
+# l'outillage et du corpus viennent du user-data (bundle.sh --base-prefix) :
+# chacun vit dans la couche où bundle.sh l'a laissé.
+S3_BASE_PREFIX=${S3_BASE_PREFIX:-}
+TOOLCHAIN_KEY=${TOOLCHAIN_KEY:-$S3_PREFIX/toolchain.tar.zst}
+CORPUS_KEY=${CORPUS_KEY:-$S3_PREFIX/corpus/deces-28M.ndjson.zst}
+VM_ROLE=${VM_ROLE:-}
+# Empreintes attendues, fournies par le user-data (revue R4). `ALLOW_UNPINNED=1`
+# n'existe que pour rejouer le chemin en local (L1) sans user-data : il est
+# inscrit dans image-identity.json.
+MANIFEST_SHA256=${MANIFEST_SHA256:-}
+TOOLCHAIN_SHA256=${TOOLCHAIN_SHA256:-}
+ALLOW_UNPINNED=${ALLOW_UNPINNED:-0}
+# Répétition assumée sur un préfixe déjà utilisé (revue W1-06) : par défaut on
+# refuse de démarrer si `results/<role>/` ou `snap/<role>/` porte déjà quelque
+# chose, parce qu'un marqueur ou un snapshot d'une passe antérieure coûterait
+# la VM.
+ALLOW_STALE_BUCKET=${ALLOW_STALE_BUCKET:-0}
+# Attente du secret S3 livré après le boot (revue R6).
+S3ENV_WAIT_S=${S3ENV_WAIT_S:-900}
+S3ENV_POLL_S=${S3ENV_POLL_S:-15}
+# Budget d'exécution avant que la couche 3 (systemd-run) ne coupe (revue R8) :
+# VM A = T0+7:00, VM B = T0+7:30. Le runner garde une échéance plus courte
+# (couche 2) et la destruction k8s reste à T0+8:00 / T0+9:00.
+unset ROLE_RUN_MAX_S
+case "$VM_ROLE" in
+  a) ROLE_RUN_MAX_S=25200 ;;
+  b) ROLE_RUN_MAX_S=27000 ;;
+  # run-c : confirmation réduite (~5 h), run-c-readme.md ; run-c.sh retire la
+  # durée du boot (C_BOOT_MARGIN_S) pour son échéance.
+  c) ROLE_RUN_MAX_S=18900 ;;
+  # run-d : seconde confirmation (~5 h), run-d-readme.md ; même budget que C.
+  d) ROLE_RUN_MAX_S=18900 ;;
+  # run-e : troisième confirmation (8 h au plus), run-e-readme.md.
+  e) ROLE_RUN_MAX_S=28800 ;;
+  g) ROLE_RUN_MAX_S=21600 ;;
+  h) ROLE_RUN_MAX_S=12000 ;;
+esac
+RUN_MAX_S=${RUN_MAX_S:-${ROLE_RUN_MAX_S:-21600}}
+NO_STOP=${NO_STOP:-0}
+MODE=run
+EMIT_DIR=
+CURL_CONFIG=$RUN/curlrc
+CURRENT_STEP=
+
+DRY=0
+FORCE=0
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY=1 ;;
+    --force) FORCE=1 ;;
+    --check-s3env) MODE=check-s3env ;;
+    --emit-helpers=*) MODE=emit-helpers; EMIT_DIR=${arg#*=} ;;
+    --image-check) MODE=image-check ;;
+    -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) printf 'usage : [VM_ROLE=a|b|c|d|e|g|h] %s [--dry-run] [--force] [--check-s3env] [--emit-helpers=<dir>] [--image-check]\n' "$0" >&2; exit 2 ;;
+  esac
+done
+if [ "$MODE" = emit-helpers ] && [ -z "$EMIT_DIR" ]; then
+  printf 'usage : %s --emit-helpers=<dir>\n' "$0" >&2
+  exit 2
+fi
+
+log() { printf '[bootstrap %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+
+# ---- arrêt de sécurité (couche 3) ------------------------------------------
+# Toute sortie en erreur passe par ici : raison inscrite dans $RUN/stop-reason,
+# puis stop.sh (emballage PARTIAL, poussée, extinction). `NO_STOP=1` sert aux
+# recettes, qui ne peuvent pas éteindre la machine.
+FAIL_STOP_DONE=0
+IN_ERROR=0
+fail_stop() {
+  local reason=${1:-"bootstrap failure"}
+  # Deux appels concurrents de stop.sh (le minuteur de la couche 3 et nous)
+  # écrivent le même $OUT/pack et poussent deux archives (revue W1-10). Si le
+  # minuteur a déjà écrit sa raison, il tient le verrou : on ne double pas.
+  [ "$FAIL_STOP_DONE" = "1" ] && return 0
+  FAIL_STOP_DONE=1
+  log "ARRÊT : $reason"
+  mkdir -p "$RUN" 2>/dev/null || true
+  if [ -s "$RUN/stop-reason" ] && [ "$NO_STOP" != "1" ]; then
+    log "une raison d'arrêt existe déjà ($(cat "$RUN/stop-reason" 2>/dev/null)) : le minuteur a pris la main, pas de second stop.sh"
+    exit 1
+  fi
+  printf '%s\n' "$reason" > "$RUN/stop-reason" 2>/dev/null || true
+  if [ "$NO_STOP" = "1" ] || [ "$DRY" = "1" ]; then
+    log "stop.sh non exécuté (NO_STOP/DRY) : raison=$reason"
+    exit 3
+  fi
+  # `bash <script>` et non `<script>` : les bits d'exécution ne survivent pas
+  # au bucket S3 (revue W1-04), et stop.sh doit marcher même si le chmod de
+  # l'étape `inputs` n'a pas eu lieu.
+  if [ -s "$IN/stop.sh" ]; then
+    REASON="$reason" bash "$IN/stop.sh" || true
+  fi
+  exit 1
+}
+die() { log "FAIL: $*"; fail_stop "step ${CURRENT_STEP:-?}: $*"; }
+
+on_error() {
+  local rc=$? line=${1:-?}
+  [ "${IN_ERROR:-0}" = "1" ] && exit "$rc"
+  IN_ERROR=1
+  log "échec (code $rc) dans l'étape ${CURRENT_STEP:-?} (ligne $line)"
+  fail_stop "bootstrap failed in step ${CURRENT_STEP:-?} (rc=$rc, line=$line)"
+}
+
+# ---- secret S3 : lecture, URL, curl signé ----------------------------------
+# Les valeurs ne sont jamais affichées, jamais mises en argv : elles vivent
+# dans un fichier de configuration curl mode 600 sous $RUN.
+BENCH_S3_BUCKET=
+curl_config_ready=0
+load_s3_env() {
+  [ -s "$S3_ENV_FILE" ] || die "secret S3 absent : $S3_ENV_FILE (k8s, mode 600)"
+  # shellcheck disable=SC1090
+  . "$S3_ENV_FILE"
+  : "${BENCH_S3_ACCESS_KEY:?nom absent du secret : BENCH_S3_ACCESS_KEY}"
+  : "${BENCH_S3_SECRET_KEY:?nom absent du secret : BENCH_S3_SECRET_KEY}"
+  : "${BENCH_S3_BUCKET:?nom absent du secret : BENCH_S3_BUCKET}"
+  case "${BENCH_S3_ACCESS_KEY}${BENCH_S3_SECRET_KEY}" in
+    *'"'*|*'\'*|*'
+'*) die "secret S3 avec guillemet, antislash ou saut de ligne : refusé (curlrc)" ;;
+  esac
+  export AWS_ACCESS_KEY_ID=$BENCH_S3_ACCESS_KEY
+  export AWS_SECRET_ACCESS_KEY=$BENCH_S3_SECRET_KEY
+  export AWS_REGION=$S3_REGION
+  export AWS_DEFAULT_REGION=$S3_REGION
+}
+
+write_curl_config() {
+  [ "$curl_config_ready" = "1" ] && return 0
+  load_s3_env
+  ( umask 077
+    printf 'user = "%s:%s"\naws-sigv4 = "aws:amz:%s:s3"\n' \
+      "$BENCH_S3_ACCESS_KEY" "$BENCH_S3_SECRET_KEY" "$S3_REGION" > "$CURL_CONFIG" ) \
+    || die "écriture de $CURL_CONFIG impossible"
+  chmod 600 "$CURL_CONFIG"
+  curl_config_ready=1
+}
+
+s3_url() { printf '%s/%s/%s' "${S3_ENDPOINT%/}" "$BENCH_S3_BUCKET" "$1"; }
+
+# s3_get <clé> <destination> <délai max en s>
+s3_get() {
+  local key=$1 dest=$2 max=${3:-600}
+  write_curl_config
+  timeout "$((max + 60))" curl -fsS --retry 3 --retry-delay 5 --connect-timeout 30 --max-time "$max" \
+    -K "$CURL_CONFIG" -o "$dest.part" "$(s3_url "$key")" \
+    || { rm -f "$dest.part"; return 1; }
+  mv "$dest.part" "$dest"
+}
+
+# s3_put <fichier> <clé>
+s3_put() {
+  local src=$1 key=$2
+  write_curl_config
+  timeout 600 curl -fsS --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 300 \
+    -K "$CURL_CONFIG" -T "$src" "$(s3_url "$key")" >/dev/null
+}
+
+# ---- étapes ----------------------------------------------------------------
+# Ordre imposé par la revue R11 : le minuteur et stop.sh avant tout réseau.
+
+step_layout() {
+  log "arborescence : $IN, $OUT, $RUN"
+  mkdir -p "$IN" "$OUT/run" "$RUN" "$STATE"
+  chmod 700 "$RUN"
+  # W1-16 : le journal du bootstrap part dans $OUT, donc dans l'archive. Sans
+  # lui, un PARTIAL n'emportait aucune cause de panne (le journal n'allait que
+  # dans /var/log/cloud-init-output.log, jamais emballé). Aucune valeur de
+  # secret n'est journalisée : les clés ne sont jamais affichées ni mises en
+  # argv.
+  if [ "${BOOTSTRAP_LOG:-1}" = "1" ]; then
+    exec > >(tee -a "$OUT/bootstrap.log") 2>&1
+    log "journal du bootstrap : $OUT/bootstrap.log"
+  fi
+  # Identifiant de passe, écrit une fois : il nomme les objets S3 de ce boot
+  # (`snap/<role>-<run-id>`, `results/<role>/<run-id>.tar.zst`), donc deux
+  # passes ne peuvent plus se recouvrir dans le même bucket (revue W1-06).
+  RUN_ID=${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-${VM_ROLE:-x}}
+  # `export` : sans lui le runner (`step_run` lance `setsid bash run-*.sh`)
+  # générait SON PROPRE identifiant, donc `snap/<role>-<run-id>` et la clé
+  # d'archive ne portaient plus l'identifiant utilisé par la vérification
+  # d'état hérité ci-dessus, et deux passes d'un même boot divergeaient.
+  # `VM_ROLE` est exporté pour la même raison (défaut `a` côté runner sinon).
+  export RUN_ID VM_ROLE
+  # TMPDIR et XDG_RUNTIME_DIR dans /srv/bench/run : le scope systemd de
+  # fair-ab.sh lit XDG_RUNTIME_DIR pour son verrou, et les dépaquetages
+  # temporaires des scripts ne doivent pas atterrir dans le répertoire mondial.
+  export TMPDIR=$RUN
+  export XDG_RUNTIME_DIR=$RUN
+  cat > "$RUN/bench.env" <<EOF
+# Chemins de la VM (généré par bootstrap.sh, relu par run-*.sh, pack.sh et stop.sh)
+BENCH_ROOT=$ROOT
+BENCH_IN=$IN
+BENCH_OUT=$OUT
+BENCH_RUN=$RUN
+VM_ROLE=${VM_ROLE:-}
+HOME=${HOME:-/root}
+TMPDIR=$RUN
+XDG_RUNTIME_DIR=$RUN
+S3_ENDPOINT=$S3_ENDPOINT
+S3_REGION=$S3_REGION
+S3_PREFIX=$S3_PREFIX
+# Le chemin du secret part dans bench.env : l'unité du minuteur ne reçoit QUE
+# ce fichier (option -p EnvironmentFile=), et stop.sh doit retrouver les clés
+# pour pousser. Avec le défaut en dur, un secret livré ailleurs qu'à
+# /etc/bench/s3.env n'était jamais lu par la couche 3.
+S3_ENV_FILE=$S3_ENV_FILE
+RUN_MAX_S=$RUN_MAX_S
+RUN_ID=$RUN_ID
+EOF
+  chmod 600 "$RUN/bench.env"
+  # Le corpus décompressé (VM A, fair-ab.sh exige un fichier simple) va dans
+  # $OUT/corpus : même volume que les sorties, jamais dans /tmp.
+  mkdir -p "$OUT/corpus"
+}
+
+step_timer() {
+  log "minuteur d'arrêt : $IN/stop.sh dans ${RUN_MAX_S}s (systemd-run --on-active)"
+  write_stop_sh "$IN"
+  chmod 700 "$IN/stop.sh"
+  # Idempotence : une unité de même nom déjà armée est remplacée.
+  systemctl stop bench-stop.timer bench-stop.service >/dev/null 2>&1 || true
+  # `-p EnvironmentFile=` : une unité transitoire n'hérite pas de
+  # l'environnement de l'appelant, et `stop.sh` a besoin du rôle, du préfixe et
+  # de l'endpoint pour pousser sous la bonne clé (revue W1-03). `bash` en
+  # premier argument : l'unité ne dépend pas du bit d'exécution, que S3 ne
+  # conserve pas (revue W1-04).
+  systemd-run --unit=bench-stop --on-active="$RUN_MAX_S" \
+    -p "EnvironmentFile=$RUN/bench.env" --collect /bin/bash "$IN/stop.sh" \
+    >/dev/null 2>&1 \
+    || die "systemd-run indisponible : la couche 3 d'arrêt ne peut pas être armée"
+  log "minuteur armé : $(systemctl show -p ActiveEnterTimestamp --value bench-stop.timer 2>/dev/null || echo armé)"
+}
+
+write_stop_sh() {
+  # stop.sh : couche 3 d'arrêt (§4). Elle coupe le runner, emballe ce qui
+  # existe, pousse, écrit PARTIAL, puis éteint. Elle doit fonctionner même si
+  # le runner est bloqué : d'où les délais courts et les `|| true`.
+  local dir=${1:-$IN}
+  mkdir -p "$dir"
+  cat > "$dir/stop.sh" <<'STOP'
+#!/usr/bin/env bash
+# stop.sh — arrêt de sécurité armé par bootstrap.sh (couche 3 du plan §4).
+# Coupé dans l'ordre : marqueur d'arrêt (le sampler s'arrête), runner tué,
+# emballage de ce qui existe, poussée S3, PARTIAL.json, extinction.
+# La raison vient de $RUN/stop-reason (écrit par bootstrap.sh) ou de REASON.
+#
+# Revue W1-03 : cette couche ne poussait RIEN. Trois causes, toutes corrigées
+# ici : (1) une unité transitoire n'hérite pas de l'environnement de
+# l'appelant, donc `VM_ROLE` valait `?` et `s5cmd` n'était pas dans `PATH` ;
+# (2) le rôle `?` produisait une clé S3 invalide (`?` ouvre la chaîne de
+# requête) ; (3) `pack.sh` n'était pas exécutable après un aller-retour S3.
+# L'environnement vient maintenant de bench.env, `PATH` inclut l'outillage du
+# bundle, `pack.sh` est appelé par `bash`, et rien n'est poussé sous une clé
+# dont le rôle n'est pas a, b ou c.
+set -uo pipefail
+ROOT=${BENCH_ROOT:-/srv/bench}
+IN=$ROOT/in
+OUT=$ROOT/out
+RUN=$ROOT/run
+# shellcheck disable=SC1091
+[ -s "$RUN/bench.env" ] && . "$RUN/bench.env"
+# `pack.sh` est un processus enfant : les chemins qu'on lui passe doivent être
+# EXPORTÉS, sinon il retombe sur ses propres défauts (`/srv/bench/…`) et
+# emballe/allège un autre arbre que celui que stop.sh vient de décrire dès que
+# `BENCH_ROOT` n'est pas le défaut. Même raison pour `VM_ROLE` et `RUN_ID`.
+export BENCH_ROOT=$ROOT BENCH_IN=$IN BENCH_OUT=$OUT BENCH_RUN=$RUN
+export VM_ROLE RUN_ID=${RUN_ID:-}
+ROLE=${VM_ROLE:-}
+S3_ENDPOINT=${S3_ENDPOINT:-https://s3.fr-par.scw.cloud}
+S3_REGION=${S3_REGION:-fr-par}
+S3_PREFIX=${S3_PREFIX:-campaign-v1}
+S3_ENV_FILE=${S3_ENV_FILE:-/etc/bench/s3.env}
+REASON=${REASON:-$(cat "$RUN/stop-reason" 2>/dev/null || echo "stop.sh timer")}
+export HOME=${HOME:-/root}
+mkdir -p "$RUN" "$OUT/run" 2>/dev/null || true
+export TMPDIR=$RUN
+# `util-linux` (flock) et l'outillage du bundle : une unité systemd n'a que
+# /usr/bin dans son PATH, et s5cmd n'y est pas.
+export PATH="$IN/toolchain/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+log() { printf '[stop %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+
+# 0. un seul stop.sh à la fois (revue W1-10) : le minuteur et le trap ERR de
+#    bootstrap.sh pouvaient emballer, pousser et éteindre en parallèle.
+if command -v flock >/dev/null 2>&1; then
+  # Le groupe `{ …; }` borne la redirection : sur `exec`, un `2>/dev/null`
+  # s'applique au SHELL ENTIER et durablement, donc tout le journal de stop.sh
+  # (poussée, refus de rôle, décision d'extinction) partait à /dev/null. Seul
+  # le descripteur 9 doit survivre.
+  { exec 9>>"$RUN/stop.lock"; } 2>/dev/null || true
+  flock -n 9 || { log "un autre stop.sh (ou le finalize du runner) tient $RUN/stop.lock : sortie sans rien faire"; exit 0; }
+fi
+# review-fix3 F4/F12 : le runner a déjà emballé ET poussé (sentinelle écrite par
+# son finalize, sous ce même verrou). Un second PARTIAL réécrirait les mêmes
+# clés du bucket : on n'emballe pas, on éteint seulement (les preuves sont
+# parties). STOP_IGNORE_PUSHED=1 force l'emballage (diagnostic).
+if [ -s "$RUN/pushed" ] && [ "${STOP_IGNORE_PUSHED:-0}" != "1" ]; then
+  log "le runner a déjà poussé ses preuves ($(head -1 "$RUN/pushed" 2>/dev/null)) : pas de second emballage"
+  sync
+  systemctl poweroff >/dev/null 2>&1 || poweroff -f || true
+  exit 0
+fi
+[ -s "$RUN/stop-reason" ] || printf '%s\n' "$REASON" > "$RUN/stop-reason" 2>/dev/null || true
+
+# 1. marqueur d'arrêt lu par sampler.sh ($OUT/run/stop)
+mkdir -p "$OUT/run" && : > "$OUT/run/stop"
+
+# 2. runner : TERM, puis KILL après 60 s
+if [ -s "$RUN/runner.pid" ]; then
+  pid=$(cat "$RUN/runner.pid" 2>/dev/null || true)
+  if [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null; then
+    log "arrêt du runner pid=$pid"
+    kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    kill -KILL "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  fi
+fi
+
+# 3. emballage + poussée. Le rôle décide de la clé S3 : sans rôle valide, on
+#    refuse de pousser (une clé `results/?/…` ne se relit pas).
+PACK_OK=0
+case "$ROLE" in
+  a|b|c|d|e|g|h) ;;
+  *)
+    log "REFUS : rôle '${ROLE:-<vide>}' (attendu a, b, c, d, e, g ou h) — rien n'est poussé sous une clé invalide"
+    mkdir -p "$OUT/pack" 2>/dev/null || true
+    printf 'rôle : %s\nraison : %s\nbench.env : %s\n' "${ROLE:-<vide>}" "$REASON" \
+      "$([ -s "$RUN/bench.env" ] && echo présent || echo absent)" > "$OUT/pack/STOP-no-role.txt" 2>/dev/null || true
+    log "les preuves restent dans $OUT (VM laissée allumée pour un opérateur)"
+    exit 4
+    ;;
+esac
+# W1-04 : les bits d'exécution ne survivent pas au bucket. On ne les suppose
+# jamais : `bash <script>` partout.
+chmod 755 "$IN"/scripts/*.sh 2>/dev/null || true
+if [ -s "$IN/scripts/pack.sh" ]; then
+  if REASON="$REASON" timeout 900 bash "$IN/scripts/pack.sh" --role "$ROLE" --partial --push --reason "$REASON"; then
+    PACK_OK=1
+  else
+    log "pack.sh a échoué (voir $OUT/pack)"
+  fi
+else
+  log "pack.sh absent du bundle : repli minimal (tar des sorties, puis poussée curl)"
+  mkdir -p "$OUT/pack"
+  ARCH=$OUT/pack/results-$ROLE.tar.zst
+  # Mêmes exclusions que pack.sh (revue W1-17) : sans elles, le repli
+  # embarquait le corpus de 15 Go et les morceaux du feeder.
+  if timeout 900 tar --zstd -cf "$ARCH" \
+      --exclude='./pack' --exclude='./corpus' --exclude='./feeder-tmp' --exclude='./fair-ab/feeder-tmp' \
+      -C "$OUT" . 2>/dev/null; then
+    ( cd "$OUT/pack" && sha256sum "$(basename "$ARCH")" > "$(basename "$ARCH").sha256" ) 2>/dev/null || true
+    SHA=$(awk '{print $1}' "$ARCH.sha256" 2>/dev/null || true)
+    jq -nc --arg role "$ROLE" --arg at "$(date -u +%FT%TZ)" --arg reason "$REASON" \
+      --arg file "$(basename "$ARCH")" --arg sha "${SHA:-unknown}" \
+      --argjson bytes "$(stat -c %s "$ARCH" 2>/dev/null || echo 0)" \
+      '{marker:"PARTIAL", role:$role, at:$at, reason:$reason, fallback:true,
+        archive:{file:$file, sha256:$sha, bytes:$bytes}}' > "$OUT/pack/PARTIAL.json" 2>/dev/null || true
+    CURLRC=$RUN/curlrc
+    if [ -s "$S3_ENV_FILE" ]; then
+      # shellcheck disable=SC1091
+      . "$S3_ENV_FILE"
+      ( umask 077
+        printf 'user = "%s:%s"\naws-sigv4 = "aws:amz:%s:s3"\n' \
+          "${BENCH_S3_ACCESS_KEY:-}" "${BENCH_S3_SECRET_KEY:-}" "$S3_REGION" > "$CURLRC" ) 2>/dev/null || true
+      if [ -n "${BENCH_S3_BUCKET:-}" ] && [ -s "$CURLRC" ]; then
+        base="${S3_ENDPOINT%/}/$BENCH_S3_BUCKET/$S3_PREFIX/results/$ROLE"
+        ok=0
+        for f in "$ARCH" "$ARCH.sha256" "$OUT/pack/PARTIAL.json"; do
+          [ -s "$f" ] || continue
+          timeout 600 curl -fsS --retry 3 --connect-timeout 30 --max-time 300 -K "$CURLRC" \
+            -T "$f" "$base/$(basename "$f")" >/dev/null \
+            && { log "poussé : $(basename "$f")"; ok=$((ok + 1)); } \
+            || log "poussée impossible : $(basename "$f") (clé ou bucket ?)"
+        done
+        [ "$ok" -ge 1 ] && PACK_OK=1
+      else
+        log "poussée du repli impossible : bucket ou secret S3 absent"
+      fi
+      rm -f "$CURLRC"
+    else
+      log "poussée du repli impossible : $S3_ENV_FILE absent"
+    fi
+  else
+    log "tar du repli en échec"
+  fi
+fi
+
+# 4. extinction. On n'éteint QUE si les preuves ont quitté le disque : une VM
+#    éteinte sans poussée perd tout à la suppression k8s (revue W1-09). Sinon,
+#    elle reste allumée pour qu'un opérateur la relève avant le minuteur k8s.
+sync
+if [ "$PACK_OK" = "1" ]; then
+  log "extinction (les preuves sont poussées ; couche 4 = suppression par k8s)"
+  systemctl poweroff >/dev/null 2>&1 || poweroff -f || true
+else
+  log "PAS d'extinction : rien n'a été poussé, la VM reste allumée pour un opérateur"
+fi
+STOP
+}
+
+step_packages() {
+  log "paquets : docker.io docker-compose-v2 jq zstd curl"
+  export DEBIAN_FRONTEND=noninteractive
+  # `needrestart` en mode liste : il ne redémarre pas docker au milieu d'une
+  # mesure (revue W1-18).
+  export NEEDRESTART_MODE=l
+  local i
+  # W1-18 : les unités de mise à jour automatique sont arrêtées AVANT apt, et
+  # pas seulement leurs minuteurs. `apt-daily-upgrade.service` a un minuteur
+  # `Persistent=true` : il peut démarrer au premier boot et mettre à jour
+  # docker.io / containerd / runc pendant la campagne.
+  systemctl stop apt-daily.service apt-daily-upgrade.service unattended-upgrades.service \
+    apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
+  systemctl mask apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
+  # Et on attend que les verrous dpkg/apt soient libres au lieu de perdre trois
+  # essais 10 s (un `apt-get update` d'arrière-plan peut tenir le verrou
+  # plusieurs minutes au premier boot).
+  local waited=0
+  for i in $(seq 1 60); do
+    if ! fuser /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock >/dev/null 2>&1; then break; fi
+    [ "$waited" -ge 600 ] && break
+    sleep 10
+    waited=$((waited + 10))
+  done
+  [ "$waited" -gt 0 ] && log "verrous apt attendus ${waited}s"
+  # `-o DPkg::Lock::Timeout=600` reste en ceinture et bretelles.
+  for i in 1 2 3; do
+    timeout 300 apt-get -o DPkg::Lock::Timeout=600 update -qq && break
+    [ "$i" = 3 ] && die "apt-get update a échoué trois fois"
+    sleep 10
+  done
+  # bundle 17 : `docker-compose-v2` (même composant universe que docker.io).
+  # Le docker.io d'Ubuntu 24.04 (29.1.3-0ubuntu3~24.04.2, celui de la VM B) ne
+  # porte PAS `docker compose` (« unknown command », vérifié dans ubuntu:24.04) ;
+  # or run-b.sh l'exige au préflight et `stack.sh ext-up` monte les piles
+  # backend par compose. La première VM B est morte avant ce contrôle.
+  timeout 900 apt-get -o DPkg::Lock::Timeout=600 install -y -qq --no-install-recommends \
+    docker.io docker-compose-v2 jq zstd curl ca-certificates \
+    || die "apt-get install a échoué (verrou dpkg ou miroir)"
+  # Aucune mise à jour ne doit redémarrer docker pendant une mesure : les
+  # unités d'arrière-plan restent arrêtées et masquées, et docker/containerd
+  # sont mis en attente explicitement (revue W1-18).
+  apt-mark hold docker.io docker-compose-v2 containerd runc >/dev/null 2>&1 || true
+  systemctl stop apt-daily.service apt-daily-upgrade.service unattended-upgrades.service >/dev/null 2>&1 || true
+  log "mises à jour automatiques arrêtées et masquées, docker.io/containerd/runc en attente (held)"
+  systemctl enable --now docker >/dev/null 2>&1 || service docker start >/dev/null 2>&1 || true
+  command -v docker >/dev/null || die "docker absent après installation"
+  command -v jq >/dev/null || die "jq absent après installation"
+  command -v zstd >/dev/null || die "zstd absent après installation"
+  command -v curl >/dev/null || die "curl absent après installation"
+  # Échouer ici (minute 2) plutôt qu'au préflight du runner, après 3 Go de
+  # téléchargement : sans plugin, la VM B ne monterait aucune pile backend.
+  docker compose version >/dev/null 2>&1 || die "plugin docker compose absent après installation (docker-compose-v2)"
+  log "docker compose : $(docker compose version --short 2>/dev/null || echo '?')"
+}
+
+wait_s3env() {
+  # Le secret est livré après le boot (revue R6) : on attend, on ne suppose
+  # pas. 15 min par défaut, puis stop.sh avec la raison s3env-missing.
+  local waited=0
+  while [ ! -s "$S3_ENV_FILE" ]; do
+    [ "$waited" -ge "$S3ENV_WAIT_S" ] && return 1
+    log "attente de $S3_ENV_FILE : ${waited}s / ${S3ENV_WAIT_S}s"
+    sleep "$S3ENV_POLL_S"
+    waited=$((waited + S3ENV_POLL_S))
+  done
+  return 0
+}
+
+step_s3env() {
+  log "secret S3 : $S3_ENV_FILE (mode 600, valeurs jamais affichées)"
+  wait_s3env || fail_stop "s3env-missing"
+  local mode
+  mode=$(stat -c '%a' "$S3_ENV_FILE" 2>/dev/null || echo '?')
+  [ "$mode" = "600" ] || log "AVERTISSEMENT mode $mode sur $S3_ENV_FILE (600 attendu)"
+  write_curl_config
+  log "bucket joignable : listage du préfixe $S3_PREFIX/"
+  # Listage S3 (ListObjectsV2) signé par curl : à ce stade s5cmd n'existe pas
+  # encore, c'est justement lui que l'étape suivante télécharge.
+  timeout 120 curl -fsS -K "$CURL_CONFIG" -o "$RUN/.ls.xml" \
+    "$(s3_url "?list-type=2&prefix=$S3_PREFIX&max-keys=1")" \
+    || die "listage du préfixe $S3_PREFIX impossible (endpoint, clé ou bucket)"
+  grep -q '<ListBucketResult' "$RUN/.ls.xml" || die "réponse de listage inattendue"
+  rm -f "$RUN/.ls.xml"
+  stale_bucket_preflight
+}
+
+stale_bucket_preflight() {
+  # Revue W1-06. Une répétition (L1) écrivait dans le MÊME préfixe que la VM :
+  # `results/a/DONE.json` d'une passe antérieure faisait conclure à collect.sh
+  # que la collecte était finie, et k8s détruisait la VM en pleine mesure. De
+  # même `snap/a` déjà peuplé faisait refuser le snapshot nommé `snap`.
+  # Chaque passe porte maintenant son identifiant (`RUN_ID`, écrit par l'étape
+  # `layout`) dans ses clés ; ici on refuse de démarrer si la place est déjà
+  # occupée. `ALLOW_STALE_BUCKET=1` sert aux répétitions assumées.
+  local role=${VM_ROLE:-} sub body
+  case "$role" in
+    a|b|c|d|e|g|h) ;;
+    *) die "VM_ROLE invalide ('${role}') : les clés S3 en dépendent, rien ne démarre" ;;
+  esac
+  if [ "${ALLOW_STALE_BUCKET:-0}" = "1" ]; then
+    log "AVERTISSEMENT état de bucket non vérifié (ALLOW_STALE_BUCKET=1) : $S3_PREFIX/results/$role/, $S3_PREFIX/snap/$role/"
+    return 0
+  fi
+  for sub in "results/$role" "snap/$role"; do
+    body=$RUN/.ls-stale.xml
+    timeout 120 curl -fsS -K "$CURL_CONFIG" -o "$body" \
+      "$(s3_url "?list-type=2&prefix=$S3_PREFIX/$sub/&max-keys=3")" \
+      || die "listage de $S3_PREFIX/$sub/ impossible (endpoint, clé ou bucket)"
+    grep -q '<ListBucketResult' "$body" || die "réponse de listage inattendue pour $sub"
+    if grep -q '<Key>' "$body"; then
+      local first
+      first=$(sed -n 's:.*<Key>\(.*\)</Key>.*:\1:p' "$body" | head -1)
+      rm -f "$body"
+      log "état hérité : $S3_PREFIX/$sub/ n'est pas vide (ex. $first)"
+      fail_stop "stale-bucket-state: $S3_PREFIX/$sub/ n'est pas vide (passe antérieure ; RUN_ID=$RUN_ID)"
+    fi
+    rm -f "$body"
+    log "bucket propre : $S3_PREFIX/$sub/ vide"
+  done
+}
+
+step_toolchain() {
+  local tc=$IN/toolchain
+  log "outillage : téléchargement de s3://…/$TOOLCHAIN_KEY (revue R4 : plus de user-data)"
+  # Variante « reprise » : l'outillage déjà dépaqueté et fonctionnel suffit.
+  if [ -x "$tc/node/bin/node" ] && [ -x "$tc/bin/s5cmd" ] && [ -e "$tc/tsx/node_modules/tsx/dist/cli.mjs" ]; then
+    log "outillage déjà présent, téléchargement sauté"
+  else
+    s3_get "$TOOLCHAIN_KEY" "$PAYLOAD" 1800 || die "téléchargement de $TOOLCHAIN_KEY impossible"
+    if [ -n "$TOOLCHAIN_SHA256" ]; then
+      local got
+      got=$(sha256sum "$PAYLOAD" | cut -d' ' -f1)
+      [ "$got" = "$TOOLCHAIN_SHA256" ] \
+        || die "empreinte de l'outillage différente : attendu $TOOLCHAIN_SHA256, calculé $got"
+      log "empreinte de l'outillage vérifiée (user-data)"
+    elif [ "$ALLOW_UNPINNED" = "1" ]; then
+      log "AVERTISSEMENT TOOLCHAIN_SHA256 absent (ALLOW_UNPINNED=1) : empreinte non vérifiée"
+    else
+      die "TOOLCHAIN_SHA256 absent du user-data : outillage non vérifiable"
+    fi
+    mkdir -p "$tc"
+    timeout 600 tar --zstd -xf "$PAYLOAD" -C "$tc" || die "dépaquetage de l'outillage en échec"
+    rm -f "$PAYLOAD"
+  fi
+  # Un seul répertoire dans PATH : $IN/toolchain/bin (wrappers node, tsx, s5cmd).
+  export PATH="$tc/bin:$PATH"
+  [ -x "$tc/node/bin/node" ] || die "node absent de l'outillage"
+  [ -x "$tc/bin/tsx" ] || die "tsx absent de l'outillage"
+  [ -x "$tc/bin/s5cmd" ] || die "s5cmd absent de l'outillage"
+  "$tc/node/bin/node" --version
+  "$tc/bin/tsx" --version >/dev/null || die "tsx ne démarre pas"
+  "$tc/bin/s5cmd" version | head -2
+}
+
+step_inputs() {
+  log "entrées : téléchargement de s3://$BENCH_S3_BUCKET/$S3_PREFIX/ vers $IN"
+  load_s3_env
+  # 1. le manifeste d'abord : il donne la liste et les empreintes attendues
+  timeout 300 "$IN/toolchain/bin/s5cmd" --endpoint-url "$S3_ENDPOINT" \
+    cp "s3://$BENCH_S3_BUCKET/$S3_PREFIX/manifest.json" "$IN/manifest.json" >/dev/null
+  [ -s "$IN/manifest.json" ] || die "manifest.json vide après téléchargement"
+  if [ -n "$MANIFEST_SHA256" ]; then
+    local got
+    got=$(sha256sum "$IN/manifest.json" | cut -d' ' -f1)
+    [ "$got" = "$MANIFEST_SHA256" ] \
+      || die "empreinte du manifeste différente : attendu $MANIFEST_SHA256, calculé $got"
+    log "empreinte du manifeste vérifiée (user-data)"
+  elif [ "$ALLOW_UNPINNED" = "1" ]; then
+    log "AVERTISSEMENT MANIFEST_SHA256 absent (ALLOW_UNPINNED=1)"
+  else
+    die "MANIFEST_SHA256 absent du user-data : manifeste non vérifiable"
+  fi
+  # 2. inputs/ (scripts, fixtures, images, oracle)
+  # Pas de `--recursive` : s5cmd n'a pas ce drapeau (`Incorrect Usage: flag
+  # provided but not defined: -recursive`) et un joker de source est déjà
+  # récursif (revue W1-01). Cette ligne échouait donc à chaque démarrage.
+  # run C : la base d'abord (objets repris), puis le préfixe de la VM PAR-DESSUS
+  # (s5cmd cp écrase) : un fichier changé arrive dans sa version nouvelle. Ce que
+  # la base porte en plus (archive surch précédente) n'est ni chargé (le
+  # manifeste nomme les images) ni compté (manifest-verify lit le manifeste).
+  if [ "$VM_ROLE" = g ] || [ "$VM_ROLE" = h ]; then
+    install -d -m 700 "$IN/private" "$IN/private/realq"
+  fi
+  if [ -n "$S3_BASE_PREFIX" ] && [ "$S3_BASE_PREFIX" != "$S3_PREFIX" ]; then
+    log "entrées reprises : s3://$BENCH_S3_BUCKET/$S3_BASE_PREFIX/inputs/ (base), puis $S3_PREFIX/inputs/ par-dessus"
+    timeout 3600 "$IN/toolchain/bin/s5cmd" --endpoint-url "$S3_ENDPOINT" \
+      cp "s3://$BENCH_S3_BUCKET/$S3_BASE_PREFIX/inputs/*" "$IN/" >/dev/null
+  fi
+  ( umask 077
+    timeout 3600 "$IN/toolchain/bin/s5cmd" --endpoint-url "$S3_ENDPOINT" \
+      cp "s3://$BENCH_S3_BUCKET/$S3_PREFIX/inputs/*" "$IN/" >/dev/null
+  )
+  if [ "$VM_ROLE" = g ] || [ "$VM_ROLE" = h ]; then
+    chmod 600 "$IN/private/realq/g-bodies.ndjson"
+  fi
+  if [ "$VM_ROLE" = h ]; then
+    chmod 600 "$IN/private/realq/h-extra-bodies.ndjson"
+  fi
+  # 3. corpus, seulement si la VM en a besoin (VM B lit le .zst, VM A le décompresse)
+  if [ "${VM_NEEDS_CORPUS_ZST:-1}" = "1" ] && [ ! -s "$IN/corpus/deces-28M.ndjson.zst" ]; then
+    log "corpus : s3://$BENCH_S3_BUCKET/$CORPUS_KEY"
+    timeout 3600 "$IN/toolchain/bin/s5cmd" --endpoint-url "$S3_ENDPOINT" \
+      cp "s3://$BENCH_S3_BUCKET/$CORPUS_KEY" "$IN/corpus/deces-28M.ndjson.zst" >/dev/null
+  fi
+  # 4. empreintes : chaque fichier du manifeste, sans exception
+  log "vérification sha256 contre $IN/manifest.json"
+  # Le corpus n'est pas demandé par tous les rôles : vérifier son empreinte
+  # quand il n'a pas été téléchargé fait échouer l'étape `inputs` pour un
+  # fichier volontairement absent. On garde la vérification stricte quand il
+  # EST demandé (un téléchargement raté doit alors arrêter la VM).
+  local -a mv_flags=(--require-images="$VM_ROLE")
+  case "${VM_NEEDS_CORPUS_ZST:-1}" in
+    1) ;;
+    *) mv_flags+=(--no-corpus) ;;
+  esac
+  PATH="$IN/toolchain/bin:$PATH" timeout 3600 "$IN/toolchain/node/bin/node" \
+    "$IN/scripts/manifest-verify.mjs" "$IN" "$IN/manifest.json" \
+    "${mv_flags[@]}" --json "$OUT/manifest-check.json" \
+    | tee "$OUT/manifest-check.txt"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || die "manifest-verify : écart d'empreinte (voir $OUT/manifest-check.txt)"
+  # 4bis. bits d'exécution (revue W1-04). S3 ne conserve aucun mode POSIX : les
+  # scripts arrivent en 644 et `run-a.sh` échouait en 126 sur `sampler.sh`,
+  # `fair-ab.sh` et `pack.sh` (échec silencieux pour le sampler, lancé en
+  # arrière-plan). On repose 755 après la vérification d'empreintes, sur les
+  # seuls fichiers que la campagne exécute directement.
+  chmod 755 "$IN"/scripts/*.sh "$IN"/surch/deploy/bench-local/*.sh "$IN"/oracle/* 2>/dev/null || true
+  [ -x "$IN/scripts/pack.sh" ] || die "pack.sh non exécutable après chmod"
+  [ -x "$IN/surch/deploy/bench-local/fair-ab.sh" ] || die "fair-ab.sh non exécutable après chmod"
+  log "bits d'exécution reposés (scripts/, surch/deploy/bench-local/, oracle/)"
+  # 5. battement de cœur (revue R10) : la collecte distingue « démarre encore »
+  #    de « morte » sans attendre le marqueur final.
+  heartbeat BOOT
+  # W1-24 : le fichier de configuration curl porte les deux clés. Il n'a plus
+  # d'usage après la poussée du battement : on le supprime (il sera réécrit à
+  # la demande par write_curl_config).
+  rm -f "$CURL_CONFIG"
+  curl_config_ready=0
+  log "curlrc supprimé après usage (les clés ne restent pas sur le disque)"
+}
+
+heartbeat() {
+  local marker=$1 file=$RUN/$1.json
+  jq -n --arg marker "$marker" --arg role "${VM_ROLE:-?}" --arg at "$(date -u +%FT%TZ)" \
+    --arg host "$(hostname -s 2>/dev/null || echo vm)" \
+    --arg manifest "$(sha256sum "$IN/manifest.json" 2>/dev/null | cut -d' ' -f1 || echo unknown)" \
+    --arg phase "$(cat "$OUT/phase" 2>/dev/null || echo boot)" \
+    '{marker:$marker, role:$role, at:$at, host:$host, manifest_sha256:$manifest, phase:$phase}' \
+    > "$file" 2>/dev/null || return 0
+  s3_put "$file" "$S3_PREFIX/results/$(printf '%s' "${VM_ROLE:-?}")/$marker.json" \
+    && log "battement $marker poussé dans results/${VM_ROLE:-?}/" \
+    || log "AVERTISSEMENT battement $marker non poussé"
+}
+
+step_images() {
+  log "images : docker load, seulement les fichiers que le manifeste nomme pour le rôle ${VM_ROLE:-?}"
+  local file tarfile n=0
+  # Revue W1-11 : charger `$IN/images/*.tar` fait entrer tout ce qui traîne
+  # dans le préfixe, y compris des archives d'une passe antérieure portant la
+  # même étiquette. L'ordre du glob décidait alors de l'image exécutée. On
+  # charge donc la liste du manifeste, et rien d'autre.
+  [ -s "$IN/manifest.json" ] || die "manifeste absent : $IN/manifest.json"
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    tarfile=$IN/$file
+    [ -s "$tarfile" ] || die "image annoncée par le manifeste mais absente : $tarfile"
+    timeout 900 docker load -i "$tarfile" >/dev/null || die "docker load en échec : $tarfile"
+    n=$((n + 1))
+  done < <(jq -r --arg role "${VM_ROLE:-?}" '
+      .images[]? | select((.roles // []) as $r | (($r | length) == 0) or ($r | index($role)))
+      | select(.missing != true) | .file // empty' "$IN/manifest.json")
+  [ "$n" -gt 0 ] || die "le manifeste ne nomme aucune image pour le rôle ${VM_ROLE:-?} (W1-11)"
+  log "images chargées : $n"
+  image_identity
+}
+
+# ---- identité des images (revue R3) ----------------------------------------
+# Le magasin d'images de la VM n'est pas connu d'avance, et l'identifiant qu'il
+# rend ne l'est pas non plus : avec le magasin containerd, `docker image
+# inspect .Id` vaut le digest d'index pour une image tirée par digest, mais un
+# digest de manifeste recalculé localement pour une image tirée par étiquette
+# (mesuré sur cette station : `alpine:3` → sha256:69447917…, qui n'est ni le
+# digest de configuration ni celui du manifeste). La vérification compare donc
+# l'étiquette à ce que porte l'archive (`image-digests.mjs`) : digest de
+# configuration (magasin classique), digest du manifeste platform (magasin
+# containerd), et à défaut la liste des couches (`rootfs.diff_ids`, identique
+# quel que soit le magasin). Le type de magasin et la version de docker sont
+# inscrits dans le relevé : c'est ce fichier que G0 lit, pas les RepoDigests.
+image_identity() {
+  local store version ref tag want id manifest_digest config_digest diff_ids file roles verdict rc=0
+  local ndjson=$RUN/images.ndjson
+  store=$(docker info --format '{{.Driver}}' 2>/dev/null || echo unknown)
+  version=$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unknown)
+  : > "$ndjson"
+  while IFS=$'\t' read -r ref tag id manifest_digest config_digest diff_ids file roles; do
+    [ -n "$ref" ] || continue
+    local vue_layers=
+    # Les colonnes vides sont écrites `-` par le jq ci-dessous, pas vides :
+    # `read` avec IFS=$'\t' traite la TABULATION comme un blanc, donc `a\t\tb`
+    # ne rend QUE deux champs. Un manifeste sans `archive.manifest_digest`
+    # (magasin containerd, `docker save` au format OCI) décalait alors toutes
+    # les colonnes : la recette lisait le digest de configuration dans le champ
+    # « manifeste », les diff_ids dans le champ « fichier », et concluait
+    # « ECART » sur une image pourtant identique.
+    case "$tag" in -) tag= ;; esac
+    case "$id" in -) id= ;; esac
+    case "$manifest_digest" in -) manifest_digest= ;; esac
+    case "$config_digest" in -) config_digest= ;; esac
+    case "$file" in -) file= ;; esac
+    if [ -n "$tag" ]; then
+      want=$(docker image inspect --format '{{.Id}}' "$tag" 2>/dev/null || echo absente)
+    else
+      want=absente
+    fi
+    verdict=ECART
+    if [ "$want" = "absente" ]; then
+      verdict=absente
+    elif [ -n "$config_digest" ] && [ "$want" = "$config_digest" ]; then
+      verdict="ok (configuration)"
+    elif [ -n "$manifest_digest" ] && [ "$want" = "$manifest_digest" ]; then
+      verdict="ok (manifeste platform)"
+    elif [ -n "$diff_ids" ] && [ "$diff_ids" != "[]" ]; then
+      vue_layers=$(docker image inspect --format '{{json .RootFS.Layers}}' "$tag" 2>/dev/null || echo '')
+      if [ "$vue_layers" = "$diff_ids" ]; then
+        verdict="ok (diff_ids des couches)"
+      fi
+    fi
+    if [ "$verdict" = "ECART" ] || [ "$verdict" = "absente" ]; then
+      rc=1
+    fi
+    jq -nc --arg ref "$ref" --arg tag "$tag" --arg id "$id" \
+      --arg manifest_digest "$manifest_digest" --arg config_digest "$config_digest" \
+      --arg diff_ids "$diff_ids" --arg want "$want" --arg layers "$vue_layers" \
+      --arg verdict "$verdict" --arg file "$file" --arg roles "$roles" \
+      '{ref:$ref, tag:$tag, id_workstation:$id, archive_manifest_digest:$manifest_digest,
+        archive_config_digest:$config_digest, archive_diff_ids:($diff_ids | fromjson? // []),
+        id_vm:$want, vm_diff_ids:($layers | fromjson? // null), verdict:$verdict,
+        file:$file, roles:$roles}' \
+      >> "$ndjson"
+    log "image $tag : $verdict"
+  done < <(jq -r --arg role "${VM_ROLE:-?}" \
+             '.images[]? | select((.roles // []) as $r | (($r | length) == 0) or ($r | index($role)))
+              | [.ref, (.tag // "-"), (.id // "-"), (.archive.manifest_digest // "-"),
+                 (.archive.config_digest // "-"), ((.archive.diff_ids // []) | tojson), (.file // "-"),
+                 ((.roles // []) | join(","))] | @tsv' \
+           "$IN/manifest.json")
+  jq -s --arg store "$store" --arg docker "$version" --arg role "${VM_ROLE:-?}" \
+    --arg unpinned "$([ "$ALLOW_UNPINNED" = 1 ] && echo yes || echo no)" \
+    --arg at "$(date -u +%FT%TZ)" \
+    '{schema:"campaign-v1/image-identity", role:$role, at:$at, docker:{store:$store, version:$docker},
+      allow_unpinned:$unpinned, images:.}' "$ndjson" > "$OUT/image-identity.json" \
+    || die "écriture de $OUT/image-identity.json en échec"
+  [ "$rc" -eq 0 ] || die "identités d'image différentes du manifeste (voir $OUT/image-identity.json)"
+}
+
+step_run() {
+  case "${VM_ROLE:-}" in
+    a|b|c|d|e|g|h) ;;
+    *) die "VM_ROLE doit valoir a, b, c, d, e, g ou h (reçu : '${VM_ROLE:-}')" ;;
+  esac
+  local runner="$IN/scripts/run-$VM_ROLE.sh"
+  [ -s "$runner" ] || die "runner absent du bundle : $runner"
+  # W1-04 : le bit d'exécution ne traverse pas le bucket. `bash` rend la
+  # question sans objet ; le chmod reste pour les chemins qui exécutent le
+  # fichier directement (diagnostic sur la VM).
+  chmod 755 "$runner" 2>/dev/null || true
+  block_container_metadata
+  # run-c (répétition L2 du bundle 18) : le runner lit BENCH_IN/OUT/RUN, puis
+  # `$RUN/bench.env`. Non exportés, il retombait sur `/srv/bench/…` dès que
+  # BENCH_ROOT n'est pas le défaut, et mourait sur `mkdir /srv/bench/out/run`
+  # avant toute ligne de journal. Sur la VM les valeurs sont les mêmes
+  # (`/srv/bench`) : c'est l'exactitude du chemin qui est garantie ici.
+  export BENCH_ROOT=$ROOT BENCH_IN=$IN BENCH_OUT=$OUT BENCH_RUN=$RUN
+  log "exécution de $runner (échéance runner couche 2, minuteur $IN/stop.sh dans ${RUN_MAX_S}s)"
+  # setsid : stop.sh doit pouvoir tuer le groupe entier du runner.
+  setsid bash "$runner" &
+  echo $! > "$RUN/runner.pid"
+  wait $! || die "runner en échec (voir $OUT/runner.log et $OUT/pack)"
+}
+
+block_container_metadata() {
+  # Revue R6 : un conteneur ne doit pas pouvoir lire le user-data de la VM (les
+  # clés S3 y auraient vécu) par le service de métadonnées. La règle est posée
+  # dans la chaîne DOCKER-USER : trafic des conteneurs seulement, pas celui de
+  # l'hôte. Ni les moteurs ni le pilote de charge n'en ont besoin.
+  # W1-22 : Scaleway répond deux adresses, `169.254.42.42` et `fd00:42::42`
+  # (l'ancienne `169.254.169.254` était la seule bloquée) ; les deux sont
+  # bloquées, IPv4 et IPv6.
+  local out=$OUT/metadata-block.txt v4="169.254.169.254 169.254.42.42" v6="fd00:42::42" meta
+  if ! command -v iptables >/dev/null 2>&1; then
+    printf 'absent : iptables introuvable\n' > "$out"
+    log "AVERTISSEMENT métadonnées : iptables absent, règle non posée (voir $out)"
+    return 0
+  fi
+  {
+    for meta in $v4; do
+      iptables -C DOCKER-USER -d "$meta" -j DROP 2>/dev/null \
+        || iptables -I DOCKER-USER 1 -d "$meta" -j DROP
+    done
+    if command -v ip6tables >/dev/null 2>&1; then
+      ip6tables -C DOCKER-USER -d "$v6" -j DROP 2>/dev/null \
+        || ip6tables -I DOCKER-USER 1 -d "$v6" -j DROP
+    fi
+    iptables -S DOCKER-USER | grep -F -- "169.254.42.42"
+    ip6tables -S DOCKER-USER 2>/dev/null | grep -F -- "fd00:42::42" || true
+  } > "$out" 2>&1 && log "métadonnées bloquées pour les conteneurs (169.254.42.42, fd00:42::42)" \
+    || log "AVERTISSEMENT métadonnées : règle DOCKER-USER non posée (voir $out)"
+}
+
+STEPS=(layout timer packages s3env toolchain inputs images run)
+
+run_one() {
+  local name=$1 marker="$STATE/$1.done"
+  if [ "$FORCE" != "1" ] && [ -e "$marker" ]; then
+    log "étape $name déjà faite ($marker), sautée"
+    return 0
+  fi
+  CURRENT_STEP=$name
+  "step_$name"
+  mkdir -p "$STATE" && : > "$marker"
+  CURRENT_STEP=
+}
+
+# ---- dry-run ---------------------------------------------------------------
+# Sortie lisible et vérifiable : l'ordre exact, et pour chaque étape les seuls
+# chemins qu'elle touche, tous sous $ROOT. `/tmp` ne doit y apparaître nulle
+# part : le banc n'y écrit jamais.
+dry_run() {
+  printf 'bootstrap (dry-run) — VM_ROLE=%s, root=%s, budget=%ss, rollout=%s\n' \
+    "${VM_ROLE:-<non défini>}" "$ROOT" "$RUN_MAX_S" "$S3_PREFIX"
+  local i=0
+  local -A desc=(
+    [layout]='arborescence, TMPDIR et XDG_RUNTIME_DIR'
+    [timer]='écriture de stop.sh et armement du minuteur (couche 3, en premier)'
+    [packages]='apt-get (DPkg::Lock::Timeout) docker.io docker-compose-v2 jq zstd curl, mises à jour masquées'
+    [s3env]='attente du secret S3 (mode 600) et listage signé du préfixe'
+    [toolchain]='téléchargement de toolchain.tar.zst (curl sigv4) et empreinte user-data'
+    [inputs]='téléchargement de inputs/ + corpus, empreintes, battement BOOT.json'
+    [images]='docker load, identité des images (config ou manifeste platform)'
+    [run]='blocage métadonnées des conteneurs puis exec du runner de rôle'
+  )
+  local -A paths=(
+    [layout]="$IN $OUT $RUN $OUT/corpus"
+    [timer]="$IN/stop.sh $RUN"
+    [packages]="$ROOT"
+    [s3env]="$S3_ENV_FILE $RUN/curlrc"
+    [toolchain]="$PAYLOAD $IN/toolchain"
+    [inputs]="$IN/manifest.json $IN/scripts $IN/images $IN/corpus $OUT/manifest-check.txt $RUN/BOOT.json"
+    [images]="$IN/images $IN/manifest.json $OUT/image-identity.json"
+    [run]="$IN/scripts/run-$VM_ROLE.sh $RUN/runner.pid $OUT/metadata-block.txt"
+  )
+  for name in "${STEPS[@]}"; do
+    i=$((i + 1))
+    printf '%d. %-10s %s\n' "$i" "$name" "${desc[$name]}"
+    printf '   path  %s\n' "${paths[$name]}"
+    if [ "$FORCE" != "1" ] && [ -e "$STATE/$name.done" ]; then
+      printf '   state sautée (marque %s)\n' "$STATE/$name.done"
+    else
+      printf '   state à faire\n'
+    fi
+  done
+  printf 'note  le minuteur coupe à %ss via %s/stop.sh (couche 3 du plan)\n' "$RUN_MAX_S" "$IN"
+  printf 'note  user-data : VM_ROLE, RUN_MAX_S, MANIFEST_SHA256, TOOLCHAIN_SHA256, S3_PREFIX\n'
+  printf 'note  objets : outillage %s, corpus %s, entrées %s\n' "$TOOLCHAIN_KEY" "$CORPUS_KEY" \
+    "$( [ -n "$S3_BASE_PREFIX" ] && [ "$S3_BASE_PREFIX" != "$S3_PREFIX" ] && printf '%s/inputs puis %s/inputs par-dessus' "$S3_BASE_PREFIX" "$S3_PREFIX" || printf '%s/inputs' "$S3_PREFIX")"
+}
+
+if [ "$DRY" = "1" ]; then
+  dry_run
+  exit 0
+fi
+
+# ---- recettes sans root ----------------------------------------------------
+if [ "$MODE" = "emit-helpers" ]; then
+  # Écrit stop.sh et le modèle de curlrc dans un répertoire donné, sans root et
+  # sans systemd : c'est ce que `bootstrap.test.sh` vérifie (bash -n, raisons,
+  # absence de secret en argv).
+  mkdir -p "$EMIT_DIR"
+  write_stop_sh "$EMIT_DIR"
+  chmod 700 "$EMIT_DIR/stop.sh"
+  cat > "$EMIT_DIR/curlrc.model" <<'CURLRC'
+# Modèle du fichier de configuration curl (mode 600, sous $RUN sur la VM).
+# Les valeurs sont remplacées par write_curl_config ; jamais en argv.
+user = "<BENCH_S3_ACCESS_KEY>:<BENCH_S3_SECRET_KEY>"
+aws-sigv4 = "aws:amz:fr-par:s3"
+CURLRC
+  printf 'helpers écrits : %s/stop.sh %s/curlrc.model\n' "$EMIT_DIR" "$EMIT_DIR"
+  exit 0
+fi
+
+if [ "$MODE" = "check-s3env" ]; then
+  NO_STOP=1
+  mkdir -p "$RUN"
+  if wait_s3env; then
+    printf 's3env ok : %s\n' "$S3_ENV_FILE"
+    exit 0
+  fi
+  fail_stop "s3env-missing"
+fi
+
+if [ "$MODE" = "image-check" ]; then
+  # Contrôle d'identité seul, sans docker load ni root : c'est ce que
+  # `bootstrap.test.sh` exerce sur une vraie archive `docker save`.
+  NO_STOP=1
+  mkdir -p "$RUN" "$OUT"
+  [ -s "$IN/manifest.json" ] || die "manifeste absent : $IN/manifest.json"
+  image_identity
+  printf 'identité des images ok : %s\n' "$OUT/image-identity.json"
+  exit 0
+fi
+
+[ "$(id -u)" = "0" ] || die "bootstrap.sh doit tourner en root (apt, docker, systemd-run)"
+mkdir -p "$RUN" "$STATE" "$OUT"
+export TMPDIR=$RUN
+export XDG_RUNTIME_DIR=$RUN
+trap 'on_error $LINENO' ERR
+
+for name in "${STEPS[@]}"; do
+  run_one "$name"
+done

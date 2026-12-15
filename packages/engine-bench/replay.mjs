@@ -4,6 +4,12 @@
 //   node replay.mjs --local [--smoke] --out "$OUT/api-10k"
 //   node replay.mjs --api http://127.0.0.1:18081 --label surch --out <dir>
 //   node replay.mjs --local --profil "$OUT/profil.json" --out <dir>
+//   node replay.mjs --local --temoins "$BENCH_CACHE/campaign-v1/temoins-28M.json" --out <dir>
+//
+// `--temoins` (B9) branche le catalogue sur l'échelle du corpus : `id_get` lit
+// l'UID réel du témoin trouvé par `campaign/temoins-28M.mjs` au lieu de l'UID
+// de la tranche 10 000. Un fichier sans UID est refusé (sortie 2) : rejouer un
+// identifiant absent des deux côtés donnerait un accord vide, donc un faux vert.
 //
 // `--local` rejoue trois fois le même catalogue : deux passages sur la pile ES
 // (stabilité : deux passages ES doivent concorder) puis un sur la pile surch
@@ -22,7 +28,9 @@
 //
 // Chaque cas capture statut, en-têtes métier et corps en base64, avec les
 // métadonnées que lit `compare.mjs` : statut attendu, témoin positif, cas exclu,
-// invariants. Les cas marqués `secret` (jeton) ne sont jamais écrits.
+// invariants. Les cas marqués `secret` (jeton) ne sont jamais écrits. Un export
+// CSV de recherche marqué `compagnonTri` porte en plus le compagnon de tri
+// relevé sur la même pile (`capturerCompagnonTri`, exec-rehearsal §7).
 //
 // Sortie : 0 si stabilité et parité tiennent, 1 sinon, 2 en cas d'erreur d'usage.
 // Aucun écart n'est masqué : le rapport nomme le cas, le chemin et l'octet.
@@ -30,8 +38,8 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { casDeBase, casDepuisProfil, csvBulk } from './cas.mjs';
-import { compareCaptures, formatReport } from './compare.mjs';
+import { AGG_PAGE_COMPOSITE, CAS_SONDE_AGG, casDeBase, casDepuisProfil, csvBulk } from './cas.mjs';
+import { compagnonTriDe, compareCaptures, DELAI_CLIENT_DEFAUT_MS, formatReport, SCHEMA_COMPAGNON_TRI, triDesPersonnes } from './compare.mjs';
 import { bilanJournaux, formatBilan } from './journaux.mjs';
 
 const ICI = dirname(new URL(import.meta.url).pathname);
@@ -56,7 +64,9 @@ export function lireEnv(chemin) {
 
 const base64 = (buffer) => Buffer.from(buffer).toString('base64');
 
-async function http(base, { method = 'GET', path, headers = {}, body, timeoutMs = 120000 }) {
+// Délai par défaut partagé avec compare.mjs (analysis-d F-c : la latence se juge
+// contre le délai qui a coupé le flux).
+async function http(base, { method = 'GET', path, headers = {}, body, timeoutMs = DELAI_CLIENT_DEFAUT_MS }) {
   const url = `${base}${path}`;
   const init = { method, headers: { ...headers }, signal: AbortSignal.timeout(timeoutMs), redirect: 'manual' };
   if (body !== undefined) init.body = body;
@@ -93,7 +103,9 @@ function capturer(cas, reponse) {
     bodyBase64: base64(reponse.body),
     ms: reponse.ms,
   };
-  for (const cle of ['control', 'scroll', 'exclu', 'excluRaison', 'erreurAttendue', 'invariants', 'echecAttendu', 'inacheve']) {
+  // run-d (F3) : le délai client propre au cas est inscrit avec la durée (`ms`),
+  // pour qu'un flux tronqué se lise contre le délai qui l'a coupé.
+  for (const cle of ['control', 'scroll', 'exclu', 'excluRaison', 'erreurAttendue', 'invariants', 'echecAttendu', 'inacheve', 'timeoutMs']) {
     if (cas[cle] !== undefined) capture[cle] = cas[cle];
   }
   if (cas.statutAttendu !== undefined) capture.statutAttendu = cas.statutAttendu;
@@ -110,8 +122,82 @@ async function jouerCas(api, cas, { token }) {
   if (cas.kind === 'bulk-submit' || cas.kind === 'bulk-download') entetes.authorization = `Bearer ${token}`;
   const requete = { id: cas.id, method: cas.method, path: cas.path };
   if (cas.body !== undefined) entetes['content-type'] = entetes['content-type'] || 'application/json';
-  const reponse = await http(api, { method: cas.method, path: cas.path, headers: entetes, body: cas.body });
-  return [capturer({ ...cas, ...requete }, reponse)];
+  // run-d (F3) : un cas peut porter son propre délai client (`timeoutMs`) ;
+  // sinon 120 s. agg_post_sex_lastname dépassait 120 s sur les quatre passes de C.
+  const reponse = await http(api, { method: cas.method, path: cas.path, headers: entetes, body: cas.body, ...(Number.isFinite(cas.timeoutMs) ? { timeoutMs: cas.timeoutMs } : {}) });
+  const capture = capturer({ ...cas, ...requete }, reponse);
+  // Export CSV de recherche : clés de tri relevées sur la même pile, juste
+  // après l'export (exec-rehearsal §7). Sans export rendu, rien à départager.
+  if (cas.compagnonTri && reponse.status === 200) capture.compagnonTri = await capturerCompagnonTri(api, cas);
+  return [capture];
+}
+
+// Taille de page de l'export CSV (`search.controller.ts:148-151`) et plafond de
+// l'export (`total < 500000`, l. 157) : au plus 500 pages pleines.
+const TAILLE_EXPORT = 1000;
+const PAGES_EXPORT_MAX = Math.ceil(500000 / TAILLE_EXPORT) + 2;
+
+/**
+ * Compagnon de tri d'un export CSV de recherche (exec-rehearsal §7).
+ *
+ * `search.controller.ts` retire score, scores et id du CSV (l. 183-186) : la
+ * clé de tri d'une ligne n'y est pas lisible. La même requête est rejouée en
+ * JSON, avec le scroll et la taille de l'export (l. 148-151), puis suivie
+ * jusqu'au total annoncé ; `compare.mjs` en garde la clé de chaque personne,
+ * en groupes contigus, et une empreinte qui relie chaque groupe aux lignes du
+ * CSV de la même pile (`compagnonTriDe`). Une page en échec rend `erreur` : le
+ * comparateur refuse alors de départager l'ordre, il ne le suppose jamais.
+ */
+export async function capturerCompagnonTri(api, cas, { taille = TAILLE_EXPORT } = {}) {
+  let corps;
+  try {
+    corps = JSON.parse(cas.body);
+  } catch {
+    return { schema: SCHEMA_COMPAGNON_TRI, erreur: 'corps de la requête d’export illisible' };
+  }
+  const corpsJson = { ...corps, scroll: '1m', size: taille };
+  const requete = {
+    methode: cas.method,
+    chemin: cas.path,
+    corps: corpsJson,
+    suite: `GET ${API_PATH}/search?scroll=1m&scrollId=<curseur>`,
+  };
+  const enTetes = { 'content-type': 'application/json', accept: 'application/json' };
+  let reponse = await http(api, { method: cas.method, path: cas.path, headers: enTetes, body: JSON.stringify(corpsJson) });
+  const personnes = [];
+  let tri = null;
+  let total = null;
+  let pages = 0;
+  for (;;) {
+    pages += 1;
+    if (reponse.status !== 200) {
+      return { schema: SCHEMA_COMPAGNON_TRI, requete, erreur: `page ${pages} : statut ${reponse.status}${reponse.erreur ? ` (${reponse.erreur})` : ''}` };
+    }
+    let parsed = null;
+    try {
+      parsed = JSON.parse(reponse.body.toString('utf8'));
+    } catch {
+      parsed = null;
+    }
+    const lot = parsed?.response?.persons;
+    if (!Array.isArray(lot)) return { schema: SCHEMA_COMPAGNON_TRI, requete, erreur: `page ${pages} : réponse sans response.persons` };
+    if (pages === 1) {
+      tri = triDesPersonnes(parsed.request);
+      total = Number(parsed.response.total);
+    }
+    personnes.push(...lot);
+    const curseur = parsed.response.scrollId;
+    if (lot.length === 0 || !curseur || (Number.isFinite(total) && personnes.length >= total)) break;
+    if (pages >= PAGES_EXPORT_MAX) {
+      return { schema: SCHEMA_COMPAGNON_TRI, requete, erreur: `plus de ${PAGES_EXPORT_MAX} pages pour un total de ${total}` };
+    }
+    reponse = await http(api, {
+      method: 'GET',
+      path: `${API_PATH}/search?scroll=1m&scrollId=${encodeURIComponent(curseur)}`,
+      headers: { accept: 'application/json' },
+    });
+  }
+  return compagnonTriDe(personnes, tri, { requete, total: Number.isFinite(total) ? total : null, pages });
 }
 
 /**
@@ -307,6 +393,82 @@ async function jouerBulk(api, cas, { token, deadlineMs, nomFichier }) {
   return captures;
 }
 
+/**
+ * run-d : sonde d'un agrégat composite NON borné (`CAS_SONDE_AGG`). Le backend
+ * écrit la réponse JSON page après page (aggregation.controller.ts) : la sonde
+ * lit le flux, compte les buckets reçus (une clé `"key":` par bucket), s'arrête
+ * au plafond (abandon de la connexion) et rend pages reçues et ms par page.
+ * Hors contrat : jamais comparé, jamais une porte. Le corps n'est pas gardé.
+ */
+export async function jouerSondeAgg(api, cas, { pageBuckets = 1000 } = {}) {
+  const plafond = Number.isFinite(cas.timeoutMs) ? cas.timeoutMs : 300000;
+  const controleur = new AbortController();
+  const minuteur = setTimeout(() => controleur.abort(), plafond);
+  const demarre = Date.now();
+  let status = 0;
+  let premierOctet = null;
+  let octets = 0;
+  let buckets = 0;
+  let complet = false;
+  let arret = null;
+  let reste = '';
+  try {
+    const entetes = { ...(cas.headers || {}) };
+    if (cas.body !== undefined) entetes['content-type'] = entetes['content-type'] || 'application/json';
+    const reponse = await fetch(`${api}${cas.path}`, { method: cas.method, headers: entetes, body: cas.body, signal: controleur.signal, redirect: 'manual' });
+    status = reponse.status;
+    const lecteur = reponse.body.getReader();
+    const decodeur = new TextDecoder();
+    for (;;) {
+      const { done, value } = await lecteur.read();
+      if (done) {
+        complet = true;
+        arret = 'fin du flux';
+        break;
+      }
+      if (premierOctet === null) premierOctet = Date.now() - demarre;
+      octets += value.length;
+      const texte = reste + decodeur.decode(value, { stream: true });
+      buckets += (texte.match(/"key":/g) || []).length;
+      // Une clé coupée entre deux morceaux est relue avec la suite ; 5 octets
+      // ne peuvent pas contenir une clé entière (6), donc rien n'est compté deux fois.
+      reste = texte.slice(-5);
+    }
+  } catch (error) {
+    arret = error.name === 'AbortError' ? `plafond de ${plafond} ms atteint` : String(error.message || error);
+  } finally {
+    clearTimeout(minuteur);
+  }
+  const ms = Date.now() - demarre;
+  const pages = Math.ceil(buckets / pageBuckets);
+  return {
+    id: cas.id,
+    kind: cas.kind,
+    method: cas.method,
+    path: cas.path,
+    status,
+    headers: {},
+    bodyBase64: '',
+    ms,
+    exclu: true,
+    excluRaison: cas.excluRaison,
+    timeoutMs: plafond,
+    ...(complet ? {} : { truncated: true, note: arret }),
+    sonde: {
+      schema: 'campaign-v1/agg-sonde',
+      cap_ms: plafond,
+      complete: complet,
+      stopped_by: arret,
+      first_byte_ms: premierOctet,
+      bytes: octets,
+      buckets,
+      page_buckets: pageBuckets,
+      pages,
+      ms_per_page: pages > 0 ? Math.round(ms / pages) : null,
+    },
+  };
+}
+
 /** Rejoue tout le catalogue contre une API et rend la capture complète. */
 export async function rejouer(api, cas, options = {}) {
   const { smoke = false, identifiants = {}, deadlineMs = 240000, label = 'pile' } = options;
@@ -368,8 +530,25 @@ export async function rejouer(api, cas, options = {}) {
   };
 }
 
+/**
+ * Relit le rapport de `campaign/temoins-28M.mjs`. Un schéma inconnu ou un
+ * témoin sans UID rend le rejeu ininterprétable : on refuse plutôt que de
+ * rejouer un identifiant qui ne désigne personne.
+ */
+export function lireTemoins(chemin) {
+  const rapport = JSON.parse(readFileSync(chemin, 'utf8'));
+  if (!rapport || rapport.schema !== 'bench.temoins.v1') {
+    throw new Error(`${chemin} : schéma inattendu (${rapport && rapport.schema})`);
+  }
+  const manquants = (rapport.recherches || []).filter((entree) => !entree.uid);
+  if (manquants.length > 0) {
+    throw new Error(`${chemin} : témoin(s) sans UID : ${manquants.map((entree) => `${entree.nom} ${entree.prenoms}`).join(', ')}`);
+  }
+  return rapport;
+}
+
 function parseArgs(argv) {
-  const args = { local: false, smoke: false, api: null, label: null, out: null, logs: [], deadlineMs: 240000, env: null };
+  const args = { local: false, smoke: false, api: null, label: null, out: null, logs: [], deadlineMs: 240000, env: null, temoins: null };
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === '--local') args.local = true;
@@ -378,14 +557,18 @@ function parseArgs(argv) {
     else if (token === '--label') args.label = argv[++i];
     else if (token === '--out') args.out = argv[++i];
     else if (token === '--profil') args.profil = argv[++i];
+    else if (token === '--temoins') args.temoins = argv[++i];
     else if (token === '--es-api') args.esApi = argv[++i];
     else if (token === '--surch-api') args.surchApi = argv[++i];
     else if (token === '--env') args.env = argv[++i];
     else if (token === '--docker-logs') args.logs.push(argv[++i]);
     else if (token === '--deadline') args.deadlineMs = Number(argv[++i]) * 1000;
+    else if (token === '--sonde-agg') args.sondeAgg = true;
+    else if (token === '--cap-ms') args.capMs = Number(argv[++i]);
     else throw new Error(`argument inconnu : ${token}`);
   }
   if (!args.out) throw new Error('--out est requis');
+  if (args.sondeAgg && !args.api) throw new Error('--sonde-agg exige --api <url>');
   if (!args.local && !args.api) throw new Error('--local ou --api <url> est requis');
   return args;
 }
@@ -396,8 +579,20 @@ async function main() {
     args = parseArgs(process.argv.slice(2));
   } catch (error) {
     console.error(`replay.mjs : ${error.message}`);
-    console.error('usage : node replay.mjs --local [--smoke] --out <dir> | --api <url> --label <nom> --out <dir>');
+    console.error('usage : node replay.mjs --local [--smoke] [--temoins <json>] --out <dir> | --api <url> --label <nom> --out <dir> | --sonde-agg --api <url> --out <json> [--cap-ms N]');
     process.exit(2);
+  }
+
+  // run-d : sonde de l'agrégat non borné (pas de jeton : /agg est public).
+  if (args.sondeAgg) {
+    const cas = { ...CAS_SONDE_AGG, ...(Number.isFinite(args.capMs) && args.capMs > 0 ? { timeoutMs: args.capMs } : {}) };
+    const capture = await jouerSondeAgg(args.api, cas, { pageBuckets: AGG_PAGE_COMPOSITE });
+    const sortie = { ...capture.sonde, case: cas.id, method: cas.method, path: cas.path, status: capture.status, ms: capture.ms, label: args.label || null,
+      note: 'unbounded composite aggregation (sex x lastName, whole corpus): probe capped, reported only, never compared and never a gate' };
+    mkdirSync(dirname(args.out), { recursive: true });
+    writeFileSync(args.out, `${JSON.stringify(sortie, null, 2)}\n`);
+    console.log(`replay.mjs : sonde ${cas.id} — statut ${capture.status}, ${sortie.buckets} bucket(s), ${sortie.pages} page(s), ${sortie.ms_per_page ?? '?'} ms/page, ${sortie.complete ? 'complète' : sortie.stopped_by}`);
+    process.exit(capture.status > 0 ? 0 : 1);
   }
 
   const env = lireEnv(args.env || join(ICI, '.env'));
@@ -407,9 +602,21 @@ async function main() {
     process.exit(2);
   }
 
-  const cas = args.profil ? casDepuisProfil(JSON.parse(readFileSync(args.profil, 'utf8'))) : casDeBase({ smoke: args.smoke });
+  let temoins = null;
+  if (args.temoins) {
+    try {
+      temoins = lireTemoins(args.temoins);
+    } catch (error) {
+      console.error(`replay.mjs : ${error.message}`);
+      process.exit(2);
+    }
+    const premier = temoins.recherches[0];
+    console.log(`replay.mjs : témoins à l'échelle (id_get → ${premier.uid}, ${temoins.documents} documents lus)`);
+  }
+
+  const cas = args.profil ? casDepuisProfil(JSON.parse(readFileSync(args.profil, 'utf8'))) : casDeBase({ smoke: args.smoke, temoins });
   if (args.profil) {
-    cas.unshift(...casDeBase({ smoke: true }).filter((item) => item.kind === 'auth'));
+    cas.unshift(...casDeBase({ smoke: true, temoins }).filter((item) => item.kind === 'auth'));
   }
   mkdirSync(args.out, { recursive: true });
 
@@ -506,6 +713,7 @@ async function main() {
     mode: args.local ? 'local' : 'api',
     smoke: args.smoke,
     profil: args.profil || null,
+    temoins: temoins ? { fichier: args.temoins, documents: temoins.documents, uid: temoins.recherches[0].uid } : null,
     cas: cas.length,
     passes: passes.map(({ label, dossier, capture }) => ({
       label,

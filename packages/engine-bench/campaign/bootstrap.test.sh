@@ -1,0 +1,409 @@
+#!/usr/bin/env bash
+# bootstrap.test.sh — recette de bootstrap.sh après la revue globale.
+# Référence : tmp/studies/es-to-rust/global-campaign-v1.md §3 (B1) et revue
+# R3 (identité des images), R4 (outillage hors user-data), R6 (secret S3 livré
+# après le boot, métadonnées bloquées), R8 (budget par rôle), R11 (ordre des
+# étapes, chemin d'échec).
+#
+#   ./bootstrap.test.sh
+#
+# Aucun root, aucun réseau, aucun bucket : les modes de recette du script
+# (--dry-run, --emit-helpers, --check-s3env, --image-check) sont exercés, plus
+# les propriétés que la revue exige et qui se lisent dans le texte du script.
+# Rien n'est écrit dans /tmp : tout va dans $BENCH_CACHE/campaign-v1/.
+set -uo pipefail
+
+B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [ -z "${BENCH_CACHE:-}" ]; then
+  BENCH_CACHE=$(node "$B/../chemins.mjs" --cache 2>/dev/null) || { printf 'BENCH_CACHE introuvable\n' >&2; exit 2; }
+fi
+W=${W:-$BENCH_CACHE/campaign-v1/test-bootstrap}
+SCRIPT=$B/bootstrap.sh
+
+RC=0
+log() { printf '[bootstrap.test] %s\n' "$*"; }
+ok() { printf 'ok     %s\n' "$*"; }
+fail() { printf 'ECHEC  %s\n' "$*"; RC=1; }
+skip() { printf 'skip   %s\n' "$*"; }
+
+rm -rf "$W"
+mkdir -p "$W"
+
+# ---- 1. syntaxe et help ----------------------------------------------------
+if bash -n "$SCRIPT" 2>"$W/syntax.txt"; then ok "bash -n bootstrap.sh"; else fail "bash -n : $(cat "$W/syntax.txt")"; fi
+"$SCRIPT" --help > "$W/help.txt" 2>&1
+grep -q '^set -euo pipefail' "$W/help.txt" && fail "--help imprime du code (plage sed trop large)" || ok "--help n'imprime que l'en-tête"
+grep -q -- '--image-check' "$W/help.txt" && ok "--help documente les modes de recette" || fail "--help incomplet"
+
+# ---- 2. ordre des étapes et budget par rôle (R8, R11) ----------------------
+VM_ROLE=a "$SCRIPT" --dry-run > "$W/dry-a.txt" 2>&1 || fail "--dry-run (rôle a) en échec"
+attendu=(layout timer packages s3env toolchain inputs images run)
+precedent=0
+ordre_ok=1
+for etape in "${attendu[@]}"; do
+  ligne=$(grep -n "\. $etape " "$W/dry-a.txt" | head -1 | cut -d: -f1)
+  if [ -z "$ligne" ] || [ "$ligne" -le "$precedent" ]; then ordre_ok=0; fi
+  precedent=${ligne:-0}
+done
+if [ "$ordre_ok" = "1" ]; then
+  ok "ordre des étapes : ${attendu[*]}"
+else
+  fail "ordre des étapes inattendu : $(grep -E '^[0-9]+\. ' "$W/dry-a.txt" | tr '\n' ' ')"
+fi
+# Le minuteur doit être armé avant tout accès réseau (revue R11).
+if [ "$(grep -n '\. timer ' "$W/dry-a.txt" | cut -d: -f1)" -lt "$(grep -n '\. packages ' "$W/dry-a.txt" | cut -d: -f1)" ]; then
+  ok "minuteur armé avant apt (R11)"
+else
+  fail "le minuteur n'est pas armé avant les paquets"
+fi
+grep -q 'budget=25200s' "$W/dry-a.txt" && ok "budget VM A = 25200 s (T0+7:00)" || fail "budget VM A != 25200 s"
+VM_ROLE=b "$SCRIPT" --dry-run > "$W/dry-b.txt" 2>&1
+grep -q 'budget=27000s' "$W/dry-b.txt" && ok "budget VM B = 27000 s (T0+7:30)" || fail "budget VM B != 27000 s"
+if [ "$(grep -c '/tmp' "$W/dry-a.txt")" -eq 0 ]; then ok "aucun chemin sous /tmp (rôle a)"; else fail "/tmp apparaît dans le dry-run"; fi
+grep -q 'set -x' "$SCRIPT" && fail "le script contient set -x" || ok "aucun set -x"
+
+# ---- 3. propriétés lues dans le texte (R4, R6, R11) ------------------------
+# R4 : l'outillage n'est plus livré dans le user-data, il est téléchargé par
+# curl avec signature, clés dans un fichier mode 600.
+grep -q 's3_get "\$TOOLCHAIN_KEY"' "$SCRIPT" && ok "outillage téléchargé depuis le bucket (R4)" \
+  || fail "l'outillage n'est pas téléchargé par s3_get"
+grep -q 'charge utile d.outillage absente' "$SCRIPT" && fail "reste un chemin « payload fourni par k8s »" \
+  || ok "plus de charge utile fournie par k8s"
+grep -q 'aws-sigv4 = "aws:amz:' "$SCRIPT" && ok "curl config porte aws-sigv4 (R4)" || fail "curlrc sans aws-sigv4"
+grep -q 'umask 077' "$SCRIPT" && ok "fichier de configuration curl en umask 077" || fail "umask 077 absent"
+if grep -qE 'curl[^\n]*-u ["$]' "$SCRIPT"; then fail "clés passées en argv (-u)"; else ok "clés jamais en argv"; fi
+grep -q 'TOOLCHAIN_SHA256' "$SCRIPT" && grep -q 'MANIFEST_SHA256' "$SCRIPT" \
+  && ok "empreintes du user-data vérifiées (R4)" || fail "empreintes du user-data absentes"
+# R6 : attente du secret livré après le boot + blocage des métadonnées.
+grep -q 'S3ENV_WAIT_S' "$SCRIPT" && ok "attente du secret S3 bornée (R6)" || fail "attente du secret absente"
+grep -q 's3env-missing' "$SCRIPT" && ok "raison s3env-missing (arrêt par stop.sh)" || fail "raison s3env-missing absente"
+grep -q 'DOCKER-USER' "$SCRIPT" && grep -q '169.254.169.254' "$SCRIPT" \
+  && ok "métadonnées bloquées pour les conteneurs (R6)" || fail "règle DOCKER-USER absente"
+# R11 : verrou dpkg, unités de mise à jour masquées, trap ERR vers stop.sh.
+grep -q 'DPkg::Lock::Timeout=600' "$SCRIPT" && ok "apt avec DPkg::Lock::Timeout (R11)" || fail "DPkg::Lock::Timeout absent"
+grep -q 'apt-daily-upgrade.timer' "$SCRIPT" && grep -q 'mask' "$SCRIPT" \
+  && ok "mises à jour automatiques masquées (R11)" || fail "masquage des mises à jour absent"
+grep -q "trap 'on_error \$LINENO' ERR" "$SCRIPT" && ok "trap ERR vers stop.sh (R11)" || fail "trap ERR absent"
+grep -q 'stop-reason' "$SCRIPT" && ok "raison d'échec inscrite pour stop.sh" || fail "stop-reason absent"
+
+# ---- 3bis. bundle 17 : plugin docker compose installé et exigé -------------
+# Le docker.io d'Ubuntu 24.04 ne porte pas `docker compose` ; run-b.sh l'exige
+# au préflight. `step_packages` est EXTRAITE et exécutée avec apt, systemctl et
+# docker factices : elle doit demander docker-compose-v2 et mourir (cause
+# nommée) si `docker compose version` échoue après l'installation.
+PK=$W/packages
+mkdir -p "$PK/bin"
+sed -n '/^step_packages() {/,/^}/p' "$SCRIPT" > "$PK/step_packages.sh"
+for f in apt-get apt-mark systemctl service; do
+  printf '#!/usr/bin/env bash\nprintf "%%s %%s\\n" "%s" "$*" >> "%s/calls.log"\nexit 0\n' "$f" "$PK" > "$PK/bin/$f"
+done
+printf '#!/usr/bin/env bash\nexit 1\n' > "$PK/bin/fuser"
+cat > "$PK/bin/docker" <<'DK'
+#!/usr/bin/env bash
+if [ "$1" = compose ]; then
+  [ "${FAKE_COMPOSE:-0}" = 1 ] || { echo "docker: unknown command: docker compose" >&2; exit 1; }
+  [ "${2:-}" = version ] && { [ "${3:-}" = --short ] && echo 2.40.3 || echo "Docker Compose version 2.40.3"; }
+fi
+exit 0
+DK
+chmod 755 "$PK"/bin/*
+pk_run() {
+  : > "$PK/calls.log"
+  env PATH="$PK/bin:$PATH" FAKE_COMPOSE="$1" bash -c '
+    set -Eeuo pipefail
+    log() { printf "[log] %s\n" "$*"; }
+    die() { printf "[die] %s\n" "$*"; exit 9; }
+    . "$1"; step_packages' _ "$PK/step_packages.sh" > "$PK/out-$1.txt" 2>&1
+}
+pk_run 1; rc_pk=$?
+[ "$rc_pk" -eq 0 ] && grep -q 'install .*docker.io docker-compose-v2 ' "$PK/calls.log" \
+  && ok "step_packages : apt installe docker-compose-v2 avec docker.io (bundle 17)" \
+  || fail "step_packages : docker-compose-v2 non demandé (sortie $rc_pk) : $(grep install "$PK/calls.log")"
+grep -q 'docker compose : 2.40.3' "$PK/out-1.txt" && ok "step_packages : version de compose journalisée" || fail "version de compose non journalisée"
+grep -q 'hold docker.io docker-compose-v2' "$PK/calls.log" && ok "docker-compose-v2 tenu (apt-mark hold)" || fail "docker-compose-v2 non tenu"
+pk_run 0; rc_pk0=$?
+[ "$rc_pk0" -eq 9 ] && grep -q 'plugin docker compose absent' "$PK/out-0.txt" \
+  && ok "plugin compose absent après apt : arrêt à l'étape packages, cause nommée" \
+  || fail "plugin compose absent non détecté (sortie $rc_pk0) : $(tail -2 "$PK/out-0.txt")"
+
+# ---- 4. stop.sh EXÉCUTÉ (R5, R10, W1-03, W1-09, W1-10) ---------------------
+# La revue reprochait justement à cette recette de LIRE le texte de stop.sh au
+# lieu de l'exécuter : un stop.sh qui refusait de pousser passait la recette.
+# Les cas ci-dessous lancent le vrai stop.sh contre une VM factice (arbre
+# $ROOT, bench.env, faux s5cmd/systemctl/poweroff, vrai pack.sh, bucket sur
+# disque) et regardent ce qui arrive AU BUCKET et à l'extinction.
+HELPERS=$W/helpers
+"$SCRIPT" --emit-helpers="$HELPERS" > "$W/emit.txt" 2>&1
+if [ -s "$HELPERS/stop.sh" ]; then ok "stop.sh écrit par --emit-helpers"; else fail "stop.sh absent"; fi
+if bash -n "$HELPERS/stop.sh" 2>"$W/stop-syntax.txt"; then ok "bash -n stop.sh"; else fail "bash -n stop.sh : $(cat "$W/stop-syntax.txt")"; fi
+[ -s "$HELPERS/curlrc.model" ] && ok "modèle de curlrc écrit" || fail "curlrc.model absent"
+
+FAKEBIN=$W/fakebin
+mkdir -p "$FAKEBIN"
+cat > "$FAKEBIN/systemctl" <<'F'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >> "${FAKE_LOG:?}"
+exit 0
+F
+cat > "$FAKEBIN/poweroff" <<'F'
+#!/usr/bin/env bash
+printf 'poweroff %s\n' "$*" >> "${FAKE_LOG:?}"
+exit 0
+F
+# s5cmd : `--endpoint-url URL cp SRC s3://bucket/cle`. FAKE_S5_DIE=1 simule une
+# poussée impossible (bucket absent, réseau coupé).
+cat > "$FAKEBIN/s5cmd" <<'F'
+#!/usr/bin/env bash
+printf 's5cmd %s\n' "$*" >> "${FAKE_LOG:?}"
+if [ "${FAKE_S5_DIE:-0}" = "1" ]; then printf 's5cmd: panne simulée\n' >&2; exit 1; fi
+src= key=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --endpoint-url) shift 2 ;;
+    cp) src=$2; key=$3; shift 3 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$src" ] && [ -n "$key" ] || { printf 's5cmd factice : arguments inattendus\n' >&2; exit 2; }
+rel=${key#s3://}
+dest="${FAKE_BUCKET_ROOT:?}/$rel"
+mkdir -p "$(dirname "$dest")" && cp "$src" "$dest"
+F
+chmod 755 "$FAKEBIN"/*
+
+# mkvm <dir> <role> [lente] : VM factice. `lente` remplace pack.sh par une
+# version qui dort, pour tenir le verrou de stop.sh (cas de concurrence).
+mkvm() {
+  local dir=$1 role=$2 variante=${3:-}
+  rm -rf "$dir"
+  mkdir -p "$dir/in/scripts" "$dir/in/toolchain/bin" "$dir/out/run" "$dir/run"
+  cp "$B/pack.sh" "$dir/in/scripts/pack.sh"
+  if [ "$variante" = "lente" ]; then
+    cat > "$dir/in/scripts/pack.sh" <<'P'
+#!/usr/bin/env bash
+printf 'pack lente (verrou tenu)\n' >&2
+sleep "${SLOW_PACK_S:-3}"
+exit 1
+P
+  fi
+  cp "$FAKEBIN/s5cmd" "$FAKEBIN/systemctl" "$FAKEBIN/poweroff" "$dir/in/toolchain/bin/"
+  printf '{"ndjson":{"legs":1}}\n' > "$dir/out/run/ndjson"
+  printf 'BENCH_S3_BUCKET=bucket-de-test\nBENCH_S3_ACCESS_KEY=AKIAFACTICE000000000\nBENCH_S3_SECRET_KEY=fausse/valeur/de/test\n' > "$dir/s3.env"
+  cat > "$dir/run/bench.env" <<EOF
+BENCH_ROOT=$dir
+BENCH_IN=$dir/in
+BENCH_OUT=$dir/out
+BENCH_RUN=$dir/run
+VM_ROLE=$role
+HOME=$dir
+TMPDIR=$dir/run
+S3_ENDPOINT=http://127.0.0.1:9
+S3_REGION=fr-par
+S3_PREFIX=campaign-v1
+S3_ENV_FILE=$dir/s3.env
+RUN_MAX_S=60
+RUN_ID=recette
+EOF
+}
+
+# --- 4a. rôle valide : trois objets poussés, puis extinction ---------------
+V=$W/vm-a
+mkvm "$V" a
+printf 'recette : raison de la couche 3\n' > "$V/run/stop-reason"
+export FAKE_LOG=$V/fake.log
+export FAKE_BUCKET_ROOT=$V/bucket
+: > "$FAKE_LOG"
+BENCH_ROOT=$V PUSH_BACKOFF_S=0 timeout 180 bash "$HELPERS/stop.sh" > "$W/stop-a.out" 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "stop.sh (rôle a) sort en 0"; else fail "stop.sh (rôle a) sort en $rc : $(tail -3 "$W/stop-a.out")"; fi
+D=$V/bucket/bucket-de-test/campaign-v1/results/a
+tarball=$(find "$D" -maxdepth 1 -name '*.tar.zst' -type f 2>/dev/null | head -1)
+if [ -n "$tarball" ] && [ -s "$tarball" ]; then ok "stop.sh pousse l'archive sous results/a/ ($(basename "$tarball"))"; else fail "aucune archive poussée sous results/a/"; fi
+if [ -n "$tarball" ] && [ -s "$tarball.sha256" ]; then ok "stop.sh pousse l'empreinte .sha256"; else fail ".sha256 absent du bucket"; fi
+if [ -s "$D/PARTIAL.json" ]; then
+  m=$(jq -r '.marker' "$D/PARTIAL.json" 2>/dev/null)
+  r=$(jq -r '.reason' "$D/PARTIAL.json" 2>/dev/null)
+  [ "$m" = "PARTIAL" ] && ok "marqueur PARTIAL poussé (marker=$m)" || fail "marqueur poussé avec marker='$m'"
+  case "$r" in
+    *"couche 3"*) ok "la raison de stop.sh arrive dans PARTIAL.json" ;;
+    *) fail "raison du PARTIAL : '$r'" ;;
+  esac
+else
+  fail "PARTIAL.json absent du bucket"
+fi
+[ -e "$V/out/run/stop" ] && ok "marqueur d'arrêt écrit pour sampler.sh (couche 1)" || fail "marqueur \$OUT/run/stop absent"
+grep -qx 'systemctl poweroff' "$FAKE_LOG" && ok "extinction demandée après poussée (W1-09)" || fail "aucune extinction après poussée réussie"
+# Le bug corrigé : un `exec 9>>… 2>/dev/null` muet envoyait TOUT le journal de
+# stop.sh (poussée, refus, décision d'extinction) à /dev/null.
+if grep -q '^\[stop ' "$W/stop-a.out" && grep -q 'extinction' "$W/stop-a.out"; then
+  ok "le journal de stop.sh reste lisible sur stderr"
+else
+  fail "journal de stop.sh muet : $(head -3 "$W/stop-a.out")"
+fi
+
+# --- 4b. rôle invalide : rien n'est poussé, pas d'extinction ---------------
+V=$W/vm-rien
+mkvm "$V" ""
+export FAKE_LOG=$V/fake.log
+export FAKE_BUCKET_ROOT=$V/bucket
+: > "$FAKE_LOG"
+BENCH_ROOT=$V timeout 120 bash "$HELPERS/stop.sh" > "$W/stop-norole.out" 2>&1
+rc=$?
+if [ "$rc" -eq 4 ]; then ok "stop.sh sans rôle sort en 4 (rien n'est poussé)"; else fail "stop.sh sans rôle sort en $rc (4 attendu)"; fi
+[ -s "$V/out/pack/STOP-no-role.txt" ] && ok "trace STOP-no-role.txt écrite" || fail "STOP-no-role.txt absent"
+if [ -z "$(find "$V/bucket" -type f 2>/dev/null | head -1)" ]; then ok "aucun objet poussé sous une clé sans rôle (W1-03)"; else fail "des objets ont été poussés sans rôle"; fi
+grep -q 'poweroff' "$FAKE_LOG" && fail "extinction demandée alors que rien n'a été poussé" || ok "pas d'extinction sans rôle (les preuves restent lisibles)"
+grep -q 'pack.sh' "$FAKE_LOG" && fail "pack.sh appelé sans rôle valide" || true
+
+# --- 4c. poussée impossible : pas d'extinction (W1-09) ---------------------
+V=$W/vm-ko
+mkvm "$V" a
+export FAKE_LOG=$V/fake.log
+export FAKE_BUCKET_ROOT=$V/bucket
+: > "$FAKE_LOG"
+BENCH_ROOT=$V FAKE_S5_DIE=1 PUSH_BACKOFF_S=0 timeout 180 bash "$HELPERS/stop.sh" > "$W/stop-ko.out" 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && ok "stop.sh survit à une poussée impossible" || fail "stop.sh sort en $rc quand la poussée échoue"
+grep -q 'poweroff' "$FAKE_LOG" && fail "VM éteinte après une poussée ratée : preuves perdues" || ok "pas d'extinction quand rien n'est poussé (W1-09)"
+grep -q 'PAS d.extinction' "$W/stop-ko.out" && ok "stop.sh dit explicitement qu'il n'éteint pas" || fail "décision d'extinction non journalisée"
+
+# --- 4d. deux stop.sh concurrents : un seul agit (W1-10) -------------------
+V=$W/vm-lock
+mkvm "$V" a lente
+export FAKE_LOG=$V/fake.log
+export FAKE_BUCKET_ROOT=$V/bucket
+: > "$FAKE_LOG"
+BENCH_ROOT=$V SLOW_PACK_S=4 timeout 120 bash "$HELPERS/stop.sh" > "$W/stop-lock-1.out" 2>&1 &
+pid1=$!
+# On attend que le premier tienne le verrou (il l'a pris avant d'appeler pack.sh).
+for _ in $(seq 1 40); do grep -q 'pack lente' "$W/stop-lock-1.out" && break; sleep 0.25; done
+BENCH_ROOT=$V timeout 120 bash "$HELPERS/stop.sh" > "$W/stop-lock-2.out" 2>&1
+rc2=$?
+wait "$pid1" || true
+if [ "$rc2" -eq 0 ]; then ok "second stop.sh sort en 0 sans rien faire"; else fail "second stop.sh sort en $rc2"; fi
+grep -q 'un autre stop.sh .*tient' "$W/stop-lock-2.out" && ok "le second stop.sh voit le verrou (W1-10)" || fail "verrou non détecté par le second stop.sh"
+n=$(grep -c 'pack lente' "$W/stop-lock-1.out" "$W/stop-lock-2.out" 2>/dev/null | awk -F: '{s+=$2} END {print s+0}')
+[ "$n" -eq 1 ] && ok "pack.sh n'a été lancé qu'une fois sur deux arrêts" || fail "pack.sh lancé $n fois"
+
+# --- 4e. review-fix3 F4 : le runner a déjà poussé → stop.sh n'emballe pas ---
+# Le runner écrit `$RUN/pushed` sous le verrou après une poussée réussie : un
+# stop.sh tardif (couche 3) ne doit pas écraser DONE par un second PARTIAL.
+V=$W/vm-pushed
+mkvm "$V" a
+printf 'DONE 2026-12-07T10:00:00Z\n' > "$V/run/pushed"
+export FAKE_LOG=$V/fake.log
+export FAKE_BUCKET_ROOT=$V/bucket
+: > "$FAKE_LOG"
+BENCH_ROOT=$V PUSH_BACKOFF_S=0 timeout 120 bash "$HELPERS/stop.sh" > "$W/stop-pushed.out" 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && ok "stop.sh après poussée du runner sort en 0" || fail "stop.sh (pushed) sort en $rc"
+[ -z "$(find "$V/bucket" -type f 2>/dev/null | head -1)" ] && ok "aucun second emballage ni PARTIAL poussé (F4)" \
+  || fail "stop.sh a poussé malgré la sentinelle : $(find "$V/bucket" -type f | head -3)"
+grep -q 'pack.sh' "$FAKE_LOG" && fail "pack.sh appelé malgré la sentinelle" || true
+grep -qx 'systemctl poweroff' "$FAKE_LOG" && ok "extinction demandée (les preuves sont déjà poussées)" || fail "pas d'extinction après sentinelle"
+grep -q 'déjà poussé' "$W/stop-pushed.out" && ok "décision journalisée (runner déjà poussé)" || fail "décision non journalisée"
+
+# ---- 5. attente du secret S3 (R6) -----------------------------------------
+S3ENV_WAIT_S=0 S3ENV_POLL_S=0 BENCH_ROOT=$W/root S3_ENV_FILE=$W/absent.env \
+  "$SCRIPT" --check-s3env > "$W/s3env-absent.txt" 2>&1
+rc=$?
+if [ "$rc" -eq 3 ]; then ok "--check-s3env sort en 3 sans secret (pas d'extinction)"; else fail "--check-s3env sort en $rc (3 attendu)"; fi
+grep -q 's3env-missing' "$W/s3env-absent.txt" && ok "raison s3env-missing produite" || fail "raison absente"
+printf 'BENCH_S3_BUCKET=bucket-de-test\n' > "$W/present.env"
+S3ENV_WAIT_S=0 S3ENV_POLL_S=0 BENCH_ROOT=$W/root S3_ENV_FILE=$W/present.env \
+  "$SCRIPT" --check-s3env > "$W/s3env-present.txt" 2>&1
+if [ $? -eq 0 ] && grep -q 's3env ok' "$W/s3env-present.txt"; then ok "secret présent : attente satisfaite"; else fail "secret présent non détecté"; fi
+
+# ---- 6. identité des images sur la VM (R3) --------------------------------
+IMAGE=
+for candidat in alpine:3 node:22-alpine redis:7.2-alpine postgres:17-alpine; do
+  docker image inspect --format '{{.Id}}' "$candidat" >/dev/null 2>&1 && { IMAGE=$candidat; break; }
+done
+if [ -z "$IMAGE" ]; then
+  skip "aucune image locale : --image-check non exercé"
+elif ! command -v docker >/dev/null 2>&1; then
+  skip "docker absent : --image-check non exercé"
+else
+  ROOT=$W/root-image
+  mkdir -p "$ROOT/in" "$ROOT/out" "$ROOT/run"
+  # Le nom de l'image contient `:` et `/` : on ne nettoie QUE le nom, jamais le
+  # chemin — sinon l'archive (60 Mo) atterrit dans le répertoire courant, c'est-à-dire
+  # dans le dépôt.
+  TAR=$W/$(printf '%s' "$IMAGE" | tr ':/' '__').tar
+  timeout 600 docker save --platform linux/amd64 -o "$TAR" "$IMAGE" || fail "docker save $IMAGE"
+  # `image-digests.mjs` sort en 1 quand un champ manque : sur un `docker save`
+  # au format OCI il n'y a pas de digest de manifeste, seulement configuration
+  # et diff_ids (c'est le cas d'un magasin containerd, comme ici). La recette
+  # accepte ce cas, mais pas un relevé vide.
+  INFO=$(node "$B/image-digests.mjs" "$TAR" 2>"$W/digests.err") || true
+  if [ -n "$(printf '%s' "$INFO" | jq -r '.config_digest // empty' 2>/dev/null)" ] \
+     && [ -n "$(printf '%s' "$INFO" | jq -r '.diff_ids | length' 2>/dev/null)" ]; then
+    ok "relevé de digests de l'archive (layout=$(printf '%s' "$INFO" | jq -r '.layout'), manifeste=$(printf '%s' "$INFO" | jq -r 'if .manifest_digest == null then "absent" else "présent" end'))"
+  else
+    fail "image-digests.mjs en échec : $(cat "$W/digests.err")"
+    INFO='{"layout":"inconnu","platform":{"os":"linux","architecture":"amd64"},"manifest_digest":null,"config_digest":null,"diff_ids":[]}'
+  fi
+  TAB=$(printf '\t')
+  jq -n --arg ref "$IMAGE" --arg tag "$IMAGE" --argjson info "$INFO" \
+    --arg id "$(docker image inspect --format '{{.Id}}' "$IMAGE")" \
+    --arg sha "$(sha256sum "$TAR" | cut -d' ' -f1)" --argjson bytes "$(stat -c %s "$TAR")" \
+    '{files:[], images:[{ref:$ref, tag:$tag, id:$id, roles:["a"], file:"images/x.tar",
+      bytes:$bytes, sha256:$sha,
+      archive:{layout:$info.layout, platform:$info.platform,
+               config_digest:$info.config_digest, manifest_digest:$info.manifest_digest,
+               diff_ids:$info.diff_ids}}]}' > "$ROOT/in/manifest.json"
+  VM_ROLE=a BENCH_ROOT=$ROOT "$SCRIPT" --image-check > "$W/image-check.txt" 2>&1
+  if [ $? -eq 0 ]; then ok "--image-check accepte l'image réelle ($IMAGE)"; else fail "--image-check refuse l'image : $(tail -2 "$W/image-check.txt")"; fi
+  verdict=$(jq -r '.images[0].verdict' "$ROOT/out/image-identity.json" 2>/dev/null)
+  [ -n "$verdict" ] && [ "$verdict" != "ECART" ] && ok "verdict inscrit : $verdict" || fail "verdict d'image : '$verdict'"
+  jq -e '.docker.store and .docker.version' "$ROOT/out/image-identity.json" >/dev/null 2>&1 \
+    && ok "magasin et version docker inscrits dans image-identity.json" \
+    || fail "magasin docker non inscrit"
+  # Une archive dont les diff_ids ne sont pas ceux de l'image doit être refusée.
+  jq --arg faux "sha256:$(printf 'f%.0s' $(seq 1 64))" \
+    '.images[0].archive.diff_ids=[$faux] | .images[0].archive.config_digest="sha256:nope" |
+     .images[0].archive.manifest_digest="sha256:nope"' "$ROOT/in/manifest.json" > "$W/manifest-faux.json"
+  cp "$W/manifest-faux.json" "$ROOT/in/manifest.json"
+  VM_ROLE=a BENCH_ROOT=$ROOT "$SCRIPT" --image-check > "$W/image-check-faux.txt" 2>&1
+  if [ $? -ne 0 ]; then ok "une identité d'archive fausse est refusée (R3)"; else fail "identité fausse acceptée"; fi
+  jq -r '.images[0].verdict' "$ROOT/out/image-identity.json" 2>/dev/null | grep -q 'ECART' \
+    && ok "verdict ECART inscrit après corruption" || fail "verdict ECART absent"
+fi
+
+# ---- run C : préfixe neuf, objets repris sous la base (bundle 18) ---------
+VM_ROLE=c S3_PREFIX=campaign-v1-c S3_BASE_PREFIX=campaign-v1 TOOLCHAIN_KEY=campaign-v1/toolchain.tar.zst \
+  CORPUS_KEY=campaign-v1/corpus/deces-28M.ndjson.zst "$SCRIPT" --dry-run > "$W/dry-c.txt" 2>&1
+grep -q 'budget=18900s' "$W/dry-c.txt" && grep -q 'rollout=campaign-v1-c' "$W/dry-c.txt" \
+  && grep -q 'objets : outillage campaign-v1/toolchain.tar.zst, corpus campaign-v1/corpus/deces-28M.ndjson.zst, entrées campaign-v1/inputs puis campaign-v1-c/inputs par-dessus' "$W/dry-c.txt" \
+  && ok "VM C : budget 18900 s, préfixe campaign-v1-c, base campaign-v1 puis delta par-dessus" || fail "dry-run C : $(tail -2 "$W/dry-c.txt")"
+VM_ROLE=d S3_PREFIX=campaign-v1-d S3_BASE_PREFIX=campaign-v1 TOOLCHAIN_KEY=campaign-v1/toolchain.tar.zst \
+  CORPUS_KEY=campaign-v1/corpus/deces-28M.ndjson.zst "$SCRIPT" --dry-run > "$W/dry-d.txt" 2>&1
+grep -q 'budget=18900s' "$W/dry-d.txt" && grep -q 'rollout=campaign-v1-d' "$W/dry-d.txt" \
+  && grep -q 'entrées campaign-v1/inputs puis campaign-v1-d/inputs par-dessus' "$W/dry-d.txt" \
+  && ok "VM D : budget 18900 s, préfixe campaign-v1-d, base campaign-v1 puis delta par-dessus" || fail "dry-run D : $(tail -2 "$W/dry-d.txt")"
+VM_ROLE=e S3_PREFIX=campaign-v1-e S3_BASE_PREFIX=campaign-v1 TOOLCHAIN_KEY=campaign-v1/toolchain.tar.zst \
+  CORPUS_KEY=campaign-v1/corpus/deces-28M.ndjson.zst "$SCRIPT" --dry-run > "$W/dry-e.txt" 2>&1
+grep -q 'budget=28800s' "$W/dry-e.txt" && grep -q 'rollout=campaign-v1-e' "$W/dry-e.txt" \
+  && ok "VM E : budget 28800 s (8 h), préfixe campaign-v1-e, base campaign-v1 puis delta" || fail "dry-run E : $(tail -2 "$W/dry-e.txt")"
+VM_ROLE=a "$SCRIPT" --dry-run > "$W/dry-a2.txt" 2>&1
+grep -q 'entrées campaign-v1/inputs$' "$W/dry-a2.txt" && grep -q 'corpus campaign-v1/corpus/deces-28M.ndjson.zst' "$W/dry-a2.txt" \
+  && ok "sans S3_BASE_PREFIX : un seul préfixe (VM A et B inchangées)" || fail "dry-run A : $(tail -1 "$W/dry-a2.txt")"
+l_base=$(grep -n 'cp "s3://$BENCH_S3_BUCKET/$S3_BASE_PREFIX/inputs/\*"' "$SCRIPT" | cut -d: -f1 | head -1)
+l_pref=$(grep -n 'cp "s3://$BENCH_S3_BUCKET/$S3_PREFIX/inputs/\*"' "$SCRIPT" | cut -d: -f1 | head -1)
+[ -n "$l_base" ] && [ -n "$l_pref" ] && [ "$l_base" -lt "$l_pref" ] \
+  && ok "entrées : la base d'abord, le préfixe de la VM par-dessus (le fichier changé gagne)" || fail "ordre base/delta : base=$l_base préfixe=$l_pref"
+grep -q 'cp "s3://$BENCH_S3_BUCKET/$CORPUS_KEY"' "$SCRIPT" && ok "corpus lu à CORPUS_KEY (couche décidée par bundle.sh)" || fail "corpus : CORPUS_KEY non utilisé"
+sed -n '/^step_run() {/,/^}/p' "$SCRIPT" > "$W/step_run.txt"
+l_exp=$(grep -n 'export BENCH_ROOT=$ROOT BENCH_IN=$IN BENCH_OUT=$OUT BENCH_RUN=$RUN' "$W/step_run.txt" | cut -d: -f1 | head -1)
+l_set=$(grep -n 'setsid bash "$runner"' "$W/step_run.txt" | cut -d: -f1 | head -1)
+[ -n "$l_exp" ] && [ -n "$l_set" ] && [ "$l_exp" -lt "$l_set" ] \
+  && ok "runner lancé avec BENCH_ROOT/IN/OUT/RUN exportés (sinon /srv/bench hors racine par défaut)" || fail "step_run : chemins non exportés avant setsid"
+grep -q 'results/$(printf' "$SCRIPT" && grep -q 'prefix=$S3_PREFIX/$sub/' "$SCRIPT" \
+  && ok "battement et état hérité lus sous S3_PREFIX (jamais sous la base)" || fail "résultats hors S3_PREFIX"
+
+if [ "$RC" -eq 0 ]; then
+  printf 'PASS bootstrap.test.sh (%s)\n' "$W"
+else
+  printf 'FAIL bootstrap.test.sh — voir %s\n' "$W"
+fi
+exit "$RC"

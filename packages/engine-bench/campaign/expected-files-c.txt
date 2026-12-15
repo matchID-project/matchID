@@ -1,0 +1,56 @@
+# Fichiers que la VM C doit produire pour que verdict.mjs puisse conclure.
+# Un motif par ligne (globs de `compgen -G`), relatifs à $OUT. Un motif sans
+# correspondance rend le marqueur PARTIAL : contrat de preuve de run-c.sh
+# (run-c-readme.md). Même contrat que la VM B, sans jambe « caches ouverts »,
+# plus les résumés par round, l'env surch du manifeste et les vidages de cache.
+
+# environnement et échantillonnage (G0 : caps, mémoire, versions, disque)
+versions.txt
+df.txt
+phases.ndjson
+sampler.ndjson
+memoire.json
+caps.json
+manifest-check.json
+surch-env.json
+cache-vidages.txt
+
+# comptes : ingest, après redémarrage, après restauration
+counts.json
+bulk-es.json
+bulk-surch.json
+
+# parité à l'échelle : oracle puis catalogue complet par les backends
+oracle-*.json
+api-full/parite.json
+api-full/stabilite.json
+api-full/resume.json
+api-full/es-1/capture.json
+api-full/es-2/capture.json
+api-full/surch/capture.json
+
+# latence : rapports fusionnés (load-merge.mjs) et résumés par round
+load-es.json
+load-es-rounds.json
+load-surch.json
+load-surch-rounds.json
+load-surch-restored.json
+load-surch-restored-rounds.json
+
+# snapshot, restauration et parité de l'index restauré
+snapshot-timing.json
+restore-timing.json
+api-restored/capture.json
+api-restored/compare.json
+
+# étranglement mémoire, cache vidé et compté à chaque palier (P3)
+squeeze-es.json
+squeeze-surch.json
+
+# bundle 19 (image M3 508ff2a) : gardes de la VM C — corpus rejoués (préfixes
+# de date 4 à 6, lecture seule), préfixes vus par les proxies, ligne « index
+# reopened » par conteneur rouvert, lecture seule après la restauration
+corpus-guard.json
+corpus-guard-observed.json
+surch-index-reopen.json
+surch-readonly.json

@@ -1,0 +1,22 @@
+# expected-files-h.txt — contrat de preuve de la VM H (run-h.sh, campaign v1).
+# Un motif par ligne, relatif à $OUT ; un manque = marqueur PARTIAL.
+versions.txt
+df.txt
+phases.ndjson
+sampler.ndjson
+memoire.json
+caps.json
+manifest-check.json
+surch-env.json
+cache-vidages.txt
+counts.json
+# Le rapport de source distingue la restauration et le repli sur ingestion.
+bulk-es.json
+snap-source.json
+# Mesures et synthèse publiques : métadonnées et compteurs uniquement.
+h-cpu.jsonl
+h-summary.json
+h-parity.json
+h-msearch.jsonl
+h-throughput-es.json
+h-throughput-surch.json

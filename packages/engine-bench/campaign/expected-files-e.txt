@@ -1,0 +1,53 @@
+# expected-files-e.txt — contrat de preuve de la VM E (run-e.sh, campaign v1).
+# Un motif par ligne, relatif à $OUT ; un manque = marqueur PARTIAL.
+# Référence : tmp/studies/es-to-rust/campaign-v1/run-e-readme.md.
+versions.txt
+df.txt
+phases.ndjson
+sampler.ndjson
+memoire.json
+caps.json
+manifest-check.json
+surch-env.json
+cache-vidages.txt
+counts.json
+# ES ingère seul ; surch vient du snapshot de C (snap-source.json).
+bulk-es.json
+snap-source.json
+restore-timing.json
+s3-probe.json
+# Parité sur l'index restauré (F3 : agrégats bornés ; le non borné est sondé à part).
+oracle-*.json
+api-full/parite.json
+api-full/stabilite.json
+api-full/resume.json
+api-full/es-1/capture.json
+api-full/es-2/capture.json
+api-full/surch/capture.json
+# C4 : rejeu --temoins sur l'index restauré (F1), charge sous l'index restauré.
+api-restored/capture.json
+api-restored/compare.json
+load-surch-restored.json
+# Jambes de charge et échelles à référence (P3).
+load-es.json
+load-es-rounds.json
+load-surch.json
+load-surch-rounds.json
+squeeze-es.json
+squeeze-surch.json
+# Gardes du bundle 19.
+corpus-guard.json
+corpus-guard-observed.json
+surch-index-reopen.json
+surch-readonly.json
+# Sonde de l'agrégat non borné (hors contrat, rapportée).
+agg-sonde-es.json
+agg-sonde-surch.json
+# Requêtes réelles : comptes seulement ; valeurs dans l'archive privée.
+realq-prep.json
+realq-summary.json
+realq-private.json
+# VM E : classe synthétique prefix-oob et redémarrages du rejeu (formes seules).
+realq-oob-prep.json
+realq-oob-summary.json
+realq-restarts.json

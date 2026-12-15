@@ -1,0 +1,373 @@
+#!/usr/bin/env bash
+# collect.test.sh — recette de collect.sh (B5), sans bucket.
+# Référence : tmp/studies/es-to-rust/global-campaign-v1.md §3 (B5, done-check)
+# et revue globale R10 (un ordre de destruction est TOUJOURS écrit : marqueurs
+# DONE / PARTIAL / SHA-MISMATCH / NONE, plus `evidence_complete`).
+#
+# La recette rejoue la collecte sur un dossier local qui imite le préfixe S3
+# (`results/a/`), ce que collect.sh accepte par `--source local:<dir>`. Cinq cas :
+#   1. tarball et empreinte corrects → collecte, extraction, ordre `DONE`,
+#      evidence_complete yes ;
+#   2. un octet tronqué → second téléchargement, puis ordre `SHA-MISMATCH`,
+#      evidence_complete no, archive NON extraite (le plan B5 disait « sortie 1
+#      et aucun ordre » : la revue R10 le remplace, une VM doit mourir) ;
+#   3. BOOT.json seul → « encore en démarrage », échéance atteinte, ordre `NONE` ;
+#   4. deux tarballs → celui que le marqueur désigne, pas le plus récent du
+#      listing ;
+#   5. téléchargement impossible → 3 essais (retrait, puis échec), ordre `NONE`
+#      à la place d'une sortie sèche.
+# Rien n'est écrit dans /tmp : tout va dans $BENCH_CACHE/campaign-v1/.
+set -uo pipefail
+
+B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [ -z "${BENCH_CACHE:-}" ]; then
+  BENCH_CACHE=$(node "$B/../chemins.mjs" --cache 2>/dev/null) || { printf 'BENCH_CACHE introuvable\n' >&2; exit 2; }
+fi
+W=${W:-$BENCH_CACHE/campaign-v1/test-collect}
+VM=a
+RC=0
+
+log() { printf '[collect.test] %s\n' "$*"; }
+ok() { printf 'ok     %s\n' "$*"; }
+fail() { printf 'ECHEC  %s\n' "$*"; RC=1; }
+
+rm -rf "$W"
+mkdir -p "$W"
+
+# Un arbre de résultats plausible : un rapport fair-ab, un fichier de phase, un
+# échantillon de sampler.
+mk_tree() {
+  local d=$1
+  mkdir -p "$d/fair-ab" "$d/run"
+  printf '{"count":28917511,"survived_index":true}\n' > "$d/fair-ab/es.json"
+  printf 'es-load\n' > "$d/phase"
+  printf '{"kind":"host","t":"2026-12-06T10:00:00.000Z","steal_ticks":1,"steal_pct":0,"mem_available_kib":1000,"swap_used_kib":0,"swap_free_kib":0,"swap_total_kib":0}\n' \
+    > "$d/sampler.ndjson"
+}
+
+# mk_bucket <cas> <run-id> : bucket avec tarball + sha256, sans marqueur.
+mk_bucket() {
+  local cas=$1 id=$2 root="$W/cas$1"
+  mkdir -p "$root/bucket/results/$VM" "$root/results" "$root/tree"
+  mk_tree "$root/tree/out"
+  ( cd "$root/tree/out" && tar --zstd -cf "$root/bucket/results/$VM/$id.tar.zst" . )
+  ( cd "$root/bucket/results/$VM" && sha256sum "$id.tar.zst" > "$id.tar.zst.sha256" )
+}
+
+mk_marker() {
+  # mk_marker <cas> <DONE|PARTIAL> <run-id> <archive-file>
+  local cas=$1 kind=$2 id=$3 file=$4
+  jq -nc --arg marker "$kind" --arg runId "$id" --arg file "$file" \
+    '{marker:$marker, role:"a", runId:$runId, at:"2026-12-06T14:20:00Z", host:"bench-engine-2026-12-a", reason:"run completed",
+      evidence_complete:true, archive:{file:$file, sha256:"x", bytes:1}}' \
+    > "$W/cas$cas/bucket/results/$VM/$kind.json"
+}
+
+run_collect() {
+  local cas=$1 log_f=$2
+  shift 2
+  local root="$W/cas$cas"
+  # review-fix3 F7 : --since et --expect-host sont obligatoires dès qu'un
+  # marqueur peut donner un ordre autre que NONE.
+  RETRY_BASE_S=${RETRY_BASE_S:-1} OUT="$root/results" "$B/collect.sh" "$VM" --source "local:$root/bucket" \
+    --out "$root/results" --since 2026-12-06T00:00:00Z --expect-host 'bench-engine-2026-12-a' "$@" > "$log_f" 2>&1
+}
+
+order() { printf '%s/cas%s/results/%s/destroy-order-%s.md' "$W" "$1" "$VM" "$VM"; }
+
+# ---- cas 1 : collecte nominale --------------------------------------------
+log "cas 1 : tarball et empreinte corrects"
+ID=a-fakevm-20261206T100000Z
+mk_bucket 1 "$ID"
+mk_marker 1 DONE "$ID" "$ID.tar.zst"
+run_collect 1 "$W/case1.log" --once
+rc=$?
+[ "$rc" -eq 0 ] && ok "collect.sh sort en 0" || fail "collect.sh sort en $rc (voir $W/case1.log)"
+R=$W/cas1/results/$VM
+[ -s "$R/$ID.tar.zst" ] && ok "tarball collecté" || fail "tarball absent de $R"
+[ -s "$R/$ID.tar.zst.sha256" ] && ok "empreinte collectée" || fail "empreinte absente"
+[ -s "$R/$ID/fair-ab/es.json" ] && ok "archive extraite" || fail "archive non extraite"
+O=$(order 1)
+if [ -s "$O" ]; then
+  ok "ordre de destruction écrit"
+  grep -q '^- Marker: DONE$' "$O" && ok "marqueur DONE inscrit" || fail "marqueur DONE absent de l'ordre"
+  grep -q '^- Evidence complete: yes$' "$O" && ok "evidence_complete: yes" || fail "evidence_complete absent"
+  grep -q "bench-engine-2026-12-$VM" "$O" && ok "nom de ressource inscrit" || fail "nom de ressource absent"
+  grep -q 'Channel (revue R10' "$O" && ok "canal de l'ordre inscrit" || fail "canal de l'ordre absent"
+  grep -q 'returns the receipt' "$O" && ok "reçu k8s décrit" || fail "reçu k8s non décrit"
+else
+  fail "ordre de destruction absent"
+fi
+
+# ---- cas 2 : un octet tronqué ---------------------------------------------
+log "cas 2 : un octet de moins dans le tarball distant (revue R10)"
+ID=a-fakevm-20261206T110000Z
+mk_bucket 2 "$ID"
+mk_marker 2 DONE "$ID" "$ID.tar.zst"
+size=$(stat -c %s "$W/cas2/bucket/results/$VM/$ID.tar.zst")
+truncate -s $((size - 1)) "$W/cas2/bucket/results/$VM/$ID.tar.zst"
+run_collect 2 "$W/case2.log" --once
+rc=$?
+[ "$rc" -eq 0 ] && ok "collect.sh sort en 0 malgré l'empreinte fausse" || fail "collect.sh sort en $rc (0 attendu, R10)"
+grep -q 'EMPREINTE DIFFERENTE' "$W/case2.log" && ok "écart d'empreinte signalé" || fail "écart d'empreinte non signalé"
+grep -q 'second téléchargement' "$W/case2.log" && ok "second téléchargement tenté" || fail "pas de second téléchargement"
+O=$(order 2)
+if [ -s "$O" ]; then
+  ok "ordre de destruction écrit quand même"
+  grep -q '^- Marker: SHA-MISMATCH$' "$O" && ok "marqueur SHA-MISMATCH" || fail "marqueur : $(grep '^- Marker:' "$O")"
+  grep -q '^- Evidence complete: no$' "$O" && ok "evidence_complete: no" || fail "evidence_complete non dit"
+else
+  fail "aucun ordre de destruction (c'est le défaut R10)"
+fi
+[ -d "$W/cas2/results/$VM/$ID" ] && fail "archive extraite malgré une empreinte fausse" || ok "archive non extraite"
+
+# ---- cas 3 : BOOT.json seul ----------------------------------------------
+log "cas 3 : BOOT.json seul (encore en démarrage)"
+ID=a-fakevm-20261206T120000Z
+mk_bucket 3 "$ID"
+rm -f "$W/cas3/bucket/results/$VM/$ID.tar.zst" "$W/cas3/bucket/results/$VM/$ID.tar.zst.sha256"
+printf '{"phase":"BOOT","at":"2026-12-06T12:00:00Z","role":"a"}\n' > "$W/cas3/bucket/results/$VM/BOOT.json"
+run_collect 3 "$W/case3.log" --once
+rc=$?
+[ "$rc" -eq 3 ] && ok "sortie 3 (rien d'exploitable)" || fail "sortie $rc (3 attendu)"
+grep -q 'encore en démarrage' "$W/case3.log" && ok "démarrage distingué de la mort" || fail "BOOT.json non interprété"
+O=$(order 3)
+if [ -s "$O" ]; then
+  ok "ordre écrit sans marqueur"
+  grep -q '^- Marker: NONE$' "$O" && ok "marqueur NONE" || fail "marqueur : $(grep '^- Marker:' "$O")"
+  grep -q '^- Evidence complete: no$' "$O" && ok "evidence_complete: no" || fail "evidence_complete non dit"
+else
+  fail "aucun ordre écrit sans marqueur (défaut R10)"
+fi
+
+# ---- cas 4 : deux tarballs, le marqueur choisit ---------------------------
+log "cas 4 : deux tarballs, le marqueur désigne le bon"
+REAL=a-fakevm-20261206T130000Z
+STALE=a-zzz-20261206T090000Z
+mk_bucket 4 "$REAL"
+mkdir -p "$W/cas4/stale/out"
+printf 'stale\n' > "$W/cas4/stale/out/vieux.txt"
+( cd "$W/cas4/stale/out" && tar --zstd -cf "$W/cas4/bucket/results/$VM/$STALE.tar.zst" . )
+( cd "$W/cas4/bucket/results/$VM" && sha256sum "$STALE.tar.zst" > "$STALE.tar.zst.sha256" )
+mk_marker 4 DONE "$REAL" "$REAL.tar.zst"
+run_collect 4 "$W/case4.log" --once
+rc=$?
+[ "$rc" -eq 0 ] && ok "collect.sh sort en 0" || fail "collect.sh sort en $rc (voir $W/case4.log)"
+grep -q "tarball désigné par le marqueur : $REAL.tar.zst" "$W/case4.log" \
+  && ok "tarball du marqueur retenu" || fail "le marqueur n'a pas désigné le tarball"
+[ -s "$W/cas4/results/$VM/$REAL/fair-ab/es.json" ] && ok "bonne archive extraite" || fail "mauvaise archive extraite"
+[ -e "$W/cas4/results/$VM/$STALE.tar.zst" ] && fail "le tarball périmé a été téléchargé" || ok "tarball périmé ignoré"
+
+# ---- cas 5 : téléchargement impossible, 3 essais -------------------------
+log "cas 5 : tarball injoignable (3 essais, puis ordre NONE)"
+ID=a-fakevm-20261206T140000Z
+mk_bucket 5 "$ID"
+mk_marker 5 PARTIAL "$ID" "$ID.tar.zst"
+rm -f "$W/cas5/bucket/results/$VM/$ID.tar.zst"
+ln -s "$W/cas5/bucket/results/$VM/absent.tar.zst" "$W/cas5/bucket/results/$VM/$ID.tar.zst"
+run_collect 5 "$W/case5.log" --once
+rc=$?
+[ "$rc" -eq 3 ] && ok "sortie 3 après échecs" || fail "sortie $rc (3 attendu)"
+grep -q 'essai 1/3' "$W/case5.log" && ok "premier essai tracé" || fail "pas de trace d'essai"
+grep -q 'essai 2/3' "$W/case5.log" && ok "deuxième essai tracé" || fail "pas de deuxième essai"
+grep -q 'nouvel essai dans 1s' "$W/case5.log" && ok "attente 1s avant l'essai 2 (backoff)" || fail "backoff 1s absent"
+grep -q 'nouvel essai dans 2s' "$W/case5.log" && ok "attente 2s avant l'essai 3 (backoff)" || fail "backoff 2s absent"
+grep -q 'en échec après 3 essais' "$W/case5.log" && ok "trois essais puis abandon" || fail "pas d'abandon après 3 essais"
+O=$(order 5)
+if [ -s "$O" ]; then
+  grep -q '^- Marker: NONE$' "$O" && ok "ordre NONE écrit malgré l'échec" || fail "marqueur : $(grep '^- Marker:' "$O")"
+else
+  fail "aucun ordre après échec de téléchargement (défaut R10)"
+fi
+
+# ---- cas 6 : source S3, identifiants mappés, erreur d'accès (W1-19) -------
+# Sur la station, `BENCH_S3_*` vient de `.env` et `/etc/bench/s3.env` n'existe
+# pas : la version revue partait sans identifiants, le listage échouait en
+# silence et la collecte écrivait un ordre NONE alors que les preuves étaient
+# dans le bucket. Le faux s5cmd ci-dessous note ce qu'il reçoit.
+log "cas 6 : source S3 (identifiants BENCH_S3_* mappés, puis accès refusé)"
+S5BIN=$W/s5bin
+S5LOG=$W/s5cmd.log
+S5BUCKET=$W/s5bucket
+# Le faux s5cmd range les objets sous la clé complète (`bucket/préfixe/…`),
+# comme un vrai bucket : collect.sh liste `s3://bucket/campaign-v1/results/a/`.
+S5KEY=$S5BUCKET/bucket-de-test/campaign-v1/results/$VM
+mkdir -p "$S5BIN" "$S5KEY" "$W/cas6/results" "$W/cas6/tree/out"
+mk_tree "$W/cas6/tree/out"
+ID=a-fakevm-20261206T150000Z
+( cd "$W/cas6/tree/out" && tar --zstd -cf "$S5KEY/$ID.tar.zst" . )
+( cd "$S5KEY" && sha256sum "$ID.tar.zst" > "$ID.tar.zst.sha256" )
+jq -nc --arg marker DONE --arg runId "$ID" --arg file "$ID.tar.zst" \
+  '{marker:$marker, role:"a", runId:$runId, at:"2026-12-06T14:20:00Z", host:"bench-engine-2026-12-a", reason:"run completed",
+    evidence_complete:true, archive:{file:$file, sha256:"x", bytes:1}}' \
+  > "$S5KEY/DONE.json"
+cat > "$S5BIN/s5cmd" <<'S5'
+#!/usr/bin/env bash
+# Faux s5cmd : `--endpoint-url URL ls s3://…` et `cp s3://… dest`. Il note ce
+# qu'il reçoit des identifiants — la valeur du secret n'est jamais recopiée.
+sec=${AWS_SECRET_ACCESS_KEY:+posé}
+printf 'appel: %s | AWS_ACCESS_KEY_ID=%s AWS_SECRET_ACCESS_KEY=%s AWS_REGION=%s\n' \
+  "$*" "${AWS_ACCESS_KEY_ID:-<vide>}" "${sec:-<vide>}" "${AWS_REGION:-<vide>}" >> "${S5_LOG:?}"
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --endpoint-url) shift 2 ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+case "${FAKE_S5_MODE:-ok}" in
+  denied) printf 'An error occurred (AccessDenied) when calling the ListObjectsV2 operation: Access Denied\n' >&2; exit 4 ;;
+  empty) printf 'ERROR no object found\n' >&2; exit 1 ;;
+esac
+case "${args[0]:-}" in
+  ls)
+    prefix=${args[1]#s3://}
+    prefix=${prefix%/}
+    for f in "${S5_BUCKET:?}/$prefix"/*; do
+      [ -e "$f" ] || continue
+      printf '2026-12-06 15:00:00  1234  %s\n' "${f##*/}"
+    done
+    ;;
+  cp)
+    src=${args[1]#s3://}
+    cp "${S5_BUCKET:?}/$src" "${args[2]:?}" || exit 1
+    ;;
+  *) printf 'faux s5cmd : commande inattendue\n' >&2; exit 2 ;;
+esac
+S5
+chmod 755 "$S5BIN/s5cmd"
+run_collect_s3() {
+  local cas=$1 log_f=$2
+  shift 2
+  env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_REGION -u AWS_DEFAULT_REGION \
+    PATH="$S5BIN:$PATH" S5_LOG="$S5LOG" S5_BUCKET="$S5BUCKET" \
+    BENCH_S3_BUCKET=bucket-de-test BENCH_S3_ACCESS_KEY=AKIAFACTICE000 \
+    BENCH_S3_SECRET_KEY=fausse-valeur S3_ENDPOINT=http://127.0.0.1:9 \
+    RETRY_BASE_S=1 OUT="$W/cas$cas/results" \
+    "$B/collect.sh" "$VM" --out "$W/cas$cas/results" --since 2026-12-06T00:00:00Z --expect-host 'bench-engine-2026-12-a' "$@" > "$log_f" 2>&1
+}
+: > "$S5LOG"
+run_collect_s3 6a "$W/case6a.log" --once
+rc=$?
+[ "$rc" -eq 0 ] && ok "collecte S3 terminée (sortie 0)" || fail "collecte S3 : sortie $rc ($(tail -2 "$W/case6a.log"))"
+grep -q 'AWS_ACCESS_KEY_ID=AKIAFACTICE000 AWS_SECRET_ACCESS_KEY=posé' "$S5LOG" \
+  && ok "BENCH_S3_* mappés en AWS_* avant s5cmd (W1-19)" || fail "s5cmd sans identifiants : $(head -1 "$S5LOG")"
+grep -q 'AWS_REGION=fr-par' "$S5LOG" && ok "région transmise depuis S3_REGION" || fail "AWS_REGION absente"
+O=$W/cas6a/results/$VM/destroy-order-$VM.md
+[ -s "$O" ] && grep -q '^- Marker: DONE$' "$O" && ok "ordre DONE écrit depuis la source S3" || fail "ordre DONE absent ($O)"
+grep -q 'identifiants S3 posés depuis BENCH_S3_' "$W/case6a.log" && ok "mappage tracé sans afficher les valeurs" || fail "mappage non tracé"
+# Erreur d'accès : sortie 4, message explicite, et SURTOUT aucun ordre NONE.
+FAKE_S5_MODE=denied run_collect_s3 6c "$W/case6c.log" --once
+rc=$?
+[ "$rc" -eq 4 ] && ok "accès refusé : sortie 4 (W1-19)" || fail "accès refusé : sortie $rc (4 attendu)"
+grep -q 'listage S3' "$W/case6c.log" && ok "message de refus explicite" || fail "message de refus absent"
+if [ -e "$W/cas6c/results/$VM/destroy-order-$VM.md" ]; then
+  grep -q '^- Marker: NONE$' "$W/cas6c/results/$VM/destroy-order-$VM.md" \
+    && fail "ordre NONE écrit malgré un refus d'accès (W1-19)" || ok "aucun ordre NONE sur refus (ordre présent mais pas NONE)"
+else
+  ok "aucun ordre écrit sur refus d'accès (la VM survit)"
+fi
+# Bucket vide : s5cmd sort en erreur sans objet — on continue d'attendre, pas de
+# sortie 4 (ce n'est ni un refus ni un bucket inexistant).
+FAKE_S5_MODE=empty run_collect_s3 6d "$W/case6d.log" --once
+rc=$?
+[ "$rc" -eq 3 ] && ok "bucket vide : sortie 3 (aucun marqueur), pas 4" || fail "bucket vide : sortie $rc (3 attendu)"
+
+# ---- cas 7 : échéance déduite de --t0, refus d'un --until trop tôt (W1-27) --
+# La « fin nominale » du plan (T0+4:30) est plus tôt que l'échéance du runner
+# (T0+6:30) plus la poussée : un opérateur qui la donnait faisait écrire un
+# ordre NONE et détruisait une VM qui mesurait encore.
+log "cas 7 : --t0 déduit l'échéance et refuse un --until trop tôt"
+mkdir -p "$W/cas7/bucket/results/$VM" "$W/cas7/results"
+T0=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+timeout 60 "$B/collect.sh" "$VM" --source "local:$W/cas7/bucket" --out "$W/cas7/results" \
+  --t0 "$T0" --once > "$W/case7a.log" 2>&1
+rc=$?
+grep -q -- '--until déduit de --t0 : .*(rôle a : T0 + 445 min)' "$W/case7a.log" && ok "--until déduit de --t0 pour A : T0 + 7:25 (RUN_MAX_S 25200 + pack 900 + poussée 45 + marge 555, F7)" || fail "--until non déduit : $(grep -- '--until' "$W/case7a.log")"
+[ "$rc" -eq 3 ] && ok "échéance déduite : aucun marqueur, sortie 3" || fail "sortie $rc (3 attendu)"
+EARLY=$(date -u -d "@$(( $(date -u -d "$T0" +%s) + 600 ))" +%Y-%m-%dT%H:%M:%SZ)
+timeout 60 "$B/collect.sh" "$VM" --source "local:$W/cas7/bucket" --out "$W/cas7b/results" \
+  --t0 "$T0" --until "$EARLY" --once > "$W/case7b.log" 2>&1
+rc=$?
+[ "$rc" -eq 1 ] && ok "un --until antérieur à T0+7 h est refusé (sortie 1)" || fail "sortie $rc (1 attendu)"
+grep -q 'la VM peut encore mesurer' "$W/case7b.log" && ok "refus expliqué (la VM peut encore mesurer)" || fail "refus non expliqué"
+[ -e "$W/cas7b/results/$VM/destroy-order-$VM.md" ] \
+  && fail "un ordre a été écrit malgré le refus" || ok "aucun ordre de destruction écrit sur refus"
+timeout 60 "$B/collect.sh" "$VM" --source "local:$W/cas7/bucket" --out "$W/cas7c/results" \
+  --t0 "$T0" --until "$EARLY" --force --once > "$W/case7c.log" 2>&1
+rc=$?
+[ "$rc" -eq 3 ] && ok "--force passe outre l'échéance (sortie 3)" || fail "--force : sortie $rc (3 attendu)"
+
+# ---- cas 8 : review-fix3 F7 — borne par rôle, --since/--expect-host requis --
+log "cas 8 : F7 — borne de B à T0+7:55 ; marqueur sans --since/--expect-host → aucun ordre"
+mkdir -p "$W/cas8/bucket/results/b" "$W/cas8/results"
+timeout 60 "$B/collect.sh" b --source "local:$W/cas8/bucket" --out "$W/cas8/results" \
+  --t0 "$T0" --once > "$W/case8a.log" 2>&1
+grep -q -- '(rôle b : T0 + 475 min)' "$W/case8a.log" && ok "borne de B = T0 + 7:55 (RUN_MAX_S 27000, F7)" || fail "borne B : $(grep -- '--until' "$W/case8a.log")"
+B730=$(date -u -d "@$(( $(date -u -d "$T0" +%s) + 27000 ))" +%Y-%m-%dT%H:%M:%SZ)
+timeout 60 "$B/collect.sh" b --source "local:$W/cas8/bucket" --out "$W/cas8b/results" \
+  --t0 "$T0" --until "$B730" --once > "$W/case8b.log" 2>&1
+rc=$?
+[ "$rc" -eq 1 ] && ok "B : un --until à T0+7:30 (échéance du runner B) est refusé" || fail "B à T0+7:30 : sortie $rc (1 attendu)"
+ID8=a-fakevm-20261206T100000Z
+mk_bucket 8c "$ID8"
+mk_marker 8c DONE "$ID8" "$ID8.tar.zst"
+RETRY_BASE_S=1 OUT="$W/cas8c/results" timeout 60 "$B/collect.sh" "$VM" --source "local:$W/cas8c/bucket" \
+  --out "$W/cas8c/results" --once > "$W/case8c.log" 2>&1
+rc=$?
+[ "$rc" -eq 1 ] && ok "marqueur DONE sans --since/--expect-host : sortie 1" || fail "sans bornes : sortie $rc (1 attendu)"
+[ -e "$W/cas8c/results/$VM/destroy-order-$VM.md" ] && fail "un ordre de destruction a été écrit sans --since/--expect-host" \
+  || ok "aucun ordre de destruction sans --since/--expect-host"
+grep -q 'obligatoires pour écrire un ordre autre que NONE' "$W/case8c.log" && ok "refus expliqué" || fail "refus non expliqué"
+RETRY_BASE_S=1 OUT="$W/cas8c/results" timeout 60 "$B/collect.sh" "$VM" --source "local:$W/cas8c/bucket" \
+  --out "$W/cas8c/results" --since 2026-12-06T00:00:00Z --expect-host 'autre-hote' --once > "$W/case8d.log" 2>&1
+grep -q "marqueur ignoré : hôte 'bench-engine-2026-12-a'" "$W/case8d.log" && ok "--expect-host d'une autre machine : marqueur ignoré" || fail "hôte non contrôlé"
+
+# ---- 9. VM C : préfixe campaign-v1-c par défaut (bundle 18) ----------------
+: > "$S5LOG"
+env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u S3_PREFIX PATH="$S5BIN:$PATH" S5_LOG="$S5LOG" S5_BUCKET="$S5BUCKET" FAKE_S5_MODE=empty \
+  BENCH_S3_BUCKET=bucket-de-test BENCH_S3_ACCESS_KEY=AKIAFACTICE000 BENCH_S3_SECRET_KEY=fausse-valeur S3_ENDPOINT=http://127.0.0.1:9 \
+  RETRY_BASE_S=1 timeout 60 "$B/collect.sh" c --out "$W/cas9/results" --once > "$W/case9.log" 2>&1
+rc=$?
+grep -q 'ls s3://bucket-de-test/campaign-v1-c/results/c/' "$S5LOG" && [ "$rc" -eq 3 ] \
+  && ok "VM C : listage sous campaign-v1-c/results/c/ par défaut (rien encore : sortie 3)" || fail "VM C : préfixe $(head -1 "$S5LOG"), sortie $rc"
+: > "$S5LOG"
+env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u S3_PREFIX PATH="$S5BIN:$PATH" S5_LOG="$S5LOG" S5_BUCKET="$S5BUCKET" FAKE_S5_MODE=empty \
+  BENCH_S3_BUCKET=bucket-de-test BENCH_S3_ACCESS_KEY=AKIAFACTICE000 BENCH_S3_SECRET_KEY=fausse-valeur S3_ENDPOINT=http://127.0.0.1:9 \
+  RETRY_BASE_S=1 timeout 60 "$B/collect.sh" d --out "$W/cas9d/results" --once > "$W/case9d.log" 2>&1
+rc=$?
+grep -q 'ls s3://bucket-de-test/campaign-v1-d/results/d/' "$S5LOG" && [ "$rc" -eq 3 ] \
+  && ok "VM D : listage sous campaign-v1-d/results/d/ par défaut (rien encore : sortie 3)" || fail "VM D : préfixe $(head -1 "$S5LOG"), sortie $rc"
+: > "$S5LOG"
+env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u S3_PREFIX PATH="$S5BIN:$PATH" S5_LOG="$S5LOG" S5_BUCKET="$S5BUCKET" FAKE_S5_MODE=empty \
+  BENCH_S3_BUCKET=bucket-de-test BENCH_S3_ACCESS_KEY=AKIAFACTICE000 BENCH_S3_SECRET_KEY=fausse-valeur S3_ENDPOINT=http://127.0.0.1:9 \
+  RETRY_BASE_S=1 timeout 60 "$B/collect.sh" e --out "$W/cas9e/results" --once > "$W/case9e.log" 2>&1
+rc=$?
+grep -q 'ls s3://bucket-de-test/campaign-v1-e/results/e/' "$S5LOG" && [ "$rc" -eq 3 ] \
+  && ok "VM E : listage sous campaign-v1-e/results/e/ par défaut (rien encore : sortie 3)" || fail "VM E : préfixe $(head -1 "$S5LOG"), sortie $rc"
+: > "$S5LOG"
+env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u S3_PREFIX PATH="$S5BIN:$PATH" S5_LOG="$S5LOG" S5_BUCKET="$S5BUCKET" FAKE_S5_MODE=empty \
+  BENCH_S3_BUCKET=bucket-de-test BENCH_S3_ACCESS_KEY=AKIAFACTICE000 BENCH_S3_SECRET_KEY=fausse-valeur S3_ENDPOINT=http://127.0.0.1:9 \
+  RETRY_BASE_S=1 timeout 60 "$B/collect.sh" g --out "$W/cas9g/results" --once > "$W/case9g.log" 2>&1
+rc=$?
+grep -q 'ls s3://bucket-de-test/campaign-v1-g/results/g/' "$S5LOG" && [ "$rc" -eq 3 ] \
+  && ok "VM G : listage sous campaign-v1-g/results/g/ par défaut" || fail "VM G : préfixe $(head -1 "$S5LOG"), sortie $rc"
+: > "$S5LOG"
+env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY PATH="$S5BIN:$PATH" S5_LOG="$S5LOG" S5_BUCKET="$S5BUCKET" FAKE_S5_MODE=empty S3_PREFIX=autre-prefixe \
+  BENCH_S3_BUCKET=bucket-de-test BENCH_S3_ACCESS_KEY=AKIAFACTICE000 BENCH_S3_SECRET_KEY=fausse-valeur S3_ENDPOINT=http://127.0.0.1:9 \
+  RETRY_BASE_S=1 timeout 60 "$B/collect.sh" c --out "$W/cas9b/results" --once > "$W/case9b.log" 2>&1
+grep -q 'ls s3://bucket-de-test/autre-prefixe/results/c/' "$S5LOG" && ok "VM C : S3_PREFIX explicite respecté" || fail "VM C : S3_PREFIX explicite ignoré ($(head -1 "$S5LOG"))"
+: > "$S5LOG"
+env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u S3_PREFIX PATH="$S5BIN:$PATH" S5_LOG="$S5LOG" S5_BUCKET="$S5BUCKET" FAKE_S5_MODE=empty \
+  BENCH_S3_BUCKET=bucket-de-test BENCH_S3_ACCESS_KEY=AKIAFACTICE000 BENCH_S3_SECRET_KEY=fausse-valeur S3_ENDPOINT=http://127.0.0.1:9 \
+  RETRY_BASE_S=1 timeout 60 "$B/collect.sh" b --out "$W/cas9c/results" --once > "$W/case9c.log" 2>&1
+grep -q 'ls s3://bucket-de-test/campaign-v1/results/b/' "$S5LOG" && ok "VM B : préfixe campaign-v1 inchangé" || fail "VM B : $(head -1 "$S5LOG")"
+grep -q '^| server | `bench-engine-2026-12-c`' "$W/cas9/results/c/destroy-order-c.md" 2>/dev/null \
+  && ok "ordre NONE de la VM C : serveur bench-engine-2026-12-c" || fail "ordre C : $(grep server "$W/cas9/results/c/destroy-order-c.md" 2>/dev/null)"
+
+if [ "$RC" -eq 0 ]; then
+  printf 'PASS collect.test.sh (%s)\n' "$W"
+else
+  printf 'FAIL collect.test.sh — voir %s\n' "$W"
+fi
+exit "$RC"

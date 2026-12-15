@@ -4,7 +4,7 @@ import { writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compareCaptures, scanJson, formatReport } from './compare.mjs';
+import { compareCaptures, DELAI_CLIENT_DEFAUT_MS, delaiClientDepasse, scanJson, formatReport } from './compare.mjs';
 import { dossierTemporaire } from './chemins.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -125,13 +125,76 @@ test('un score allongé est localisé sur la valeur, des deux côtés', () => {
   assert.ok(failure.octetCandidat >= failure.octetReference);
 });
 
-test('inverser deux ex aequo fait échouer sur l’ordre des personnes', () => {
+test('inverser deux ex aequo passe, et le rapport dit combien d’ex aequo ont bougé', () => {
   const cand = searchResponse();
   [cand.response.persons[1], cand.response.persons[2]] = [cand.response.persons[2], cand.response.persons[1]];
   const report = compareOne(searchCase(), searchCase({ bodyBase64: jsonBody(cand) }));
+  assert.equal(report.ok, true, formatReport(report));
+  // L'ordre interne des ex aequo n'est pas un contrat (décision owner 05/12, R1)…
+  assert.equal(report.summary.exaquo, 1);
+  // …mais il est reporté, jamais tu.
+  const entree = report.cases.find((cas) => cas.exaquo);
+  assert.equal(entree.tolerance.ordre_different, true);
+  assert.equal(entree.tolerance.exaquo, 1);
+  assert.deepEqual(entree.tolerance.ids_reference, ['ins_0000001', 'ins_0000002', 'ins_0000003']);
+});
+
+test('inverser deux scores différents reste un écart : l’ordre demandé est le contrat', () => {
+  const cand = searchResponse();
+  [cand.response.persons[0], cand.response.persons[1]] = [cand.response.persons[1], cand.response.persons[0]];
+  const report = compareOne(searchCase(), searchCase({ bodyBase64: jsonBody(cand) }));
   assert.equal(report.ok, false);
+  assert.equal(report.failures[0].category, 'exa.ordre');
+  assert.equal(report.summary.exaquo, 0);
+});
+
+test('un ex aequo avec un contenu différent échoue, localisé à l’octet', () => {
+  const cand = searchResponse();
+  cand.response.persons[2].scores.name.score = 0.5;
+  const report = compareOne(searchCase(), searchCase({ bodyBase64: jsonBody(cand) }));
+  assert.equal(report.ok, false);
+  // Le contenu n'est pas couvert par l'équivalence : le chemin octet reste le
+  // plus précis, et le rapport ne se replie pas sur « persons ».
   assert.equal(report.failures[0].category, 'corps.octet');
-  assert.match(report.failures[0].chemin, /persons\[1\]/);
+  assert.equal(report.failures[0].chemin, '$.response.persons[2].scores.name.score');
+});
+
+test('un ex aequo manquant ou en trop échoue : les tailles doivent coïncider', () => {
+  const cand = searchResponse();
+  cand.response.persons.push(person('ins_0000004', 18.25));
+  cand.response.total = 4;
+  const report = compareOne(searchCase(), searchCase({ bodyBase64: jsonBody(cand) }));
+  assert.equal(report.ok, false);
+});
+
+test('le tri par un champ : deux dates égales peuvent permuter, deux dates différentes non', () => {
+  const avecTri = { response: { persons: null } };
+  const corps = (persons) => {
+    const base = searchResponse();
+    return {
+      request: { lastName: 'DUPONT', sort: [{ birthDate: 'asc' }] },
+      response: { ...base.response, persons, ...avecTri.response, persons },
+    };
+  };
+  const tiers = [
+    { score: 12.5, id: 'ins_0000001', name: { last: 'DUPONT' }, birth: { date: '19000101' } },
+    { score: 9.5, id: 'ins_0000002', name: { last: 'DUPONT' }, birth: { date: '19500101' } },
+    { score: 8.0, id: 'ins_0000003', name: { last: 'DUPONT' }, birth: { date: '19500101' } },
+  ];
+  const permute = [tiers[0], tiers[2], tiers[1]];
+  const inverse = [tiers[1], tiers[0], tiers[2]];
+  assert.equal(compareOne(searchCase({ bodyBase64: jsonBody(corps(tiers)) }), searchCase({ bodyBase64: jsonBody(corps(permute)) })).ok, true);
+  const report = compareOne(searchCase({ bodyBase64: jsonBody(corps(tiers)) }), searchCase({ bodyBase64: jsonBody(corps(inverse)) }));
+  assert.equal(report.ok, false);
+  assert.equal(report.failures[0].category, 'exa.ordre');
+});
+
+test('un ex aequo avec un délai différent des deux côtés reste un accord', () => {
+  const cand = searchResponse({ response: { delay: 91 } });
+  [cand.response.persons[1], cand.response.persons[2]] = [cand.response.persons[2], cand.response.persons[1]];
+  const report = compareOne(searchCase(), searchCase({ bodyBase64: jsonBody(cand) }));
+  assert.equal(report.ok, true, formatReport(report));
+  assert.equal(report.summary.exaquo, 1);
 });
 
 test('changer un total ou un maxScoreES fait échouer', () => {
@@ -976,4 +1039,292 @@ test('un job non terminé à l’échéance échoue, même identique', () => {
   assert.equal(unSeul.ok, false);
   assert.equal(unSeul.failures[0].category, 'job.inacheve');
   assert.match(unSeul.failures[0].message, /\(surch\)/);
+});
+
+// ---------------------------------------------------------------------------
+// exec-rehearsal §7 : export CSV de recherche à ex aequo près (règle owner 1 de
+// l'addendum du 05/12 : mêmes totaux, mêmes clés de tri par groupe d'égalité,
+// ordre libre dans un ex aequo) et groupe de bord tronqué par la pagination.
+
+// Personne rendue par la recherche JSON (forme de `result.ts`) et la ligne que
+// `search.controller.ts:172-227` en tire : score, scores et id retirés, date de
+// naissance au format JJ/MM/AAAA, champs à virgule entre guillemets.
+const personneExport = (uid, nom, prenoms, naissance, score) => ({
+  score,
+  source: 'INSEE',
+  scores: { score },
+  id: uid,
+  name: { first: prenoms, last: nom },
+  sex: 'F',
+  birth: { date: naissance, location: { city: 'PARIS', code: '75056', departmentCode: '75' } },
+});
+const champCsv = (valeur) => (/[",\n]/.test(valeur) ? `"${valeur.replace(/"/g, '""')}"` : valeur);
+const dateExport = (compacte) => compacte.replace(/(\d{4})(\d{2})(\d{2})/, '$3/$2/$1');
+const ligneExport = (p) =>
+  ['INSEE', p.name.last, p.name.first.join(', '), p.sex, dateExport(p.birth.date), p.birth.location.city].map(champCsv).join(',');
+const ENTETE_EXPORT = 'source,name last,name first,sex,birth date,birth city';
+const csvExport = (personnes) => `${[ENTETE_EXPORT, ...personnes.map(ligneExport)].join('\n')}\n`;
+
+// Compagnon de tri tel que `replay.mjs` le capture (schéma
+// `bench.compagnon-tri.v1`) : la même requête en JSON donne la clé de tri de
+// chaque ligne (groupes contigus) et une empreinte nom/prénoms/sexe/date qui
+// relie chaque groupe aux lignes du CSV de la même pile. Construit ici
+// indépendamment de `compare.mjs`, pour que le format soit un contrat testé.
+const compagnonDe = (personnes) => {
+  const runs = [];
+  for (const p of personnes) {
+    const cle = JSON.stringify([p.score]);
+    const dernier = runs[runs.length - 1];
+    if (dernier && dernier.cle === cle) dernier.effectif += 1;
+    else runs.push({ cle, effectif: 1 });
+  }
+  return {
+    schema: 'bench.compagnon-tri.v1',
+    tri: [{ champ: 'score', ordre: 'desc' }],
+    total: personnes.length,
+    pages: 1,
+    runs,
+    empreintes: personnes.map((p) => [p.name.last, p.name.first.join(', '), p.sex, dateExport(p.birth.date)].join('\t')),
+  };
+};
+
+const exportCase = (personnes, { compagnon = compagnonDe(personnes), total = personnes.length } = {}) => ({
+  id: 'search_csv_export',
+  kind: 'search',
+  method: 'POST',
+  path: '/deces/api/v1/search',
+  status: 200,
+  headers: { 'content-type': 'text/csv', 'content-disposition': 'attachment; filename=download.csv', 'total-results': String(total) },
+  bodyBase64: b64(csvExport(personnes)),
+  invariants: { csvLignes: 'total-results' },
+  statutAttendu: 200,
+  ...(compagnon ? { compagnonTri: compagnon } : {}),
+});
+
+const EA = personneExport('ins_A', 'MARTIN', ['MARIE', 'LOUISE'], '19300101', 0.9);
+const EB = personneExport('ins_B', 'DURAND', ['JEANNE'], '19310202', 0.8);
+const EC = personneExport('ins_C', 'PETIT', ['ANNE', 'MARIE'], '19320303', 0.8);
+const ED = personneExport('ins_D', 'MOREAU', ['ODETTE'], '19330404', 0.8);
+const EE = personneExport('ins_E', 'LEROY', ['SUZANNE'], '19340505', 0.5);
+const REF_EXPORT = [EA, EB, EC, ED, EE];
+
+test('export CSV : des ex aequo permutés passent (mêmes lignes, mêmes groupes de score)', () => {
+  const permute = [EA, ED, EB, EC, EE];
+  const report = compareOne(exportCase(REF_EXPORT), exportCase(permute));
+  assert.equal(report.ok, true, formatReport(report));
+  assert.equal(report.summary.exaquo, 1);
+  const entree = report.cases[0];
+  assert.equal(entree.tolerance.csv, true);
+  assert.equal(entree.tolerance.groupes, 3);
+  assert.equal(entree.tolerance.exaquo, 2);
+  assert.equal(entree.tolerance.lignes, 5);
+  assert.match(formatReport(report), /EXAEQUO search_csv_export — export CSV/);
+
+  // Le compagnon d'une pile peut ranger ses ex aequo autrement que son propre
+  // CSV : seul compte qu'un groupe couvre les mêmes lignes.
+  const desordonne = exportCase(permute, { compagnon: compagnonDe(REF_EXPORT) });
+  assert.equal(compareOne(exportCase(REF_EXPORT), desordonne).ok, true);
+});
+
+test('export CSV : une ligne manquante ou en trop échoue', () => {
+  // Total annoncé inchangé : c'est le corps seul qui manque une ligne.
+  const manquante = compareOne(exportCase(REF_EXPORT), exportCase([EA, ED, EB, EE], { total: 5 }));
+  assert.equal(manquante.ok, false);
+  assert.equal(manquante.failures[0].category, 'corps.octet');
+  assert.equal(manquante.failures[0].csv.seulement_reference, 1);
+  assert.equal(manquante.failures[0].csv.seulement_candidat, 0);
+
+  const EF = personneExport('ins_F', 'GARNIER', ['ROSE'], '19350606', 0.8);
+  const enTrop = compareOne(exportCase(REF_EXPORT), exportCase([EA, EB, EC, ED, EF, EE], { total: 5 }));
+  assert.equal(enTrop.ok, false);
+  assert.equal(enTrop.failures[0].csv.seulement_candidat, 1);
+
+  // Même total des deux côtés et même nombre de lignes, une ligne remplacée.
+  const remplacee = compareOne(exportCase(REF_EXPORT), exportCase([EA, EB, EF, ED, EE]));
+  assert.equal(remplacee.ok, false);
+  assert.equal(remplacee.failures[0].csv.seulement_reference, 1);
+  assert.equal(remplacee.failures[0].csv.seulement_candidat, 1);
+});
+
+test('export CSV : une ligne différente hors ex aequo échoue', () => {
+  // Contenu différent sur la seule ligne de score 0.9 : localisé à l'octet.
+  const autreA = personneExport('ins_A', 'MARTIN', ['MARIE', 'LOUISE'], '19300102', 0.9);
+  const contenu = compareOne(exportCase(REF_EXPORT), exportCase([autreA, EB, EC, ED, EE]));
+  assert.equal(contenu.ok, false);
+  assert.equal(contenu.failures[0].category, 'corps.octet');
+  assert.equal(contenu.failures[0].ligne, 2);
+
+  // Deux lignes de scores différents échangées : les groupes ne coïncident plus.
+  const echange = compareOne(exportCase(REF_EXPORT), exportCase([EB, EA, EC, ED, EE]));
+  assert.equal(echange.ok, false);
+  assert.equal(echange.failures[0].category, 'exa.ordre');
+
+  // Score faux côté candidat : B passe à 0.9, A à 0.8. Mêmes lignes, mêmes
+  // clés et mêmes effectifs de groupes, mais pas les mêmes lignes par groupe.
+  const bHaut = { ...EB, score: 0.9 };
+  const aBas = { ...EA, score: 0.8 };
+  const score = compareOne(exportCase(REF_EXPORT), exportCase([bHaut, aBas, EC, ED, EE]));
+  assert.equal(score.ok, false);
+  assert.equal(score.failures[0].category, 'exa.contenu');
+  assert.equal(score.failures[0].details.groupe, 0);
+});
+
+test('export CSV : sans compagnon valide, un ordre différent échoue ; des octets identiques passent', () => {
+  const sans = compareOne(exportCase(REF_EXPORT, { compagnon: null }), exportCase([EA, ED, EB, EC, EE], { compagnon: null }));
+  assert.equal(sans.ok, false);
+  assert.equal(sans.failures[0].category, 'exa.csv.cles');
+  assert.match(sans.failures[0].message, /compagnon de tri absent/);
+
+  assert.equal(compareOne(exportCase(REF_EXPORT, { compagnon: null }), exportCase(REF_EXPORT, { compagnon: null })).ok, true);
+
+  // Un compagnon qui ne décrit pas les lignes de son CSV est refusé.
+  const faux = exportCase([EA, ED, EB, EC, EE], { compagnon: compagnonDe([EB, EA, EC, ED, EE]) });
+  const incoherent = compareOne(exportCase(REF_EXPORT), faux);
+  assert.equal(incoherent.ok, false);
+  assert.equal(incoherent.failures[0].category, 'exa.csv.cles');
+
+  // Un compagnon qui compte moins de lignes que le CSV aussi.
+  const court = exportCase([EA, ED, EB, EC, EE], { compagnon: compagnonDe([EA, ED, EB, EC]) });
+  assert.equal(compareOne(exportCase(REF_EXPORT), court).failures[0].category, 'exa.csv.cles');
+});
+
+test('export CSV : un en-tête différent échoue à la ligne 1', () => {
+  const cand = exportCase([EA, ED, EB, EC, EE]);
+  cand.bodyBase64 = b64(csvExport([EA, ED, EB, EC, EE]).replace('birth city', 'birth town'));
+  const report = compareOne(exportCase(REF_EXPORT), cand);
+  assert.equal(report.ok, false);
+  assert.equal(report.failures[0].category, 'corps.octet');
+  assert.equal(report.failures[0].ligne, 1);
+});
+
+const pageDe = (persons, { total, size, page }) => jsonBody(searchResponse({ response: { total, size, page, persons } }));
+
+test('page 2 : le premier groupe, tronqué par la pagination, peut différer en UID (même clé, même effectif)', () => {
+  const ref = [person('ins_0000011', 0.8), person('ins_0000012', 0.8), person('ins_0000013', 0.5)];
+  const cand = [person('ins_0000014', 0.8), person('ins_0000011', 0.8), person('ins_0000013', 0.5)];
+  const report = compareOne(
+    searchCase({ bodyBase64: pageDe(ref, { total: 9, size: 3, page: 2 }) }),
+    searchCase({ bodyBase64: pageDe(cand, { total: 9, size: 3, page: 2 }) }),
+  );
+  assert.equal(report.ok, true, formatReport(report));
+  const bords = report.cases[0].tolerance.groupes_de_bord_tronques;
+  assert.equal(bords.length, 1);
+  assert.equal(bords[0].groupe, 0);
+  assert.deepEqual(bords[0].ids_reference_seuls, ['ins_0000012']);
+  assert.deepEqual(bords[0].ids_candidat_seuls, ['ins_0000014']);
+  assert.match(formatReport(report), /groupe\(s\) de bord tronqué\(s\)/);
+});
+
+test('page suivie d’autres résultats : le dernier groupe peut différer en UID', () => {
+  const ref = [person('ins_0000001', 0.9), person('ins_0000002', 0.8), person('ins_0000003', 0.8)];
+  const cand = [person('ins_0000001', 0.9), person('ins_0000003', 0.8), person('ins_0000004', 0.8)];
+  const report = compareOne(
+    searchCase({ bodyBase64: pageDe(ref, { total: 10, size: 3, page: 1 }) }),
+    searchCase({ bodyBase64: pageDe(cand, { total: 10, size: 3, page: 1 }) }),
+  );
+  assert.equal(report.ok, true, formatReport(report));
+  assert.equal(report.cases[0].tolerance.groupes_de_bord_tronques[0].groupe, 1);
+});
+
+test('groupe de bord : effectif ou clé différents, groupe intérieur, contenu commun ou page complète restent des écarts', () => {
+  const ref = [person('ins_0000001', 0.9), person('ins_0000002', 0.8), person('ins_0000003', 0.8)];
+  const comparer = (cand, pagination, candPagination = pagination) =>
+    compareOne(searchCase({ bodyBase64: pageDe(ref, pagination) }), searchCase({ bodyBase64: pageDe(cand, candPagination) }));
+  const suivie = { total: 10, size: 3, page: 1 };
+
+  // Effectif du dernier groupe différent (une clé 0.85 s'intercale).
+  const effectif = comparer([person('ins_0000001', 0.9), person('ins_0000005', 0.85), person('ins_0000003', 0.8)], suivie);
+  assert.equal(effectif.ok, false);
+  assert.equal(effectif.failures[0].category, 'exa.ordre');
+
+  // Clé du dernier groupe différente : même effectif, autre score.
+  const cle = comparer([person('ins_0000001', 0.9), person('ins_0000002', 0.7), person('ins_0000006', 0.7)], suivie);
+  assert.equal(cle.ok, false);
+
+  // Groupe intérieur (le premier d'une page 1) : ses UID restent exigés.
+  const interieur = compareOne(
+    searchCase({ bodyBase64: pageDe([person('ins_0000001', 0.9), person('ins_0000002', 0.9), person('ins_0000003', 0.8)], suivie) }),
+    searchCase({ bodyBase64: pageDe([person('ins_0000001', 0.9), person('ins_0000007', 0.9), person('ins_0000003', 0.8)], suivie) }),
+  );
+  assert.equal(interieur.ok, false);
+
+  // Une personne présente des deux côtés garde exactement son contenu.
+  const commun = comparer([person('ins_0000001', 0.9), person('ins_0000003', 0.8, { sex: 'M' }), person('ins_0000004', 0.8)], suivie);
+  assert.equal(commun.ok, false);
+
+  // Un UID rendu deux fois dans le groupe de bord n'est pas un membre de l'ex aequo.
+  const doublon = comparer([person('ins_0000001', 0.9), person('ins_0000003', 0.8), person('ins_0000003', 0.8)], suivie);
+  assert.equal(doublon.ok, false);
+
+  // Page qui porte tout le résultat (total = taille rendue) : rien n'est tronqué.
+  const complete = comparer([person('ins_0000001', 0.9), person('ins_0000003', 0.8), person('ins_0000004', 0.8)], { total: 3, size: 10, page: 1 });
+  assert.equal(complete.ok, false);
+});
+
+test('page de scroll suivante : son premier groupe prolonge la page précédente', () => {
+  const ref = [person('ins_0000021', 0.8), person('ins_0000022', 0.8), person('ins_0000023', 0.5)];
+  const cand = [person('ins_0000024', 0.8), person('ins_0000021', 0.8), person('ins_0000023', 0.5)];
+  // `deces-backend` rend page 1 et la taille par défaut sur une page de scroll :
+  // seul le chemin (`scrollId=`) dit qu'elle suit d'autres résultats.
+  const pagination = { total: 9, size: 20, page: 1 };
+  const chemin = '/deces/api/v1/search?scroll=1m&scrollId=CURSEUR';
+  const suite = compareOne(
+    searchCase({ method: 'GET', path: chemin, bodyBase64: pageDe(ref, pagination) }),
+    searchCase({ method: 'GET', path: chemin, bodyBase64: pageDe(cand, pagination) }),
+  );
+  assert.equal(suite.ok, true, formatReport(suite));
+  const premiere = compareOne(
+    searchCase({ method: 'GET', path: '/deces/api/v1/search?sex=F&size=3&scroll=1m', bodyBase64: pageDe(ref, pagination) }),
+    searchCase({ method: 'GET', path: '/deces/api/v1/search?sex=F&size=3&scroll=1m', bodyBase64: pageDe(cand, pagination) }),
+  );
+  assert.equal(premiere.ok, false);
+});
+
+// analysis-d (F-c) : un délai client dépassé côté surch, la référence ayant
+// répondu, est une latence (catégorie distincte), jamais un accord ; une
+// référence coupée garde la règle d'avant (flux de référence tronqué).
+const aggCase = (overrides = {}) => ({
+  id: 'agg_post_sex_lastname_day',
+  kind: 'agg',
+  method: 'POST',
+  path: '/deces/api/v1/agg',
+  status: 200,
+  headers: { 'content-type': 'application/json; charset=utf-8' },
+  bodyBase64: b64(aggResponse()),
+  ms: 4774,
+  ...overrides,
+});
+const delaiSurch = (overrides = {}) => aggCase({ status: 0, headers: {}, bodyBase64: '', ms: 120002, truncated: true, note: 'délai dépassé', ...overrides });
+
+test('analysis-d F-c : délai client dépassé côté surch → catégorie latence, écart rapporté, jamais un accord', () => {
+  assert.equal(DELAI_CLIENT_DEFAUT_MS, 120000);
+  const report = compareOne(aggCase(), delaiSurch());
+  assert.equal(report.ok, false);
+  const echec = report.failures[0];
+  assert.equal(echec.category, 'latence');
+  assert.match(echec.message, /délai client dépassé côté surch : 120002 ms ≥ 120000 ms \(délai par défaut du rejeu\) ; référence 200 en 4774 ms/);
+  assert.deepEqual(echec.latence, { ms: 120002, timeout_ms: 120000, delai_explicite: false, reference_status: 200, reference_ms: 4774 });
+  assert.equal(report.summary.parCategorie.latence, 1);
+  assert.equal(report.summary.parCategorie['flux.tronque'], undefined);
+});
+
+test('analysis-d F-c : le délai explicite du cas (timeoutMs) borne la latence ; un plantage ou une référence coupée restent flux.tronque', () => {
+  // Délai du cas à 300 s : coupé à 120 s, ce n'est pas le délai du cas qui a coupé.
+  assert.equal(compareOne(aggCase(), delaiSurch({ timeoutMs: 300000 })).failures[0].category, 'flux.tronque');
+  const explicite = compareOne(aggCase(), delaiSurch({ timeoutMs: 300000, ms: 300003 })).failures[0];
+  assert.equal(explicite.category, 'latence');
+  assert.equal(explicite.latence.delai_explicite, true);
+  assert.match(explicite.message, /\(délai du cas\)/);
+  // Connexion coupée (moteur tué) au-delà du délai : un plantage, pas une latence.
+  assert.equal(compareOne(aggCase(), delaiSurch({ note: 'fetch failed', ms: 130000 })).failures[0].category, 'flux.tronque');
+  // Statut non nul (flux coupé en cours de corps) : règle d'avant.
+  assert.equal(compareOne(aggCase(), aggCase({ truncated: true, ms: 130000 })).failures[0].category, 'flux.tronque');
+  // Référence coupée par le délai, surch aussi : flux de référence tronqué (VM C, inchangé).
+  const deux = compareOne(delaiSurch({ ms: 120001 }), delaiSurch()).failures[0];
+  assert.equal(deux.category, 'flux.tronque');
+  assert.equal(deux.message, 'flux de référence tronqué');
+  assert.equal(delaiClientDepasse(delaiSurch()), 120000);
+  assert.equal(delaiClientDepasse(delaiSurch({ ms: 119999 })), null);
+  assert.equal(delaiClientDepasse(null), null);
+  assert.equal(delaiClientDepasse(delaiSurch({ status: 200 })), null);
 });
