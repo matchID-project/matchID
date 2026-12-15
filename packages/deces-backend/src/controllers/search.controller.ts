@@ -294,10 +294,17 @@ export class SearchController extends Controller {
       try {
         await this.handleFile(request, isAdmin ? undefined : proofDir);
       } catch (error) {
-        if (!(error instanceof multer.MulterError) || error.code !== 'LIMIT_FILE_SIZE') throw error;
+        if (!(error instanceof multer.MulterError)) throw error;
         // Multer removes the partial disk upload before propagating the limit error.
-        this.setStatus(413);
-        return { msg: 'PDF exceeds 100 MB' };
+        if (error.code === 'LIMIT_FILE_SIZE') {
+          this.setStatus(413);
+          return { msg: 'PDF exceeds 100 MB' };
+        }
+        if (['LIMIT_FIELD_COUNT', 'LIMIT_FIELD_VALUE', 'LIMIT_PART_COUNT'].includes(error.code)) {
+          this.setStatus(413);
+          return { msg: 'Correction form exceeds multipart limits' };
+        }
+        throw error;
       }
       const date = new Date(Date.now()).toISOString()
       const bytes = forge.random.getBytesSync(24);
@@ -426,7 +433,11 @@ export class SearchController extends Controller {
       },
       filename: (_, __, cb) => cb(null, `${randomUUID()}.pdf`)
     });
-    const parse = dir ? multer({ storage, limits: { files: 1, fileSize: maxProofBytes } }).any() : multer().none();
+    // Admin reviews can include multiple correction IDs, each with a JSON value.
+    const limits = { fields: 64, fieldSize: 16 * 1024, parts: 66 };
+    const parse = dir
+      ? multer({ storage, limits: { ...limits, files: 1, fileSize: maxProofBytes } }).any()
+      : multer({ limits }).none();
     return new Promise((resolve, reject) => {
       parse(request, request.res, error => {
         if (error) return reject(error);

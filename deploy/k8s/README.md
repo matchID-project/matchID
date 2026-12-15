@@ -161,25 +161,37 @@ and proofs storage secrets, restores the selected snapshot, smokes
 over to `TRAEFIK_LB_IP_PROD` in DNS-only mode, and verifies S3/New Relic log
 delivery before the release job passes.
 
-Before replacing the production backend pod, pause bulk submissions, drain
-queued and active work, and leave completed results available through their
-download retention window. Bulk files use an encryption IV generated at
-process startup. After rollout, verify a fresh bulk upload through download.
+`make -C deploy/k8s apply-prod` resolves the same content versions from the
+local checkout and checks their registry manifests before applying any secrets.
+Drain bulk work before every backend replacement as described in the first
+step below. Use the full release workflow for the correction attachment cutover.
 
 ### Correction attachment cutover
 
-1. Block new `POST /deces/api/v1/id/{id}` requests at ingress, including
+1. Pause bulk submissions, drain queued and active work, and leave completed
+   results available through their download retention window. Bulk files use
+   an encryption IV generated at process startup. Keep submissions paused
+   through the last backend restart.
+2. Block new `POST /deces/api/v1/id/{id}` requests at ingress, including
    authenticated admin reviews, and suspend any clients with direct backend
    access. Leave the old pod running and wait for every in-flight correction
-   and review to finish. Keep the block in place through retrieval verification.
+   and review to finish. Restrict access to the proofs and temporary upload
+   trees to trusted writers and suspend other filesystem writers during
+   migration. Keep the block in place through retrieval verification.
    The hardened backend also supports `CORRECTION_WRITES_PAUSED=true` in
    `deces-backend-secrets` at process startup. It returns HTTP 503 for both
    writes while reads stay available. Use the ingress block for the first
    cutover so enabling maintenance cannot recreate the old pod.
-2. With writes drained, take the final inventory on the old pod. Use a
+3. Check free space on the `deces-backend-data` PVC at `/data` with `df -h /data`
+   from a container that mounts it. Allow for migrated PDFs, peak bulk job
+   files and new correction uploads on the shared 20 GiB volume. Check free
+   space at the migration destination too if the old pod uses separate storage.
+   With writes drained, take the final inventory on the old pod. Use a
    restricted directory for the inventory and a pre-migration copy of the
-   proofs tree. The tool reports counts on stderr and writes correction IDs
-   and SHA-256 hashes of recoverable or already stored PDFs to stdout.
+   proofs tree. Keep the original reference mapping and legacy PDF bytes in
+   an off-pod recovery copy. The tool reports counts on stderr and writes
+   correction IDs and SHA-256 hashes of recoverable or already stored PDFs to
+   stdout.
 
    ```sh
    umask 077
@@ -187,26 +199,48 @@ process startup. After rollout, verify a fresh bulk upload through download.
      < deploy/k8s/scripts/migrate-legacy-proofs.cjs > proofs-before.jsonl
    ```
 
-3. On that same pod, repeat the command with `node - migrate` and save stdout
+4. On that same pod, repeat the command with `node - migrate` and save stdout
    as `proofs-after.jsonl`. The tool accepts legacy temporary uploads only from
    the old Multer temp directory with the generated filename and a PDF header.
    It copies recoverable PDFs under their person's directory and replaces each
    correction JSON with its volume-relative reference. Compare the sorted
    inventories to confirm every PDF retained its bytes. Review the skipped and
    unavailable counts before proceeding. Unexpected losses hold the cutover.
-4. Run or wait for the proofs backup, then check the migrated tree against
+5. Run or wait for the proofs backup, then check the migrated tree against
    the configured bucket and branch. From the backup environment, use
    `rclone check /data/proofs "$target" --one-way --download` with the backup's
    root-marker exclusions. Confirm that every referenced PDF and its correction
    JSON match the backup.
-5. Roll out the hardened backend with writes still blocked. From the new pod
-   or its port-forward, fetch `/deces/api/v1/updates/proof/{personId}-{updateId}`
+6. After verifying the off-pod backup, confirm both content-version manifests
+   have been published and dispatch **Release Prod** with `release_kind`
+   `app_and_data` and the reviewed application SHA as `app_ref`. The workflow
+   checks both manifests before accessing the cluster. Keep writes blocked
+   throughout the rollout. To pause writes in the replacement as well, set the
+   Actions variable `CORRECTION_WRITES_PAUSED` to `true` before dispatch and
+   confirm both a user submission and an admin review return HTTP 503 there.
+7. From the new pod or its port-forward, fetch
+   `/deces/api/v1/updates/proof/{personId}-{updateId}`
    for each inventory entry. Require HTTP 200 and compare the downloaded SHA-256
    to the recorded value. After those checks pass, restore correction and review
-   traffic and verify a new write. If using the backend flag, remove it from the
-   secret and restart the hardened pod before reopening traffic.
+   traffic and verify a new write. If using the backend flag, run
+   `make -C deploy/k8s backend-secrets NAMESPACE=matchid-prod CORRECTION_WRITES_PAUSED=false`
+   to clear the pause and restart the hardened pod before reopening traffic.
+   Clear the Actions variable for future releases as well. Resume bulk
+   submissions after the final restart and verify a fresh upload through download.
 
-Correction PDF uploads are limited to 100 MB (100,000,000 bytes) on the backend.
+The legacy image cannot read migrated relative PDF references. To return to
+that image, keep writes frozen and restore the original correction JSON and
+legacy PDF bytes together at the original paths from the recovery copy.
+
+The backend uses umask `0002` to let the restore account write into proof
+directories that inherit GID `65532`. This also permits group writes to new
+bulk files. The Kubernetes init container currently sets existing data modes
+to `0777`. Before cutover, check the restore account's effective groups, the
+numeric GID mapping and which workloads or host accounts can access the volume.
+Limit access to trusted writers.
+
+The backend accepts one PDF of up to 100 MB (100,000,000 bytes) per correction.
+Multipart correction and review forms accept up to 64 text fields of 16 KiB each.
 
 Prod DNS cutover uses `CDN_DNS_TOKEN` with Cloudflare `Zone:DNS:Edit` and
 `Zone:Read` on `matchid.io`; `CDN_TOKEN` is kept for cache purge.
