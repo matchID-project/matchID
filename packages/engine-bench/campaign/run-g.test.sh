@@ -112,7 +112,7 @@ for (const engine of ['es', 'surch']) {
       writeFileSync(`${io}.next`, `8:0 wbytes=${8192 * n} rbytes=${9000 + n * (n + 1) * 256} rios=${n}\n253:0 rbytes=${6000 + n * 1024} dbytes=8192\n`);
       renameSync(`${io}.next`, io);
       if (n === 3) idleTimers.set(id, setInterval(() => increment(20000), 50));
-      res.end(JSON.stringify({ took: 39, hits: { total: { value: code === 'second' && engine === 'surch' ? 2 : 1 },
+      res.end(JSON.stringify({ took: 39, hits: { total: { value: code === 'second' && engine === 'surch' ? 2 : 1, relation: 'eq' },
         hits: [{ _id: 'ZZRUNGFIXTUREFIRST' }] } }));
     }, 42);
   }).listen(0, '127.0.0.1');
@@ -182,7 +182,7 @@ if run_case full; then
       .parity.equal == 2 and .parity.mismatched == 1 and .parity.incomplete == 0
       and .families.unknown.bodies == 1 and .families["GET /search"].cpu_us.bodies == 2
       and .weighted_median.cpu_us.share == 0.75 and .weighted_median.cpu_us.surch_over_es > 1
-      and all(.containers[]; .memory_peak_bytes == 321000 and .oom_count == 0 and .restarts == 0 and .timeouts == 0))
+      and all(.containers[]; .memory_peak_bytes == 321000 and .oom_count == null and .oom_killed == false and .restarts == 0 and .timeouts == 0))
       and all(.envelopes.P3, .envelopes.P1t; .parity == null and .families.unknown.wall_ms.surch > 0)
       and .cold_read_bytes == 36864
       and all(.envelopes[].containers[]; .measured_requests == 9 and .cold.requests == 3 and .cold.read_bytes == 6144
@@ -221,7 +221,7 @@ fi
 
 if G_ES_ENVELOPES='P1:1:4g:2g' G_SURCH_ENVELOPES='P1:1:4g P3:2:2g' T_READY=2 run_case failures \
   && jq -e '.envelopes.P1.containers.es.stop_reason == "not_ready"
-      and (.envelopes.P1.containers.surch | .stop_reason == "oom" and .oom_killed and .oom_count == 1)
+      and (.envelopes.P1.containers.surch | .stop_reason == "oom" and .oom_killed and .oom_count == null)
       and (.envelopes.P3.containers.surch | .stop_reason == "complete" and .cold.requests == 3 and .measured_requests == 9)' \
     "$BENCH_OUT/g-summary.json" >/dev/null; then
   ok "échecs de santé et OOM enregistrés, enveloppe suivante mesurée"

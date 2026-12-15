@@ -27,7 +27,7 @@
 // « N mismatch » pour que la recette du plan soit lisible telle quelle.
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { lstat, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
 const args = process.argv.slice(2);
@@ -104,7 +104,8 @@ async function inputsRoot(dir) {
 
 const manifestPath = resolve(manifestArg);
 const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
-const root = await inputsRoot(resolve(dirArg));
+const strictTree = flags.has('--strict-tree');
+const root = strictTree ? resolve(dirArg) : await inputsRoot(resolve(dirArg));
 
 const entries = (manifest.files || []).map((f) => ({ ...f, required: true, kind: 'file' }));
 if (manifest.corpus && !flags.has('--no-corpus')) {
@@ -114,6 +115,21 @@ if (manifest.corpus && !flags.has('--no-corpus')) {
 const mismatches = [];
 let checked = 0;
 let bytes = 0;
+
+if (strictTree) {
+  const allowed = new Set(['manifest.json', ...entries.map(({ path }) => path)]);
+  async function inspectTree(dir, prefix) {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const relative = prefix + entry.name;
+      if (entry.isDirectory()) await inspectTree(join(dir, entry.name), relative + '/');
+      else if (!entry.isFile() || !allowed.has(relative)) {
+        mismatches.push({ path: relative, reason: 'unlisted or non-regular input' });
+      }
+    }
+  }
+  if (!(await lstat(root)).isDirectory() || (await lstat(manifestPath)).isSymbolicLink()) throw new Error('Invalid input root or manifest');
+  await inspectTree(root, '');
+}
 
 // Charge utile d'outillage : elle vit à la racine du bundle côté workstation,
 // et à la racine des entrées sur la VM (k8s livre `toolchain.tar.zst` à côté de
@@ -146,7 +162,7 @@ for (const entry of entries) {
   checked += 1;
   let info;
   try {
-    info = await stat(path);
+    info = await (strictTree ? lstat(path) : stat(path));
   } catch {
     mismatches.push({ path: entry.path, reason: 'absent' });
     if (!quiet) process.stdout.write(`absent    ${entry.path}\n`);

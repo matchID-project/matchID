@@ -224,7 +224,7 @@ transitions_open() {
 
 emit_container() {
   local name=$1 dir=$2 mem_current mem_peak mem_max anon=0 file=0 shmem=0 kernel=0 pgmajfault=0
-  local oom=0 oom_kill=0 max_events=0 k v usage=0 throttled=0 psome=0 pfull=0 cpuset=''
+  local oom=null oom_kill=null max_events=0 k v usage=0 throttled=0 psome=0 pfull=0 cpuset=''
   local transition_before transition_after transition
   transition_before=$(transition_of "$name")
   # Les fichiers sans lesquels la ligne ne dit rien de vrai : leur absence est

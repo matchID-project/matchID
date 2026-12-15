@@ -6,9 +6,9 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { lireNdjson } from './realq.mjs';
-import { postSearch, timedSearchUrl } from './timed-search.mjs';
+import { cacheEvidence, cacheReady, cacheSnapshot, postSearch, searchResult, timedSearchUrl } from './timed-search.mjs';
 
-const PASSES = 3;
+export const PASSES = 3;
 const KINDS = ['slow', 'total_mismatch', 'median'];
 const FAMILY = /^(?:GET \/id\/:id *|GET \/search(?: (?:\+?(?:fuzziness|prefix|range|rawsort|deep)(?:\+(?:fuzziness|prefix|range|rawsort|deep))*)?)?)$/;
 const key = ({ kind, i }) => `${kind}:${i}`;
@@ -53,7 +53,19 @@ async function measure([file, out, meta, engine, envelope, url, index, dir, idle
   const bodies = await readBodies(file);
   const endpoint = timedSearchUrl(url, index);
   const usage = () => cgroupValue(dir, 'cpu.stat', /^usage_usec (\d+)$/m);
-  const report = { stop_reason: 'complete', background_cpu_us_per_ms: null, warmup_timeouts: 0, memory_peak_bytes: null };
+  const phases = ['cold', '0', '1', '2', '3'];
+  const report = { stop_reason: 'complete', background_cpu_us_per_ms: null, warmup_timeouts: 0, memory_peak_bytes: null,
+    passes: Object.fromEntries(phases.map((pass) => [pass, {
+      expected: bodies.length, attempted: 0, successful: 0, statuses: {}, invalid_responses: 0, timeouts: 0,
+    }])),
+    cgroup_limits: {
+      cpu_max: readLimit('cpu.max'), memory_max: readLimit('memory.max'),
+      memory_swap_max: readLimit('memory.swap.max'), cpuset_cpus_effective: readLimit('cpuset.cpus.effective'),
+    },
+  };
+  function readLimit(name) {
+    try { return readFileSync(join(dir, name), 'utf8').trim() || null; } catch { return null; }
+  }
   const coldRows = [];
   const peak = () => {
     const bytes = cgroupValue(dir, 'memory.peak', /^(\d+)\s*$/);
@@ -108,6 +120,13 @@ async function measure([file, out, meta, engine, envelope, url, index, dir, idle
         let response;
         try { response = JSON.parse(responseText); } catch { /* Payloads and parser errors stay private. */ }
         timedOut ||= response?.timed_out === true;
+        const invalidResponse = status === 200 && !timedOut && !searchResult(response);
+        const tally = report.passes[pass];
+        tally.attempted++;
+        tally.statuses[status] = (tally.statuses[status] ?? 0) + 1;
+        tally.invalid_responses += Number(invalidResponse);
+        tally.timeouts += Number(timedOut);
+        tally.successful += Number(status === 200 && !timedOut && !invalidResponse);
         peak();
         if (pass === 0) {
           report.warmup_timeouts += Number(timedOut);
@@ -117,7 +136,7 @@ async function measure([file, out, meta, engine, envelope, url, index, dir, idle
             engine, envelope, pass, ...labels, wall, status,
             cpu_delta: after !== null && after >= before ? after - before : null,
             ...(role === 'h' ? {} : { total: number(typeof total === 'number' ? total : total?.value) }),
-            took: number(response?.took), timedOut,
+            took: number(response?.took), timedOut, invalid_response: invalidResponse,
           };
           if (pass === 'cold') {
             row.read_bytes = readAfter !== null && readAfter >= readBefore ? Number(readAfter - readBefore) : null;
@@ -129,14 +148,16 @@ async function measure([file, out, meta, engine, envelope, url, index, dir, idle
           if (pass === 'cold' && row.read_bytes === null) return 'io_stat_unavailable';
         }
         if (budgetLimited && signal.aborted) return 'budget';
+        if (role === 'h' && timedOut) return 'timeout';
       }
     }
     return 'complete';
   }
 
-  const coldStatus = await replay(['cold']);
+  const beforeCache = role === 'h' ? await cacheSnapshot(url, index, engine) : null;
+  const coldStatus = beforeCache && !cacheReady(engine, beforeCache) ? 'cache_policy_invalid' : await replay(['cold']);
   // Mesurer le bruit de fond après le premier accès et avant la chauffe.
-  const idleStatus = coldRows.length > 0 ? await sampleBackground() : coldStatus;
+  const idleStatus = coldStatus === 'complete' ? await sampleBackground() : coldStatus;
   for (const row of coldRows) writeMeasurement(row);
   report.stop_reason = coldStatus === 'complete' ? idleStatus : coldStatus;
   if (report.stop_reason === 'complete') {
@@ -155,11 +176,19 @@ async function measure([file, out, meta, engine, envelope, url, index, dir, idle
       else report.stop_reason = performance.now() >= deadline ? 'budget' : 'count_mismatch';
     }
   }
+  if (role === 'h') {
+    const afterCache = await cacheSnapshot(url, index, engine, { settings: false });
+    report.cache = cacheEvidence(engine, beforeCache, afterCache);
+    if (!report.cache.valid) report.stop_reason = 'cache_policy_invalid';
+  }
+  if (report.stop_reason === 'complete' && Object.values(report.passes).some((pass) => pass.successful !== pass.expected)) {
+    report.stop_reason = 'partial_coverage';
+  }
   peak();
   writeFileSync(meta, JSON.stringify(report));
 }
 
-function median(values) {
+export function median(values) {
   if (!values.length) return null;
   const sorted = values.toSorted((a, b) => a - b);
   return (sorted[Math.floor((sorted.length - 1) / 2)] + sorted[Math.floor(sorted.length / 2)]) / 2;
@@ -193,7 +222,7 @@ function coldStatistics(rows, families) {
     read_bytes: readDeltas.length ? readDeltas.reduce((sum, bytes) => sum + bytes, 0) : null,
     read_samples: readDeltas.length,
     families: Object.fromEntries(families.map((family) => {
-      const successful = (byFamily.get(family) ?? []).filter((row) => !row.timedOut && row.status >= 200 && row.status < 300);
+      const successful = (byFamily.get(family) ?? []).filter((row) => !row.timedOut && !row.invalid_response && row.status === 200);
       return [family, Object.fromEntries([...metrics, 'read_bytes'].map((metric) => {
         const values = successful.map((row) => row[metric]).filter(Number.isFinite).sort((a, b) => a - b);
         return [metric, { median: median(values), p95: values[Math.ceil(values.length * 0.95) - 1] ?? null, samples: values.length }];
@@ -221,7 +250,7 @@ async function summarize([file, measurements, containers, out, role = 'g']) {
       const byPass = Array.from({ length: PASSES }, (_, i) => engines.map((engine) =>
         observed.find((row) => row.pass === i + 1 && row.engine === engine)));
       const completed = byPass.filter((pair) => pair.every((row) =>
-        row && !row.timedOut && (role === 'h' ? row.status === 200 : row.status > 0)));
+        row && !row.timedOut && !row.invalid_response && (role === 'h' ? row.status === 200 : row.status > 0)));
       const comparable = engines.length === 2 ? completed.filter((pair) => pair.every((row) => row.status >= 400 || row.total !== null)
         || pair[0].status !== pair[1].status) : [];
       const mismatch = comparable.filter(([es, surch]) => es.status !== surch.status || es.total !== surch.total).length;

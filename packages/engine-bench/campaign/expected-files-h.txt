@@ -7,6 +7,7 @@ sampler.ndjson
 memoire.json
 caps.json
 manifest-check.json
+image-identity.json
 surch-env.json
 cache-vidages.txt
 counts.json
@@ -18,5 +19,7 @@ h-cpu.jsonl
 h-summary.json
 h-parity.json
 h-msearch.jsonl
+h-p1-es.json
+h-p1-surch.json
 h-throughput-es.json
 h-throughput-surch.json

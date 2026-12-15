@@ -132,13 +132,19 @@ test('archive docker save réelle : les diff_ids sont ceux qu’expose docker', 
   let image = null;
   let identite = null;
   const ecartes = [];
+  let platform = [];
+  try {
+    const version = execFileSync('docker', ['version', '--format', '{{.Server.APIVersion}}'], { encoding: 'utf8', stdio: 'pipe' });
+    const [major, minor] = version.trim().split('.').map(Number);
+    if (major > 1 || major === 1 && minor >= 48) platform = ['--platform', 'linux/amd64'];
+  } catch { /* Docker is optional for this test. */ }
   for (const candidat of candidates) {
     try {
       execFileSync('docker', ['image', 'inspect', '--format', '{{.Id}}', candidat], { stdio: 'pipe' });
     } catch {
       continue; // image absente
     }
-    execFileSync('docker', ['save', '--platform', 'linux/amd64', '-o', fichier, candidat], { stdio: 'pipe' });
+    execFileSync('docker', ['save', ...platform, '-o', fichier, candidat], { stdio: 'pipe' });
     const essai = await identiteArchive(fichier);
     if (!essai.platform || !essai.manifest_digest?.startsWith('sha256:')) {
       ecartes.push(candidat);
