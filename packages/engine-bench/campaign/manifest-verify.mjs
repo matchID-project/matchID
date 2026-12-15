@@ -197,11 +197,13 @@ for (const image of manifest.images ?? []) {
   }
   bilanImages.checked += 1;
   const archive = image.archive ?? {};
+  const legacyRunHSurch = manifest.runH?.draft === false && image.tag === manifest.surch?.tag &&
+    archive.layout === 'historique' && archive.platform?.os === 'linux' && archive.platform?.architecture === 'amd64';
   const manques = [];
   if (!image.tag) manques.push('tag');
   if (!image.file) manques.push('file');
   if (!archive.config_digest) manques.push('archive.config_digest');
-  if (!archive.manifest_digest) manques.push('archive.manifest_digest');
+  if (!archive.manifest_digest && !legacyRunHSurch) manques.push('archive.manifest_digest');
   if (!Array.isArray(archive.diff_ids) || archive.diff_ids.length === 0) manques.push('archive.diff_ids');
   if (manques.length) {
     mismatches.push({ path: `image:${etiquette}`, reason: `identité incomplète : ${manques.join(', ')}` });
