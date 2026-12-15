@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { Readable, Transform, pipeline, finished } from 'stream';
 import fs from 'fs';
 import { Queue, Worker, Job, QueueEvents } from 'bullmq';
-import { RequestInput } from './models/requestInput';
+import { bulkSearchFields, RequestInput } from './models/requestInput';
 import { buildRequest } from './buildRequest';
 import { runBulkRequest } from './runRequest';
 import { sendJobUpdate } from './mail';
@@ -22,12 +22,13 @@ import type { SearchAccessLog } from './searchAccessLog';
 
 import timer from './timer';
 import { buildRedisConnectionOptions } from './redisClient';
+import { bulkCaptureEnabled, captureBlock, selectBulkCapture, type BulkCaptureOptions } from './bulkCapture';
 
 const timerRunBulkRequest = timer(runBulkRequest, 'runBulkRequest', 1);
+const BULK_CHUNK_SIZE = 50;
+const DEFAULT_BULK_BLOCK = {scope: ['name', 'birthDate'], minimum_match: 1, should: true};
 
-export const validFields: string[] = ['q', 'firstName', 'lastName', 'legalName', 'sex', 'birthDate', 'birthCity', 'birthLocationCode', 'birthPostalCode', 'birthDepartment', 'birthCountry',
-'birthGeoPoint', 'deathDate', 'deathCity', 'deathLocationCode', 'deathPostalCode', 'deathDepartment', 'deathCountry', 'deathGeoPoint', 'deathAge', 'lastSeenAliveDate', 'source',
-'size', 'fuzzy', 'block'];
+export { bulkSearchFields as validFields };
 const validFieldsForColumnsCount = ['firstName', 'lastName', 'legalName', 'sex', 'birthDate', 'birthCity', 'birthLocationCode', 'birthPostalCode', 'birthDepartment', 'birthCountry',
 'birthGeoPoint', 'deathDate', 'deathCity', 'deathLocationCode', 'deathPostalCode', 'deathDepartment', 'deathCountry', 'deathGeoPoint', 'deathAge', 'lastSeenAliveDate']
 
@@ -176,7 +177,7 @@ export const processCsv =  async (job: Job<any>, jobFile: JobInput): Promise<any
   const mapField:MapField = {};
   const jobId = crypto.createHash('sha256').update(job.data.randomKey).digest('hex');
 
-  validFields.forEach(key => mapField[job.data[key] || key] = key );
+  bulkSearchFields.forEach(key => mapField[job.data[key] || key] = key );
 
   const csvOptions: any = {
     objectMode: true,
@@ -266,11 +267,22 @@ export const buildJobInput = (job: Job<any>): JobInput => {
   };
 };
 
-export const processChunk = async (chunk: any[], candidateNumber: number, params: BulkSearchParams): Promise<any[]> => {
+export const processChunk = async (
+  chunk: any[], candidateNumber: number, params: BulkSearchParams,
+  capture?: {selected?: boolean; job: () => BulkCaptureOptions},
+): Promise<any[]> => {
   const bulkRequest = buildBulkSearchRequest(chunk, params);
 
   try {
-    const result =  await timerRunBulkRequest(bulkRequest);
+    const result = await timerRunBulkRequest(bulkRequest, undefined, capture ? () => ({
+      job: {
+        ...capture.job(),
+        dateFormatA: params.dateFormatA,
+        candidateNumber,
+        pruneScore: params.pruneScore,
+      },
+      rows: chunk,
+    }) : true, capture?.selected);
     if (result && result.responses && result.responses.length > 0) {
       return result.responses.map((item: ResultRawES, idx: number) => {
         if (item.hits.hits.length > 0) {
@@ -300,12 +312,22 @@ export const processChunk = async (chunk: any[], candidateNumber: number, params
 }
 
 new Worker('chunks', async (chunkJob: Job) => {
-  return await processChunk(chunkJob.data.chunk, chunkJob.data.candidateNumber, {
-    dateFormatA: chunkJob.data.dateFormatA,
-    pruneScore: chunkJob.data.pruneScore,
-    candidateNumber: chunkJob.data.candidateNumber,
-    esIndex: chunkJob.data.esIndex
-  });
+  const {data} = chunkJob;
+  return await processChunk(data.chunk, data.candidateNumber, {
+    dateFormatA: data.dateFormatA,
+    pruneScore: data.pruneScore,
+    candidateNumber: data.candidateNumber,
+    esIndex: data.esIndex,
+  }, bulkCaptureEnabled ? {
+    selected: data.captureSelected,
+    // Chunks already queued may still use the original option fields.
+    job: () => ({
+      chunkSize: data.chunkSize ?? BULK_CHUNK_SIZE,
+      requestedChunkSize: data.requestedChunkSize,
+      ...data.captureJob,
+      estimatedLineBreaks: data.captureJob?.estimatedLineBreaks ?? data.captureJob?.totalRows,
+    }),
+  } : undefined);
 }, {
   connection: buildRedisConnectionOptions(),
   concurrency: Number(process.env.BACKEND_CHUNK_CONCURRENCY || 1)
@@ -341,6 +363,7 @@ export class ProcessStream extends Transform {
   candidateNumber: number;
   pruneScore: number;
   esIndex: string;
+  private captureJob?: BulkCaptureOptions;
 
   constructor(job: Job<any>, mapField: MapField, options: any = {}) {
     // init Transform
@@ -350,7 +373,7 @@ export class ProcessStream extends Transform {
     this.mapField = mapField;
     this.batch = [];
     this.batchNumber = 0;
-    this.batchSize = 50;
+    this.batchSize = BULK_CHUNK_SIZE;
     this.processedRows = 0;
     this.sourceLineNumber = 1;
     this.totalRows = this.job.data.totalRows;
@@ -430,13 +453,40 @@ export class ProcessStream extends Transform {
 
   async processBatch(): Promise<void> {
     const jobId = `${this.job.id}-${this.batchNumber++}`;
+    const captureSelected = bulkCaptureEnabled ? selectBulkCapture() : undefined;
+    if (captureSelected && !this.captureJob) {
+      const mappedFields = this.inputHeaders
+        .map(header => this.mapField[header])
+        .filter(field => bulkSearchFields.some(known => known === field));
+      const requestedChunkSize = this.job.data.chunkSize;
+      let block: unknown = DEFAULT_BULK_BLOCK;
+      if (this.job.data.block) {
+        try {
+          block = JSON.parse(this.job.data.block);
+        } catch {
+          // A malformed default can be unused when all rows supply a block.
+          block = undefined;
+        }
+      }
+      this.captureJob = {
+        estimatedLineBreaks: this.totalRows,
+        mappedFields: [...new Set(mappedFields)],
+        unmappedColumns: this.inputHeaders.length - mappedFields.length,
+        chunkSize: this.batchSize,
+        requestedChunkSize: typeof requestedChunkSize === 'number' || typeof requestedChunkSize === 'string'
+          ? Number(requestedChunkSize) : undefined,
+        block: captureBlock(block),
+      };
+    }
     const job = await chunkQueue
       .add(jobId, {
         chunk: this.batch.map((r: any) => this.toRequest(r)),
         dateFormatA: this.dateFormatA,
         pruneScore: this.pruneScore,
         candidateNumber: this.candidateNumber,
-        esIndex: this.esIndex
+        esIndex: this.esIndex,
+        ...(captureSelected !== undefined && {captureSelected}),
+        ...(captureSelected && {captureJob: this.captureJob}),
       }, {
         attempts: 2,
         jobId,
@@ -469,11 +519,7 @@ export class ProcessStream extends Transform {
       ? request.block
       : this.job.data.block
       ? JSON.parse(this.job.data.block)
-      : {
-        scope: ['name', 'birthDate'],
-        'minimum_match': 1,
-        should: true
-      };
+      : DEFAULT_BULK_BLOCK;
     return request;
   }
 }
@@ -481,6 +527,20 @@ export class ProcessStream extends Transform {
 interface Options {
   [Key: string]: any;
 }
+
+// Preserve the upload's progress estimate. CR and LF are counted separately,
+// including the header and any line breaks within quoted CSV fields.
+export const countEstimatedLineBreaks = (buffer: Buffer): number => {
+  let count = 0;
+  for (const separator of ['\r', '\n']) {
+    let offset = buffer.indexOf(separator);
+    while (offset !== -1) {
+      count++;
+      offset = buffer.indexOf(separator, offset + 1);
+    }
+  }
+  return count;
+};
 
 workerJobs.on('completed', async (job: Job) => {
     await sendJobUpdate(job.data.user, "L'appariement est terminé", job.data.randomKey);
@@ -514,24 +574,8 @@ export const csvHandle = async (request: Request, options: Options, accessLog?: 
   const jobsActive = await jobQueue.getJobs(['active', 'prioritized', 'wait'], 0, 100, true);
   const jobsUser = jobsActive.filter((job: any) => job.data.user === options.user);
   if ((jobsUser && jobsUser.length === 0) || (options.user === process.env.BACKEND_TOKEN_USER)) {
-    const readStream = new Readable().on('data', (buffer: any) => {
-      // count lines from buffer without duplicating it
-      let idx = -1;
-      options.totalRows--; // Because the loop will run once for idx=-1
-      do {
-        const idxR = buffer.indexOf("\r", idx+1);
-        const idxN = buffer.indexOf("\n", idx+1);
-        options.totalRows++;
-        if (idxR !== -1 && idxN !== -1) {
-          idx = idxR < idxN ? idxR : idxN
-        } else if (idxR !== -1) {
-          idx = idxR
-        } else if (idxN !== -1) {
-          idx = idxN
-        } else {
-          idx = -1
-        }
-      } while (idx !== -1);
+    const readStream = new Readable().on('data', (buffer: Buffer) => {
+      options.totalRows += countEstimatedLineBreaks(buffer);
     });
     pipelineAsync(readStream, gzipStream, encryptStream, writeStream);
     readStream.push((request.files as any)[0].buffer);
