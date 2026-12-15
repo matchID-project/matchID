@@ -28,7 +28,7 @@ $reportName = @ARGV[0] || full;
         [qr/^(GET|POST) \/.*php.*$/i, '"hacking"'],
         [qr/^(GET|OPTIONS) \/?.*(js|json|js.map|css|css.map|png|svg|woff2|favicon?)$/, '"static"'],
         [qr|^(\S+) /matchID.*/api/v(\d)/((\w+)+(/\w+)?)(/\S+)?$|, '"api: matchID"'],
-        [qr/^(\S+) \/[^\/]*\/api\/v(\d)\/(compare|version|search\/csv|search\/json|search|updates\/proof|updates|updated|id|auth|register|healthcheck|queue\/jobs|queue)(\/\S+|\?\S+)?$/, '"api: $3 $1 $2"'],
+        [qr/^(\S+) \/[^\/]*\/api\/v(\d)\/(compare|version|search\/csv|search\/json|search|agg|updates\/proof|updates|updated|id|auth|register|healthcheck|readiness|queue\/jobs|queue|webhook)(\/\S+|\?\S+)?$/, '"api: $3 $1 $2"'],
         [qr/^(GET|OPTIONS|HEAD|CONNECT) \/(\?.*)?$/, '"page: /search ($1)"'],
         [qr/^(GET|HEAD|OPTIONS|POST|CONNECT) (\/(search|id|about|stats|link|edits|notFound|[^\/]*\/api\/v.\/docs)).*$/, '"page: $2 ($1)"'],
         [qr/^(GET|HEAD|OPTIONS|POST|CONNECT) .*$/i, '"hacking"'],
@@ -272,7 +272,7 @@ sub flushResults {
     'Dec' => 12
 );
 $match = qr/\[..\/...\/202[0-9]:/;
-$parse = qr/^(\S+) - (\S+) \[([^\]]*)\] "([^"]*)" (\d+) (\d+) "([^"]*)" "([^"]*)"( "([^"]*)")?( ([0-9\.-]+) ([0-9\.-]+|[0-9\.-]+, [0-9\.-]+) \.)?$/;
+$parse = qr/^(\S+) - (\S+) \[([^\]]*)\] "([^"]*)" (\d+) (\d+) "([^"]*)" "([^"]*)"( "([^"]*)")?( ([0-9.-]+) ([0-9.-]+(?:, [0-9.-]+| : [0-9.-]+)*) [p.])?$/;
 $parseDate = qr|^(\d{2})/(\S{3})/(\d{4}):(\d{2}):(\d{2})|;
 
 # 07/Feb/2018:22:28:10 +0000

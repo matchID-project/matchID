@@ -43,7 +43,9 @@ const specs: any = swaggerJsdoc(options);
 router.get(`/swagger.json`, (_, res: any) => res.send(specs));
 router.get(`/tsoa.json`, (_, res: any) => res.send(swaggerDocument));
 
-specs.paths = {...specs.paths, ...swaggerDocument.paths}
+for (const [path, operations] of Object.entries(swaggerDocument.paths)) {
+  specs.paths[path] = {...specs.paths[path], ...operations};
+}
 specs.components = {...specs.components, ...swaggerDocument.components}
 // specs.default = swaggerDocument.default;
 

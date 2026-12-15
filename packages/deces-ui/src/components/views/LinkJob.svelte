@@ -62,6 +62,7 @@
         linkValidations, themeDnum
     } from '../tools/stores.js';
     import { validColumns, getJobData } from '../tools/jobs.js';
+    import { csvUploadForm } from '../tools/csvUpload.js';
     let progressUpload = 0;
     let progressJob = 0;
     let progressQueue = 0;
@@ -158,20 +159,7 @@
 
     const upload = async () =>  {
         progressUpload = 0;
-        let formData = new FormData();
-        formData.append('sep', $linkOptions.csv.sep);
-        formData.append('encoding', $linkOptions.csv.encoding);
-        formData.append('skipLines', $linkOptions.csv.skipLines);
-        formData.append('candidateNumber', $linkOptions.api.candidateNumber);
-        formData.append('pruneScore', $linkOptions.api.pruneScore);
-        formData.append('dateFormat', $linkOptions.csv.dateFormat || 'dd/MM/yyyy');
-        formData.append('tmpfilePersistence', $linkOptions.csv.tmpfilePersistence);
-        Object.keys($linkMapping && $linkMapping.reverse).map(k => formData.append(k,$linkMapping.reverse[k]));
-        if ($linkOptions.csv.type === 'gedcom') {
-            formData.append('csv', new Blob([$linkOptions.csv.csv], {type: 'text/csv;charset=utf-8;'}));
-        } else {
-            formData.append('csv', $linkFile);
-        }
+        const formData = csvUploadForm($linkOptions, $linkMapping, $linkFile);
         try {
             const res = await axios.post('__BACKEND_PROXY_PATH__/search/csv', formData, axiosUploadConfig);
             if(res.status == 200){
@@ -263,7 +251,7 @@
             errorMessage = `Erreur ${err.response.status}`;
             if (err.response.data && err.response.data.msg) {
                 console.log(err.response.data.msg);
-                if (/column header mismatch/.test(err.response.data.msg)) {
+                if (err.response.data.code === 'COLUMN_HEADER_MISMATCH' || /column header mismatch/.test(err.response.data.msg)) {
                     errorMessage += `<br>le nombre de colonnes n'est pas conforme à l'entête CSV`;
                 } else if (err.response.status === 429 && /There is already \d+ running or waiting jobs/.test(err.response.data.msg)) {
                     errorMessage += `<br>vous avez déja un traitement en cours - <a href="/jobs">consulter les traitements</a>`;

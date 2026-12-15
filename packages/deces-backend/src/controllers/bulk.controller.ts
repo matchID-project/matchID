@@ -1,10 +1,46 @@
 import multer from 'multer';
 import express from 'express';
 import forge from 'node-forge';
-import { Controller, Hidden, Get, Post, Delete, Route, Query, Tags, Request, Path, Security } from 'tsoa';
-import { csvHandle, returnBulkResults, deleteThreadJob, validFields } from '../processStream';
+import { Controller, Hidden, Get, Post, Delete, Route, Query, Tags, Request, Path, Security, Response, SuccessResponse } from 'tsoa';
+import { csvHandle, returnBulkResults, deleteThreadJob } from '../processStream';
+import { readCsvOptions, resolveCsvDateFormat } from '../csvOptions';
+import type { BulkResultFailure, BulkResultCancellation } from '../csvFailure';
 import { validateWebhookUrl, isWebhookValidated } from '../webhook';
 import { startSearchAccessLog } from '../searchAccessLog';
+
+interface BulkActiveStatus {
+  status: 'active';
+  id: string;
+  progress: number | {rows?: number; percentage?: number};
+}
+
+interface BulkWaitStatus {
+  status: 'wait';
+  id: string;
+  remainingRowsActive: {priority?: number; progress?: number; remainingRows?: number; rows?: number}[];
+  remainingRowsWaiting: number;
+  activeJobs: number;
+  waitingJobs: number;
+  priority?: number;
+}
+
+type BulkPollingResponse = BulkActiveStatus | BulkWaitStatus;
+
+interface BulkResultMessage {
+  msg: string;
+}
+
+type BulkJsonCell = string | number | boolean | {[key: string]: unknown} | unknown[] | null;
+
+/** Canonical JSON columns contain decoded values. Renamed JSON columns retain their original CSV text. */
+interface BulkResultRecord {
+  /** First record contains the header and mapping. Subsequent records contain the original cells and data-row number. */
+  metadata: {header?: string[]; mapping?: {[key: string]: string}; source?: {[key: string]: string}; sourceLineNumber?: number};
+  birthGeoPoint?: BulkJsonCell;
+  deathGeoPoint?: BulkJsonCell;
+  block?: BulkJsonCell;
+  [key: string]: unknown;
+}
 
 /**
  * @swagger
@@ -12,8 +48,6 @@ import { startSearchAccessLog } from '../searchAccessLog';
  *   name: Bulk
  *   description: Rapprochement par lot
  */
-// tsoa documentation hidden because of non multipart input definition. Keep swagger js docs instead
-@Hidden()
 @Route('search')
 export class BulkController extends Controller {
 
@@ -90,7 +124,7 @@ export class BulkController extends Controller {
    *                dateFormat:
    *                  type: string
    *                  description: Format to parse birthdate
-   *                  example: YYYY-MM-DD
+   *                  example: yyyy-MM-dd
    *                candidateNumber:
    *                  type: number
    *                  description: Maximum number of matchs candidates to return per identity
@@ -107,7 +141,7 @@ export class BulkController extends Controller {
    *                  description: Nombre de lignes à sauter
    *                webhook:
    *                  type: string
-   *                  description: URL d'un webhook appelé pour notifier "started", "completed", "failed" et "deleted"
+   *                  description: URL du webhook appelé pour started, completed ou failed. Le résultat d’un traitement réussi peut ensuite déclencher deleted à son expiration.
    *                  example: "https://example.com/callback"
    *                fileName:
    *                  type: string
@@ -127,6 +161,7 @@ export class BulkController extends Controller {
    */
   @Security("jwt", ["user"])
   @Tags('Bulk')
+  @Hidden()
   @Post('/csv')
   public async uploadCsv(@Request() request: express.Request): Promise<any> {
     await this.handleFile(request);
@@ -136,26 +171,18 @@ export class BulkController extends Controller {
       const bytes = forge.random.getBytesSync(32);
       const randomKey = forge.util.bytesToHex(bytes);
 
-      // Get parameters
-      const options = {...request.body};
-      options.user = (request as any).user && (request as any).user.user
-      options.chunkSize =  options.chunkSize || 50;
-      options.sep = options.sep || ',';
-      options.size = options.size || 10;
-      options.encoding = options.encoding || 'utf8';
-      options.escape = options.escape || '"';
-      options.quote = options.quote === "null" ? null : (options.quote || '"');
-      options.skipLines = options.skipLines || 0;
-      options.webhook = options.webhook || options.webhookUrl;
-      options.randomKey = randomKey;
-      options.totalRows = 0;
-      options.inputHeaders = [];
-      options.outputHeaders = {};
-      options.candidateNumber = options.candidateNumber || 1;
-      options.pruneScore = options.pruneScore !== undefined ? parseFloat(options.pruneScore) : undefined;
-      options.mapField = {};
-      options.tmpfilePersistence = Math.max(60000, options.tmpfilePersistence || process.env.BACKEND_TMPFILE_PERSISTENCE);
-      validFields.forEach(key => options.mapField[options[key] || key] = key );
+      let options: Awaited<ReturnType<typeof readCsvOptions>>;
+      try {
+        options = await readCsvOptions(request.body, (request.files as Express.Multer.File[])[0].buffer);
+      } catch {
+        this.setStatus(400);
+        return {msg: 'Invalid CSV options'};
+      }
+      if (options.dateFormat !== undefined && options.dateFormatA !== undefined && options.dateFormat !== options.dateFormatA) {
+        this.setStatus(400);
+        return {msg: 'Conflicting dateFormat and dateFormatA options'};
+      }
+      options.dateFormat = resolveCsvDateFormat(options);
 
       // Webhook validation rules
       if (options.webhook) {
@@ -171,83 +198,38 @@ export class BulkController extends Controller {
       }
 
       const accessLog = startSearchAccessLog(request.res, 'bulk_csv');
-      return await csvHandle(request, options, accessLog)
+      const user = (request as express.Request & {user: {user: string}}).user.user;
+      return await csvHandle(request, {...options, user, randomKey, totalRows: 0}, accessLog);
     } else {
       // res.send({msg: 'no files attached'});
       return {msg: 'no files attached'};
     }
   }
 
-  /**
-   * @swagger
-   * /search/csv/{jobId}:
-   *    get:
-   *      description: Obtenir le statut et le résultat du job
-   *      summary: Obtenir le statut et le résultat du traitement
-   *      tags: [Bulk]
-   *      parameters:
-   *       - in: path
-   *         name: jobId
-   *         schema:
-   *           type: string
-   *           example: 'abc'
-   *         required: true
-   *         description: ID of the job
-   *       - in: query
-   *         name: order
-   *         schema:
-   *           type: string
-   *           example: 'true'
-   *         required: false
-   *         description: Order matching result columns together
-   *      responses:
-   *        200:
-   *          description: Success de request
-   *          content:
-   *            text/csv:
-   *              schema:
-   *                type: string
-   *                description: CSV results
-   *                example: Prenom,Nom,Date,score,source,id,name,firstName,lastName,sex,birthDate,birthCity,cityCode,departmentCode,country,countryCode,latitude,longitude,deathDate,certificateId,age,deathCity,cityCode,departmentCode,country,countryCode,latitude,longitude \r\n "DENISE","GERMAN","03/02/1952","142.26564","s3://fichier-des-personnes-decedees/deaths","83ad9a6737289a3abd6f35e3a16996c8a3b21fd2","Denise Josephine","German","F","19520203","Septfontaines","25541","25","France","FRA","46.9739924","6.1738194","19760729","1782","24","Septfontaines","25541","25","France","FRA","46.9739924","6.1738194"\r\n "JEAN PIERRE YANNICK","GOUETI","15/01/1953" \r\n "JOSE","PONSARD","30/12/1952","163.79218","s3://fichier-des-personnes-decedees/deaths","99f809265af83e7ea0d98adff4dace0f5c763d0b","Jose","Ponsard","M","19521230","Saulx","70478","70","France","FRA","47.6962074","6.2758008","20050615","7761","52","Saulx","70478","70","France","FRA","47.6962074","6.2758008" \r\n
-   *
-   * /search/json/{jobId}:
-   *    get:
-   *      description: Obtenir le statut et le résultat du job
-   *      summary: Obtenir le statut et le résultat du traitement
-   *      tags: [Bulk]
-   *      parameters:
-   *       - in: path
-   *         name: jobId
-   *         schema:
-   *           type: string
-   *           example: 'abc'
-   *         required: true
-   *         description: ID of the job
-   *       - in: query
-   *         name: order
-   *         schema:
-   *           type: string
-   *           example: 'true'
-   *         required: false
-   *         description: Order matching result columns together
-   *      responses:
-   *        200:
-   *          description: Success de request
-   *          content:
-   *            application/json:
-   *              schema:
-   *               allOf:
-   *                 - $ref: '#/components/schemas/Result'
-   */
+  /** Obtenir le statut et le résultat CSV du traitement. */
   @Security("jwt", ["user"])
   @Tags('Bulk')
-  @Get('/:outputFormat(csv|json)/{id}')
-  public async downloadResults(@Request() request: express.Request, @Path() outputFormat: 'csv'|'json', @Path() id: string, @Query() order?: string): Promise<any> {
-    if (id) {
-      await returnBulkResults((request).res, id, outputFormat, order)
-    } else {
-      return {msg: 'no job id'}
-    }
+  @SuccessResponse('200', 'Job status, results availability or a CSV download')
+  @Response<BulkResultFailure | BulkResultCancellation>('400', 'The job failed, was cancelled or its results could not be read')
+  @Get('/csv/{jobId}')
+  public async downloadCsv(
+    @Request() request: express.Request, @Path() jobId: string, @Query() order?: string
+  ): Promise<BulkPollingResponse | BulkResultMessage> {
+    await returnBulkResults(request.res, jobId, 'csv', order);
+    return undefined;
+  }
+
+  /** Obtenir le statut et le résultat JSON du traitement. */
+  @Security("jwt", ["user"])
+  @Tags('Bulk')
+  @SuccessResponse('200', 'Job status, results availability or a JSON download')
+  @Response<BulkResultFailure | BulkResultCancellation>('400', 'The job failed, was cancelled or its results could not be read')
+  @Get('/json/{jobId}')
+  public async downloadJson(
+    @Request() request: express.Request, @Path() jobId: string
+  ): Promise<BulkPollingResponse | BulkResultMessage | BulkResultRecord[]> {
+    await returnBulkResults(request.res, jobId, 'json', undefined);
+    return undefined;
   }
 
   /**
@@ -278,13 +260,10 @@ export class BulkController extends Controller {
    */
   @Security("jwt", ["user"])
   @Tags('Bulk')
-  @Delete('/csv/{id}')
-  public async deleteJob(@Request() request: express.Request, @Path() id: string): Promise<any> {
-    if (id) {
-      await deleteThreadJob((request).res, id)
-    } else {
-      return {msg: 'no job id'}
-    }
+  @Hidden()
+  @Delete('/csv/{jobId}')
+  public async deleteJob(@Request() request: express.Request, @Path() jobId: string): Promise<void> {
+    await deleteThreadJob(request.res, jobId, (request as express.Request & {user: {user: string; scopes: string[]}}).user);
   }
 
 
