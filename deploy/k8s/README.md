@@ -213,9 +213,12 @@ step below. Use the full release workflow for the correction attachment cutover.
    JSON match the backup.
 6. After verifying the off-pod backup, confirm both content-version manifests
    have been published and dispatch **Release Prod** with `release_kind`
-   `app_and_data` and the reviewed application SHA as `app_ref`. The workflow
-   checks both manifests before accessing the cluster. Keep writes blocked
-   throughout the rollout. To pause writes in the replacement as well, set the
+   `app_and_data` and the reviewed application SHA as `app_ref`. Leave
+   `snapshot_name` empty to build a snapshot on a worker checked out at that
+   exact commit. To reuse a verified snapshot, enter its name and keep the
+   reviewed SHA as `app_ref`. The workflow checks both images in the registry
+   after selecting the snapshot and before accessing the cluster. Keep writes
+   blocked throughout the rollout. To pause writes in the replacement as well, set the
    Actions variable `CORRECTION_WRITES_PAUSED` to `true` before dispatch and
    confirm both a user submission and an admin review return HTTP 503 there.
 7. From the new pod or its port-forward, fetch

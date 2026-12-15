@@ -108,7 +108,7 @@ export interface Review {
   message?: string;
   silent?: boolean;
   proofType?: ProofType;
-  proofScrupt?: ProofScript;
+  proofScript?: ProofScript;
   proofQuality?: ProofQuality;
 }
 

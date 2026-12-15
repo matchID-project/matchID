@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-k8s_dir=$(cd -- "$(dirname -- "$0")/.." && pwd)
+k8s_dir=${4:-$(cd -- "$(dirname -- "$0")/.." && pwd)}
 overlay=$1
 backend_version=$2
 ui_version=$3
