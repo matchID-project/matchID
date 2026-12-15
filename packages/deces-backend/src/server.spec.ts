@@ -172,6 +172,19 @@ describe('server.ts - Express application', () => {
       expect(res.status).toBe(200);
       expect(res.body.msg).to.equal('Update stored');
     });
+
+    it.each(['user', 'admin'])('bounds multipart correction fields for %s', async (role) => {
+      const credentials = role === 'admin'
+        ? { user: process.env.BACKEND_TOKEN_USER, password: process.env.BACKEND_TOKEN_PASSWORD }
+        : { user: 'user1@gmail.com', password: 'magicPass' };
+      const { body } = await server.post(apiPath('auth')).send(credentials).expect(200);
+      const correction = () => server.post(apiPath('id/VhfumwT3QnUq')).auth(body.access_token, { type: 'bearer' });
+      const tooMany = correction();
+      for (let i = 0; i < 65; i++) tooMany.field(`field${i}`, 'value');
+      await tooMany.expect(413, { msg: 'Correction form exceeds multipart limits' });
+      await correction().field('message', 'x'.repeat(16 * 1024 + 1))
+        .expect(413, { msg: 'Correction form exceeds multipart limits' });
+    });
   })
 
   describe('/queue', () => {
