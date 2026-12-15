@@ -39,6 +39,7 @@ REMOTE_APP_PATH ?= ${APP_GROUP}/${REMOTE_APP_REPOSITORY}
 REMOTE_APP_MAKE_PATH ?= ${REMOTE_APP_PATH}
 REMOTE_CONFIG_TARGET ?= config
 REMOTE_GIT_COMMIT ?=
+REMOTE_GIT_ALLOW_GENERATED_FILES ?= false
 
 export DOCKER_USERNAME=$(shell echo ${APP_GROUP} | tr '[:upper:]' '[:lower:]')
 export DC_DIR=${APP_PATH}
@@ -1243,15 +1244,15 @@ remote-tools-checkout: cloud-instance-up remote-config-proxy
 	@set -e; \
 	H=$$(tr -d '\r\n[:space:]' < ${CLOUD_HOST_FILE}); \
 	U=$$(tr -d '\r\n[:space:]' < ${CLOUD_USER_FILE}); \
-	ssh ${SSHOPTS} $$U@$$H "$$(printf 'bash -s -- %q %q %q' "${GIT_ROOT}/${REMOTE_TOOLS_REPOSITORY}" "${REMOTE_TOOLS_PATH}" "${REMOTE_GIT_COMMIT}")" < "${TOOLS_PATH}/git-checkout-commit.sh"
+	ssh ${SSHOPTS} $$U@$$H "$$(printf 'bash -s -- %q %q %q %q' "${GIT_ROOT}/${REMOTE_TOOLS_REPOSITORY}" "${REMOTE_TOOLS_PATH}" "${REMOTE_GIT_COMMIT}" "${REMOTE_GIT_ALLOW_GENERATED_FILES}")" < "${TOOLS_PATH}/git-checkout-commit.sh"
 
-remote-app-checkout: ${CONFIG_REMOTE_FILE}
+remote-app-checkout: remote-tools-checkout
 	@set -e; \
 	H=$$(tr -d '\r\n[:space:]' < ${CLOUD_HOST_FILE}); \
 	U=$$(tr -d '\r\n[:space:]' < ${CLOUD_USER_FILE}); \
-	ssh ${SSHOPTS} $$U@$$H "$$(printf 'bash -s -- %q %q %q' "${GIT_ROOT}/${REMOTE_APP_REPOSITORY}" "${REMOTE_APP_PATH}" "${REMOTE_GIT_COMMIT}")" < "${TOOLS_PATH}/git-checkout-commit.sh"
+	ssh ${SSHOPTS} $$U@$$H "$$(printf 'bash -s -- %q %q %q %q' "${GIT_ROOT}/${REMOTE_APP_REPOSITORY}" "${REMOTE_APP_PATH}" "${REMOTE_GIT_COMMIT}" "${REMOTE_GIT_ALLOW_GENERATED_FILES}")" < "${TOOLS_PATH}/git-checkout-commit.sh"
 
-${CONFIG_REMOTE_FILE}: cloud-instance-up remote-config-proxy ${CONFIG_DIR} $(if ${REMOTE_GIT_COMMIT},remote-tools-checkout)
+${CONFIG_REMOTE_FILE}: cloud-instance-up remote-config-proxy ${CONFIG_DIR} $(if ${REMOTE_GIT_COMMIT},$(if $(filter-out ${CLOUD_CLI},${APP}),remote-app-checkout,remote-tools-checkout))
 		@\
 		if [ ! -f "${CONFIG_REMOTE_FILE}" ];then\
 			H=$$(tr -d '\r\n[:space:]' < ${CLOUD_HOST_FILE});\
@@ -1304,7 +1305,7 @@ remote-deploy: remote-config ${CONFIG_APP_FILE}
 remote-clean: cloud-instance-down
 	@(rm ${CONFIG_REMOTE_FILE} ${CONFIG_REMOTE_PROXY_FILE} > /dev/null 2>&1) || true
 
-${CONFIG_APP_FILE}: ${CONFIG_REMOTE_FILE} $(if ${REMOTE_GIT_COMMIT},$(if $(filter-out ${CLOUD_CLI},${APP}),remote-app-checkout))
+${CONFIG_APP_FILE}: ${CONFIG_REMOTE_FILE}
 		@\
 		if [ ! -f "${CONFIG_APP_FILE}" ];then\
 			H=$$(tr -d '\r\n[:space:]' < ${CLOUD_HOST_FILE});\
