@@ -219,8 +219,8 @@ export const validateChallenge = async (url: string): Promise<{ status: string; 
       status: 'validated',
       msg: 'Webhook is now validated and can be used with the bulk search API (csv/json).'
     };
-  } catch (err) {
-    log({ webhookError: (err as Error).toString() });
+  } catch {
+    log({ code: 'WEBHOOK_CHALLENGE_FAILED' });
     record.fails += 1;
 
     if (record.fails >= 5) {
@@ -235,7 +235,7 @@ export const validateChallenge = async (url: string): Promise<{ status: string; 
     webhookRegistry.set(url, record);
     return {
       status: 'failed',
-      msg: (err as Error).message || 'Challenge validation failed'
+      msg: 'Challenge validation failed'
     };
   }
 };
@@ -304,8 +304,8 @@ export const sendWebhook = async (
       timeout: 5000,
     });
     return res.status >= 200 && res.status < 300;
-  } catch (err) {
-    log({ webhookError: (err as Error).toString() });
+  } catch {
+    log({ code: 'WEBHOOK_DELIVERY_FAILED' });
     return false;
   }
 };

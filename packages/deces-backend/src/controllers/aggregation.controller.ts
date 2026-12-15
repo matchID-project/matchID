@@ -71,7 +71,7 @@ export class AggregationController extends Controller {
     const requestInput = new RequestInput({q, firstName, lastName, legalName, sex, birthDate, birthCity, birthPostalCode, birthDepartment, birthCountry, deathDate, deathCity, deathPostalCode, deathDepartment, deathCountry, deathAge, fuzzy, size: 0, aggs, aggsSize});
     if (requestInput.errors.length) {
       this.setStatus(400);
-      return  { msg: requestInput.errors };
+      return requestInput.validationResponse;
     }
     if ((firstName || lastName || legalName || sex || birthDate || birthCity || birthPostalCode || birthDepartment || birthCountry || deathDate || deathCity || deathPostalCode || deathDepartment || deathCountry || deathAge) && q) {
       this.setStatus(400);
@@ -106,7 +106,7 @@ export class AggregationController extends Controller {
     const requestInput = new RequestInput(requestBody);
     if (requestInput.errors.length) {
       this.setStatus(400);
-      return  { msg: requestInput.errors };
+      return requestInput.validationResponse;
     }
     await this.streamAggs(request.res, requestInput, accept)
   }
@@ -122,8 +122,8 @@ export class AggregationController extends Controller {
     const cardinality: any = {}
     let { took: delay } = result
     if (result.error) {
-      this.setStatus(result.status);
-      return  { msg: result.error };
+      response.status(result.status).json({msg: result.statusText});
+      return;
     }
     if (result.aggregations.bucketResults) {
       afterKey = result.aggregations.bucketResults.after_key

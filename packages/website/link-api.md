@@ -132,8 +132,6 @@ import json
 from datetime import datetime, timedelta
 import os
 
-MANUAL_TOKEN = os.getenv('MANUAL_TOKEN')
-
 class TokenManager:
     def __init__(self, initial_token):
         self.token = initial_token
@@ -150,24 +148,26 @@ class TokenManager:
         headers = {
             "Authorization": f"Bearer {self.token}"
         }
-        response = requests.get(
-            "https://deces.matchid.io/deces/api/v1/auth",
-            params={"refresh": "true"},
-            headers=headers
-        )
-        
-        if response.status_code == 200:
-            data = response.json()
-            self.token = data["access_token"]
-            self.last_refresh = datetime.now()
-            print(f"Token rafraîchi avec succès. Nouvelle date d'expiration: {data['expiration_date']}")
-        else:
-            print(f"Erreur lors du rafraîchissement du token: {response.text}")
+        try:
+            response = requests.get(
+                "https://deces.matchid.io/deces/api/v1/auth",
+                params={"refresh": "true"},
+                headers=headers,
+                timeout=30,
+            )
+            response.raise_for_status()
+            token = response.json()["access_token"]
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            print("Erreur lors du rafraîchissement du token")
+            return
+        self.token = token
+        self.last_refresh = datetime.now()
+        print("Token rafraîchi avec succès")
 
 # Exemple d'utilisation
 if __name__ == "__main__":
     # Token initial obtenu manuellement
-    initial_token = "eyJhbGc..."  # Votre token initial
+    initial_token = os.environ["MANUAL_TOKEN"]
     
     # Créer une instance du gestionnaire de token
     token_manager = TokenManager(initial_token)
@@ -225,14 +225,15 @@ if __name__ == "__main__":
         </div>
       </div>
       <div style="overflow-y: auto; height: 500px; width: 100%;">
-        <pre style="margin: 0; padding: 8px; font-size: 0.9em;"><code class="language-python">import requests
+        <pre style="margin: 0; padding: 8px; font-size: 0.9em;"><code class="language-python">import os
+import requests
 import time
-import os
 from TokenManager import TokenManager
 
 API_URL = "https://deces.matchid.io/deces/api/v1/search/csv"
-token_manager = TokenManager()
+token_manager = TokenManager(os.environ["MANUAL_TOKEN"])
 API_TOKEN = token_manager.get_token()
+# registered_url = os.environ["MATCHID_WEBHOOK_URL"]  # URL validée du webhook
 
 # Formulaire multipart avec mapping des colonnes et paramètres CSV
 files = {
@@ -249,41 +250,41 @@ files = {
     'sex': (None, 'GENRE'),
     'candidateNumber': (None, '5'),
     'pruneScore': (None, '0.3'),
-    'dateFormat': (None, 'DD/MM/YYYY') # format de date
+    'dateFormat': (None, 'DD/MM/YYYY'), # format de date
+    # 'webhook': (None, registered_url),
 }
 
 headers = {"Authorization": f"Bearer {API_TOKEN}"}
 r = requests.post(API_URL, files=files, headers=headers)
-print(r.text)
-res = r.json()
-# Récupération de l'ID pour suivre l'avancement du traitement
-print(res['id'])
+r.raise_for_status()
+url_job = f"{API_URL}/{r.json()['id']}"
 
-url_job = API_URL + res['id']
-print("url: ", url_job)
-
-r = requests.request("GET", url_job, headers=headers)
-print(r.text)
-res = r.json()
-print(res)
-
-while res['status'] == 'created' or res['status'] == 'waiting' or res['status'] == 'active':
-    r = requests.request("GET", url_job, headers=headers)
-    try:
-        # Vérification de l'état du traitement via JSON
-        res = r.json()
-    except:
-        # Job terminé si réponse non-JSON
+while True:
+    r = requests.get(url_job, headers=headers)
+    if r.status_code == 400:
+        failure = r.json()
+        raise RuntimeError(failure["msg"])
+    r.raise_for_status()
+    if r.headers.get("Content-Type", "").startswith("text/csv"):
+        with open("results.csv", "wb") as output:
+            output.write(r.content)
         break
-    time.sleep(2)
-    print(res)
 
-# CSV source complété des données de décès
-print(r.text.replace(";","\t"))
+    state = r.json()
+    if state.get("status") not in ("wait", "active"):
+        raise RuntimeError(state.get("msg", "Résultat indisponible"))
+    time.sleep(2)
         </code></pre>
       </div>
     </div>
 </div>
+
+<p>
+  Les états <code>wait</code> et <code>active</code> sont renvoyés en JSON avec un statut HTTP 200.
+  Un échec est définitif et renvoie HTTP 400 avec <code>status: "failed"</code>, un <code>code</code>,
+  un message <code>msg</code> et, si la ligne est connue, son numéro <code>row</code>.
+  Un traitement annulé renvoie également HTTP 400 avec un message <code>msg</code>.
+</p>
 
 <!-- ──────────────── Paragraphe webhook ──────────────── -->
 <!-- Notification des fins de traitement par webhook -->
@@ -295,73 +296,83 @@ print(r.text.replace(";","\t"))
   <p>
     L'enregistrement préalable du webhook est nécessaire. Il sera authentifié à l'aide d'un challenge. 
     Nous recommendons l'usage de <a href="https://webhook.site" target="_blank">https://webhook.site</a> pour bien comprendre le mécanisme préalablement.
-    <br>Notez que nous ne persistons pas ces enrolements, donc il est nécessaire de vérifier le webhook avant chaque appariement, ou tous les mois.
+    <br>Les enregistrements sont conservés en mémoire. Après un redémarrage, enregistrez et validez à nouveau le webhook pour les prochains traitements. Les callbacks des traitements enregistrés avant le redémarrage ne sont pas renvoyés.
   </p>
   <p> Déclarez d'abord l'URL du webhook : </p>
   <pre><code class="language-bash">curl https://deces.matchid.io/deces/api/v1/webhook \
      -H "Authorization: Bearer &lt;token&gt;" \
+     -H "Content-Type: application/json" \
      -d '{"url":"https://webhook.site/&lt;uuid&gt;","action":"register"}'</code></pre>
 
   <p>
-    Le service renvoie un <code>challenge</code>. Modifiez votre endpoint pour renvoyer ce challenge texte ou JSON devant contenir le 
-    <code>challenge</code>), puis validez le webhook ainsi:
+    Le service renvoie un <code>challenge</code> à conserver. Quand l’endpoint reçoit <code>{"event":"challenge"}</code>, il doit renvoyer la valeur conservée sous forme de texte ou dans le champ JSON <code>challenge</code>. Lancez ensuite la validation.
   </p>
   <pre><code class="language-bash">curl https://deces.matchid.io/deces/api/v1/webhook \
      -H "Authorization: Bearer &lt;token&gt;" \
+     -H "Content-Type: application/json" \
      -d '{"url":"https://webhook.site/&lt;uuid&gt;","action":"challenge"}'</code></pre>
     <p>
         Une fois le challenge détecté, le statut passe à <code>validated</code>. 
-        Pour soumettre le job, décommentez dans le code proposé au <a href="#integration-backend">paragraphe précédent</a> le champ <code>webhook</code>
-        dans le <code>multipart/form-data</code>. 
+        Pour soumettre le job, décommentez <code>registered_url</code> et le champ <code>webhook</code> dans le formulaire du
+        <a href="#integration-backend">paragraphe précédent</a>. Renseignez <code>MATCHID_WEBHOOK_URL</code> avec l’URL exacte que vous avez validée.
     </p>
 </div>
 
 <div class="fr-col-xl-6 fr-col-lg-6 fr-col-md-6 fr-col-sm-12 fr-col-12">
   <!-- 4. Implémentation côté webhook (Python minimal) -->
   <h5>2&nbsp;– Implémentation côté webhook (Python minimal)</h5>
-    <p> Voici l'implémentation minimale de votre webhook dans une API flask </p>
+    <p> Cet exemple Flask lit le jeton initial dans <code>MANUAL_TOKEN</code> et la valeur renvoyée lors de l’enregistrement dans <code>MATCHID_WEBHOOK_CHALLENGE</code>. </p>
 
   <div style="display: flex; font-family: monospace; border: 1px solid #ddd; border-radius: 6px; background: #fafbfc; box-shadow: 0 1px 2px #0001; margin-bottom: 1em;">
     <div style="background: #f3f4f6; color: #888; padding: 8px 4px; text-align: right; user-select: none;">
       <div style="line-height: 1.5; height: 500px; overflow: hidden;">
-        1<br>2<br>3<br>4<br>5<br>6<br>7<br>8<br>9<br>10<br>11<br>12<br>13<br>14<br>15<br>16<br>17<br>18<br>19<br>20<br>21<br>22<br>23<br>24<br>25<br>26<br>27<br>28<br>29<br>30<br>31<br>32<br>33<br>34<br>35<br>36
+        1<br>2<br>3<br>4<br>5<br>6<br>7<br>8<br>9<br>10<br>11<br>12<br>13<br>14<br>15<br>16<br>17<br>18<br>19<br>20<br>21<br>22<br>23<br>24<br>25<br>26<br>27<br>28<br>29<br>30<br>31<br>32<br>33<br>34<br>35<br>36<br>37<br>38<br>39<br>40<br>41<br>42<br>43<br>44<br>45<br>46<br>47<br>48
       </div>
     </div>
     <div style="overflow-y: auto; height: 500px; width: 100%;">
-      <pre style="margin: 0; padding: 8px; font-size: 0.9em;"><code class="language-python">from flask import Flask, request, Response
+      <pre style="margin: 0; padding: 8px; font-size: 0.9em;"><code class="language-python">import os
+import re
+
+from flask import Flask, request, Response
 import requests
 from TokenManager import TokenManager
 
 app = Flask(__name__)
-token_manager = TokenManager()  # Différent : utilisation du TokenManager
+token_manager = TokenManager(os.environ["MANUAL_TOKEN"])
+RESULT_URL = "https://deces.matchid.io/deces/api/v1/search/csv"
+REGISTRATION_CHALLENGE = os.environ["MATCHID_WEBHOOK_CHALLENGE"]
 
 def download_csv(job_id: str) -> None:
-    url = f"{API_URL}/{job_id}"
-    headers = {"Authorization": f"Bearer {token_manager.get_token()}"}  # Différent : token dynamique
-    r = requests.get(url, headers=headers)
-    if r.ok:
+    try:
+        headers = {"Authorization": f"Bearer {token_manager.get_token()}"}
+        r = requests.get(f"{RESULT_URL}/{job_id}", headers=headers, timeout=30)
+        if not r.ok or not r.headers.get("Content-Type", "").startswith("text/csv"):
+            app.logger.error("Résultat CSV indisponible")
+            return
         with open(f"results_{job_id}.csv", "wb") as f:
             f.write(r.content)
-        app.logger.info("CSV téléchargé : results_%s.csv", job_id)
-    else:
-        app.logger.error("Erreur téléchargement CSV : %s", r.text)
+    except (requests.RequestException, OSError):
+        app.logger.error("Échec du téléchargement CSV")
+        return
+    app.logger.info("CSV téléchargé")
 
 @app.route("/callback", methods=["POST"])
 def callback():
-    data = request.get_json(force=True, silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return Response(status=400)
 
-    if "challenge" in data:
-        return data["challenge"], 200
-
-    event  = data.get("event")
+    event = data.get("event")
+    if event == "challenge":
+        return {"challenge": REGISTRATION_CHALLENGE}
     job_id = data.get("jobId")
 
-    if event == "completed" and job_id:
+    if event == "completed" and isinstance(job_id, str) and re.fullmatch(r"[0-9a-f]{64}", job_id):
         download_csv(job_id)
     elif event == "failed":
-        app.logger.error("Job échoué : %s", job_id)
-    elif event == "deleted":  # Nouveau : gestion de la suppression RGPD
-        app.logger.info("Fichier supprimé : %s", job_id)
+        app.logger.error("Traitement échoué")
+    elif event == "deleted":
+        app.logger.info("Fichier supprimé")
 
     return Response("OK", status=200)
 
@@ -371,7 +382,25 @@ if __name__ == "__main__":
   </div>
 
   <p>
-    Notez que notre service ne gère pas de retry en cas d'indisponibilité de votre endpoint. Par ailleurs vous serez également notifié sur le webhook de la suppression du fichier par un <code>"event": "deleted"</code> (par exemple pour traçabilité RGPD).
+    Le service ne réessaie pas la livraison si votre endpoint est indisponible.
+    Les notifications sont indépendantes. Un traitement court peut envoyer <code>completed</code> ou
+    <code>failed</code> avant <code>started</code>. Utilisez <code>jobId</code> pour associer les événements
+    et conservez l’état final si <code>started</code> arrive ensuite.
+    Une annulation confirmée ne déclenche aucune notification de fin ni de suppression.
+    L’événement <code>failed</code> clôt le traitement et ne fournit aucun lien de téléchargement.
+    L’événement <code>deleted</code> est envoyé après la suppression confirmée d’un résultat réussi à son expiration.
+    Les fichiers partiels d’un traitement en échec sont supprimés sans événement <code>deleted</code>.
+  </p>
+  <p>
+    Pour un nouveau fichier, utilisez <code>dateFormat</code>. L’ancien nom <code>dateFormatA</code>
+    reste accepté. Si les deux sont présents, ils doivent être identiques.
+    L’historique conserve les noms de colonnes sélectionnés, les options de traitement et l’URL de webhook
+    nécessaires à la reprise du traitement par son propriétaire.
+  </p>
+  <p>
+    Dans <code>/queue/jobs</code>, consultez <code>failure.code</code>, <code>failure.row</code> si disponible
+    et <code>failure.msg</code> pour diagnostiquer un échec. Le filtre <code>jobsType=waiting</code>
+    inclut les travaux en pause. Le filtre <code>jobsType=wait</code> sélectionne la file d’attente.
   </p>
 </div>
 <!-- ──────────────────────────────────────────────────── -->
