@@ -379,12 +379,12 @@ export class SearchController extends Controller {
             updatedFields[id].map((update: Modification) => [update.id, update])
           );
           const submitted = Object.entries(request.body ?? {});
-          const invalidIds = submitted.filter(([id]) => !updates.has(id)).map(([id]) => id);
+          const invalidIds = submitted.filter(([updateId]) => !updates.has(updateId)).map(([updateId]) => updateId);
           if (!submitted.length || invalidIds.length) {
             this.setStatus(406);
             return { msg: 'Invalid update ids', invalidIds };
           }
-          const reviews = submitted.map(([id, value]) => ({ update: updates.get(id), review: parseReview(value) }));
+          const reviews = submitted.map(([updateId, value]) => ({ update: updates.get(updateId), review: parseReview(value) }));
           if (reviews.some(({ review }) => !review)) {
             this.setStatus(400);
             return { msg: 'Invalid review value' };
