@@ -1242,16 +1242,28 @@ restore_surch() {
   t_restore=$(( $(now_ms) - r0 ))
   # Première requête : elle mesure la fin du dégel, donc elle suit la
   # restauration dans le délai de C4 (restauration + première requête ≤ 30 min).
-  timeout 600 curl -fsS -XPOST "$RESTORED_URL/$RESTORED/_search" -H 'content-type: application/json' \
+  local probe="$RESTORED_URL/$RESTORED/_search" probe_start cache_before cache=null
+  if [ "${RUN_H:-0}" = 1 ]; then
+    probe+='?request_cache=false'
+    cache_before=$(node "$B/h-legs.mjs" restore-cache "$RESTORED_URL" "$RESTORED")
+  fi
+  probe_start=$(now_ms)
+  timeout 600 curl -fsS -XPOST "$probe" -H 'content-type: application/json' \
     -d '{"query":{"match":{"NOM":"MARTIN"}},"size":1}' > /dev/null || die "première requête sur l'index restauré en échec"
   local t_total first_ms count
-  t_total=$(( $(now_ms) - r0 ))
-  first_ms=$(( t_total - t_restore ))
+  first_ms=$(( $(now_ms) - probe_start ))
+  t_total=$(( t_restore + first_ms ))
+  if [ "${RUN_H:-0}" = 1 ]; then
+    cache=$(node "$B/h-legs.mjs" restore-cache "$RESTORED_URL" "$RESTORED" "$cache_before")
+    if [ "$(jq -r '.valid' <<< "$cache")" != true ]; then G_MARKER=PARTIAL; fi
+  fi
   count=$(count_of "$RESTORED_URL" "$RESTORED")
   jq -nc --arg index "$RESTORED" --arg count "$count" --argjson expected "$EXPECT_COUNT" \
     --argjson wall_ms "$t_restore" --argjson first_ms "$first_ms" --argjson total_ms "$t_total" \
+    --argjson cache "$cache" \
     '{schema:"bench.restore.v1", index:$index, count:($count|tonumber?), expected:$expected,
-      wall_s:((($wall_ms/1000)*10|round)/10), first_query_ms:$first_ms, total_s:((($total_ms/1000)*10|round)/10)}' \
+      wall_s:((($wall_ms/1000)*10|round)/10), first_query_ms:$first_ms, total_s:((($total_ms/1000)*10|round)/10)}
+      + (if $cache == null then {} else {cache:$cache} end)' \
     > "$OUT/restore-timing.json"
   jq -nc --arg engine "surch-restored" --arg when restore --arg count "$count" --argjson expected "$EXPECT_COUNT" \
     '{engine:$engine, when:$when, count:($count|tonumber?), expected:$expected}' >> "$OUT/counts.jsonl"
@@ -1707,10 +1719,14 @@ on_exit() {
 # (30 en vol × 500 docs), et le rapport porte `ingest_mode: sequential`.
 ingest_engine() {
   local side=$1 url=$2
+  local settings='{"refresh_interval":"30s","number_of_replicas":0}'
+  if [ "${RUN_H:-0}" = 1 ] && [ "$side" = es ]; then
+    settings='{"refresh_interval":"30s","number_of_replicas":0,"queries.cache.enabled":false}'
+  fi
   log "ingestion $side seule (profil $CONCURRENCY × $DOCS, --ingest-order sequential)"
   timeout "$T_INGEST" node "$B/bulk.mjs" --url "$url" --index "$INDEX" --corpus "$CORPUS_ZST" \
       --docs "$DOCS" --concurrency "$CONCURRENCY" --mapping "$MAPPING" \
-      --settings '{"refresh_interval":"30s","number_of_replicas":0}' \
+      --settings "$settings" \
       --ingest-order sequential \
       --expect "$EXPECT_COUNT" --recreate --out "$OUT/bulk-$side.json" \
     || log "ingestion $side : compte non conforme (voir bulk-$side.json)"

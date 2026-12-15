@@ -6,11 +6,16 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { readBodies } from './g-cpu.mjs';
 import { lireNdjson } from './realq.mjs';
-import { postSearch, timedSearchUrl } from './timed-search.mjs';
+import { cacheEvidence, cacheReady, cacheSnapshot, postSearch, searchResult, timedSearchUrl } from './timed-search.mjs';
 
 const CONCURRENCIES = [1, 4, 8, 16];
 const BATCH_SIZE = 50;
 const NESTED_COUNT = 200;
+const FUZZY_COUNT = 4;
+const G_COUNT = 88;
+export const PARITY_COUNT = G_COUNT + NESTED_COUNT + FUZZY_COUNT;
+export const BATCH_SIZES = [50, 50, 50, 50, 50, 42];
+export const MATCH_RULE = 'Count a valid input row once when its returned candidate page is nonempty. Application scoring and CSV acceptance are outside this metric.';
 
 export function nestedMsm(value) {
   if (!value || typeof value !== 'object') return false;
@@ -46,15 +51,15 @@ function validFuzzy({ body, es_total }) {
   return body && fuzzyOnly(body) && Number.isSafeInteger(es_total) && es_total >= 100_000;
 }
 
-async function extraBodies(file) {
-  privateFile(file);
-  const { objets, illisibles } = await lireNdjson(file);
-  const nested = objets.filter((row) => row?.kind === 'nested-msm');
-  const fuzzy = objets.filter((row) => row?.kind === 'low-selectivity-fuzzy');
-  if (illisibles || nested.length !== NESTED_COUNT || fuzzy.length < 1 ||
-      nested.length + fuzzy.length !== objets.length ||
-      nested.some(({ body }) => !nestedMsm(body?.query)) || !fuzzy.every(validFuzzy)) throw new Error();
-  return [...nested, ...fuzzy].map(({ body }) => ({ body: JSON.stringify(body) }));
+function validateExtra(rows) {
+  const nested = rows.slice(0, NESTED_COUNT);
+  const fuzzy = rows.slice(NESTED_COUNT);
+  if (nested.length !== NESTED_COUNT || fuzzy.length !== FUZZY_COUNT ||
+      nested.some((row) => row?.kind !== 'nested-msm' || !nestedMsm(row.body?.query)) ||
+      fuzzy.some((row) => row?.kind !== 'low-selectivity-fuzzy' || !validFuzzy(row))) throw new Error();
+  const bodies = rows.map(({ body }) => ({ body: JSON.stringify(body) }));
+  if (new Set(bodies.map(({ body }) => body)).size !== bodies.length) throw new Error();
+  return bodies;
 }
 
 async function select([parityFile, fuzzyFile, output]) {
@@ -64,9 +69,9 @@ async function select([parityFile, fuzzyFile, output]) {
   const corpus = raw.startsWith('[') ? JSON.parse(raw) : raw.split('\n').map((line) => JSON.parse(line));
   const nested = corpus.map((row) => row?.body ?? row).filter((body) => nestedMsm(body?.query));
   const { objets: fuzzy, illisibles } = await lireNdjson(fuzzyFile);
-  if (nested.length !== NESTED_COUNT || illisibles || fuzzy.length < 1 ||
-      fuzzy.some((row) => row?.kind !== 'low-selectivity-fuzzy' || !validFuzzy(row))) throw new Error();
   const extra = nested.map((body) => ({ kind: 'nested-msm', body })).concat(fuzzy);
+  if (illisibles) throw new Error();
+  validateExtra(extra);
   writeFileSync(output, extra.map((row) => JSON.stringify(row) + '\n').join(''), { mode: 0o600, flag: 'wx' });
 }
 
@@ -74,13 +79,16 @@ async function gSample(file) {
   privateFile(file);
   const g = await readBodies(file);
   const median = g.filter(({ kind }) => kind === 'median');
-  if (g.length !== 88 || median.length !== 62) throw new Error();
+  if (g.length !== G_COUNT || median.length !== 62) throw new Error();
   return { g, median };
 }
 
 async function inputs(file, extra) {
   const { g, median } = await gSample(file);
-  return { all: [...g, ...await extraBodies(extra)], median };
+  privateFile(extra);
+  const { objets, illisibles } = await lireNdjson(extra);
+  if (illisibles) throw new Error();
+  return { all: [...g, ...validateExtra(objets)], median };
 }
 
 function cpuUsage(dir) {
@@ -95,39 +103,42 @@ function cpuDelta(before, after) {
   return Number.isFinite(before) && Number.isFinite(after) && after >= before ? after - before : null;
 }
 
-function resultShape(response) {
-  const { hits } = response ?? {};
-  const total = hits?.total;
-  if (response?._shards?.failed > 0 || !Number.isSafeInteger(total?.value) || total.value < 0 ||
-      !['eq', 'gte'].includes(total.relation) ||
-      !Array.isArray(hits?.hits) || hits.hits.some((hit) => typeof hit?._id !== 'string')) return null;
-  return [total.value, total.relation, hits.hits.map((hit) => hit._id)];
-}
-
 async function request(url, body, timeout, ndjson = false) {
   const signal = AbortSignal.timeout(timeout);
   try {
     const { status, text } = await postSearch(url, body, signal, ndjson);
-    if (status !== 200) return { error: 'http' };
-    const response = JSON.parse(text);
+    if (status !== 200) return { error: 'http', status };
+    let response;
+    try { response = JSON.parse(text); } catch { return { error: 'invalid_response', status }; }
     if (response?.timed_out === true) return { error: 'timeout' };
     return { response };
   } catch {
-    return { error: signal.aborted ? 'timeout' : 'invalid_or_transport' };
+    return { error: signal.aborted ? 'timeout' : 'transport' };
   }
 }
 
 async function parity(rows, ctx, deadline) {
   const signatures = Array(rows.length).fill(null);
+  let unsafeToContinue = false;
   for (const [i, { body }] of rows.entries()) {
     const remaining = Math.floor(deadline - performance.now());
     if (remaining < 1) break;
-    const { response } = await request(ctx.search, body, Math.min(remaining, ctx.timeout));
-    const shape = resultShape(response);
-    if (shape) signatures[i] = createHmac('sha256', ctx.key).update(JSON.stringify(shape)).digest('hex');
+    const { response, error } = await request(ctx.search, body, Math.min(remaining, ctx.timeout));
+    if (error === 'timeout' || error === 'transport') {
+      unsafeToContinue = true;
+      break;
+    }
+    const hits = searchResult(response);
+    if (hits) {
+      const shape = [hits.total.value, hits.total.relation, hits.hits.map((hit) => hit._id)];
+      signatures[i] = createHmac('sha256', ctx.key).update(JSON.stringify(shape)).digest('hex');
+    }
   }
+  return { signatures, unsafeToContinue };
+}
+
+function writeSignatures(ctx, signatures) {
   writeFileSync(join(ctx.privateDir, `parity-${ctx.engine}.json`), JSON.stringify(signatures), { mode: 0o600 });
-  return signatures.filter(Boolean).length;
 }
 
 function batchBody(rows) {
@@ -138,7 +149,7 @@ function batchBody(rows) {
 
 async function batches(rows, ctx, deadline) {
   let completed = 0;
-  let errors = 0;
+  let failed = false;
   for (let start = 0; start < rows.length; start += BATCH_SIZE) {
     const remaining = Math.floor(deadline - performance.now());
     if (remaining < 1) break;
@@ -146,29 +157,46 @@ async function batches(rows, ctx, deadline) {
     const body = batchBody(part);
     const cpu = cpuUsage(ctx.cgroup);
     const sent = performance.now();
-    const { response, error } = await request(ctx.multi, body, Math.min(remaining, ctx.timeout), true);
+    const { response, error, status } = await request(ctx.multi, body, Math.min(remaining, ctx.timeout), true);
     const wall = performance.now() - sent;
     const cpu_us = cpuDelta(cpu, cpuUsage(ctx.cgroup));
     const items = response?.responses;
-    const itemErrors = Array.isArray(items) && items.length === part.length
-      ? items.filter((item) => item?.error || item?.timed_out || !resultShape(item)).length : part.length;
-    errors += itemErrors;
+    const requestError = error ?? (Array.isArray(items) && items.length === part.length ? null : 'invalid_response');
+    let matched = 0;
+    let zero = 0;
+    let itemErrors = 0;
+    let itemTimeouts = 0;
+    if (requestError === null) {
+      for (const item of items) {
+        const hits = searchResult(item);
+        if (item?.status != null && item.status !== 200 || !hits) {
+          itemErrors++;
+          itemTimeouts += Number(item?.timed_out === true);
+        } else if (hits.hits.length) matched++;
+        else zero++;
+      }
+    }
+    failed ||= Boolean(requestError || itemErrors || cpu_us === null);
+    const unsafeToContinue = ['timeout', 'transport'].includes(requestError) || itemTimeouts > 0;
     completed++;
     appendFileSync(join(ctx.out, 'h-msearch.jsonl'), `${JSON.stringify({
       engine: ctx.engine, envelope: 'P1', batch: completed - 1, start_index: start,
-      queries: part.length, wall_ms: wall, cpu_us, item_errors: itemErrors, request_error: error ?? null,
+      queries: part.length, wall_ms: wall, cpu_us, matched_rows: matched, zero_match_rows: zero,
+      item_errors: itemErrors, item_timeouts: itemTimeouts, request_error: requestError,
+      request_status: status ?? (response ? 200 : null), match_rule: MATCH_RULE,
     })}\n`);
-    if (cpu_us === null) return { completed, errors, cpu: false };
+    if (unsafeToContinue) return { completed, failed, unsafeToContinue };
   }
-  return { completed, errors, cpu: true };
+  return { completed, failed, unsafeToContinue: false };
 }
 
 const percentile = (sorted, p) => sorted[Math.ceil(sorted.length * p) - 1] ?? null;
 
 export async function throughput(connection, rows, concurrency, duration, timeout, cgroup) {
   const latencies = [];
-  const errors = { http: 0, timeout: 0, invalid_or_transport: 0 };
+  const errors = { http: 0, timeout: 0, invalid_response: 0, transport: 0 };
   const drainErrors = { ...errors };
+  let unsafeToContinue = false;
   let next = 0;
   const cpu = cpuUsage(cgroup);
   const start = performance.now();
@@ -178,12 +206,13 @@ export async function throughput(connection, rows, concurrency, duration, timeou
   }));
 
   async function client() {
-    while (performance.now() < end) {
+    while (!unsafeToContinue && performance.now() < end) {
       const row = rows[next++ % rows.length];
       const sent = performance.now();
       const { response, error } = await request(connection, row.body, timeout);
       const elapsed = performance.now() - sent;
-      const failure = error ?? (resultShape(response) ? null : 'invalid_or_transport');
+      const failure = error ?? (searchResult(response) ? null : 'invalid_response');
+      if (failure === 'timeout' || failure === 'transport') unsafeToContinue = true;
       if (performance.now() <= end) {
         if (failure) errors[failure]++;
         else latencies.push(elapsed);
@@ -202,7 +231,7 @@ export async function throughput(connection, rows, concurrency, duration, timeou
   return {
     concurrency, duration_ms: duration, cpu_sample_elapsed_ms: window.wall, cpu_us: cpuDelta(cpu, window.cpu),
     attempted: next, completed: successes + failed, successes, errors,
-    in_flight_at_end: next - successes - failed, drain_errors: drainErrors,
+    in_flight_at_end: next - successes - failed, drain_errors: drainErrors, unsafe_to_continue: unsafeToContinue,
     req_s: successes * 1000 / duration,
     p50_ms: percentile(latencies, 0.5), p95_ms: percentile(latencies, 0.95),
     p99_ms: percentile(latencies, 0.99),
@@ -210,9 +239,12 @@ export async function throughput(connection, rows, concurrency, duration, timeou
 }
 
 export function saturation(stages) {
+  if (stages.some((stage) => stage.unsafe_to_continue || Object.values(stage.drain_errors ?? {}).some(Boolean))) {
+    return { concurrency: null, status: 'timeout_or_drain_failure' };
+  }
   if (stages.length !== CONCURRENCIES.length) return { concurrency: null, status: 'incomplete' };
   const errorRate = (stage) => stage.completed > 0 ? (stage.completed - stage.successes) / stage.completed : 1;
-  if (stages.some((stage) => errorRate(stage) > 0.01)) return { concurrency: null, status: 'errors' };
+  if (stages.some((stage) => stage.cpu_us === null || errorRate(stage) > 0.01)) return { concurrency: null, status: 'errors' };
   const plateau = stages.find((stage, i) => i < stages.length - 1 &&
     stages.slice(i + 1).every((later) => later.req_s < stage.req_s * 1.10));
   return plateau ? { concurrency: plateau.concurrency, status: 'observed' } :
@@ -226,27 +258,57 @@ async function measure([file, extra, out, privateDir, engine, url, index, cgroup
   const { all, median } = await inputs(file, extra);
   const ctx = { out, privateDir, engine, cgroup, timeout, key: readFileSync(join(privateDir, 'parity.key')),
     search: timedSearchUrl(url, index), multi: timedSearchUrl(url, index, '_msearch', engine) };
+  const legs = {};
+  async function withCache(name, run) {
+    const before = await cacheSnapshot(url, index, engine);
+    if (!cacheReady(engine, before)) {
+      legs[name] = { status: 'cache_policy_invalid', cache: cacheEvidence(engine, before, null) };
+      return null;
+    }
+    const result = await run();
+    const cache = cacheEvidence(engine, before, await cacheSnapshot(url, index, engine, { settings: false }));
+    legs[name] = { status: cache.valid ? result.status : 'cache_policy_invalid', cache };
+    return result;
+  }
   // Give each phase a separate ceiling so a slow parity run leaves time to
   // exercise batching and throughput. Reserve one timeout to drain each stage.
   const throughputReserve = CONCURRENCIES.length * (duration + timeout);
   const parityDeadline = Math.min(deadline - throughputReserve - 120_000, performance.now() + 480_000);
-  const compared = await parity(all, ctx, parityDeadline);
+  const parityResult = await withCache('parity', async () => {
+    const result = await parity(all, ctx, parityDeadline);
+    return { ...result, status: result.signatures.every(Boolean) ? 'complete' : 'partial' };
+  });
+  if (legs.parity.cache.valid && parityResult) writeSignatures(ctx, parityResult.signatures);
   const batchDeadline = Math.min(deadline - throughputReserve, performance.now() + 120_000);
-  const batch = await batches(all, ctx, batchDeadline);
+  const batch = parityResult?.unsafeToContinue ? null : await withCache('msearch', async () => {
+    const result = await batches(all, ctx, batchDeadline);
+    return { ...result, status: !result.failed && result.completed === BATCH_SIZES.length ? 'complete' : 'partial' };
+  });
+  legs.msearch ??= { status: 'skipped_after_timeout_or_transport', cache: null };
   const stages = [];
-  for (const concurrency of CONCURRENCIES) {
-    if (deadline - performance.now() < duration + timeout) break;
-    stages.push(await throughput(ctx.search, median, concurrency, duration, timeout, cgroup));
+  if (!(parityResult?.unsafeToContinue || batch?.unsafeToContinue)) {
+    await withCache('throughput', async () => {
+      for (const concurrency of CONCURRENCIES) {
+        if (deadline - performance.now() < duration + timeout) break;
+        const stage = await throughput(ctx.search, median, concurrency, duration, timeout, cgroup);
+        stages.push(stage);
+        if (stage.unsafe_to_continue) break;
+      }
+      const complete = stages.length === CONCURRENCIES.length && stages.every((stage) =>
+        stage.cpu_us !== null && stage.successes > 0 && !Object.values(stage.errors).some(Boolean) &&
+        !Object.values(stage.drain_errors).some(Boolean));
+      return { status: complete ? 'complete' : 'partial' };
+    });
   }
-  const finish = { engine, envelope: 'P1', stages, saturation: saturation(stages) };
+  legs.throughput ??= { status: 'skipped_after_timeout_or_transport', cache: null };
+  const finish = { engine, envelope: 'P1', stages, saturation: legs.throughput.cache?.valid ? saturation(stages) :
+    { concurrency: null, status: legs.throughput.status } };
   writeFileSync(join(out, `h-throughput-${engine}.json`), `${JSON.stringify(finish, null, 2)}\n`);
-  if (compared !== all.length || batch.completed !== Math.ceil(all.length / BATCH_SIZE) ||
-      batch.errors > 0 || !batch.cpu || stages.length !== CONCURRENCIES.length || stages.some((stage) =>
-        stage.cpu_us === null || stage.successes === 0 || Object.values(stage.errors).some(Boolean) ||
-        Object.values(stage.drain_errors).some(Boolean))) process.exitCode = 1;
+  writeFileSync(join(out, `h-p1-${engine}.json`), `${JSON.stringify(legs, null, 2)}\n`);
+  if (Object.values(legs).some(({ status }) => status !== 'complete')) process.exitCode = 1;
 }
 
-function summarize([privateDir, output, expected]) {
+function summarize([privateDir, output]) {
   function read(engine) {
     try {
       return JSON.parse(readFileSync(join(privateDir, `parity-${engine}.json`), 'utf8'));
@@ -257,7 +319,8 @@ function summarize([privateDir, output, expected]) {
   }
   const reference = read('es');
   const candidate = read('surch');
-  const report = { reference: 'es', expected: Number(expected), compared: 0, diverging_indices: [], incomplete_indices: [] };
+  const report = { reference: 'es', expected: PARITY_COUNT, compared: 0, equal: 0,
+    diverging: 0, incomplete: 0, diverging_indices: [], incomplete_indices: [] };
   for (let index = 0; index < report.expected; index++) {
     if (!reference[index] || !candidate[index]) report.incomplete_indices.push(index);
     else {
@@ -265,6 +328,9 @@ function summarize([privateDir, output, expected]) {
       if (reference[index] !== candidate[index]) report.diverging_indices.push(index);
     }
   }
+  report.diverging = report.diverging_indices.length;
+  report.incomplete = report.incomplete_indices.length;
+  report.equal = report.compared - report.diverging;
   writeFileSync(output, `${JSON.stringify(report, null, 2)}\n`);
   if (report.incomplete_indices.length) process.exitCode = 1;
 }
@@ -278,6 +344,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     else if (verb === 'key') writeFileSync(join(args[0], 'parity.key'), randomBytes(32), { mode: 0o600, flag: 'wx' });
     else if (verb === 'measure') await measure(args);
     else if (verb === 'summary') summarize(args);
+    else if (verb === 'restore-cache') {
+      const [url, index, before] = args;
+      const now = await cacheSnapshot(url, index, 'surch');
+      console.log(JSON.stringify(before ? cacheEvidence('surch', JSON.parse(before), now) : now));
+    }
     else throw new Error();
   } catch {
     console.error('[h-legs] input, measurement or output failed');

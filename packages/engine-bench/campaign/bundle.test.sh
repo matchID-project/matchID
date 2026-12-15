@@ -382,6 +382,7 @@ case "$1 $2" in
     esac
     exit 0 ;;
   "tag "*) exit 0 ;;
+  "version --format") printf '1.48\n'; exit 0 ;;
   "save --platform")
     # Archive OCI minimale (index, manifeste amd64, configuration), empreintes vraies.
     out=$5; d=$(dirname "$out")/.cale-save; rm -rf "$d"; mkdir -p "$d/blobs/sha256"
@@ -540,10 +541,24 @@ BH=$W2/bundle-h
 (
   umask 077
   jq -nc 'range(88) as $i | {i:$i,kind:(if $i < 62 then "median" else "slow" end),share:1,body:{query:{match_all:{}}}}' > "$W2/h-g.ndjson"
-  jq -nc 'range(200) | {kind:"nested-msm",body:{query:{bool:{minimum_should_match:2,should:[{bool:{should:[{match_all:{}}]}},{match_all:{}}]}}}}' > "$W2/h-extra.ndjson"
-  jq -nc '{kind:"low-selectivity-fuzzy",es_total:100000,body:{query:{match:{name:{query:"fixture",fuzziness:"AUTO"}}}}}' >> "$W2/h-extra.ndjson"
+  jq -nc 'range(200) as $i | {kind:"nested-msm",body:{size:$i,query:{bool:{minimum_should_match:2,should:[{bool:{should:[{match_all:{}}]}},{match_all:{}}]}}}}' > "$W2/h-extra.ndjson"
+  jq -nc 'range(4) as $i | {kind:"low-selectivity-fuzzy",es_total:100000,body:{size:$i,query:{match:{name:{query:"fixture",fuzziness:"AUTO"}}}}}' >> "$W2/h-extra.ndjson"
   printf 'fixture\n' > "$W2/h-corpus"
 )
+H_PREV=$W2/prev-h
+cp -a "$PREV" "$H_PREV"
+H_PAYLOAD=$W2/h-payload
+mkdir -p "$H_PAYLOAD/"{bin,node/bin,node/lib/node_modules/npm/node-gyp,tsx/node_modules/tsx/dist}
+for executable in bin/tsx bin/s5cmd node/bin/node; do
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$H_PAYLOAD/$executable"
+  chmod 755 "$H_PAYLOAD/$executable"
+done
+touch "$H_PAYLOAD/node/LICENSE" "$H_PAYLOAD/node/lib/node_modules/npm/node-gyp/helper.py" \
+  "$H_PAYLOAD/tsx/node_modules/tsx/dist/cli.mjs"
+tar --zstd -cf "$H_PREV/toolchain.tar.zst" -C "$H_PAYLOAD" .
+jq --arg sha "$(sha256sum "$H_PREV/toolchain.tar.zst" | cut -d' ' -f1)" \
+  --argjson bytes "$(stat -c %s "$H_PREV/toolchain.tar.zst")" '.payload += {sha256:$sha, bytes:$bytes}' \
+  "$PREV/manifest.json" > "$H_PREV/manifest.json"
 h_bundle() {
   local mode=$1
   shift
@@ -551,27 +566,26 @@ h_bundle() {
   if [ "$mode" = draft ]; then options+=(--h-draft); fi
   avec_cale_c env -u S3_PREFIX CALE_REF="$H_REF" CALE_TAG="campaign-v1/surch:sha-${H_COMMIT:0:7}" \
     CALE_COMMIT="$H_COMMIT" G_BODIES_FILE="$W2/h-g.ndjson" CORPUS="$W2/h-corpus" \
-    "$@" "$BUNDLE_SH" --reuse="$PREV" --new-surch --base-prefix=campaign-v1 \
+    "$@" "$BUNDLE_SH" --reuse="$H_PREV" --new-surch --base-prefix=campaign-v1 \
     --require=h --user-data=h --no-upload "${options[@]}"
 }
 h_bundle full BUNDLE="$BH" H_EXTRA_BODIES_FILE="$W2/h-extra.ndjson" > "$W2/run-h.log" 2>&1
-[ $? -eq 0 ] && jq -e --arg ref "$H_REF" '
-  .runH == {draft:false,missing:[]} and .surch.image == $ref and
-  all(.images[]; .roles | index("h") != null) and
-  any(.files[]; .path == "private/realq/h-extra-bodies.ndjson")' "$BH/manifest.json" >/dev/null \
-  && [ "$(stat -c %a "$BH/inputs/private/realq/h-extra-bodies.ndjson")" = 600 ] \
-  && grep -qx 'export VM_ROLE=h' "$BH/user-data-h.sh" && grep -qx 'export RUN_MAX_S=12000' "$BH/user-data-h.sh" \
-  && jq -e '.output | endswith("/results-h")' "$BH/collector-h.json" >/dev/null \
-  && ok "Run H bundle pins the image and includes private input, user-data and collector config" || fail "Run H bundle"
+[ $? -ne 0 ] && grep -q 'archive config differs from the pinned image' "$W2/run-h.log" \
+  && [ ! -e "$BH/manifest.json" ] \
+  && ok "Run H rejects an image export with an unpinned config" || fail "Run H accepted another config"
 
 BDH=$W2/bundle-h-draft
 h_bundle draft BUNDLE="$BDH" CALE_SANS_REF=1 H_EXTRA_BODIES_FILE= > "$W2/run-h-draft.log" 2>&1
 [ $? -eq 0 ] && jq -e '
-  .runH == {draft:true,missing:["private_parity_and_fuzzy_sample","pinned_surch_image"]}
+  .runH.draft == true and .runH.missing == ["private_parity_and_fuzzy_sample","pinned_surch_image"]
   and any(.images[]; .missing == true and .roles == ["h"])' "$BDH/manifest.json" >/dev/null \
   && [ ! -e "$BDH/upload-delta.txt" ] && ! bash "$BDH/user-data-h.sh" > "$W2/run-h-draft-guard.log" 2>&1 \
   && grep -q 'local dry-run only' "$W2/run-h-draft-guard.log" \
   && ok "Run H draft carries omissions and rejects boot" || fail "Run H draft"
+tar --zstd -tf "$BDH/toolchain.tar.zst" > "$W2/h-members.log"
+! grep -E '\.py$|node-gyp' "$W2/h-members.log" && grep -qx './node/bin/node' "$W2/h-members.log" \
+  && grep -qx 'export TOOLCHAIN_KEY=campaign-v1-h/toolchain.tar.zst' "$BDH/user-data-h.sh" \
+  && ok "Run H rebuilds and pins the runtime-only payload in the overlay" || fail "Run H runtime payload"
 
 avec_cale_c env BUNDLE=$W2/bundle-c-x6 timeout 280 "$BUNDLE_SH" --new-surch --skip-corpus --require=c --user-data=c --base-prefix=campaign-v1 > "$W2/run-c-x6.log" 2>&1
 [ $? -ne 0 ] && ok "--base-prefix sans --reuse : refusé" || fail "--base-prefix sans --reuse accepté"

@@ -70,6 +70,8 @@ IN=$ROOT/in
 OUT=$ROOT/out
 RUN=$ROOT/run
 STATE=$RUN/steps
+TRUSTED=$RUN/bootstrap-trusted
+STOP_SCRIPT=$IN/stop.sh
 PAYLOAD=${PAYLOAD:-$RUN/toolchain.tar.zst}
 S3_ENV_FILE=${S3_ENV_FILE:-/etc/bench/s3.env}
 S3_ENDPOINT=${S3_ENDPOINT:-https://s3.fr-par.scw.cloud}
@@ -84,6 +86,7 @@ S3_BASE_PREFIX=${S3_BASE_PREFIX:-}
 TOOLCHAIN_KEY=${TOOLCHAIN_KEY:-$S3_PREFIX/toolchain.tar.zst}
 CORPUS_KEY=${CORPUS_KEY:-$S3_PREFIX/corpus/deces-28M.ndjson.zst}
 VM_ROLE=${VM_ROLE:-}
+if [ "$VM_ROLE" = h ]; then STOP_SCRIPT=$TRUSTED/stop.sh; fi
 # Empreintes attendues, fournies par le user-data (revue R4). `ALLOW_UNPINNED=1`
 # n'existe que pour rejouer le chemin en local (L1) sans user-data : il est
 # inscrit dans image-identity.json.
@@ -169,8 +172,12 @@ fail_stop() {
   # `bash <script>` et non `<script>` : les bits d'exécution ne survivent pas
   # au bucket S3 (revue W1-04), et stop.sh doit marcher même si le chmod de
   # l'étape `inputs` n'a pas eu lieu.
-  if [ -s "$IN/stop.sh" ]; then
-    REASON="$reason" bash "$IN/stop.sh" || true
+  if [ "$VM_ROLE" = h ]; then
+    install -d -m 700 "$TRUSTED"
+    write_stop_sh "$TRUSTED"
+  fi
+  if [ -s "$STOP_SCRIPT" ]; then
+    REASON="$reason" BENCH_ROOT="$ROOT" VM_ROLE="$VM_ROLE" bash "$STOP_SCRIPT" || true
   fi
   exit 1
 }
@@ -296,9 +303,20 @@ EOF
 }
 
 step_timer() {
-  log "minuteur d'arrêt : $IN/stop.sh dans ${RUN_MAX_S}s (systemd-run --on-active)"
-  write_stop_sh "$IN"
-  chmod 700 "$IN/stop.sh"
+  local seconds=$RUN_MAX_S deadline now
+  if [ "$VM_ROLE" = h ]; then
+    install -d -m 700 "$TRUSTED"
+    now=$(date +%s)
+    if [ ! -s "$TRUSTED/deadline" ]; then
+      printf '%s\n' "$((now + RUN_MAX_S))" > "$TRUSTED/deadline"
+    fi
+    read -r deadline < "$TRUSTED/deadline"
+    [[ "$deadline" =~ ^[0-9]+$ ]] || die "Invalid Run H timer deadline"
+    seconds=$((deadline - now))
+    [ "$seconds" -gt 0 ] || fail_stop "Run H timer expired"
+  fi
+  log "minuteur d'arrêt : $STOP_SCRIPT dans ${seconds}s (systemd-run --on-active)"
+  write_stop_sh "$(dirname -- "$STOP_SCRIPT")"
   # Idempotence : une unité de même nom déjà armée est remplacée.
   systemctl stop bench-stop.timer bench-stop.service >/dev/null 2>&1 || true
   # `-p EnvironmentFile=` : une unité transitoire n'hérite pas de
@@ -306,8 +324,8 @@ step_timer() {
   # de l'endpoint pour pousser sous la bonne clé (revue W1-03). `bash` en
   # premier argument : l'unité ne dépend pas du bit d'exécution, que S3 ne
   # conserve pas (revue W1-04).
-  systemd-run --unit=bench-stop --on-active="$RUN_MAX_S" \
-    -p "EnvironmentFile=$RUN/bench.env" --collect /bin/bash "$IN/stop.sh" \
+  systemd-run --unit=bench-stop --on-active="$seconds" \
+    -p "EnvironmentFile=$RUN/bench.env" --collect /bin/bash "$STOP_SCRIPT" \
     >/dev/null 2>&1 \
     || die "systemd-run indisponible : la couche 3 d'arrêt ne peut pas être armée"
   log "minuteur armé : $(systemctl show -p ActiveEnterTimestamp --value bench-stop.timer 2>/dev/null || echo armé)"
@@ -319,7 +337,9 @@ write_stop_sh() {
   # le runner est bloqué : d'où les délais courts et les `|| true`.
   local dir=${1:-$IN}
   mkdir -p "$dir"
-  cat > "$dir/stop.sh" <<'STOP'
+  local generated
+  generated=$(mktemp "$dir/.stop.XXXXXX")
+  cat > "$generated" <<'STOP'
 #!/usr/bin/env bash
 # stop.sh — arrêt de sécurité armé par bootstrap.sh (couche 3 du plan §4).
 # Coupé dans l'ordre : marqueur d'arrêt (le sampler s'arrête), runner tué,
@@ -358,7 +378,8 @@ mkdir -p "$RUN" "$OUT/run" 2>/dev/null || true
 export TMPDIR=$RUN
 # `util-linux` (flock) et l'outillage du bundle : une unité systemd n'a que
 # /usr/bin dans son PATH, et s5cmd n'y est pas.
-export PATH="$IN/toolchain/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+if [ "$ROLE" != h ]; then export PATH="$IN/toolchain/bin:$PATH"; fi
 log() { printf '[stop %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 
 # 0. un seul stop.sh à la fois (revue W1-10) : le minuteur et le trap ERR de
@@ -413,15 +434,15 @@ case "$ROLE" in
 esac
 # W1-04 : les bits d'exécution ne survivent pas au bucket. On ne les suppose
 # jamais : `bash <script>` partout.
-chmod 755 "$IN"/scripts/*.sh 2>/dev/null || true
-if [ -s "$IN/scripts/pack.sh" ]; then
+if [ "$ROLE" != h ] && [ -s "$IN/scripts/pack.sh" ]; then
+  chmod 755 "$IN"/scripts/*.sh 2>/dev/null || true
   if REASON="$REASON" timeout 900 bash "$IN/scripts/pack.sh" --role "$ROLE" --partial --push --reason "$REASON"; then
     PACK_OK=1
   else
     log "pack.sh a échoué (voir $OUT/pack)"
   fi
 else
-  log "pack.sh absent du bundle : repli minimal (tar des sorties, puis poussée curl)"
+  log "emballage intégré (tar des sorties, puis poussée curl)"
   mkdir -p "$OUT/pack"
   ARCH=$OUT/pack/results-$ROLE.tar.zst
   # Mêmes exclusions que pack.sh (revue W1-17) : sans elles, le repli
@@ -432,9 +453,10 @@ else
     ( cd "$OUT/pack" && sha256sum "$(basename "$ARCH")" > "$(basename "$ARCH").sha256" ) 2>/dev/null || true
     SHA=$(awk '{print $1}' "$ARCH.sha256" 2>/dev/null || true)
     jq -nc --arg role "$ROLE" --arg at "$(date -u +%FT%TZ)" --arg reason "$REASON" \
+      --arg host "$(hostname -s 2>/dev/null || echo vm)" --arg run_id "$RUN_ID" \
       --arg file "$(basename "$ARCH")" --arg sha "${SHA:-unknown}" \
       --argjson bytes "$(stat -c %s "$ARCH" 2>/dev/null || echo 0)" \
-      '{marker:"PARTIAL", role:$role, at:$at, reason:$reason, fallback:true,
+      '{marker:"PARTIAL", role:$role, at:$at, host:$host, runId:$run_id, reason:$reason, fallback:true,
         archive:{file:$file, sha256:$sha, bytes:$bytes}}' > "$OUT/pack/PARTIAL.json" 2>/dev/null || true
     CURLRC=$RUN/curlrc
     if [ -s "$S3_ENV_FILE" ]; then
@@ -451,9 +473,9 @@ else
           timeout 600 curl -fsS --retry 3 --connect-timeout 30 --max-time 300 -K "$CURLRC" \
             -T "$f" "$base/$(basename "$f")" >/dev/null \
             && { log "poussé : $(basename "$f")"; ok=$((ok + 1)); } \
-            || log "poussée impossible : $(basename "$f") (clé ou bucket ?)"
+            || { log "poussée impossible : $(basename "$f") (clé ou bucket ?)"; break; }
         done
-        [ "$ok" -ge 1 ] && PACK_OK=1
+        [ "$ok" -eq 3 ] && PACK_OK=1
       else
         log "poussée du repli impossible : bucket ou secret S3 absent"
       fi
@@ -477,6 +499,8 @@ else
   log "PAS d'extinction : rien n'a été poussé, la VM reste allumée pour un opérateur"
 fi
 STOP
+  chmod 700 "$generated"
+  mv -Tf "$generated" "$dir/stop.sh"
 }
 
 step_packages() {
@@ -601,11 +625,29 @@ stale_bucket_preflight() {
   done
 }
 
+h_toolchain() {
+  local payload=$TRUSTED/toolchain.tar.zst stage
+  [[ "$TOOLCHAIN_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "Run H toolchain pin missing"
+  install -d -m 700 "$TRUSTED"
+  if [ ! -f "$payload" ]; then
+    s3_get "$TOOLCHAIN_KEY" "$payload" 1800 || die "Run H toolchain download failed"
+  fi
+  [ ! -L "$payload" ] && [ "$(sha256sum "$payload" | cut -d' ' -f1)" = "$TOOLCHAIN_SHA256" ] \
+    || die "Run H toolchain hash mismatch"
+  stage=$(mktemp -d "$TRUSTED/.toolchain.XXXXXX")
+  timeout 600 tar --zstd -xf "$payload" -C "$stage" || die "Run H toolchain extraction failed"
+  rm -rf -- "$TRUSTED/toolchain"
+  mv -T "$stage" "$TRUSTED/toolchain"
+}
+
 step_toolchain() {
   local tc=$IN/toolchain
   log "outillage : téléchargement de s3://…/$TOOLCHAIN_KEY (revue R4 : plus de user-data)"
   # Variante « reprise » : l'outillage déjà dépaqueté et fonctionnel suffit.
-  if [ -x "$tc/node/bin/node" ] && [ -x "$tc/bin/s5cmd" ] && [ -e "$tc/tsx/node_modules/tsx/dist/cli.mjs" ]; then
+  if [ "$VM_ROLE" = h ]; then
+    h_toolchain
+    tc=$TRUSTED/toolchain
+  elif [ -x "$tc/node/bin/node" ] && [ -x "$tc/bin/s5cmd" ] && [ -e "$tc/tsx/node_modules/tsx/dist/cli.mjs" ]; then
     log "outillage déjà présent, téléchargement sauté"
   else
     s3_get "$TOOLCHAIN_KEY" "$PAYLOAD" 1800 || die "téléchargement de $TOOLCHAIN_KEY impossible"
@@ -634,7 +676,82 @@ step_toolchain() {
   "$tc/bin/s5cmd" version | head -2
 }
 
+h_manifest() {
+  local manifest=$1
+  [[ "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] && [ -f "$manifest" ] && [ ! -L "$manifest" ] \
+    && [ "$(sha256sum "$manifest" | cut -d' ' -f1)" = "$MANIFEST_SHA256" ] \
+    || die "Run H manifest hash mismatch"
+  jq -e --arg payload "$TOOLCHAIN_SHA256" '
+    def input:
+      (.path | type == "string" and test("^[A-Za-z0-9_@./-]+$") and
+        (split("/") | all(length > 0 and . != "." and . != ".."))) and
+      (.bytes | type == "number" and . >= 0 and floor == .) and
+      (.sha256 | type == "string" and test("^[0-9a-f]{64}$"));
+    .runH.draft == false and .runH.missing == [] and
+    .payload.sha256 == $payload and (.corpus | input and .path == "corpus/deces-28M.ndjson.zst") and
+    (.files | length > 0 and all(input) and (map(.path) | length == (unique | length))) and
+    (.runH.overlay_inputs | type == "array") and
+    ([.images[] | select(.roles | index("h"))] | length > 0 and all(.missing != true))
+  ' "$manifest" >/dev/null || die "Invalid Run H manifest"
+}
+
+h_verify_inputs() {
+  local tree=$1 verifier
+  h_manifest "$tree/manifest.json"
+  verifier=$(mktemp "$TRUSTED/.verify.XXXXXX.mjs")
+  # This function is embedded by the user-data generator. It never reads
+  # executable code from the input tree.
+  write_h_verifier > "$verifier" || die "Embedded Run H verifier unavailable"
+  timeout 3600 "$TRUSTED/toolchain/node/bin/node" "$verifier" "$tree" "$tree/manifest.json" \
+    --strict-tree --require-images=h --json "$OUT/manifest-check.json" > "$OUT/manifest-check.txt" \
+    || die "Run H input verification failed"
+  rm -f -- "$verifier"
+  chmod 755 "$tree"/scripts/*.sh "$tree"/surch/deploy/bench-local/*.sh "$tree"/oracle/*
+  chmod 700 "$tree/private" "$tree/private/realq"
+  chmod 600 "$tree/private/realq/"*.ndjson
+}
+
+h_inputs() {
+  if [ "$FORCE" != 1 ] && [ -e "$STATE/inputs.done" ]; then
+    h_verify_inputs "$IN"
+    return
+  fi
+  local stage commands prefix path
+  stage=$(mktemp -d "$RUN/.inputs.XXXXXX")
+  commands=$(mktemp "$TRUSTED/.downloads.XXXXXX")
+  s3_get "$S3_PREFIX/manifest.json" "$stage/manifest.json" 300 || die "Run H manifest download failed"
+  h_manifest "$stage/manifest.json"
+  load_s3_env
+  jq -er --arg base "$S3_BASE_PREFIX" --arg overlay "$S3_PREFIX" '
+    .runH.overlay_inputs as $delta | .files[].path as $path |
+    [(if $delta | index($path) then $overlay else $base end), $path] | @tsv
+  ' "$stage/manifest.json" > "$commands"
+  (
+    umask 077
+    while IFS=$'\t' read -r prefix path; do
+      mkdir -p -- "$stage/$(dirname -- "$path")"
+      printf 'cp "s3://%s/%s/inputs/%s" "%s/%s"\n' "$BENCH_S3_BUCKET" "$prefix" "$path" "$stage" "$path"
+    done < "$commands"
+  ) > "$commands.batch"
+  # s5cmd accepts exact source keys via run; the downloaded manifest was
+  # already authenticated and each resulting file is verified below.
+  (
+    umask 077
+    timeout 3600 "$TRUSTED/toolchain/bin/s5cmd" --endpoint-url "$S3_ENDPOINT" run "$commands.batch" >/dev/null
+  ) || die "Run H input download failed"
+  rm -f -- "$commands" "$commands.batch"
+  mkdir -p "$stage/corpus"
+  s3_get "$CORPUS_KEY" "$stage/corpus/deces-28M.ndjson.zst" 3600 || die "Run H corpus download failed"
+  h_verify_inputs "$stage"
+  rm -rf -- "$IN"
+  mv -T -- "$stage" "$IN"
+  heartbeat BOOT
+  rm -f "$CURL_CONFIG"
+  curl_config_ready=0
+}
+
 step_inputs() {
+  if [ "$VM_ROLE" = h ]; then h_inputs; return; fi
   log "entrées : téléchargement de s3://$BENCH_S3_BUCKET/$S3_PREFIX/ vers $IN"
   load_s3_env
   # 1. le manifeste d'abord : il donne la liste et les empreintes attendues
@@ -734,6 +851,10 @@ heartbeat() {
 }
 
 step_images() {
+  if [ "$VM_ROLE" = h ] && [ "$FORCE" != 1 ] && [ -e "$STATE/images.done" ]; then
+    image_identity
+    return
+  fi
   log "images : docker load, seulement les fichiers que le manifeste nomme pour le rôle ${VM_ROLE:-?}"
   local file tarfile n=0
   # Revue W1-11 : charger `$IN/images/*.tar` fait entrer tout ce qui traîne
@@ -753,6 +874,26 @@ step_images() {
   [ "$n" -gt 0 ] || die "le manifeste ne nomme aucune image pour le rôle ${VM_ROLE:-?} (W1-11)"
   log "images chargées : $n"
   image_identity
+}
+
+h_loaded_config() {
+  local tag=$1 expected=$2 seen=$3 tmp api info digest
+  [[ "$expected" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  if [ "$seen" = "$expected" ]; then return 0; fi
+  # Containerd can expose the manifest ID in .Id. Resolve the local
+  # linux/amd64 manifest and verify the config blob bytes from docker save.
+  tmp=$(mktemp "$RUN/.image.XXXXXX.tar") || return 1
+  local -a platform=()
+  api=$(docker version --format '{{.Server.APIVersion}}') || api=
+  if [[ "$api" =~ ^1\.([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -ge 48 ]; then platform=(--platform linux/amd64); fi
+  info=
+  if timeout 900 docker save "${platform[@]}" -o "$tmp" "$tag" >/dev/null; then
+    info=$(node "$IN/scripts/image-digests.mjs" "$tmp" --allow-legacy) || info=
+  fi
+  rm -f -- "$tmp"
+  digest=$(jq -er 'select(.platform == {os:"linux",architecture:"amd64"} and .config_sha256 == .config_digest)
+    | .config_digest' <<< "$info") || return 1
+  [ "$digest" = "$expected" ]
 }
 
 # ---- identité des images (revue R3) ----------------------------------------
@@ -796,6 +937,8 @@ image_identity() {
     verdict=ECART
     if [ "$want" = "absente" ]; then
       verdict=absente
+    elif [ "$VM_ROLE" = h ]; then
+      if h_loaded_config "$tag" "$config_digest" "$want"; then verdict="ok (configuration)"; fi
     elif [ -n "$config_digest" ] && [ "$want" = "$config_digest" ]; then
       verdict="ok (configuration)"
     elif [ -n "$manifest_digest" ] && [ "$want" = "$manifest_digest" ]; then
@@ -852,7 +995,14 @@ step_run() {
   # avant toute ligne de journal. Sur la VM les valeurs sont les mêmes
   # (`/srv/bench`) : c'est l'exactitude du chemin qui est garantie ici.
   export BENCH_ROOT=$ROOT BENCH_IN=$IN BENCH_OUT=$OUT BENCH_RUN=$RUN
-  log "exécution de $runner (échéance runner couche 2, minuteur $IN/stop.sh dans ${RUN_MAX_S}s)"
+  if [ "$VM_ROLE" = h ]; then
+    local timer_deadline
+    read -r timer_deadline < "$TRUSTED/deadline"
+    RUN_DEADLINE_EPOCH=$(( $(date +%s) + RUN_MAX_S - ${C_BOOT_MARGIN_S:-1200} ))
+    if [ "$RUN_DEADLINE_EPOCH" -gt "$timer_deadline" ]; then RUN_DEADLINE_EPOCH=$timer_deadline; fi
+    export RUN_DEADLINE_EPOCH
+  fi
+  log "exécution de $runner (échéance runner couche 2, minuteur $STOP_SCRIPT)"
   # setsid : stop.sh doit pouvoir tuer le groupe entier du runner.
   setsid bash "$runner" &
   echo $! > "$RUN/runner.pid"
@@ -890,9 +1040,16 @@ block_container_metadata() {
 
 STEPS=(layout timer packages s3env toolchain inputs images run)
 
+step_can_skip() {
+  [ "$FORCE" != 1 ] && [ -e "$STATE/$1.done" ] || return 1
+  if [ "$VM_ROLE" = h ]; then
+    case "$1" in timer|toolchain|inputs|images) return 1 ;; esac
+  fi
+}
+
 run_one() {
   local name=$1 marker="$STATE/$1.done"
-  if [ "$FORCE" != "1" ] && [ -e "$marker" ]; then
+  if step_can_skip "$name"; then
     log "étape $name déjà faite ($marker), sautée"
     return 0
   fi
@@ -922,7 +1079,7 @@ dry_run() {
   )
   local -A paths=(
     [layout]="$IN $OUT $RUN $OUT/corpus"
-    [timer]="$IN/stop.sh $RUN"
+    [timer]="$STOP_SCRIPT $RUN"
     [packages]="$ROOT"
     [s3env]="$S3_ENV_FILE $RUN/curlrc"
     [toolchain]="$PAYLOAD $IN/toolchain"
@@ -934,13 +1091,13 @@ dry_run() {
     i=$((i + 1))
     printf '%d. %-10s %s\n' "$i" "$name" "${desc[$name]}"
     printf '   path  %s\n' "${paths[$name]}"
-    if [ "$FORCE" != "1" ] && [ -e "$STATE/$name.done" ]; then
+    if step_can_skip "$name"; then
       printf '   state sautée (marque %s)\n' "$STATE/$name.done"
     else
       printf '   state à faire\n'
     fi
   done
-  printf 'note  le minuteur coupe à %ss via %s/stop.sh (couche 3 du plan)\n' "$RUN_MAX_S" "$IN"
+  printf 'note  le minuteur coupe à %ss via %s (couche 3 du plan)\n' "$RUN_MAX_S" "$STOP_SCRIPT"
   printf 'note  user-data : VM_ROLE, RUN_MAX_S, MANIFEST_SHA256, TOOLCHAIN_SHA256, S3_PREFIX\n'
   printf 'note  objets : outillage %s, corpus %s, entrées %s\n' "$TOOLCHAIN_KEY" "$CORPUS_KEY" \
     "$( [ -n "$S3_BASE_PREFIX" ] && [ "$S3_BASE_PREFIX" != "$S3_PREFIX" ] && printf '%s/inputs puis %s/inputs par-dessus' "$S3_BASE_PREFIX" "$S3_PREFIX" || printf '%s/inputs' "$S3_PREFIX")"
@@ -992,6 +1149,11 @@ fi
 
 [ "$(id -u)" = "0" ] || die "bootstrap.sh doit tourner en root (apt, docker, systemd-run)"
 mkdir -p "$RUN" "$STATE" "$OUT"
+if [ "$VM_ROLE" = h ]; then
+  chmod 700 "$RUN"
+  exec 8>"$RUN/bootstrap.lock"
+  flock -n 8 || { log "Run H bootstrap is already active"; exit 1; }
+fi
 export TMPDIR=$RUN
 export XDG_RUNTIME_DIR=$RUN
 trap 'on_error $LINENO' ERR

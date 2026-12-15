@@ -19,10 +19,8 @@
 # 4, qui est alors la seule protection. `marker` vaut :
 #   DONE          preuves complètes, empreinte vérifiée, archive extraite ;
 #   PARTIAL       la VM s'est arrêtée avant la fin (marqueur de pack.sh) ;
-#   SHA-MISMATCH  empreinte fausse même après un second téléchargement : ordre
-#                 écrit quand même, `evidence_complete: no` ;
-#   NONE          aucun marqueur avant `--until` (démarrage raté, arrêt sans
-#                 poussée) : ordre écrit, `evidence_complete: no`.
+#   NONE          aucune preuve cohérente avant `--until` :
+#                 ordre écrit, `evidence_complete: no`.
 # `BOOT.json` (poussé par bootstrap.sh après les entrées) distingue « encore en
 # démarrage » de « morte » : tant qu'il est seul, on attend.
 #
@@ -207,7 +205,7 @@ list_remote() {
     log "AVERTISSEMENT listage S3 : s5cmd exit $rc (voir $errfile), on réessaie"
     return 0
   fi
-  awk '{print $NF}' "$OUT/$VM/.s5cmd-list.out"
+  awk '{name = $NF; sub(/^.*\//, "", name); if (name != "") print name}' "$OUT/$VM/.s5cmd-list.out"
   rm -f "$OUT/$VM/.s5cmd-list.out"
 }
 
@@ -325,7 +323,7 @@ marker_is_fresh() {
 
 # ---- un passage ------------------------------------------------------------
 try_collect() {
-  local listing marker name run_id tarball sha_file expected actual complete notes
+  local listing marker name run_id tarball sha_file expected bytes actual complete notes
   listing=$(list_remote)
   # Refus d'accès au bucket : `list_remote` tourne dans une sous-couche (voir
   # plus haut), donc c'est ici que l'erreur devient fatale — AVANT tout ordre.
@@ -349,7 +347,7 @@ try_collect() {
     esac
     return 2
   fi
-  # review-fix3 F7 : un ordre autre que NONE (DONE, PARTIAL, SHA-MISMATCH) fait
+  # review-fix3 F7 : un ordre autre que NONE (DONE, PARTIAL) fait
   # détruire la VM. Il n'est écrit que si le marqueur est daté (--since) et
   # attribué à la bonne machine (--expect-host) : sans ces deux bornes, un
   # marqueur laissé par une répétition passerait pour celui de la passe en cours.
@@ -363,43 +361,42 @@ try_collect() {
     return 2
   fi
 
-  # Le tarball est celui que le marqueur désigne (revue R10) : deux poussées
-  # laissent deux tarballs et le listing ne dit pas lequel est le bon.
-  name=$(jq -r '.archive.file // empty' "$OUT/$VM/$marker" 2>/dev/null || true)
-  if [ -n "$name" ] && printf '%s\n' "$listing" | grep -qxF "$name"; then
-    log "tarball désigné par le marqueur : $name ($marker)"
-  else
-    [ -n "$name" ] && log "le marqueur désigne $name, absent du listing : repli sur le plus récent"
-    name=$(printf '%s\n' "$listing" | awk -F/ '{print $NF}' | grep -E '\.tar\.zst$' | sort | tail -1)
+  local archive_fields
+  archive_fields=$(jq -er '.archive |
+    select((.file | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._-]*\\.tar\\.zst$")) and
+           (.sha256 | type == "string" and test("^[0-9a-f]{64}$")) and
+           (.bytes | type == "number" and . > 0 and floor == .)) |
+    [.file, .sha256, (.bytes | tostring)] | @tsv' "$OUT/$VM/$marker" 2>/dev/null) \
+    || { log "Invalid archive metadata in $marker; will retry"; return 2; }
+  IFS=$'\t' read -r name expected bytes <<< "$archive_fields"
+  if ! printf '%s\n' "$listing" | grep -qxF "$name" ||
+     ! printf '%s\n' "$listing" | grep -qxF "$name.sha256"; then
+    log "Archive or sidecar named by $marker is missing; will retry"
+    return 2
   fi
-  [ -n "$name" ] || { log "marqueur $marker sans tarball : poussée incomplète, on réessaie"; return 2; }
+  log "tarball désigné par le marqueur : $name ($marker)"
   run_id=${name%.tar.zst}
   tarball=$OUT/$VM/$name
   sha_file=$tarball.sha256
   log "marqueur $marker, run $run_id : téléchargement"
-  fetch_retry "$name" "$tarball" || return 2
-  fetch_retry "$name.sha256" "$sha_file" || return 2
-
-  expected=$(awk '{print $1}' "$sha_file")
-  actual=$(sha_of "$tarball")
-  if [ "$expected" != "$actual" ]; then
-    # Un second téléchargement, puis on écrit l'ordre quand même : le volume
-    # n'est pas un magasin de preuves (revue R10).
-    log "EMPREINTE DIFFERENTE : attendu $expected, calculé $actual — second téléchargement"
-    rm -f "$tarball" "$sha_file"
-    if fetch_retry "$name" "$tarball" && fetch_retry "$name.sha256" "$sha_file"; then
-      expected=$(awk '{print $1}' "$sha_file")
-      actual=$(sha_of "$tarball")
-    fi
-    if [ "$expected" != "$actual" ]; then
-      log "EMPREINTE TOUJOURS DIFFERENTE après second téléchargement ($expected / $actual)"
-      notes=$(printf -- '- sha256 expected: %s\n- sha256 computed: %s\n- Tarball re-downloaded once; kept locally for triage, NOT extracted.\n' \
-        "$expected" "$actual")
-      write_order SHA-MISMATCH "$OUT/$VM/$marker" "$run_id" "$tarball" "$actual" no "$notes"
-      return 0
-    fi
-    log "empreinte vérifiée au second téléchargement : $actual"
+  fetch_retry "$name.sha256" "$sha_file.part" || return 2
+  if ! awk -v digest="$expected" -v file="$name" '
+    NR == 1 && NF == 2 && $1 == digest && ($2 == file || $2 == "*" file) { valid = 1 }
+    END { exit !(NR == 1 && valid) }
+  ' "$sha_file.part"; then
+    log "Archive name or digest differs between marker and sidecar; will retry"
+    rm -f "$sha_file.part"
+    return 2
   fi
+  fetch_retry "$name" "$tarball.part" || return 2
+  actual=$(sha_of "$tarball.part")
+  if [ "$(stat -c %s "$tarball.part")" != "$bytes" ] || [ "$actual" != "$expected" ]; then
+    log "Archive size or digest differs from marker and sidecar; will retry"
+    rm -f "$tarball.part" "$sha_file.part"
+    return 2
+  fi
+  mv -f "$tarball.part" "$tarball"
+  mv -f "$sha_file.part" "$sha_file"
   log "sha256 vérifié : $actual"
 
   rm -rf "$OUT/$VM/$run_id"
@@ -453,7 +450,7 @@ finish_without_marker() {
   fi
   local notes listing hb=0
   listing=$(list_remote)
-  notes=$(printf -- '- No marker in results/%s/ (DONE.json / PARTIAL.json absent).\n' "$VM")
+  notes=$(printf -- '- No complete marker, sidecar and archive set in results/%s/.\n' "$VM")
   case "$listing" in
     *BOOT.json*)
       notes="$notes- BOOT.json is present: the VM booted. It may still be measuring, or stuck.\n"
@@ -485,7 +482,7 @@ while :; do
     exit 3
   fi
   if [ "$DEADLINE" -gt 0 ] && [ "$(date -u +%s)" -ge "$DEADLINE" ]; then
-    log "échéance $UNTIL atteinte sans marqueur : rien à collecter"
+    log "échéance $UNTIL atteinte sans preuves cohérentes"
     finish_without_marker
     exit 3
   fi

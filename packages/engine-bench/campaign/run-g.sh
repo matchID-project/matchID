@@ -125,8 +125,10 @@ g_leg() {
   local engine=$1 envelope=$2 cpus=$3 mem=$4 heap=$5 name url label
   local deadline ready_deadline remaining dir kv env_json=null
   local status=budget oom=null oom_count=null restarts=null peak=null
+  local started_at stopped_at
   label="cpu-$envelope-$engine"
   phase "$label"
+  started_at=$(date -u +%FT%T.%NZ)
   if [ "$engine" = es ]; then
     name=$ES_NAME; url=$ES_URL
   else
@@ -188,8 +190,13 @@ g_leg() {
               "$(( G_IDLE_S * 1000 ))" "$G_TIMEOUT_MS" "$remaining" "$EXPECT_COUNT" "$G_ROLE"; then
             status=$(jq -r '.stop_reason' "$meta")
           fi
-          if [ "$G_ROLE" = h ] && [ "$envelope" = P1 ] && [ "$status" = complete ]; then
-            h_measure "$engine" "$url" "$dir" "$run_deadline" || status=supplemental_measurement_incomplete
+          if [ "$G_ROLE" = h ] && [ "$envelope" = P1 ]; then
+            case "$status" in
+              complete|partial_coverage)
+                if h_measure "$engine" "$url" "$dir" "$run_deadline"; then :
+                elif [ "$status" = complete ]; then status=supplemental_measurement_incomplete
+                fi ;;
+            esac
           fi
         fi
       fi
@@ -205,11 +212,7 @@ g_leg() {
     case "$oom" in true|false) ;; *) oom=null ;; esac
     [[ "$restarts" =~ ^[0-9]+$ ]] || restarts=null
     if [ "$oom" = true ] || [ "${oom_count:-0}" -gt 0 ] 2>/dev/null; then
-      oom=true
       status=oom
-      if [ "$oom_count" = null ] || [ "$oom_count" = 0 ]; then oom_count=1; fi
-    elif [ "$oom" = false ] && [ "$oom_count" = null ]; then
-      oom_count=0
     fi
     if [ "$engine" = surch ]; then
       # Seules les variables de recherche sont publiées, jamais les clés S3.
@@ -219,15 +222,19 @@ g_leg() {
     stop_all_engines
   fi
 
+  stopped_at=$(date -u +%FT%T.%NZ)
   [ -s "$meta" ] || printf '{}\n' > "$meta"
   jq -nc --slurpfile m "$meta" --arg engine "$engine" --arg envelope "$envelope" --arg cpus "$cpus" \
     --arg mem "$mem" --arg heap "$heap" --arg status "$status" --argjson oom "$oom" --argjson oom_count "$oom_count" \
     --argjson restarts "$restarts" --argjson peak "$peak" --argjson drop "$DROP_APPLIED" \
     --argjson idle "$G_IDLE_S" --argjson timeout "$G_TIMEOUT_MS" --argjson budget "$G_BUDGET_S" \
     --argjson simulated "${DROP_SIMULATED:-false}" --argjson env "$env_json" \
+    --arg container "$name" --arg start "$started_at" --arg stop "$stopped_at" \
     '$m[0] + {engine:$engine, envelope:$envelope, cpus:($cpus|tonumber), memory:$mem, memory_swap:$mem,
                es_heap:($heap | select(length > 0) // null), env:$env,
-               stop_reason:$status, oom_killed:$oom, oom_count:$oom_count,
+               cpu_stop_reason:($m[0].stop_reason // $status), stop_reason:$status,
+               container:$container, started_at:$start, stopped_at:$stop,
+               oom_killed:$oom, oom_count:$oom_count,
                restarts:$restarts, memory_peak_bytes:([$m[0].memory_peak_bytes, $peak] | max),
                idle_s:$idle, request_timeout_ms:$timeout, budget_s:$budget,
                drop_caches_applied:$drop, drop_caches_simulated:($drop and $simulated)}' >> "$RUN/$G_ROLE-containers.jsonl"
@@ -250,14 +257,20 @@ g_cpu() {
     done
   done
   if [ "$DRY" != 1 ]; then
-    node "$G_DIR/g-cpu.mjs" summary "$G_BODIES_FILE" "$OUT/$G_ROLE-cpu.jsonl" "$RUN/$G_ROLE-containers.jsonl" "$OUT/$G_ROLE-summary.json" "$G_ROLE"
-    if [ "$G_ROLE" = h ]; then h_finish; fi
+    if [ "$G_ROLE" = h ]; then h_finish
+    else node "$G_DIR/g-cpu.mjs" summary "$G_BODIES_FILE" "$OUT/$G_ROLE-cpu.jsonl" "$RUN/$G_ROLE-containers.jsonl" "$OUT/$G_ROLE-summary.json" "$G_ROLE"
+    fi
   fi
 }
 
 # Preuves du runner de base et du chargement partagé avec E.
 collect_evidence() {
   lib_collect_evidence || log "collecte de la bibliothèque partielle"
+  if [ "$G_ROLE" = h ] && [ -f "$G_BODIES_FILE" ]; then
+    if [ -n "$H_PRIVATE_DIR" ]; then h_finish; fi
+    node "$G_DIR/h-report.mjs" "$G_BODIES_FILE" "$RUN/$G_ROLE-containers.jsonl" "$OUT" \
+      || log "Run H report unavailable"
+  fi
   c_write_reopen_report || true
   c_write_surch_env_report || true
   printf 'role: %s (run-%s.sh, protocol %s); surch source: %s\n' "$G_ROLE" "$G_ROLE" "$C_PROTOCOL_ID" "$D_SURCH_SOURCE" >> "$OUT/versions.txt"
@@ -300,6 +313,10 @@ if phase_enabled surch-restore; then d_surch_restore; fi
 if phase_enabled ingest; then e_ingest; fi
 if phase_enabled cpu; then g_cpu; fi
 stop_sampler
-if [ "$G_MARKER" = PARTIAL ]; then REASON="one or more CPU legs did not complete cleanly"; fi
+if [ "$G_MARKER" = PARTIAL ]; then
+  if [ "$G_ROLE" = h ]; then REASON="one or more measured legs did not complete with valid evidence"
+  else REASON="one or more CPU legs did not complete cleanly"
+  fi
+fi
 finalize "$G_MARKER"
 exit "$PACK_RC"

@@ -24,6 +24,7 @@ h_init() {
       || die "Run H private paths must be outside results"
   done
   H_EXPECTED=$(node "$G_DIR/h-legs.mjs" check "$G_BODIES_FILE" "$H_EXTRA_BODIES_FILE") || die "Run H private sample invalid"
+  [ "$H_EXPECTED" = 292 ] || die "Run H requires 88 G, 200 nested and 4 fuzzy positions"
   H_PRIVATE_DIR=$(mktemp -d "$RUN/h-parity.XXXXXX")
   node "$G_DIR/h-legs.mjs" key "$H_PRIVATE_DIR"
   : > "$OUT/h-msearch.jsonl"
@@ -41,7 +42,7 @@ h_measure() {
 }
 
 h_finish() {
-  node "$G_DIR/h-legs.mjs" summary "$H_PRIVATE_DIR" "$OUT/h-parity.json" "$H_EXPECTED" || G_MARKER=PARTIAL
+  node "$G_DIR/h-legs.mjs" summary "$H_PRIVATE_DIR" "$OUT/h-parity.json" || G_MARKER=PARTIAL
   h_clean
 }
 

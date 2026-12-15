@@ -56,10 +56,12 @@ mk_bucket() {
 
 mk_marker() {
   # mk_marker <cas> <DONE|PARTIAL> <run-id> <archive-file>
-  local cas=$1 kind=$2 id=$3 file=$4
+  local cas=$1 kind=$2 id=$3 file=$4 archive
+  archive=$W/cas$cas/bucket/results/$VM/$file
   jq -nc --arg marker "$kind" --arg runId "$id" --arg file "$file" \
+    --arg sha "$(sha256sum "$archive" | cut -d' ' -f1)" --argjson bytes "$(stat -c %s "$archive")" \
     '{marker:$marker, role:"a", runId:$runId, at:"2026-12-06T14:20:00Z", host:"bench-engine-2026-12-a", reason:"run completed",
-      evidence_complete:true, archive:{file:$file, sha256:"x", bytes:1}}' \
+      evidence_complete:true, archive:{file:$file, sha256:$sha, bytes:$bytes}}' \
     > "$W/cas$cas/bucket/results/$VM/$kind.json"
 }
 
@@ -108,13 +110,11 @@ size=$(stat -c %s "$W/cas2/bucket/results/$VM/$ID.tar.zst")
 truncate -s $((size - 1)) "$W/cas2/bucket/results/$VM/$ID.tar.zst"
 run_collect 2 "$W/case2.log" --once
 rc=$?
-[ "$rc" -eq 0 ] && ok "collect.sh sort en 0 malgré l'empreinte fausse" || fail "collect.sh sort en $rc (0 attendu, R10)"
-grep -q 'EMPREINTE DIFFERENTE' "$W/case2.log" && ok "écart d'empreinte signalé" || fail "écart d'empreinte non signalé"
-grep -q 'second téléchargement' "$W/case2.log" && ok "second téléchargement tenté" || fail "pas de second téléchargement"
+[ "$rc" -eq 3 ] && ok "corrupt archive remains pending" || fail "corrupt archive accepted"
+grep -q 'Archive size or digest differs' "$W/case2.log" && ok "archive mismatch visible" || fail "archive mismatch missing"
 O=$(order 2)
 if [ -s "$O" ]; then
-  ok "ordre de destruction écrit quand même"
-  grep -q '^- Marker: SHA-MISMATCH$' "$O" && ok "marqueur SHA-MISMATCH" || fail "marqueur : $(grep '^- Marker:' "$O")"
+  grep -q '^- Marker: NONE$' "$O" && ok "no collection receipt" || fail "marqueur : $(grep '^- Marker:' "$O")"
   grep -q '^- Evidence complete: no$' "$O" && ok "evidence_complete: no" || fail "evidence_complete non dit"
 else
   fail "aucun ordre de destruction (c'est le défaut R10)"
@@ -157,6 +157,20 @@ grep -q "tarball désigné par le marqueur : $REAL.tar.zst" "$W/case4.log" \
   && ok "tarball du marqueur retenu" || fail "le marqueur n'a pas désigné le tarball"
 [ -s "$W/cas4/results/$VM/$REAL/fair-ab/es.json" ] && ok "bonne archive extraite" || fail "mauvaise archive extraite"
 [ -e "$W/cas4/results/$VM/$STALE.tar.zst" ] && fail "le tarball périmé a été téléchargé" || ok "tarball périmé ignoré"
+rm -f "$W/cas4/bucket/results/$VM/$REAL.tar.zst"
+rm -rf "$W/cas4/results/$VM"
+run_collect 4 "$W/case4-missing.log" --once
+[ "$?" -eq 3 ] && [ ! -e "$W/cas4/results/$VM/$STALE.tar.zst" ] \
+  && ok "missing named archive leaves the alternate archive untouched" || fail "collector accepted an alternate archive"
+
+ID=a-fakevm-20261206T135000Z
+mk_bucket 4b "$ID"
+mk_marker 4b DONE "$ID" "$ID.tar.zst"
+archive="$W/cas4b/bucket/results/$VM/$ID.tar.zst"
+printf '%s  %s\n' "$(sha256sum "$archive" | cut -d' ' -f1)" "$STALE.tar.zst" > "$archive.sha256"
+run_collect 4b "$W/case4b.log" --once
+[ "$?" -eq 3 ] && grep -q 'differs between marker and sidecar' "$W/case4b.log" \
+  && ok "sidecar must name the marked archive" || fail "wrong filename accepted"
 
 # ---- cas 5 : téléchargement impossible, 3 essais -------------------------
 log "cas 5 : tarball injoignable (3 essais, puis ordre NONE)"
@@ -198,8 +212,9 @@ ID=a-fakevm-20261206T150000Z
 ( cd "$W/cas6/tree/out" && tar --zstd -cf "$S5KEY/$ID.tar.zst" . )
 ( cd "$S5KEY" && sha256sum "$ID.tar.zst" > "$ID.tar.zst.sha256" )
 jq -nc --arg marker DONE --arg runId "$ID" --arg file "$ID.tar.zst" \
+  --arg sha "$(sha256sum "$S5KEY/$ID.tar.zst" | cut -d' ' -f1)" --argjson bytes "$(stat -c %s "$S5KEY/$ID.tar.zst")" \
   '{marker:$marker, role:"a", runId:$runId, at:"2026-12-06T14:20:00Z", host:"bench-engine-2026-12-a", reason:"run completed",
-    evidence_complete:true, archive:{file:$file, sha256:"x", bytes:1}}' \
+    evidence_complete:true, archive:{file:$file, sha256:$sha, bytes:$bytes}}' \
   > "$S5KEY/DONE.json"
 cat > "$S5BIN/s5cmd" <<'S5'
 #!/usr/bin/env bash
@@ -225,7 +240,7 @@ case "${args[0]:-}" in
     prefix=${prefix%/}
     for f in "${S5_BUCKET:?}/$prefix"/*; do
       [ -e "$f" ] || continue
-      printf '2026-12-06 15:00:00  1234  %s\n' "${f##*/}"
+      printf '2026-12-06 15:00:00  1234  s3://%s/%s\n' "$prefix" "${f##*/}"
     done
     ;;
   cp)

@@ -202,6 +202,10 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
     S3_PREFIX=campaign-v1-h
     SURCH_IMAGE_COMMIT=f4451bde08bf7a19874e55498ef0dfb75de0bcad
     SURCH_DIGEST=sha256:c39f7dce1d053ae865fea05007c78d1d97a6bbbf9caef8c0dfdda5dc99ab446a
+    # linux/amd64 config of this digest, resolved during the pinned pull and
+    # checked against the reviewed archive. This also authenticates an offline
+    # Docker load, which drops RepoDigests from legacy exports.
+    H_SURCH_CONFIG=sha256:ef85956070bd3f277476d56141a6999cadc0501b8c0a1faf6da29e170ad06a8f
     SURCH_IMAGE_REF=ghcr.io/rhanka/surch:sha-$SURCH_IMAGE_COMMIT@$SURCH_DIGEST
     SURCH_TAG=campaign-v1/surch:sha-${SURCH_IMAGE_COMMIT:0:7}
     [ "$(stat -c %a -- "$G_BODIES_FILE" 2>/dev/null)" = 600 ] || die "Run H requires the Run G bodies in a mode-600 file"
@@ -303,7 +307,16 @@ if [ -n "$REUSE_DIR" ]; then
     # seulement sous une étiquette locale.
     [[ "$SURCH_IMAGE_REF" == *@"$SURCH_DIGEST" ]] \
       || die "--new-surch : SURCH_IMAGE_REF ($SURCH_IMAGE_REF) ne se termine pas par @SURCH_DIGEST ($SURCH_DIGEST)"
-    if ! docker image inspect --format '{{.Id}}' "$SURCH_IMAGE_REF" >/dev/null 2>&1; then
+    SURCH_LOCAL_SOURCE=$SURCH_IMAGE_REF
+    if ! docker image inspect --format '{{.Id}}' "$SURCH_LOCAL_SOURCE" >/dev/null 2>&1; then
+      if [ "$BUILD_H" = 1 ] && [ "$(docker image inspect --format '{{.Id}}' "$SURCH_TAG" 2>/dev/null || true)" = "$H_SURCH_CONFIG" ]; then
+        SURCH_LOCAL_SOURCE=$H_SURCH_CONFIG
+        log "Run H uses the local image with the pinned linux/amd64 config"
+      else
+        SURCH_LOCAL_SOURCE=
+      fi
+    fi
+    if [ -z "$SURCH_LOCAL_SOURCE" ]; then
       if [ "$BUILD_H" = 1 ] && [ "$H_DRAFT" = 1 ]; then
         H_SURCH_PRESENT=0
         H_MISSING+=(pinned_surch_image)
@@ -405,7 +418,7 @@ check_surch_revision() {
     # run C : la référence ÉPINGLÉE seule (tirée par digest, vérifiée plus haut),
     # jamais le repli sur l'étiquette locale : une image seulement étiquetée n'a
     # rien prouvé.
-    src=$SURCH_IMAGE_REF
+    src=${SURCH_LOCAL_SOURCE:-$SURCH_IMAGE_REF}
   else
     src=$(image_source "$SURCH_IMAGE_REF" "$SURCH_TAG" 2>/dev/null) || { log "révision surch : image absente localement, contrôle non fait"; SURCH_REVISION_LABEL=; return 0; }
   fi
@@ -728,8 +741,26 @@ collect_toolchain_reuse() {
   [ -s "$src" ] || die "--reuse : toolchain.tar.zst absent de $REUSE_DIR"
   got=$(sha "$src")
   [ "$got" = "$want" ] || die "--reuse : toolchain.tar.zst ($got) ≠ manifeste repris ($want)"
-  cp -l "$src" "$BUNDLE/toolchain.tar.zst" 2>/dev/null || cp -p "$src" "$BUNDLE/toolchain.tar.zst" \
-    || die "--reuse : copie de toolchain.tar.zst impossible"
+  if [ "$BUILD_H" = 1 ]; then
+    local runtime
+    runtime=$(mktemp -d "$STAGE/h-toolchain.XXXXXX")
+    tar --zstd -xf "$src" -C "$runtime" ./bin ./tsx ./node/bin/node ./node/LICENSE
+    tar --zstd -cf "$BUNDLE/toolchain.tar.zst" -C "$runtime" .
+    tar --zstd -tf "$BUNDLE/toolchain.tar.zst" | awk '
+      /\.py\/?$/ || /(^|\/)node-gyp(\/|$)/ { forbidden = 1 }
+      $0 == "./node/bin/node" { node = 1 }
+      $0 == "./bin/s5cmd" { s5cmd = 1 }
+      $0 == "./tsx/node_modules/tsx/dist/cli.mjs" { tsx = 1 }
+      END { exit (forbidden || !node || !s5cmd || !tsx) }
+    ' || die "Unexpected Run H runtime archive members"
+    "$runtime/bin/tsx" --version >/dev/null
+    "$runtime/bin/s5cmd" version >/dev/null
+    rm -rf -- "$runtime"
+    want=$(sha "$BUNDLE/toolchain.tar.zst")
+  else
+    cp -l "$src" "$BUNDLE/toolchain.tar.zst" 2>/dev/null || cp -p "$src" "$BUNDLE/toolchain.tar.zst" \
+      || die "--reuse : copie de toolchain.tar.zst impossible"
+  fi
   PAYLOAD_BYTES=$(stat -c %s "$BUNDLE/toolchain.tar.zst")
   PAYLOAD_SHA=$want
   NODE_VERSION_RESOLVED=$(jq -r '.toolchain.node // empty' "$REUSE_DIR/manifest.json")
@@ -843,7 +874,7 @@ collect_images_reuse() {
     # dans l'archive (comme collect_images), entrée ajoutée aux reprises.
     local file info src docker_api layers
     local -a save_platform=(--platform linux/amd64) archive_options=()
-    src=$SURCH_IMAGE_REF
+    src=${SURCH_LOCAL_SOURCE:-$SURCH_IMAGE_REF}
     docker tag "$src" "$SURCH_TAG" || die "docker tag $src $SURCH_TAG en échec"
     file="$BUNDLE/inputs/images/$(printf '%s' "$SURCH_TAG" | tr '/:@' '___').tar"
     if [ "$BUILD_H" = 1 ]; then
@@ -858,6 +889,12 @@ collect_images_reuse() {
     fi
     timeout 1800 docker save "${save_platform[@]}" -o "$file" "$SURCH_TAG" || die "docker save en échec : $SURCH_TAG"
     info=$(node "$B/image-digests.mjs" "$file" "${archive_options[@]}") || die "identité illisible dans l'archive de $SURCH_TAG (image-digests.mjs)"
+    if [ "$BUILD_H" = 1 ]; then
+      jq -e --arg config "$H_SURCH_CONFIG" '
+        .platform == {os:"linux", architecture:"amd64"}
+        and .config_digest == $config and .config_sha256 == $config
+      ' <<< "$info" >/dev/null || die "Run H archive config differs from the pinned image"
+    fi
     if [ "${#archive_options[@]}" -ne 0 ]; then
       layers=$(docker image inspect --format '{{json .RootFS.Layers}}' "$src") || die "Pinned image layers unavailable"
       jq -e --argjson layers "$layers" '
@@ -1004,7 +1041,7 @@ write_manifest() {
     # Identité des images : celle du manifeste repris, pas celle du magasin
     # docker de la station (purgé des étiquettes de campagne).
     if [ "$NEW_SURCH" = 1 ]; then
-      surch_id=$(docker image inspect --format '{{.Id}}' "$SURCH_IMAGE_REF" 2>/dev/null || echo absent)
+      surch_id=$(docker image inspect --format '{{.Id}}' "${SURCH_LOCAL_SOURCE:-$SURCH_IMAGE_REF}" 2>/dev/null || echo absent)
       surch_digest=$SURCH_DIGEST
     else
     surch_id=$(jq -r '.surch.id' "$REUSE_DIR/manifest.json")
@@ -1078,6 +1115,15 @@ write_manifest() {
       totals: { files: ($files | length), bytes: ($files | map(.bytes) | add // 0) }
     } + (if $reuse == null then {} else {reuse: $reuse} end)
       + (if $h == 1 then {runH:{draft:($draft == 1), missing:$hMissing}} else {} end)' > "$BUNDLE/manifest.json"
+  if [ "$BUILD_H" = 1 ]; then
+    jq --slurpfile prev "$REUSE_DIR/manifest.json" '
+      ($prev[0].files | map({key:.path,value:.sha256}) | from_entries) as $base
+      | .runH.overlay_inputs = [.files[] | select($base[.path] != .sha256) | .path]
+      | .reuse.reused |= map(select(. != "toolchain.tar.zst"))
+      | .reuse.s3Layers.rule = "Run H fetches each pinned input from its declared base or overlay layer."
+    ' "$BUNDLE/manifest.json" > "$BUNDLE/manifest.json.part"
+    mv "$BUNDLE/manifest.json.part" "$BUNDLE/manifest.json"
+  fi
   chmod 644 "$BUNDLE/manifest.json"
   jq -r '"manifeste : \(.totals.files) fichiers, \(.totals.bytes) octets, \(.images | map(select(.missing != true)) | length) image(s), corpus \(.corpus.sha256)"' \
     "$BUNDLE/manifest.json" >&2
@@ -1262,7 +1308,12 @@ write_user_data() {
           if [ -n "${!setting:-}" ]; then printf 'export %s=%q\n' "$setting" "${!setting}"; fi
         done
       fi
-      printf '\n# ---- corps de bootstrap.sh (inchangé) ----\n'
+      if [ "$role" = h ]; then
+        printf '\nwrite_h_verifier() {\nbase64 -d <<\x27VERIFIER\x27 | zstd -dqc\n'
+        zstd -qc "$B/manifest-verify.mjs" | base64
+        printf 'VERIFIER\n}\n'
+      fi
+      printf '\n# ---- corps de bootstrap.sh ----\n'
       sed '1{/^#!/d}' "$B/bootstrap.sh"
     } > "$body.part" || die "écriture de $body impossible"
     mv "$body.part" "$body"
