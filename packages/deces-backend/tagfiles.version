@@ -1,11 +1,14 @@
 src
 docker-compose.yml
 docker-compose-dev-backend.yml
+docker-compose-test.yml
 docker-compose-smtp.yml
 Dockerfile
 eslint.config.mjs
 package.json
 package-lock.json
 tsconfig.json
+tsconfig.production.json
 tsconfig.tsoa.json
+prepare-storage.cjs
 tagfiles.version

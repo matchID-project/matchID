@@ -1,6 +1,6 @@
 # Make targets for the matchID k8s scaffold.
-# Intentionally minimal — no cross-talk with the root Makefile, no
-# tags/version logic. Drive locally with:
+# Direct apply targets use the versioned UI image pinned in the base manifest.
+# Drive locally with:
 #   make -C deploy/k8s k3d-up
 #   make -C deploy/k8s apply-local
 #   make -C deploy/k8s port-forward
@@ -11,6 +11,8 @@ NAMESPACE    ?= matchid
 UI_LOCAL_PORT ?= 8083
 BACKEND_LOCAL_PORT ?= 8080
 ROOT_DIR := $(abspath ../..)
+# Keep the entire apply-prod recipe inactive during make's dry run.
+PROD_MAKE = $(MAKE)
 
 -include $(ROOT_DIR)/packages/tools/artifacts.SCW
 -include $(ROOT_DIR)/artifacts
@@ -20,6 +22,7 @@ BACKEND_TOKEN_USER ?= matchid.project@gmail.com
 K8S_SMTP_PORT ?= 2587
 REPOSITORY_BUCKET ?= fichier-des-personnes-decedees-elasticsearch
 FORCE_RESTORE ?= false
+RESTART_BACKEND ?= true
 
 BACKEND_SECRET_NAME ?= deces-backend-secrets
 BACKEND_SECRET_REQUIRED_KEYS := \
@@ -33,7 +36,8 @@ BACKEND_SECRET_REQUIRED_KEYS := \
 	SMTP_PWD
 BACKEND_SECRET_KEYS := \
 	$(BACKEND_SECRET_REQUIRED_KEYS) \
-	SMTP_TLS_SELFSIGNED
+	SMTP_TLS_SELFSIGNED \
+	CORRECTION_WRITES_PAUSED
 
 LOG_FORWARDER_SECRET_NAME ?= matchid-log-forwarder-secrets
 LOG_STORAGE_ACCESS_KEY ?= $(if $(TOOLS_STORAGE_ACCESS_KEY),$(TOOLS_STORAGE_ACCESS_KEY),$(STORAGE_ACCESS_KEY))
@@ -104,7 +108,7 @@ help:
 	@echo "  make apply-local      kubectl apply -k overlays/local/  (k3d / k3s-local)"
 	@echo "  make apply-poc        kubectl apply -k overlays/poc/    (Scaleway Kapsule poc)"
 	@echo "  make apply-dev        kubectl apply -k overlays/dev/    (namespace matchid-dev)"
-	@echo "  make apply-prod       kubectl apply -k overlays/prod/   (namespace matchid-prod)"
+	@echo "  make apply-prod       Verify content images, then apply prod secrets and runtime"
 	@echo "  make apply-test       kubectl apply -k overlays/test/   (namespace matchid-test, 0 at rest)"
 	@echo "  make port-forward     Port-forward UI:$(UI_LOCAL_PORT) and backend:$(BACKEND_LOCAL_PORT)"
 	@echo "  make logs             Tail logs from all matchid pods"
@@ -139,7 +143,7 @@ backend-secrets: backend-secrets-preflight
 	  echo "ERROR: KUBECONFIG not set for $(NAMESPACE)"; \
 	  exit 1; \
 	fi
-	@tmp="$$(mktemp -d)"; \
+	@set -e; tmp="$$(mktemp -d)"; \
 	trap 'rm -rf "$$tmp"' EXIT; \
 	for var in $(BACKEND_SECRET_KEYS); do \
 	  if [ "$$var" = "SMTP_PORT" ] && [ -n "$(K8S_SMTP_PORT)" ]; then \
@@ -151,8 +155,9 @@ backend-secrets: backend-secrets-preflight
 	done; \
 	kubectl -n "$(NAMESPACE)" create secret generic "$(BACKEND_SECRET_NAME)" \
 	  $(foreach var,$(BACKEND_SECRET_KEYS),--from-file=$(var)="$$tmp/$(var)") \
-	  --dry-run=client -o yaml | kubectl apply -f -; \
-	if kubectl -n "$(NAMESPACE)" get deploy/deces-backend >/dev/null 2>&1; then \
+	  --dry-run=client -o yaml > "$$tmp/secret.yaml"; \
+	kubectl apply -f "$$tmp/secret.yaml"; \
+	if [ "$(RESTART_BACKEND)" = true ] && kubectl -n "$(NAMESPACE)" get deploy/deces-backend >/dev/null 2>&1; then \
 	  kubectl -n "$(NAMESPACE)" rollout restart deploy/deces-backend; \
 	fi
 
@@ -246,13 +251,14 @@ userdb-seed-secret: userdb-seed-secret-preflight
 	  echo "ERROR: KUBECONFIG not set for $(NAMESPACE)"; \
 	  exit 1; \
 	fi
-	@tmp="$$(mktemp -d)"; \
+	@set -e; tmp="$$(mktemp -d)"; \
 	trap 'rm -rf "$$tmp"' EXIT; \
 	printf '%s' "$$DECES_BACKEND_USERDB_JSON" > "$$tmp/userDB.json"; \
 	kubectl -n "$(NAMESPACE)" create secret generic "$(USERDB_SECRET_NAME)" \
 	  --from-file=userDB.json="$$tmp/userDB.json" \
-	  --dry-run=client -o yaml | kubectl apply -f -; \
-	if kubectl -n "$(NAMESPACE)" get deploy/deces-backend >/dev/null 2>&1; then \
+	  --dry-run=client -o yaml > "$$tmp/secret.yaml"; \
+	kubectl apply -f "$$tmp/secret.yaml"; \
+	if [ "$(RESTART_BACKEND)" = true ] && kubectl -n "$(NAMESPACE)" get deploy/deces-backend >/dev/null 2>&1; then \
 	  kubectl -n "$(NAMESPACE)" rollout restart deploy/deces-backend; \
 	fi
 
@@ -339,13 +345,32 @@ apply-dev: backend-secrets log-forwarder-secrets
 	fi
 	kubectl apply -k overlays/dev/
 
-apply-prod: NAMESPACE = matchid-prod
-apply-prod: prod-secrets
-	@if [ -z "$$KUBECONFIG" ]; then \
+apply-prod:
+	@set -eu; \
+	backend_version="$$($(PROD_MAKE) --no-print-directory -s -C "$(ROOT_DIR)" artifact-version-deces-backend GIT_BRANCH=master)"; \
+	ui_version="$$($(PROD_MAKE) --no-print-directory -s -C "$(ROOT_DIR)" artifact-version-deces-ui GIT_BRANCH=master)"; \
+	for version in "$$backend_version" "$$ui_version"; do \
+	  if ! printf '%s\n' "$$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{6}$$'; then \
+	    echo "Expected a content version, got '$$version'" >&2; \
+	    exit 1; \
+	  fi; \
+	done; \
+	backend_image="matchid/deces-backend:$$backend_version"; \
+	for image in "$$backend_image" "matchid/deces-ui:$$ui_version"; do \
+	  bash scripts/inspect-registry-image.sh "$$image" >/dev/null; \
+	done; \
+	if [ -z "$${KUBECONFIG:-}" ]; then \
 	  echo "ERROR: KUBECONFIG not set for matchid-prod tenant"; \
 	  exit 1; \
+	fi; \
+	manifest="$$(bash scripts/render-runtime.sh prod "$$backend_version" "$$ui_version")"; \
+	current_backend="$$(kubectl -n matchid-prod get deploy/deces-backend --ignore-not-found \
+	  -o jsonpath='{.spec.template.spec.containers[?(@.name=="deces-backend")].image}')"; \
+	$(PROD_MAKE) prod-secrets NAMESPACE=matchid-prod RESTART_BACKEND=false; \
+	printf '%s\n' "$$manifest" | kubectl apply -f -; \
+	if [ "$$current_backend" = "$$backend_image" ]; then \
+	  kubectl -n matchid-prod rollout restart deploy/deces-backend; \
 	fi
-	kubectl apply -k overlays/prod/
 
 apply-test: NAMESPACE = matchid-test
 apply-test: backend-secrets

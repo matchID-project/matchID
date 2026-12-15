@@ -6,6 +6,7 @@ rendered="$(mktemp)"
 trap 'rm -f "$rendered"' EXIT
 
 kubectl kustomize "$repo_root/deploy/k8s/overlays/prod" > "$rendered"
+restore_job="$repo_root/deploy/k8s/overlays/prod/elasticsearch-restore.job.yaml"
 
 grep -Fq 'namespace: matchid-prod' "$rendered"
 grep -Fq 'host: deces.matchid.io' "$rendered"
@@ -21,13 +22,17 @@ grep -Fq 'Record service.name deces-matchid-prod' "$rendered"
 grep -Fq 'Record environment prod' "$rendered"
 grep -Fq 'Record k8s.namespace.name matchid-prod' "$rendered"
 grep -Fq 'Host              log-api.eu.newrelic.com' "$rendered"
-grep -Fq 'name: elasticsearch-restore' "$rendered"
-grep -Fq 'name: SNAPSHOT_NAME' "$rendered"
-grep -Fq 'name: FORCE_RESTORE' "$rendered"
-grep -Fq 'value: .matchid-restore-state' "$rendered"
-grep -Fq 'rename_pattern' "$rendered"
-grep -Fq '_aliases' "$rendered"
-grep -Fq 'wait_for_status=green' "$rendered"
+if grep -Fxq '  name: elasticsearch-restore' "$rendered"; then
+  echo "The prod runtime overlay must leave elasticsearch-restore to Release Prod" >&2
+  exit 1
+fi
+grep -Fq 'name: elasticsearch-restore' "$restore_job"
+grep -Fq 'name: SNAPSHOT_NAME' "$restore_job"
+grep -Fq 'name: FORCE_RESTORE' "$restore_job"
+grep -Fq 'value: .matchid-restore-state' "$restore_job"
+grep -Fq 'rename_pattern' "$restore_job"
+grep -Fq '_aliases' "$restore_job"
+grep -Fq 'wait_for_status=green' "$restore_job"
 grep -Fq 'value: -Xms3g -Xmx3g' "$rendered"
 if awk '
   /^---$/ { in_es=0; kind=""; in_limits=0; next }
@@ -43,15 +48,15 @@ else
   echo "prod Elasticsearch memory limit must be 10Gi in the elasticsearch StatefulSet" >&2
   exit 1
 fi
-grep -Fq 'prune_stale_indices' "$rendered"
-if grep -Fq 'XDELETE "$ES_URL/$ES_INDEX"' "$rendered"; then
+grep -Fq 'prune_stale_indices' "$restore_job"
+if grep -Fq 'XDELETE "$ES_URL/$ES_INDEX"' "$restore_job"; then
   echo "restore must not delete the live ES_INDEX before restoring a replacement" >&2
   exit 1
 fi
 grep -Fq 'name: STORAGE_ACCESS_KEY' "$rendered"
 grep -Fq 'name: STORAGE_SECRET_KEY' "$rendered"
-grep -Fq 'value: fichier-des-personnes-decedees-elasticsearch' "$rendered"
-grep -Fq '\"readonly\":true' "$rendered"
+grep -Fq 'value: fichier-des-personnes-decedees-elasticsearch' "$restore_job"
+grep -Fq '\"readonly\":true' "$restore_job"
 grep -Fq 'storage: 45Gi' "$rendered"
 grep -Fq 'ELASTICSEARCH_PVC_STORAGE: 60Gi' "$repo_root/.github/workflows/release-prod.yml"
 grep -Fq 'name: Ensure prod Elasticsearch PVC capacity' "$repo_root/.github/workflows/release-prod.yml"
@@ -82,10 +87,16 @@ grep -Fq 'name: PROOFS_BUCKET' "$rendered"
 grep -Fq 'name: PROOFS_GIT_BRANCH' "$rendered"
 grep -Fq 'name: RCLONE_CONFIG_S3_ACCESS_KEY_ID' "$rendered"
 grep -Fq 'name: RCLONE_CONFIG_S3_SECRET_ACCESS_KEY' "$rendered"
-grep -Fq "rclone copy \"\$source\" /data/proofs --checksum --ignore-existing --fast-list --include '*.json' --exclude '*'" "$rendered"
+grep -Fq 'in_progress=/data/proofs/.k8s-restore-in-progress' "$rendered"
+grep -Fq 'rclone copy "$source" /data/proofs --checksum --fast-list' "$rendered"
+grep -Fq 'mv -f "$marker.tmp" "$marker"' "$rendered"
 grep -Fq 'local proofs JSON already present; skipping initial bucket restore' "$rendered"
 grep -Fq 'rclone copy /data/proofs "$target"' "$rendered"
-grep -Fq -- '--ignore-existing' "$rendered"
 grep -Fq 'no proofs JSON restored from $source' "$rendered"
 grep -Fq 'Smoke proofs storage' "$repo_root/.github/workflows/release-prod.yml"
-grep -Fq 'proofs_json_count=' "$repo_root/.github/workflows/release-prod.yml"
+grep -Fq 'opendirSync(path)' "$repo_root/.github/workflows/release-prod.yml"
+grep -Fq 'Found a readable proof JSON file' "$repo_root/.github/workflows/release-prod.yml"
+grep -Fq 'readOnlyRootFilesystem: true' "$rendered"
+grep -Eq 'image: matchid/deces-ui:[0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]{6}$' "$rendered"
+grep -Fq 'mountPath: /tmp' "$rendered"
+grep -Fq 'fsGroup: 65532' "$rendered"

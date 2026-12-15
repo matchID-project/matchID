@@ -5,5 +5,3 @@ metadata:
   name: deces-ui
 spec:
   replicas: 0
-  template:
-    spec:

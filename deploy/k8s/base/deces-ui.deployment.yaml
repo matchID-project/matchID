@@ -23,18 +23,29 @@ spec:
         app.kubernetes.io/component: frontend
         app.kubernetes.io/part-of: matchid
     spec:
+      securityContext:
+        fsGroup: 65532
+      volumes:
+        - name: nginx-scratch
+          emptyDir:
+            sizeLimit: 1Gi
       containers:
         - name: deces-ui
-          image: matchid/deces-ui:latest
+          # Content-version tag published by CD for the hardened launcher.
+          # Direct overlay applies use this pin. Release automation supplies its own version.
+          image: matchid/deces-ui:0.4.0-991eef
           imagePullPolicy: IfNotPresent
+          securityContext:
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: nginx-scratch
+              mountPath: /tmp
           ports:
             - name: http
               containerPort: 8083
               protocol: TCP
           env:
-            # The image's nginx/run.sh (built 2026-04-26) checks `APP`, not
-            # `APP_FRONTEND`. Keep both so this manifest also works against a
-            # rebuilt image once main lands the rename.
+            # Compatibility with published nginx images.
             - name: APP
               value: deces-ui
             - name: APP_FRONTEND

@@ -79,6 +79,12 @@ curl -sfL https://get.k3s.io | sh -                        # systemd service `k3
 sudo k3s kubectl apply -k deploy/k8s/overlays/local/
 ```
 
+Direct overlay applies and the Make apply targets use the content-version tag
+in `base/deces-ui.deployment.yaml`. The tag needs to be available from CD, or
+loaded into the local cluster for pre-publication testing. CD publishes the
+version printed by `make -s artifact-version-deces-ui` alongside its `dev`
+alias. Keep the base pin on a published hardened image when updating it.
+
 ## Kapsule tenant flow
 
 Once the `matchid-dev` and `matchid-prod` tenants land in `rhanka/k8s-ops`
@@ -88,12 +94,19 @@ Once the `matchid-dev` and `matchid-prod` tenants land in `rhanka/k8s-ops`
 export KUBECONFIG=/path/to/matchid-dev.kubeconfig
 kubectl apply -k deploy/k8s/overlays/dev/
 kubectl -n matchid-dev wait --for=condition=available --timeout=10m deploy/deces-backend deploy/deces-ui
-
-export KUBECONFIG=/path/to/matchid-prod.kubeconfig
-make -C deploy/k8s prod-runtime-secrets NAMESPACE=matchid-prod
-make -C deploy/k8s prod-restore-secrets NAMESPACE=matchid-prod SNAPSHOT_NAME=<snapshot>
-kubectl apply -k deploy/k8s/overlays/prod/
 ```
+
+For a manual production runtime update, drain bulk work as described in the
+first cutover step below, then run the image-verified apply target.
+
+```bash
+export KUBECONFIG=/path/to/matchid-prod.kubeconfig
+make -C deploy/k8s apply-prod
+```
+
+The production overlay contains the runtime resources. Release Prod selects
+the snapshot and submits the Elasticsearch restore Job. Use Release Prod for
+the correction attachment cutover as well.
 
 The `dev` and `prod` overlays assume:
 
@@ -147,13 +160,116 @@ On `main` pushes touching `deploy/k8s` or the K8s workflow itself,
 `cd-k8s.yml` deploys `overlays/dev/` with image tags resolved from the repo
 artifact versions. Manual dispatch targets `dev`.
 
-`.github/workflows/release-prod.yml` owns prod. It keeps prod tag resolution
-and snapshot production, then deploys `overlays/prod/` with
+`.github/workflows/release-prod.yml` owns prod. It resolves the prod tag and
+selects an existing snapshot, then deploys `overlays/prod/` with
 `KUBE_CONFIG_DATA_PROD`, applies backend/mail/logging/seed/Elasticsearch S3
 and proofs storage secrets, restores the selected snapshot, smokes
 `/healthcheck` through Traefik, cuts the Cloudflare `deces.matchid.io` A record
 over to `TRAEFIK_LB_IP_PROD` in DNS-only mode, and verifies S3/New Relic log
 delivery before the release job passes.
+
+`make -C deploy/k8s apply-prod` resolves the same content versions from the
+local checkout and checks their registry manifests before applying any secrets.
+Drain bulk work before every backend replacement as described in the first
+step below. Use the full release workflow for the correction attachment cutover.
+
+### Correction attachment cutover
+
+1. Pause bulk submissions, drain queued and active work, and leave completed
+   results available through their download retention window. Bulk files use
+   an encryption IV generated at process startup. Keep submissions paused
+   through the last backend restart.
+2. Block new `POST /deces/api/v1/id/{id}` requests at ingress, including
+   authenticated admin reviews, and suspend any clients with direct backend
+   access. Leave the old pod running and wait for every in-flight correction
+   and review to finish. Restrict access to the proofs and temporary upload
+   trees to trusted writers and suspend other filesystem writers during
+   migration. Keep the block in place through retrieval verification.
+   The hardened backend also supports `CORRECTION_WRITES_PAUSED=true` in
+   `deces-backend-secrets` at process startup. It returns HTTP 503 for both
+   writes while reads stay available. Use the ingress block for the first
+   cutover so enabling maintenance cannot recreate the old pod.
+3. Check free space on the `deces-backend-data` PVC at `/data` with `df -h /data`
+   from a container that mounts it. Allow for migrated PDFs, peak bulk job
+   files and new correction uploads on the shared 20 GiB volume. Check free
+   space at the migration destination too if the old pod uses separate storage.
+   With writes drained, take the final inventory on the old pod. Use a
+   restricted directory for the inventory and a pre-migration copy of the
+   proofs tree. Keep the original reference mapping and legacy PDF bytes in
+   an off-pod recovery copy. The tool reports counts on stderr and writes
+   correction IDs and SHA-256 hashes of recoverable or already stored PDFs to
+   stdout.
+
+   ```sh
+   umask 077
+   kubectl -n matchid-prod exec -i "$OLD_POD" -c deces-backend -- node - inventory \
+     < deploy/k8s/scripts/migrate-legacy-proofs.cjs > proofs-before.jsonl
+   ```
+
+4. On that same pod, repeat the command with `node - migrate` and save stdout
+   as `proofs-after.jsonl`. The tool accepts legacy temporary uploads only from
+   the old Multer temp directory with the generated filename and a PDF header.
+   It copies recoverable PDFs under their person's directory and replaces each
+   correction JSON with its volume-relative reference. Compare the sorted
+   inventories to confirm every PDF retained its bytes. Review the skipped and
+   unavailable counts before proceeding. Unexpected losses hold the cutover.
+5. Run or wait for the proofs backup, then check the migrated tree against
+   the configured bucket and branch. From the backup environment, use
+   `rclone check /data/proofs "$target" --one-way --download` with the backup's
+   root-marker exclusions. Confirm that every referenced PDF and its correction
+   JSON match the backup.
+6. Get the exact snapshot name and the expected data version from the approved
+   dataprep run's release metadata. Verify the snapshot independently against
+   the production repository in the Scaleway bucket
+   `fichier-des-personnes-decedees-elasticsearch`. From an authorized
+   Elasticsearch endpoint (`ES_URL`) where `matchID` is registered against that
+   bucket, set `SNAPSHOT_NAME` to the candidate and `EXPECTED_DATA_VERSION` to
+   the approved run's `data_version`. Query the repository before dispatch.
+
+   ```bash
+   snapshot_metadata=$(curl -fsS "$ES_URL/_snapshot/matchID/$SNAPSHOT_NAME") &&
+     jq -e --arg name "$SNAPSHOT_NAME" --arg version "$EXPECTED_DATA_VERSION" '
+       .snapshots | any(.snapshot == $name and .state == "SUCCESS"
+         and (.indices | index("deces") != null)
+         and ($version | test("^[0-9a-f]{8}$"))
+         and (.snapshot | test("^esdata_[0-9a-f]{8}_[0-9a-f]{8}$"))
+         and (.snapshot | endswith("_" + $version)))
+     ' <<< "$snapshot_metadata"
+   ```
+
+   Proceed only if the check returns `true`. Record the verified name and data
+   version with the cutover evidence.
+7. After verifying the snapshot and off-pod backup, confirm both content-version
+   manifests have been published. Dispatch **Release Prod** with `release_kind`
+   `app_and_data`, the reviewed application SHA as `app_ref`, and the verified
+   name as `snapshot_name`. The workflow requires `snapshot_name` and checks both
+   images in the registry before accessing the cluster. Keep writes blocked
+   throughout the rollout. To pause writes in the replacement as well, set the
+   Actions variable `CORRECTION_WRITES_PAUSED` to `true` before dispatch and
+   confirm both a user submission and an admin review return HTTP 503 there.
+8. From the new pod or its port-forward, fetch
+   `/deces/api/v1/updates/proof/{personId}-{updateId}`
+   for each inventory entry. Require HTTP 200 and compare the downloaded SHA-256
+   to the recorded value. After those checks pass, restore correction and review
+   traffic and verify a new write. If using the backend flag, run
+   `make -C deploy/k8s backend-secrets NAMESPACE=matchid-prod CORRECTION_WRITES_PAUSED=false`
+   to clear the pause and restart the hardened pod before reopening traffic.
+   Clear the Actions variable for future releases as well. Resume bulk
+   submissions after the final restart and verify a fresh upload through download.
+
+The legacy image cannot read migrated relative PDF references. To return to
+that image, keep writes frozen and restore the original correction JSON and
+legacy PDF bytes together at the original paths from the recovery copy.
+
+The backend uses umask `0002` to let the restore account write into proof
+directories that inherit GID `65532`. This also permits group writes to new
+bulk files. The Kubernetes init container currently sets existing data modes
+to `0777`. Before cutover, check the restore account's effective groups, the
+numeric GID mapping and which workloads or host accounts can access the volume.
+Limit access to trusted writers.
+
+The backend accepts one PDF of up to 100 MB (100,000,000 bytes) per correction.
+Multipart correction and review forms accept up to 64 text fields of 16 KiB each.
 
 Prod DNS cutover uses `CDN_DNS_TOKEN` with Cloudflare `Zone:DNS:Edit` and
 `Zone:Read` on `matchid.io`; `CDN_TOKEN` is kept for cache purge.
@@ -174,9 +290,9 @@ snapshot, and refuses to replace a different indexed snapshot unless
 `FORCE_RESTORE=true`. When a restore is forced, it restores the snapshot into a
 versioned index (`deces-<snapshot>`), waits for that index to become `green`,
 then atomically switches the `deces` alias. It does not delete the live `deces`
-index before the replacement is restored. Full prod releases set
-`FORCE_RESTORE=true`; `data_only` releases require an explicit snapshot and
-restore only when that snapshot differs or `FORCE_RESTORE=true`.
+index before the replacement is restored. Set `force_restore=true` on
+`app_and_data` or `data_only` when replacing an already indexed snapshot with a
+different verified snapshot. The `rollback` mode sets it automatically.
 
 `.github/workflows/dataprep-monthly.yml` owns the monthly INSEE refresh. It runs
 the existing remote dataprep producer, captures the new snapshot metadata, then
@@ -237,8 +353,8 @@ legacy VM monitoring path, and falls back to `STORAGE_ACCESS_KEY`/
   backend pod deletion and node rescheduling for the single-replica prod
   topology. The prod backend pod also restores `/data/proofs` from the legacy
   `PROOFS_BUCKET/master` object-storage path on first boot when the PVC has no
-  update JSONs, then a `backup-proofs` sidecar copies new/changed proofs back
-  to the same bucket path.
+  update JSONs. The restore copies correction JSONs and attachments. The
+  `backup-proofs` sidecar copies new and changed files to the same bucket path.
 - **Redis persistence** — Redis is an in-cluster StatefulSet with append-only
   persistence. Keep backend at one prod replica unless the queue and `/data`
   semantics are reworked for concurrent workers.

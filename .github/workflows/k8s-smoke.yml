@@ -7,10 +7,14 @@ on:
       - main
     paths:
       - 'deploy/k8s/**'
+      - 'packages/deces-backend/**'
+      - 'packages/deces-ui/**'
       - '.github/workflows/k8s-smoke.yml'
   pull_request:
     paths:
       - 'deploy/k8s/**'
+      - 'packages/deces-backend/**'
+      - 'packages/deces-ui/**'
       - '.github/workflows/k8s-smoke.yml'
   workflow_dispatch:
     inputs:
@@ -31,11 +35,24 @@ jobs:
     name: smoke-local (k3s in runner)
     if: github.event_name != 'workflow_dispatch' || github.event.inputs.target == 'local'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
+
+      - name: Build app images from the checkout
+        run: |
+          set -euo pipefail
+          backend_version=$(make -s artifact-version-deces-backend GIT_BRANCH=dev)
+          ui_version=$(make -s artifact-version-deces-ui GIT_BRANCH=dev)
+          make -C packages/deces-backend DATA_DIR=data NPM_AUDIT_DRY_RUN=true \
+            backend-build-image GIT_BRANCH=dev APP_VERSION="$backend_version"
+          make APP=deces-ui build GIT_BRANCH=dev APP_VERSION="$ui_version"
+          {
+            echo "DECES_BACKEND_IMAGE_VERSION=$backend_version"
+            echo "DECES_UI_IMAGE_VERSION=$ui_version"
+          } >> "$GITHUB_ENV"
 
       - name: Install k3d
         run: |
@@ -52,9 +69,13 @@ jobs:
             --wait
           kubectl wait --for=condition=Ready node --all --timeout=120s
 
-      - name: Apply local overlay
+      - name: Import app images and apply local overlay
         run: |
-          kubectl apply -k deploy/k8s/overlays/local/
+          k3d image import --mode direct --cluster matchid-ci \
+            "matchid/deces-backend:$DECES_BACKEND_IMAGE_VERSION" \
+            "matchid/deces-ui:$DECES_UI_IMAGE_VERSION"
+          TMPDIR="$RUNNER_TEMP" bash deploy/k8s/scripts/render-runtime.sh local \
+            "$DECES_BACKEND_IMAGE_VERSION" "$DECES_UI_IMAGE_VERSION" | kubectl apply -f -
           kubectl -n matchid get all
 
       - name: Background diagnostics (events + pods every 30s)
@@ -82,8 +103,19 @@ jobs:
 
       - name: Wait for deces-backend / deces-ui
         run: |
+          set -euo pipefail
           kubectl -n matchid wait --for=condition=Available --timeout=4m \
             deploy/deces-backend deploy/deces-ui
+          for app in deces-backend deces-ui; do
+            version="$DECES_BACKEND_IMAGE_VERSION"
+            if [ "$app" = deces-ui ]; then version="$DECES_UI_IMAGE_VERSION"; fi
+            kubectl -n matchid get pods -l "app.kubernetes.io/name=$app" -o json |
+              jq -e --arg app "$app" --arg image "matchid/$app:$version" '
+                any(.items[]; .metadata.deletionTimestamp == null and .status.phase == "Running"
+                  and any(.spec.containers[]; .name == $app and .image == $image)
+                  and any(.status.containerStatuses[]?; .name == $app and .ready and .state.running != null)
+                  and any(.status.conditions[]?; .type == "Ready" and .status == "True"))'
+          done
 
       - name: Stop background poller
         if: always()
@@ -99,7 +131,7 @@ jobs:
             sleep 4
           done
           curl -fsS -m 5 http://localhost:8080/deces/api/v1/healthcheck
-          curl -fsS -m 5 http://localhost:8083/ | head -c 200
+          curl -fsS -m 5 http://localhost:8083/ | sed -n '1,5p'
 
       - name: Diagnostics on failure
         if: failure() || cancelled()

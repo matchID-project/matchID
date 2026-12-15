@@ -549,29 +549,8 @@
                                             <button
                                                 class="rf-btn rf-padding-right-2N"
                                                 title="Transmettre les validations"
-                                                on:click|preventDefault={() => {
-                                                    const updates = {}
-                                                    modifications.forEach(m => {
-                                                        const review = {};
-                                                        if (m.auth) {
-                                                            review.status = (m.auth > 0) ? "validated" :
-                                                                    ((m.auth === -1) ? "rejected" : "closed");
-                                                        }
-                                                        ['proofQuality','proofScript','proofType','silent','message'].forEach(k => {
-                                                            if (m.review[k]) {
-                                                                review[k] = m.review[k];
-                                                            }
-                                                        });
-                                                        if ((m.auth !== -1) || review.silent) {
-                                                            delete review.message;
-                                                        }
-                                                        if (Object.keys(review).length) {
-                                                            updates[m.id] = JSON.stringify(review);
-                                                        }
-                                                    })
-                                                    updateRecord(updates);
-                                                }}
-                                                disabled={modificationsLastUpdate === JSON.stringify(modifications)}
+                                                on:click|preventDefault={submitReviews}
+                                                disabled={editUpdating || !changedReviews.length}
                                             >
                                                     Transmettre les validations
                                                     &nbsp;
@@ -780,7 +759,7 @@
     let modificationsWaiting;
     let modificationsNumber;
     let modificationsHistory;
-    let modificationsLastUpdate;
+    let savedReviews = new Map();
     let expand = forceExpand || ($displayMode === 'card-expand');
 
     const blur = () => {
@@ -843,6 +822,21 @@
     }
 
     $: editFile && validateFileType();
+
+    const serializeReview = ({ auth, review }) => {
+        if (!auth || !review) return;
+        const value = { status: auth > 0 ? 'validated' : auth === -1 ? 'rejected' : 'closed' };
+        for (const key of ['proofQuality', 'proofScript', 'proofType', 'silent']) {
+            if (review[key]) value[key] = review[key];
+        }
+        if (auth === -1 && !review.silent && review.message) value.message = review.message;
+        return JSON.stringify(value);
+    };
+
+    $: changedReviews = (modifications || []).flatMap(modification => {
+        const review = serializeReview(modification);
+        return review && savedReviews.get(modification.id) !== review ? [[modification.id, review]] : [];
+    });
 
     const setModificationStates = () =>  {
         if (result.modifications) {
@@ -918,7 +912,7 @@
             modificationsWaiting = undefined;
             modifications = undefined;
         }
-        modificationsLastUpdate = JSON.stringify(modifications);
+        savedReviews = new Map((modifications || []).map(m => [m.id, serializeReview(m)]));
     }
 
     $: if (result) { setModificationStates() };
@@ -969,29 +963,47 @@
                 ));
     }
 
+    const submitReviews = async () => {
+        const maxReviewFields = 64;
+        const updates = changedReviews;
+        const saved = savedReviews;
+        const url = `__BACKEND_PROXY_PATH__/id/${result.id}`;
+        const headers = { Authorization: `Bearer ${$accessToken}` };
+        editUpdating = true;
+        try {
+            for (let offset = 0; offset < updates.length; offset += maxReviewFields) {
+                const batch = updates.slice(offset, offset + maxReviewFields);
+                const formData = new FormData();
+                for (const [id, review] of batch) formData.append(id, review);
+                const { data } = await axios.post(url, formData, { headers });
+                if (data.invalidIds?.length) throw new Error('Invalid update ids');
+                for (const [id, review] of batch) saved.set(id, review);
+            }
+            editSuccess = true;
+        } catch (e) {
+            editSuccess = false;
+        } finally {
+            if (savedReviews === saved) savedReviews = new Map(saved);
+            editUpdating = false;
+        }
+    };
+
     const updateRecord = async (inputValues) => {
         const formData = new FormData();
         Object.keys(inputValues).forEach(field => {
             formData.append(field, inputValues[field])
         });
-        if (!$admin) {
-            if (editMessage) {
-                formData.append('message', editMessage);
-            }
-            if (editFile) {
-                formData.append('proof', editFile);
-            } else {
-                formData.append('proof', editUrl);
-            }
+        if (editMessage) {
+            formData.append('message', editMessage);
         }
+        formData.append('proof', editFile || editUrl);
         editUpdating = true;
         try {
-            const res = await axios.post(`__BACKEND_PROXY_PATH__/id/${result.id}`,
+            await axios.post(`__BACKEND_PROXY_PATH__/id/${result.id}`,
                 formData,
                 {headers: {Authorization: `Bearer ${$accessToken}`}});
             editUpdating = false;
             editSuccess = true;
-            modificationsLastUpdate = JSON.stringify(modifications);
         } catch(e) {
             editUpdating = false;
             editSuccess = false;

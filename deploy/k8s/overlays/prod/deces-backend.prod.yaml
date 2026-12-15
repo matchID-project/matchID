@@ -24,6 +24,7 @@ spec:
               set -eu
               mkdir -p /data/proofs
               marker=/data/proofs/.k8s-restored-from-bucket
+              in_progress=/data/proofs/.k8s-restore-in-progress
               if [ -f "$marker" ]; then
                 echo "proofs restore already completed: $(cat "$marker")"
                 exit 0
@@ -35,8 +36,10 @@ spec:
               fi
               json_count="$(find /data/proofs -type f -name '*.json' 2>/dev/null | wc -l | tr -d ' ')"
               echo "restoring proofs from $source; local json files before restore: $json_count"
-              if [ "$json_count" = "0" ]; then
-                rclone copy "$source" /data/proofs --checksum --ignore-existing --fast-list --include '*.json' --exclude '*'
+              if [ -f "$in_progress" ] || [ "$json_count" = "0" ]; then
+                touch "$in_progress"
+                rclone copy "$source" /data/proofs --checksum --fast-list \
+                  --exclude '/.k8s-restored-from-bucket*' --exclude '/.k8s-restore-in-progress'
               else
                 echo "local proofs JSON already present; skipping initial bucket restore"
               fi
@@ -45,7 +48,9 @@ spec:
                 echo "no proofs JSON restored from $source; leaving restore marker absent for retry" >&2
                 exit 1
               fi
-              date -u +"%Y-%m-%dT%H:%M:%SZ $source $restored_count json files" > "$marker"
+              date -u +"%Y-%m-%dT%H:%M:%SZ $source $restored_count json files" > "$marker.tmp"
+              mv -f "$marker.tmp" "$marker"
+              rm -f "$in_progress"
               echo "restored proofs json files: $restored_count"
           env:
             - name: PROOFS_BUCKET
@@ -83,6 +88,7 @@ spec:
               mountPath: /data
       containers:
         - name: deces-backend
+          image: matchid/deces-backend:1.0.0-97f022
           env:
             - name: APP_DNS
               value: deces.matchid.io
@@ -128,7 +134,8 @@ spec:
               fi
               while true; do
                 echo "backing up proofs to $target"
-                rclone copy /data/proofs "$target" --checksum --fast-list || echo "proofs backup failed"
+                rclone copy /data/proofs "$target" --checksum --fast-list \
+                  --exclude '/.k8s-restored-from-bucket*' --exclude '/.k8s-restore-in-progress' || echo "proofs backup failed"
                 sleep "${PROOFS_BACKUP_INTERVAL:-300}"
               done
           env:

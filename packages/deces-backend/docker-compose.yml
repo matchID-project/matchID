@@ -1,9 +1,23 @@
 # this docker configuation is the run flavor (static)
 
+x-backend-image: &backend-image ${DOCKER_USERNAME}/deces-backend${BACKEND_IMAGE_SUFFIX:-}:${APP_VERSION}
+x-backend-storage: &backend-storage
+  - ${PROOFS}:/${APP}/data/proofs
+  - ${JOBS}:/${APP}/data/jobs
+
 services:
+  backend-storage:
+    image: *backend-image
+    pull_policy: never
+    user: "0:0"
+    command: ["prepare-storage.cjs"]
+    volumes: *backend-storage
   backend:
-    image: ${DOCKER_USERNAME}/deces-backend:${APP_VERSION}
+    image: *backend-image
     container_name: deces-backend
+    depends_on:
+      backend-storage:
+        condition: service_completed_successfully
     build:
       context: ${BACKEND_PATH}
       target: ${EXEC_ENV}
@@ -32,6 +46,7 @@ services:
       - APP_DNS=${APP_DNS}
       - APP_URL=${APP_URL}
       - BACKEND_PROXY_PATH=${BACKEND_PROXY_PATH}
+      - CORRECTION_WRITES_PAUSED=${CORRECTION_WRITES_PAUSED:-false}
       - BACKEND_JOB_CONCURRENCY=${BACKEND_JOB_CONCURRENCY}
       - BACKEND_CHUNK_CONCURRENCY=${BACKEND_CHUNK_CONCURRENCY}
       - BACKEND_LOG_LEVEL=${BACKEND_LOG_LEVEL}
@@ -61,13 +76,11 @@ services:
       - PROOFS=data/proofs
       - JOBS=data/jobs
       - WIKIDATA_LINKS=data/wikidata.json
-    volumes:
-      - ${PROOFS}:/${APP}/data/proofs
-      - ${JOBS}:/${APP}/data/jobs
+    volumes: *backend-storage
     restart: always
 
 
 networks:
   default:
-    external:
-      name: ${DC_NETWORK}
+    name: ${DC_NETWORK}
+    external: true

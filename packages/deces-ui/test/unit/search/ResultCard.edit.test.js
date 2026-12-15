@@ -467,8 +467,15 @@ describe('ResultCard corrections (alpha)', () => {
       expect(screen.getByLabelText('Acte de naissance').checked).toBe(false);
       await fireEvent.click(screen.getByLabelText('Bonne'));
       await fireEvent.click(screen.getByLabelText('Numérique'));
-      await fireEvent.click(screen.getByTitle('Transmettre les validations'));
-      expect(JSON.parse(post.mock.calls[0][1].get('m2'))).toEqual({ proofQuality: 'good', proofScript: 'numerical', proofType: 'grave' });
+      const submit = screen.getByTitle('Transmettre les validations');
+      expect(submit.disabled).toBe(true);
+      await fireEvent.click(screen.getByRole('button', { name: /Valider/ }));
+      expect(submit.disabled).toBe(false);
+      await fireEvent.click(submit);
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(post.mock.calls[0][1].get('m2'))).toEqual({
+        status: 'validated', proofQuality: 'good', proofScript: 'numerical', proofType: 'grave'
+      });
     });
 
     it('SR-158 Valider / Rejeter / Clore set auth 1 / -1 / -2 with the active styles', async () => {
@@ -517,7 +524,7 @@ describe('ResultCard corrections (alpha)', () => {
       expect(JSON.parse(post.mock.calls[0][1].get('m2'))).toEqual({ status: 'validated', silent: true });
     });
 
-    it('SR-162 "Transmettre les validations" sends a review for every modification with a status or review data; the message only for a non-silent rejection', async () => {
+    it('SR-162 "Transmettre les validations" sends only the changed review, with a message for a non-silent rejection', async () => {
       const post = vi.spyOn(axios, 'post').mockResolvedValue({ data: {} });
       const { container } = adminCard();
       const submit = screen.getByTitle('Transmettre les validations');
@@ -531,13 +538,39 @@ describe('ResultCard corrections (alpha)', () => {
       expect(endpoint).toBe('/deces/api/v1/id/ba7582a6344757e6');
       expect(config).toEqual({ headers: { Authorization: 'Bearer token-edit' } });
       expect(Object.fromEntries([...formData.entries()].map(([k, v]) => [k, JSON.parse(v)]))).toEqual({
-        m1: { status: 'validated', proofType: 'french death certificate' },
-        m2: { status: 'rejected', message: 'illisible' },
-        m3: { status: 'rejected' }
+        m2: { status: 'rejected', message: 'illisible' }
       });
       expect(formData.has('proof')).toBe(false);
       await waitFor(() => expect(submit.disabled).toBe(true));
       expect(container).toBeTruthy();
+    });
+
+    it('splits 65 changed reviews into two requests and retries only the failed request', async () => {
+      const post = vi.spyOn(axios, 'post')
+        .mockResolvedValueOnce({ data: {} })
+        .mockRejectedValueOnce(new Error('Second request failed'))
+        .mockResolvedValueOnce({ data: {} });
+      const history = Array.from({ length: 70 }, (_, index) => modification({ id: `m${index}`, auth: -1 }));
+      const { container } = adminCard(history);
+      const submit = screen.getByTitle('Transmettre les validations');
+      expect(submit.disabled).toBe(true);
+      for (let index = 0; index < 65; index++) {
+        await fireEvent.click(container.querySelector(`li[title="modification ${index}"]`));
+        await fireEvent.click(screen.getByRole('button', { name: /Valider/ }));
+      }
+
+      await fireEvent.click(submit);
+      await waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+      const sentReviews = (request) => [...post.mock.calls[request][1].entries()];
+      const validated = ({ id }) => [id, JSON.stringify({ status: 'validated' })];
+      expect(sentReviews(0)).toEqual(history.slice(0, 64).map(validated));
+      expect(sentReviews(1)).toEqual([validated(history[64])]);
+
+      await waitFor(() => expect(submit.disabled).toBe(false));
+      await fireEvent.click(submit);
+      await waitFor(() => expect(post).toHaveBeenCalledTimes(3));
+      expect(sentReviews(2)).toEqual(sentReviews(1));
+      await waitFor(() => expect(submit.disabled).toBe(true));
     });
   });
 });

@@ -21,7 +21,7 @@ const walk = (directory: string): string[]=> {
           const dateB:any = new Date(b.split('_')[0])
           return dateA - dateB
         })
-        .filter(x => x.includes('json'))
+        .filter(x => x.endsWith('.json'))
         .map(f => path.join(p, f))
         .forEach(f => fileList.push(f));
     }

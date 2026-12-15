@@ -175,7 +175,7 @@ deploy-dependencies: config
 	@${MAKE} -C ${INFRA_PATH} elasticsearch-index-readiness ${MAKEOVERRIDES}
 
 # production mode
-backend-start: backend-redis
+backend-start: backend-redis ${PROOFS} ${JOBS}
 	@echo docker-compose up backend for production ${VERSION}
 	@export EXEC_ENV=production; ${DC_BACKEND} up -d 2>&1 | grep -v orphan
 	@started=$$(date +%s); deadline=$$((started + BACKEND_TIMEOUT)); ret=1 ;\
@@ -203,7 +203,8 @@ backend-stop:
 
 backend-test:
 	@echo Testing API parameters
-	@docker exec -i ${USE_TTY} ${APP_BACKEND} /bin/sh /deces-backend/tests/test_query_params.sh
+	@docker run --rm -i --network "${DC_NETWORK}" -e BACKEND_TEST_HOST=backend -e BACKEND_PORT=8080 \
+		--entrypoint /bin/sh curlimages/curl:8.18.0 -s < "${BACKEND_PATH}/tests/test_query_params.sh"
 
 db-json-fake:
 	@mkdir -p $(dir ${DB_JSON})
@@ -216,11 +217,10 @@ backend-test-reset: backend-redis ${JOBS}
 
 backend-test-vitest: db-json-fake backend-smtp backend-test-reset ${BACKEND_PATH}/tests/clients_test.csv ${WIKIDATA_LINKS} ${COMMUNES_JSON} ${DISPOSABLE_MAIL} ${PROOFS}
 	@echo Testing API with vitest tests
-	@if [ ! -f "${BACKEND_PATH}/src/routes/routes.ts" ]; then export EXEC_ENV=development; \
-		export BACKEND_LOG_LEVEL=error; \
-		${DC_BACKEND} -f ${DC_FILE}-dev-backend.yml run --rm backend npm run tsoa --verbose;fi
-	@export EXEC_ENV=development; export BACKEND_LOG_LEVEL=error; \
-		${DC_BACKEND} -f ${DC_FILE}-dev-backend.yml run --rm backend npm run ${BACKEND_TEST_SCRIPT} --verbose
+	@export EXEC_ENV=test BACKEND_IMAGE_SUFFIX=-test BACKEND_LOG_LEVEL=error; \
+		${DC_BACKEND} -f ${DC_FILE}-test.yml build backend && \
+		${DC_BACKEND} -f ${DC_FILE}-test.yml run --rm --no-deps -e NODE_ENV=development \
+			backend npm run ${BACKEND_TEST_SCRIPT} -- --pool=threads
 
 ${BACKEND_PATH}/tests/clients_test.csv:
 	curl -L https://github.com/matchID-project/examples/raw/master/data/clients_test.csv -o ${BACKEND_PATH}/tests/clients_test.csv
@@ -231,11 +231,15 @@ test-perf-v1:
 
 backend-perf-clinic:
 	@echo Start API in clinic mode
-	@export EXEC_ENV=production; export BACKEND_LOG_LEVEL=debug; \
-		${DC_BACKEND} run -v ${BACKEND_PATH}/clinic:/${APP_BACKEND}/clinic/ -d -e BACKEND_TMP_MAX='100000' --rm --name deces-backend --use-aliases backend /bin/sh -c "apk --no-cache add npm && npm install clinic && NO_INSIGHT=true ./node_modules/.bin/clinic doctor -- node dist/index.js && mkdir -p clinic && cp -r /${APP_BACKEND}/.clinic/* /${APP_BACKEND}/clinic"
+	@mkdir -p "${BACKEND_PATH}/clinic"
+	@export EXEC_ENV=build BACKEND_IMAGE_SUFFIX=-build BACKEND_LOG_LEVEL=debug; \
+		${DC_BACKEND} run --build --no-deps --user 0:0 \
+			-v "${DATA_DIR}:/app/data" -v "${BACKEND_PATH}/clinic:/app/clinic" \
+			-d -e NODE_ENV=production -e BACKEND_TMP_MAX=100000 --rm --name deces-backend --use-aliases backend \
+			/bin/sh -c 'npm install --no-save clinic && exec env NO_INSIGHT=true ./node_modules/.bin/clinic doctor --dest /app/clinic -- node dist/index.js'
 	@timeout=${BULK_TIMEOUT} ; ret=1 ;\
 		until [ "$$timeout" -le 0 -o "$$ret" -eq "0"  ] ; do\
-			(docker exec -i ${USE_TTY} `docker ps -l --format "{{.Names}}" --filter name=deces-backend` curl -s --fail -X GET http://localhost:${BACKEND_PORT}/deces/api/v1/version > /dev/null) ;\
+			docker exec deces-backend node -e 'require("node:http").get("http://127.0.0.1:${BACKEND_PORT}/deces/api/v1/healthcheck", r => process.exit(r.statusCode === 200 ? 0 : 1)).on("error", () => process.exit(1))' ;\
 			ret=$$? ;\
 			if [ "$$ret" -ne "0" ] ; then\
 				echo -e "try still $$timeout seconds to start backend before timeout" ;\
@@ -246,15 +250,15 @@ backend-perf-clinic:
 
 backend-perf-clinic-stop:
 	@echo Stop backend development container
-	@docker exec `docker ps -l --format "{{.Names}}" --filter name=deces-backend` /bin/sh -c "kill -INT \`pidof node\`"
-	@docker logs --tail 5 `docker ps -l --format "{{.Names}}" --filter name=deces-backend` -f
-	@ls -R ${BACKEND_PATH}/clinic
+	@docker kill --signal=INT deces-backend
+	@docker wait deces-backend
+	@ls -R "${BACKEND_PATH}/clinic"
 
 # development mode
 backend-dev: ${WIKIDATA_LINKS} ${COMMUNES_JSON} ${DISPOSABLE_MAIL} ${DB_JSON} ${PROOFS} ${JOBS} backend-redis backend-smtp
 	@echo docker-compose up backend for dev
 	@export EXEC_ENV=development;\
-		${DC_BACKEND} -f ${DC_FILE}-dev-backend.yml up --build -d --force-recreate 2>&1 | grep -v orphan
+		${DC_BACKEND} -f ${DC_FILE}-dev-backend.yml up --build -d --force-recreate backend 2>&1 | grep -v orphan
 	@timeout=${BACKEND_TIMEOUT} ; ret=1 ;\
 		until [ "$$timeout" -le 0 -o "$$ret" -eq "0"  ] ; do\
 			(curl --noproxy '*' -s --fail -X GET "http://localhost:${BACKEND_PORT}/deces/api/v1/version" > /dev/null) ;\
@@ -391,7 +395,8 @@ proofs-backup: ${PROOFS}
 
 proofs-mount:
 	@if [ -n "${PROOFS_BUCKET}" ];then\
-		((make proofs-restore && while (true); do  make proofs-backup;sleep 30;done) > .proofs-backup 2>&1 &);\
+		${MAKE} proofs-restore && \
+		((while (true); do  make proofs-backup;sleep 30;done) > .proofs-backup 2>&1 &);\
 	fi;
 
 proofs-umount:
