@@ -416,7 +416,7 @@ ${CLOUD_DIR}:
 cloud-dir-delete:
 	@rm -rf ${CLOUD_DIR} > /dev/null 2>&1
 
-${CLOUD_FIRST_USER_FILE}: ${CLOUD_DIR}
+${CLOUD_FIRST_USER_FILE}: | ${CLOUD_DIR}
 	@if [ "${CLOUD}" == "SCW" ];then\
 		echo ${SCW_SSHUSER} > ${CLOUD_FIRST_USER_FILE};\
 	elif [ "${CLOUD}" == "OS" ];then\
@@ -428,7 +428,7 @@ ${CLOUD_FIRST_USER_FILE}: ${CLOUD_DIR}
 	fi;\
 	echo using $$(cat ${CLOUD_FIRST_USER_FILE}) for first ssh connexion
 
-${CLOUD_USER_FILE}: ${CLOUD_DIR}
+${CLOUD_USER_FILE}: | ${CLOUD_DIR}
 	@if [ "${CLOUD}" == "SCW" ];then\
 		echo ${SCW_SSHUSER} > ${CLOUD_USER_FILE};\
 	elif [ "${CLOUD}" == "OS" ];then\
@@ -440,10 +440,10 @@ ${CLOUD_USER_FILE}: ${CLOUD_DIR}
 	fi;\
 	echo using $$(cat ${CLOUD_USER_FILE}) for next ssh connexions
 
-${CLOUD_SERVER_ID_FILE}: ${CLOUD_DIR} ${CLOUD}-instance-order
+${CLOUD_SERVER_ID_FILE}: ${CLOUD}-instance-order | ${CLOUD_DIR}
 	@echo ${CLOUD} id: $$(cat ${CLOUD_SERVER_ID_FILE})
 
-${CLOUD_HOST_FILE}: ${CLOUD_DIR} ${CLOUD}-instance-get-host
+${CLOUD_HOST_FILE}: ${CLOUD}-instance-get-host | ${CLOUD_DIR}
 	@echo ${CLOUD} ip: $$(cat ${CLOUD_HOST_FILE})
 
 ${CLOUD}-instance-wait-ssh: ${CLOUD_FIRST_USER_FILE} ${CLOUD_HOST_FILE}
