@@ -1,0 +1,358 @@
+{
+  "schema": "bench.criteres.v2",
+  "source": "campaign-v1/addendum-owner-criteria.md (ratification owner du 2026-12-05, supersède plan §0 où ils diffèrent) + global-campaign-v1-review.md R1, R2, R12, R20",
+  "ratification": {
+    "date": "2026-12-05",
+    "document": "tmp/studies/es-to-rust/campaign-v1/addendum-owner-criteria.md",
+    "regles": {
+      "parite": "équivalence à ex aequo près (R1) : mêmes totaux, mêmes clés de tri, mêmes effectifs par groupe, UID en ensemble ; l'ordre interne d'un ex aequo n'est pas un contrat ; une instabilité ES seule (ES vs ES′) laisse C2 OPEN, jamais FAIL",
+      "memoire": "besoin contre besoin : plus petit cap avec lequel chaque moteur sert la charge sans erreur (étouffement des DEUX moteurs), ratio surch/ES ≤ 0,50",
+      "indexation": "surch docs/s ≥ ES docs/s au profil client de production (30 en vol × 500 docs), même flavour, un seul moteur ingérant à la fois ; aucune mitigation ES_CHUNK ne vaut preuve",
+      "latence": "p95 surch/ES ≤ 1,05 ; cache de requête désactivé sur les rounds mesurés",
+      "erreurs": "une erreur vue sur les DEUX moteurs n'est pas imputée à surch",
+      "oom_ingestion": "un OOM pendant l'ingestion sous le cap de service est rapporté, non bloquant ; les comptes, erreurs d'item et échecs durs restent bloquants"
+    }
+  },
+  "corpus": {
+    "expect_count": 28917511,
+    "note": "28,917,511 documents ; le compte de tranche 10 000 des répétitions L1/L2 est passé par --expect-count"
+  },
+  "g0": {
+    "libelle": "Run validity",
+    "digests_et_corpus": true,
+    "count_exact": true,
+    "cpus": 1,
+    "memory_max_bytes": 4831838208,
+    "swap_bytes": 0,
+    "steal_p95_max_pct": 10,
+    "mem_available_min_bytes": 1073741824,
+    "sampler_gap_max_s": 10,
+    "steal_phases_mesurees": [
+      "^ingest",
+      "(^|-)index$",
+      "-start$",
+      "(^|-)load$",
+      "squeeze",
+      "snapshot",
+      "restore",
+      "^parity$"
+    ],
+    "steal_echantillons_min": 2,
+    "note_steal": "analysis-b (VM B') : plan §0 « host steal p95 ≤ 10 % in every MEASURED phase ». Phases jugées : ingestion (A es-/surch-index, B es-/surch-start), jambes de charge (*-load, restaurée comprise), paliers d'étouffement, snapshot/restauration, parité. Hors liste (alias-isolation, idle, load-corpus, load-driver, sampler-on, *-cache-on informatives, pack, preuves) ou phase à moins de 2 échantillons : steal au-delà du seuil RAPPORTÉ avec avertissement, jamais un FAIL de G0.",
+    "cache_hits_max": 0,
+    "preuves_obligatoires": [
+      "manifest",
+      "counts",
+      "caps",
+      "steal",
+      "mem_available",
+      "ecarts",
+      "corpus_charge",
+      "caches"
+    ],
+    "note": "swap : lu dans memoire.json quand le sampler l'écrit (memory.swap.max) et dans les caps relus par pack.sh ; non bloquant s'il est absent, et dit tel quel dans decision.md. caches : R20, cache de requête à 0 hit sur les rounds MESURÉS."
+  },
+  "c1": {
+    "libelle": "Ingestion and scale (surch)",
+    "oom_kill_delta_max": 0,
+    "oom_kill_phases_ingestion": [
+      "ingest",
+      "ingestion",
+      "surch-index",
+      "index"
+    ],
+    "oom_kill_ingestion_bloquant": false,
+    "oom_kill_phases_service": [
+      "surch-load",
+      "surch-restored-load",
+      "es-load",
+      "surch-restaure"
+    ],
+    "oom_kill_phases_rapportees": [
+      "squeeze"
+    ],
+    "note_etouffement": "review-fix3 F2 : un OOM sur un palier d'étouffement est attendu par construction (critère owner 2 : la descente va jusqu'au point d'OOM) ; il fixe le plancher P3 et n'est jamais un OOM de service pour C1. Rapporté, jamais bloquant.",
+    "item_errors_max": 0,
+    "hard_failures_max": 0,
+    "swap_max": 0,
+    "note": "rattachement owner du 05/12 : l'ingestion tourne sous le cap de SERVICE (4 608 MiB) ; un OOM d'ingestion est rapporté, jamais bloquant. Un OOM de service reste un échec."
+  },
+  "c2": {
+    "libelle": "Parity at full scale",
+    "oracle_total_requests": 17,
+    "oracle_skipped_max": 0,
+    "oracle_divergences_max": 0,
+    "http_diffs_max": 0,
+    "cardinalite_ecart_relatif_max_pct": 2,
+    "parite_ex_aequo": "compare.mjs applique la règle owner du 05/12 et reporte chaque groupe d'ex aequo déplacé (summary.exaquo) ; verdict.mjs lit parite.ok",
+    "oracle_ordre_divergences": "les divergences d'ordre de b1_oracle (hits.hits[*]._id) sont départagées par oracle-ties.mjs ; un écart en ensemble reste bloquant",
+    "axes_oracle_ties": [
+      "hits.hits[*]._id"
+    ],
+    "note_axes": "analysis-b : une divergence sur un axe qu'oracle-ties n'examine pas (_msearch responses[N].hits.hits[*]._id, bits de score, cardinalité d'agrégation) laisse C2 OPEN, jamais FAIL ; une divergence sur l'axe du départage non couverte ou départagée en échec reste FAIL",
+    "instabilite_es": "une divergence ES vs ES′ (api-full/stabilite.json) laisse C2 OPEN (classe T), jamais FAIL",
+    "journaux_conteneurs": {
+      "surch": [
+        "surch"
+      ],
+      "es": [
+        "es-backend"
+      ]
+    },
+    "note_imputation": "analysis-b : un écart de parité classé defautIdentique/coherenceIdentique (api-full/resume.json causes), un flux de référence tronqué, ou une erreur des journaux du seul backend ES ne sont pas imputés à surch (owner 05/12 règle 4) : C2 OPEN, jamais FAIL. Un 5xx vu aussi côté ES n'est pas imputé."
+  },
+  "c3": {
+    "libelle": "Errors under load",
+    "search_errors_max": 0,
+    "link_errors_max": 0,
+    "http_5xx_max": 0,
+    "erreurs_partagees_non_imputees": true,
+    "note": "erreurs imputées = max(0, surch − ES) par métrique : une erreur vue des deux côtés n'est pas imputée à surch (owner 05/12)"
+  },
+  "c4": {
+    "libelle": "S3 snapshot and restore",
+    "restore_wall_plus_first_query_max_s": 1800,
+    "count_exact": true,
+    "erreurs_sous_charge_max": 0,
+    "schema_delai": "bench.restore.v1",
+    "note": "un champ absent ou non fini laisse la porte OPEN (jamais une comparaison undefined === undefined)"
+  },
+  "p1": {
+    "libelle": "Search latency, engine level",
+    "ratio_toutes_formes_max": 1.05,
+    "ratio_forme_max": 1.05,
+    "formes_min_echantillons": 100,
+    "cache_requete_mesure": false,
+    "tri_ordonne": {
+      "metrique": "surch_field_sort_ordered_terms_total",
+      "regle": "le compteur doit grandir pendant la jambe surch mesurée (ordered-sort.json) et sur chaque passe de recherche mesurée (driver_patch.ordered_sort) ; sinon P1 OPEN quel que soit le ratio",
+      "source": "campaign-v1/addendum-image-25eca75.md, section Measurement conditions confirmed by surch (2026-12-07)"
+    }
+  },
+  "p2": {
+    "libelle": "Bulk-link throughput",
+    "ratio_min": 1
+  },
+  "p3": {
+    "libelle": "Owner target: 2x less memory (need against need)",
+    "mode": "besoin_contre_besoin",
+    "ratio_max": 0.5,
+    "paliers_mib": [
+      4608,
+      4096,
+      3584,
+      3072,
+      2560,
+      2048,
+      1536,
+      1024
+    ],
+    "grilles_par_vm": {
+      "note": "run-c (VM C) : grille propre au moteur. ES descend jusqu'à 512 MiB (dichotomie, cache compté) ; surch teste 4608 (jambe), 3072, 2560, 2048, 1536. Sans entrée pour une VM, paliers_mib s'applique. run-d (VM D) : grille ES montante et descendante autour du cap de service (6144, 8192 au-dessus, 4096 → 512 dessous), cap de référence 10240 ; surch 10240 (référence), 4608 (jambe), 3072, 2048, 1792, 1536. run-e (VM E) : ES comme D ; surch 10240 (référence), 4608 (jambe), 1792 d'abord, puis 1536 s'il tient, 2048 et 3072 s'il ne tient pas (conseil surch pour 1fd9812).",
+      "c": {
+        "es": [
+          4608,
+          4096,
+          3584,
+          3072,
+          2560,
+          2048,
+          1536,
+          1024,
+          512
+        ],
+        "surch": [
+          4608,
+          3072,
+          2560,
+          2048,
+          1536
+        ]
+      },
+      "d": {
+        "es": [
+          10240,
+          8192,
+          6144,
+          4608,
+          4096,
+          3584,
+          3072,
+          2560,
+          2048,
+          1536,
+          1024,
+          512
+        ],
+        "surch": [
+          10240,
+          8192,
+          6144,
+          4608,
+          3072,
+          2048,
+          1792,
+          1536
+        ]
+      },
+      "e": {
+        "es": [
+          10240,
+          8192,
+          6144,
+          4608,
+          4096,
+          3584,
+          3072,
+          2560,
+          2048,
+          1536,
+          1024,
+          512
+        ],
+        "surch": [
+          10240,
+          4608,
+          3072,
+          2048,
+          1792,
+          1536
+        ]
+      }
+    },
+    "plancher_valide": {
+      "note": "run-c : un plancher n'est valide que si chaque palier (jambe comprise) a arrêté tous les moteurs, vidé le cache de pages puis relancé un conteneur neuf (cgroup neuf, cache compté). Sinon OPEN (analysis-a : plancher ES à 1024 MiB sans pression, cache non compté). Sans entrée pour une VM, aucune exigence. run-d : même protocole de cache, lenteur jugée contre le round de référence du moteur (d-cache-charged-ref-v1). run-e : même protocole que D, référence ES jouée avant la jambe (e-cache-charged-ref-v1).",
+      "c": {
+        "es": {
+          "protocol_id": "c-cache-charged-v1",
+          "drop_applied_all": true,
+          "aucun_moteur_au_vidage": true
+        },
+        "surch": {
+          "protocol_id": "c-cache-charged-v1",
+          "drop_applied_all": true,
+          "aucun_moteur_au_vidage": true
+        }
+      },
+      "d": {
+        "es": {
+          "protocol_id": "d-cache-charged-ref-v1",
+          "drop_applied_all": true,
+          "aucun_moteur_au_vidage": true
+        },
+        "surch": {
+          "protocol_id": "d-cache-charged-ref-v1",
+          "drop_applied_all": true,
+          "aucun_moteur_au_vidage": true
+        }
+      },
+      "e": {
+        "es": {
+          "protocol_id": "e-cache-charged-ref-v1",
+          "drop_applied_all": true,
+          "aucun_moteur_au_vidage": true
+        },
+        "surch": {
+          "protocol_id": "e-cache-charged-ref-v1",
+          "drop_applied_all": true,
+          "aucun_moteur_au_vidage": true
+        }
+      }
+    },
+    "moteurs": [
+      "es",
+      "surch"
+    ],
+    "erreurs_max_par_palier": 0,
+    "note": "plancher = plus petit cap avec lequel le moteur sert la charge sans erreur ; ratio = plancher surch / plancher ES. Le palier 4608 MiB est le cap de service lui-même (prouvé par la jambe de charge), les suivants par étouffement. Les deux planchers doivent être démontrés, sinon P3 est OPEN.",
+    "plancher_encadre": {
+      "arrets_concluants": [
+        "fail",
+        "slow",
+        "grid_end"
+      ],
+      "statuts_echec_dessous": [
+        "fail",
+        "slow"
+      ],
+      "regle": "review-fix3 F3 : un plancher n'est démontré que si la descente s'est arrêtée sur un échec (fail, ou slow : le palier n'a pas servi la charge dans le délai) ou en bas de grille, ET si le palier immédiatement inférieur de la grille existe en fail/slow (sauf plancher = bas de grille). Une descente coupée (hold, deadline, invalid, aborted) ne donne qu'un majorant : OPEN."
+    },
+    "borne_favorable": "analysis-a défaut 1 : quand le ratio mesuré n'est pas décidable (plancher ES au bas de la grille ou non encadré), la lecture la plus favorable à surch — besoin surch > plus haut cap surch en échec, besoin ES ≤ plus haut cap où ES a servi la charge (cap de service 4608 MiB) — borne R_mem par en dessous ; si cette borne atteint déjà ratio_max, P3 est FAIL (aucun plancher ES compatible avec les mesures ne la ferait passer), pas OPEN. VM A : 2560 / 4608 = 0,556.",
+    "note_grille": "fix3 : la grille suit l’échelle des runners (W1-07 : 4096 → 1024 MiB par pas de 512, plus le cap de service 4608 démontré par la jambe de charge). Avec un plancher le plus bas à 2048, un ratio ≤ 0,50 n’était démontrable que si le plancher ES valait au moins 4096 ; un plancher surch à 1536 ou 1024 aurait été déclaré « hors grille » (OPEN)."
+  },
+  "p4": {
+    "libelle": "Indexing throughput (production client profile)",
+    "ratio_min": 1,
+    "concurrency": 30,
+    "docs": 500,
+    "mode_ingestion": "sequential",
+    "mitigations_interdites": [
+      "ES_CHUNK"
+    ],
+    "note": "verbatim owner : « Surch doit absolument devenir au moins aussi bon ou meilleur qu'elastic avant toute migration » — un seul moteur ingère à la fois, aucun lot réduit côté ES"
+  },
+  "phases": {
+    "es_sous_charge": [
+      "es-load",
+      "fairab-es-load"
+    ],
+    "surch_apres_indexation": [
+      "surch-index",
+      "ingest"
+    ],
+    "surch_sous_charge": [
+      "surch-load"
+    ],
+    "surch_restaure_sous_charge": [
+      "surch-restored-load"
+    ],
+    "squeeze_es": [
+      "squeeze-es",
+      "fairab-squeeze-es"
+    ],
+    "squeeze_surch": [
+      "squeeze-surch"
+    ]
+  },
+  "conteneurs": {
+    "es": [
+      "bench-es",
+      "engine-bench-es",
+      "fairab-es"
+    ],
+    "surch": [
+      "bench-surch",
+      "engine-bench-surch",
+      "fairab-surch"
+    ],
+    "surch_restaure": [
+      "bench-surch-restored",
+      "engine-bench-surch-restored",
+      "fairab-restore"
+    ]
+  },
+  "processus": {
+    "es": [
+      "java"
+    ],
+    "surch": [
+      "surch-api"
+    ],
+    "note": "analysis-a défaut 3 : dmesg nomme le processus tué (task=, Killed process N (nom)), jamais le conteneur ; ce nom rattache un kill à un moteur."
+  },
+  "regle_decision": {
+    "cibles_deux_vm": "P1, P2 (et P4) : NO-GO seulement si elles échouent sur TOUTES les VM attendues qui les mesurent (§0 « NO-GO if it fails on both VMs ») ; une VM attendue absente, invalide ou OPEN empêche ce NO-GO.",
+    "p3": "P3 en échec sur une VM valide = « P3 is not met » (§0) : NO-GO.",
+    "libelle_memoire": "lecture prudente du §0 (« When P3 is the only failing gate ») : « NO-GO (memory target only) » seulement si aucune autre porte n'échoue sur aucune VM décisive ; sinon « NO-GO » (lever P3 ne mènerait pas à GO)."
+  },
+  "vms": [
+    "a",
+    "b",
+    "l3"
+  ],
+  "vms_informatives": [
+    "l3"
+  ],
+  "vm_locale": "l3",
+  "echeance": "2026-12-11T12:00:00+01:00"
+}

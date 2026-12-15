@@ -5,7 +5,7 @@ import { writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createProxyServer, createRecorder } from './proxy.mjs';
+import { createProxyServer, createRecorder, prefixClauses } from './proxy.mjs';
 import { compareProxyStats, formatProxyReport } from './proxy-report.mjs';
 import { dossierTemporaire } from './chemins.mjs';
 
@@ -329,6 +329,40 @@ test('un échange de 0 ms est enregistré une seule fois', async () => {
     // La durée nulle reste visible : le garde porte sur l'enregistrement, pas
     // sur la mesure.
     assert.equal(releve.sample[0].ms, 0);
+  } finally {
+    await pile.stop();
+  }
+});
+
+// --------------------------------------------------------------------------
+// run-c (image M3) : longueurs des clauses `prefix` vues par le moteur.
+// --------------------------------------------------------------------------
+
+test('prefixClauses lit JSON et NDJSON, ignore les autres chemins et les corps illisibles', () => {
+  const corps = JSON.stringify({ query: { bool: { must: [{ prefix: { DATE_NAISSANCE: '1936' } }, { prefix: { DATE_DECES: { value: '2024', boost: 1 } } }] } } });
+  assert.deepEqual(prefixClauses(Buffer.from(corps), '/deces/_search'), [
+    { field: 'DATE_NAISSANCE', length: 4 },
+    { field: 'DATE_DECES', length: 4 },
+  ]);
+  const ndjson = `{"index":"deces"}\n${JSON.stringify({ query: { prefix: { DATE_DECES: '2024012' } } })}\n`;
+  assert.deepEqual(prefixClauses(Buffer.from(ndjson), '/_msearch'), [{ field: 'DATE_DECES', length: 7 }]);
+  assert.deepEqual(prefixClauses(Buffer.from(corps), '/deces/_doc/1'), []);
+  assert.deepEqual(prefixClauses(Buffer.from('pas du json'), '/deces/_search'), []);
+  assert.deepEqual(prefixClauses(Buffer.alloc(0), '/deces/_search'), []);
+});
+
+test('le relevé compte les longueurs de préfixe par champ, remise à zéro comprise', async () => {
+  const pile = await monterPile({ stack: 'surch' });
+  try {
+    const corps = (valeur) => JSON.stringify({ query: { prefix: { DATE_NAISSANCE: { value: valeur } } } });
+    await requete(pile.port, { method: 'POST', path: '/deces/_search', body: corps('1936') });
+    await requete(pile.port, { method: 'POST', path: '/deces/_search', body: corps('1937') });
+    await requete(pile.port, { method: 'POST', path: '/deces/_search', body: corps('193') });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const releve = await stats(pile.port);
+    assert.deepEqual(releve.prefixes, { DATE_NAISSANCE: { 3: 1, 4: 2 } });
+    await reset(pile.port);
+    assert.deepEqual((await stats(pile.port)).prefixes, {});
   } finally {
     await pile.stop();
   }

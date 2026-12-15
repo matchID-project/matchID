@@ -1,0 +1,41 @@
+# Fichiers que la VM B doit produire pour que verdict.mjs puisse conclure.
+# Un motif par ligne (globs de `compgen -G`), relatifs à $OUT. Un motif sans
+# correspondance rend le marqueur PARTIAL : cette liste est le contrat de preuve
+# de run-b.sh (plan §4), et elle ne contient que ce que le runner écrit vraiment.
+
+# environnement et échantillonnage (G0 : caps, mémoire, versions, disque)
+versions.txt
+df.txt
+phases.ndjson
+sampler.ndjson
+memoire.json
+caps.json
+manifest-check.json
+
+# comptes : ingest, après redémarrage, après restauration
+counts.json
+bulk-es.json
+bulk-surch.json
+
+# parité à l'échelle : oracle 17/17 puis catalogue complet par les backends
+oracle-*.json
+api-full/parite.json
+api-full/stabilite.json
+api-full/resume.json
+api-full/es-1/capture.json
+api-full/es-2/capture.json
+api-full/surch/capture.json
+
+# latence des deux moteurs, puis de l'index restauré
+load-es.json
+load-surch.json
+load-surch-restored.json
+
+# snapshot, restauration et parité de l'index restauré
+snapshot-timing.json
+restore-timing.json
+api-restored/capture.json
+api-restored/compare.json
+
+# étranglement mémoire, un fichier par moteur (P3 besoin contre besoin)
+squeeze-*.json
