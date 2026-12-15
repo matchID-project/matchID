@@ -207,7 +207,6 @@ jobs:
       DATAPREP_RECIPE_THREADS_PROD: 32
       DATAPREP_RECIPE_QUEUE_PROD: 34
       DATAPREP_ES_MEM_PROD: 62000m
-      DATAPREP_FILES_TO_PROCESS_PROD: 'deces-((19[7-9][0-9]|20(0[0-9]|1[0-9]|2[0-4]))|202[56]-m(0[1-9]|1[0-2]))\.txt\.gz'
     outputs:
       snapshot_name: ${{ steps.snapshot.outputs.snapshot_name }}
       dataprep_version: ${{ steps.snapshot.outputs.dataprep_version }}
@@ -282,6 +281,24 @@ jobs:
           STORAGE_ACCESS_KEY: ${{ secrets.STORAGE_ACCESS_KEY }}
           STORAGE_SECRET_KEY: ${{ secrets.STORAGE_SECRET_KEY }}
 
+      - name: Capture full prod snapshot metadata
+        id: full_snapshot
+        if: needs.release-context.outputs.should_run_full == 'true'
+        run: |
+          set -euo pipefail
+          DATA_VERSION=$(cat .data.sha1)
+          test -n "$DATA_VERSION"
+          SNAPSHOT_NAME=$(make artifact-version-dataprep-snapshot DATA_VERSION_OVERRIDE="$DATA_VERSION")
+          if [[ ! "$SNAPSHOT_NAME" =~ ^esdata_([0-9a-f]{8})_([0-9a-f]{8})$ ]]; then
+            echo "Invalid prod snapshot name: $SNAPSHOT_NAME" >&2
+            exit 1
+          fi
+          {
+            echo "snapshot_name=${SNAPSHOT_NAME}"
+            echo "dataprep_version=${BASH_REMATCH[1]}"
+            echo "data_version=${BASH_REMATCH[2]}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Run dataprep full remote-all
         if: needs.release-context.outputs.should_run_full == 'true'
         run: |
@@ -292,6 +309,7 @@ jobs:
             CHUNK_SIZE="${DATAPREP_CHUNK_SIZE_PROD}" ES_THREADS="${DATAPREP_ES_THREADS_PROD}" RECIPE_THREADS="${DATAPREP_RECIPE_THREADS_PROD}" ES_MEM="${DATAPREP_ES_MEM_PROD}" RECIPE_QUEUE="${DATAPREP_RECIPE_QUEUE_PROD}" \
             SLACK_TITLE="deces-dataprep - full" SLACK_WEBHOOK="${SLACK_WEBHOOK}" \
             REMOTE_GIT_COMMIT="${APP_SHA}" \
+            EXPECTED_DATAPREP_VERSION="${EXPECTED_DATAPREP_VERSION}" DATA_VERSION_OVERRIDE="${DATA_VERSION}" \
             REMOTE_TOOLS_REPOSITORY=matchID REMOTE_TOOLS_PATH=matchID/matchID REMOTE_TOOLS_MAKE_PATH=matchID/matchID/packages/tools \
             REMOTE_APP_REPOSITORY=matchID REMOTE_APP_PATH=matchID/matchID REMOTE_APP_MAKE_PATH=matchID/matchID/packages/deces-dataprep \
             DATAPREP_BACKEND_MAKEOVERRIDES="APP_VERSION=${DATAPREP_BACKEND_IMAGE_VERSION}" \
@@ -299,6 +317,8 @@ jobs:
             CLOUD_SSHOPTS="-o ProxyJump=none"
         env:
           APP_SHA: ${{ needs.release-context.outputs.app_sha }}
+          EXPECTED_DATAPREP_VERSION: ${{ steps.full_snapshot.outputs.dataprep_version }}
+          DATA_VERSION: ${{ steps.full_snapshot.outputs.data_version }}
           DATAPREP_BACKEND_IMAGE_VERSION: ${{ needs.ensure-matchid-backend-image-prod.outputs.image_version }}
           remote_http_proxy: ${{ secrets.remote_http_proxy }}
           remote_https_proxy: ${{ secrets.remote_https_proxy }}
@@ -310,23 +330,6 @@ jobs:
           STORAGE_SECRET_KEY: ${{ secrets.STORAGE_SECRET_KEY }}
           SSH_AUTH_SOCK: /tmp/ssh_agent.sock
           SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
-
-      - name: Capture full prod snapshot metadata
-        id: full_snapshot
-        if: needs.release-context.outputs.should_run_full == 'true'
-        run: |
-          set -euo pipefail
-          SNAPSHOT_NAME=$(make artifact-version-dataprep-snapshot FILES_TO_PROCESS="${DATAPREP_FILES_TO_PROCESS_PROD}" REPOSITORY_BUCKET="${PROD_REPOSITORY_BUCKET}" | tail -1)
-          DATAPREP_VERSION=$(echo "${SNAPSHOT_NAME}" | sed -E 's/^esdata_([^_]+)_.*/\1/')
-          DATA_VERSION=$(echo "${SNAPSHOT_NAME}" | sed -E 's/^esdata_[^_]+_([^_]+)$/\1/')
-          {
-            echo "snapshot_name=${SNAPSHOT_NAME}"
-            echo "dataprep_version=${DATAPREP_VERSION}"
-            echo "data_version=${DATA_VERSION}"
-          } >> "$GITHUB_OUTPUT"
-        env:
-          STORAGE_ACCESS_KEY: ${{ secrets.STORAGE_ACCESS_KEY }}
-          STORAGE_SECRET_KEY: ${{ secrets.STORAGE_SECRET_KEY }}
 
       - name: Select prod snapshot metadata
         id: snapshot
@@ -623,9 +626,8 @@ jobs:
             # An OrderedReady StatefulSet stays blocked on a non-ready pod of the
             # previous revision: recreate it at the applied revision.
             bash deploy/k8s/scripts/recover-stuck-statefulset.sh "$NAMESPACE" elasticsearch
-          else
-            kubectl -n "$NAMESPACE" apply -f deploy/k8s/overlays/prod/elasticsearch-restore.job.yaml
           fi
+          kubectl -n "$NAMESPACE" apply -f deploy/k8s/overlays/prod/elasticsearch-restore.job.yaml
 
       - name: Wait for runtime and restore
         env:

@@ -6,27 +6,25 @@ set -euo pipefail
 # Regression guard for the 2026-09-14 incident: three full copies of the deces
 # index (45.5 GB) had accumulated on a 59 GB volume because the restore Job never
 # removed the index it superseded. The next monthly restore would have run out of
-# disk. The function is extracted from the *rendered* prod overlay and exercised
+# disk. The function is extracted from the release's restore Job and exercised
 # against a stubbed Elasticsearch, so the test covers what actually ships.
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 workdir="$(mktemp -d)"
 trap 'rm -rf "$workdir"' EXIT
 
-kubectl kustomize "$repo_root/deploy/k8s/overlays/prod" > "$workdir/rendered.yaml"
-# Plain text extraction, no YAML parser: kustomize renders the Job script as a
-# block scalar, so the function is the indented block from its definition to the
-# closing brace at the same indentation.
+restore_job="$repo_root/deploy/k8s/overlays/prod/elasticsearch-restore.job.yaml"
+# The Job script is a YAML block scalar. Extract the function using its indentation.
 awk '
   !found && match($0, /^ *prune_stale_indices\(\) \{$/) { found = 1; indent = RLENGTH - length("prune_stale_indices() {") }
   found { print substr($0, indent + 1) }
   found && $0 == sprintf("%" indent "s}", "") { exit }
-' "$workdir/rendered.yaml" > "$workdir/prune_fn.sh"
+' "$restore_job" > "$workdir/prune_fn.sh"
 [ "$(tail -n 1 "$workdir/prune_fn.sh" 2>/dev/null)" = "}" ] || {
-  echo "prune_stale_indices() not found in the rendered restore Job" >&2
+  echo "prune_stale_indices() not found in the restore Job" >&2
   exit 1
 }
-sed 's/^ *//' "$workdir/rendered.yaml" > "$workdir/script-lines.txt"
+sed 's/^ *//' "$restore_job" > "$workdir/script-lines.txt"
 
 # The prune must run only after the alias switch has been verified and the marker
 # written, otherwise a failed switch would delete the index still serving traffic.

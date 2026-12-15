@@ -104,8 +104,9 @@ export KUBECONFIG=/path/to/matchid-prod.kubeconfig
 make -C deploy/k8s apply-prod
 ```
 
-Use the full Release Prod workflow for snapshot restore and the correction
-attachment cutover.
+The production overlay contains the runtime resources. Release Prod selects
+the snapshot and submits the Elasticsearch restore Job. Use Release Prod for
+the correction attachment cutover as well.
 
 The `dev` and `prod` overlays assume:
 

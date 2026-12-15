@@ -1,6 +1,10 @@
 SHELL=/bin/bash
 
-export DATAPREP_VERSION := $(shell export LC_COLLATE=C; export LC_ALL=C; cat tagfiles.version | xargs -I '{}' find {} -type f | egrep -v '.tar.gz$$|.pyc$$|.gitignore$$' | sort | xargs cat | sha1sum - | sed 's/\(........\).*/\1/')
+dataprep_version := $(shell bash ./version.sh)
+ifeq (${dataprep_version},)
+$(error Unable to compute the dataprep version)
+endif
+export DATAPREP_VERSION := ${dataprep_version}
 export APP=deces-dataprep
 export APP_GROUP=matchID
 export PWD := $(shell pwd)
@@ -510,8 +514,7 @@ remote-clean-stale:
 		CLOUD_APP=deces-dataprep SCW_STALE_NAME_PREFIX=matchID-deces-dataprep- \
 		SCW_STALE_MAX_AGE_SECONDS=${SCW_STALE_MAX_AGE_SECONDS} ${MAKEOVERRIDES}
 
-# Check the worker before configuration creates local files. Later stages on
-# that worker still require the reviewed SHA and unchanged tracked files.
+# Allow the worker's validated runtime files after initial configuration.
 remote-all:
 	@if [ ! -f "no-remote" ];then\
 		set -e; \
