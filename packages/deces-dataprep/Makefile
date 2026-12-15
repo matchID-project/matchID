@@ -58,6 +58,7 @@ export FILES_TO_SYNC=fichier-opposition-deces-.*.csv(.gz)?|deces-.*.txt(.gz)?
 export FILES_TO_SYNC_FORCE=fichier-opposition-deces-.*.csv(.gz)?
 # files to process:
 export FILES_TO_PROCESS=deces-((19[7-9][0-9]|20(0[0-9]|1[0-9]|2[0-4]))|202[56]-m(0[1-9]|1[0-2]))\.txt\.gz
+export OPPOSITION_FILES_PATTERN ?= fichier-opposition-deces-.*\.csv\.gz
 export SSHID=matchid@matchid.project.gmail.com
 export SSHKEY_PRIVATE = ${HOME}/.ssh/id_rsa_${APP}
 export SSHKEY = ${SSHKEY_PRIVATE}.pub
@@ -206,11 +207,11 @@ ifneq (${EXPECTED_DATA_VERSION},)
 	if [ "${DATAPREP_VERSION}" != "${EXPECTED_DATAPREP_VERSION}" ]; then\
 		printf 'Expected worker dataprep version %s, got %s\n' "${EXPECTED_DATAPREP_VERSION}" "${DATAPREP_VERSION}" >&2; exit 1;\
 	fi;\
-	unexpected=$$(find "${SNAPSHOT_INPUT_DIR}" -mindepth 1 -maxdepth 1 ! -type f -print -quit);\
-	if [ -n "$$unexpected" ]; then\
-		printf 'Unexpected snapshot input: %s\n' "$$unexpected" >&2; exit 1;\
-	fi;\
-	version=$$(find "${SNAPSHOT_INPUT_DIR}" -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | sha1sum | cut -c1-8);\
+	version=$$(bash "${APP_PATH}/data-version.sh" local \
+		--strict-dir \
+		--input-dir "${SNAPSHOT_INPUT_DIR}" \
+		--files-pattern '${FILES_TO_PROCESS}' \
+		--opp-pattern '${OPPOSITION_FILES_PATTERN}'); \
 	if [ "$$version" != "${EXPECTED_DATA_VERSION}" ]; then\
 		printf 'Expected staged data version %s, got %s\n' "${EXPECTED_DATA_VERSION}" "$$version" >&2; exit 1;\
 	fi;\
@@ -309,7 +310,7 @@ dataprep-backend-recipe-run:
 		ES_PRELOAD='${ES_PRELOAD}' ES_THREADS=${ES_THREADS} \
 		STORAGE_BUCKET=${STORAGE_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY} \
 		${DATAPREP_BACKEND_MAKEOVERRIDES} APP=backend \
-		$(if ${EXPECTED_DATA_VERSION},DATAGOUV_CONNECTOR=upload UPLOAD="${SNAPSHOT_INPUT_DIR}" FILES_TO_PROCESS='${FILES_TO_PROCESS}')
+		$(if ${EXPECTED_DATA_VERSION},DATAGOUV_CONNECTOR=upload UPLOAD="${SNAPSHOT_INPUT_DIR}" FILES_TO_PROCESS='${FILES_TO_PROCESS}' OPPOSITION_FILES_PATTERN='${OPPOSITION_FILES_PATTERN}')
 
 dataprep-backend-logs:
 	@(docker logs --tail=200 matchid-backend 2>/dev/null || docker logs --tail=200 matchid-backend-dev)
@@ -342,31 +343,35 @@ backend-clean-logs:
 	rm -f ${DATAPREP_BACKEND_PATH}/log/*${RECIPE}*log
 
 watch-run:
-	@timeout=${TIMEOUT} ; LOG_FILE=""; \
-	until [ "$$timeout" -le 0 ] || [ -n "$$LOG_FILE" ]; do \
-		LOG_FILE=$$(find ${DATAPREP_BACKEND_PATH}/log/ -maxdepth 1 -type f -name '*-${RECIPE}.log' | sort | tail -1); \
-		if [ -z "$$LOG_FILE" ]; then \
-			echo -en "\rwaiting for dataprep log $$timeout"; \
-			((timeout--)); sleep 1; \
-		fi; \
-	done; \
-	echo; \
-	if [ -z "$$LOG_FILE" ]; then\
-		echo "no dataprep log found for ${RECIPE} in ${DATAPREP_BACKEND_PATH}/log";\
-		exit 1;\
-	fi;\
-	timeout=${TIMEOUT} ; ret=1 ; \
-		until [ "$$timeout" -le 0 -o "$$ret" -eq "0"  ] ; do \
-			((tail $$LOG_FILE | grep "end of all" > /dev/null) || exit 1) ; \
-			ret=$$? ; \
-			if [ "$$ret" -ne "0" ] ; then \
-				grep inserted $$LOG_FILE |awk 'BEGIN{s=0}{t=$$4;s+=$$14}END{printf("\rwrote %d in %s",s,t)}' ;\
-				grep -i Ooops $$LOG_FILE | wc -l | awk '($$1>${ERR_MAX}){exit 1}' || exit 0;\
-				sleep 10 ;\
-			fi ; ((timeout--)); done ;
-	@LOG_FILE=$$(find ${DATAPREP_BACKEND_PATH}/log/ -maxdepth 1 -type f -name '*-${RECIPE}.log' | sort | tail -1);\
-	((egrep -i 'end : run|Ooops' $$LOG_FILE | tail -5) && exit 1) || \
-	egrep 'end : run.*successfully' $$LOG_FILE
+	@if [ -f watch-run ] && [ -s "${REPOSITORY_CHECK}" ]; then \
+		echo "recipe skipped because snapshot $$(cat "${REPOSITORY_CHECK}") already exists in repository"; \
+	else \
+		timeout=${TIMEOUT} ; LOG_FILE=""; \
+		until [ "$$timeout" -le 0 ] || [ -n "$$LOG_FILE" ]; do \
+			LOG_FILE=$$(find ${DATAPREP_BACKEND_PATH}/log/ -maxdepth 1 -type f -name '*-${RECIPE}.log' | sort | tail -1); \
+			if [ -z "$$LOG_FILE" ]; then \
+				echo -en "\rwaiting for dataprep log $$timeout"; \
+				((timeout--)); sleep 1; \
+			fi; \
+		done; \
+		echo; \
+		if [ -z "$$LOG_FILE" ]; then\
+			echo "no dataprep log found for ${RECIPE} in ${DATAPREP_BACKEND_PATH}/log";\
+			exit 1;\
+		fi;\
+		timeout=${TIMEOUT} ; ret=1 ; \
+			until [ "$$timeout" -le 0 -o "$$ret" -eq "0"  ] ; do \
+				((tail $$LOG_FILE | grep "end of all" > /dev/null) || exit 1) ; \
+				ret=$$? ; \
+				if [ "$$ret" -ne "0" ] ; then \
+					grep inserted $$LOG_FILE |awk 'BEGIN{s=0}{t=$$4;s+=$$14}END{printf("\rwrote %d in %s",s,t)}' ;\
+					grep -i Ooops $$LOG_FILE | wc -l | awk '($$1>${ERR_MAX}){exit 1}' || exit 0;\
+					sleep 10 ;\
+				fi ; ((timeout--)); done ; \
+		LOG_FILE=$$(find ${DATAPREP_BACKEND_PATH}/log/ -maxdepth 1 -type f -name '*-${RECIPE}.log' | sort | tail -1);\
+		((egrep -i 'end : run|Ooops' $$LOG_FILE | tail -5) && exit 1) || \
+		egrep 'end : run.*successfully' $$LOG_FILE; \
+	fi
 
 backup-restore: backup-pull
 	@if [ ! -f "elasticsearch-restore" ];then\
@@ -421,16 +426,23 @@ backup-push: data-tag backup
 repository-push: data-tag
 	@if [ ! -f repository-push ];then\
 		ES_BACKUP_NAME=esdata_${DATAPREP_VERSION}_$$(cat ${DATA_TAG});\
-		if [ -d "${INFRA_PATH}" ]; then\
-			${MAKE} -C ${INFRA_PATH} elasticsearch-repository-backup\
-				REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
-				ES_INDEX=${ES_INDEX} ES_BACKUP_NAME=$${ES_BACKUP_NAME} ${MAKEOVERRIDES};\
+		rm -f "${REPOSITORY_CHECK}";\
+		${MAKE} repository-check ${MAKEOVERRIDES};\
+		if [ -s "${REPOSITORY_CHECK}" ]; then\
+			echo "snapshot $${ES_BACKUP_NAME} already exists in elasticsearch repository; preserving existing snapshot";\
+			touch repository-push;\
 		else\
-			${MAKE} -C ${DATAPREP_BACKEND_PATH} elasticsearch-repository-backup\
-				REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
-				ES_INDEX=${ES_INDEX} ES_BACKUP_NAME=$${ES_BACKUP_NAME} ${DATAPREP_BACKEND_MAKEOVERRIDES} APP=backend;\
-		fi && touch repository-push;\
-		fi
+			if [ -d "${INFRA_PATH}" ]; then\
+				${MAKE} -C ${INFRA_PATH} elasticsearch-repository-backup\
+					REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
+					ES_INDEX=${ES_INDEX} ES_BACKUP_NAME=$${ES_BACKUP_NAME} ${MAKEOVERRIDES};\
+			else\
+				${MAKE} -C ${DATAPREP_BACKEND_PATH} elasticsearch-repository-backup\
+					REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
+					ES_INDEX=${ES_INDEX} ES_BACKUP_NAME=$${ES_BACKUP_NAME} ${DATAPREP_BACKEND_MAKEOVERRIDES} APP=backend;\
+			fi && touch repository-push;\
+		fi;\
+	fi
 
 repository-backup-tmp: data-tag
 	@ES_BACKUP_NAME=esdata_tmp_${DATAPREP_VERSION}_$$(cat ${DATA_TAG});\
@@ -484,22 +496,61 @@ snapshot-stage: config
 	mkdir -p "${DATA_DIR}"; \
 	stage=$$(mktemp -d "${DATA_DIR}/snapshot-stage.XXXXXX"); \
 	trap 'rm -rf "$$stage"' EXIT; \
-	LC_ALL=C ${MAKE} -C ${MONOREPO_TOOLS_PATH} catalog-tag ${MAKEOVERRIDES} \
-		STORAGE_BUCKET=${STORAGE_BUCKET} CATALOG="$$stage/catalog" CATALOG_TAG="$$stage/version" \
+	LC_ALL=C ${MAKE} -C ${MONOREPO_TOOLS_PATH} get-catalog ${MAKEOVERRIDES} \
+		STORAGE_BUCKET=${STORAGE_BUCKET} CATALOG="$$stage/death.catalog" \
 		FILES_PATTERN='${FILES_TO_PROCESS}'; \
-	version=$$(cat "$$stage/version"); \
-	if [ ! -s "$$stage/catalog" ] || [ "$$version" != "${EXPECTED_DATA_VERSION}" ]; then\
+	LC_ALL=C ${MAKE} -C ${MONOREPO_TOOLS_PATH} get-catalog ${MAKEOVERRIDES} \
+		STORAGE_BUCKET=${STORAGE_BUCKET} CATALOG="$$stage/opposition.catalog" \
+		FILES_PATTERN='${OPPOSITION_FILES_PATTERN}'; \
+	if [ ! -s "$$stage/death.catalog" ]; then \
+		printf 'No death files matched %s in %s\n' "${FILES_TO_PROCESS}" "${STORAGE_BUCKET}" >&2; exit 1; \
+	fi; \
+	if [ ! -s "$$stage/opposition.catalog" ]; then \
+		printf 'No opposition register matched %s in %s\n' "${OPPOSITION_FILES_PATTERN}" "${STORAGE_BUCKET}" >&2; exit 1; \
+	fi; \
+	mkdir "$$stage/oppositions"; \
+	while IFS= read -r file; do\
+		${MAKE} -C ${MONOREPO_TOOLS_PATH} storage-pull ${MAKEOVERRIDES} \
+			STORAGE_BUCKET=${STORAGE_BUCKET} FILE="$$file" DATA_DIR="$$stage/oppositions"; \
+	done < "$$stage/opposition.catalog"; \
+	version=$$(bash "${APP_PATH}/data-version.sh" catalog \
+		--death-catalog "$$stage/death.catalog" \
+		--opp-catalog "$$stage/opposition.catalog" \
+		--opp-dir "$$stage/oppositions"); \
+	if [ "$$version" != "${EXPECTED_DATA_VERSION}" ]; then\
 		printf 'Expected source data version %s, got %s\n' "${EXPECTED_DATA_VERSION}" "$$version" >&2; exit 1;\
 	fi; \
 	mkdir "$$stage/inputs"; \
 	while IFS= read -r file; do\
+		mv "$$stage/oppositions/$$file" "$$stage/inputs/$$file"; \
+	done < "$$stage/opposition.catalog"; \
+	while IFS= read -r file; do\
 		${MAKE} -C ${MONOREPO_TOOLS_PATH} storage-pull ${MAKEOVERRIDES} \
 			STORAGE_BUCKET=${STORAGE_BUCKET} FILE="$$file" DATA_DIR="$$stage/inputs"; \
-	done < "$$stage/catalog"; \
-	mv -T "$$stage/inputs" "${SNAPSHOT_INPUT_DIR}"
+		if [ ! -s "$$stage/inputs/$$file" ]; then\
+			printf 'Staged death file is missing or empty: %s\n' "$$file" >&2; exit 1;\
+		fi;\
+		if [[ "$$file" == *.gz ]] && ! gzip -t "$$stage/inputs/$$file" 2>/dev/null; then\
+			printf 'Staged death file is corrupt gzip: %s\n' "$$file" >&2; exit 1;\
+		fi;\
+	done < "$$stage/death.catalog"; \
+	rm -rf "${SNAPSHOT_INPUT_DIR}.prev"; \
+	if [ -e "${SNAPSHOT_INPUT_DIR}" ]; then\
+		mv -T "${SNAPSHOT_INPUT_DIR}" "${SNAPSHOT_INPUT_DIR}.prev"; \
+	fi; \
+	mv -T "$$stage/inputs" "${SNAPSHOT_INPUT_DIR}"; \
+	rm -rf "${SNAPSHOT_INPUT_DIR}.prev"
 
 all-step1: snapshot-stage
-	@${MAKE} recipe-run ${MAKEOVERRIDES}
+	@rm -f "${REPOSITORY_CHECK}"; \
+	${MAKE} repository-check ${MAKEOVERRIDES}; \
+	if [ -s "${REPOSITORY_CHECK}" ]; then\
+		echo "snapshot $$(cat "${REPOSITORY_CHECK}") already exists in repository; skipping recipe-run and backup";\
+		mkdir -p $$(dirname "${RECIPE_RUN_MARKER}") $$(dirname "${S3_PULL_MARKER}");\
+		touch "${RECIPE_RUN_MARKER}" "${S3_PULL_MARKER}" watch-run "${BACKUP_METHOD}-push";\
+	else\
+		${MAKE} recipe-run ${MAKEOVERRIDES};\
+	fi
 else
 all-step1: full
 endif

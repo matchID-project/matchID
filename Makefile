@@ -121,6 +121,7 @@ export DATA_VERSION_OVERRIDE ?=
 export DATA_VERSION_SOURCE ?= storage
 export DATA_VERSION_INPUT_DIR ?=
 export FILES_TO_PROCESS?=deces-((19[7-9][0-9]|20(0[0-9]|1[0-9]|2[0-4]))|202[56]-m(0[1-9]|1[0-2]))\.txt\.gz
+export OPPOSITION_FILES_PATTERN?=fichier-opposition-deces-.*\.csv\.gz
 export FILES_TO_PROCESS_TEST=deces-2020-m01.txt.gz
 export FILES_TO_PROCESS_DEV=deces-2020-m[0-1][0-9].txt.gz
 export ARTIFACT_RECIPE_RUN_MARKER ?= /tmp/matchid-artifact.recipe-run
@@ -356,21 +357,42 @@ ${DATA_VERSION_FILE}: FORCE
 		echo "DATA_VERSION_INPUT_DIR is required when DATA_VERSION_SOURCE=local";\
 		exit 1;\
 	fi
-	@MATCHED_FILES=$$(mktemp /tmp/matchid-data-version.XXXXXX); \
-	find "${DATA_VERSION_INPUT_DIR}" -maxdepth 1 -type f 2> /dev/null | sed 's|^.*/||' | egrep '^${FILES_TO_PROCESS}$$' | sort > $$MATCHED_FILES; \
-	if [ ! -s "$$MATCHED_FILES" ]; then\
-		rm -f "$$MATCHED_FILES";\
-		echo "no local data files matched ${FILES_TO_PROCESS} in ${DATA_VERSION_INPUT_DIR}";\
-		exit 1;\
-	fi; \
-	cat "$$MATCHED_FILES" | sha1sum | awk '{print $$1}' | cut -c-8 > ${DATA_VERSION_FILE}; \
-	rm -f "$$MATCHED_FILES"
+	@bash "${DATAPREP_PATH}/data-version.sh" local \
+		--input-dir "${DATA_VERSION_INPUT_DIR}" \
+		--files-pattern '${FILES_TO_PROCESS}' \
+		--opp-pattern '${OPPOSITION_FILES_PATTERN}' > "${DATA_VERSION_FILE}"
 else
 ${DATA_VERSION_FILE}: FORCE
-	@${MAKE} -C ${TOOLS_PATH} catalog-tag CATALOG_TAG=${DATA_VERSION_FILE}\
-		DATAGOUV_DATASET=${DATASET} STORAGE_BUCKET=${STORAGE_BUCKET}\
-		STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
-		FILES_PATTERN='${FILES_TO_PROCESS}'
+	@set -euo pipefail; \
+	mkdir -p "${DATA_DIR}"; \
+	stage=$$(mktemp -d "${DATA_DIR}/data-version.XXXXXX"); \
+	trap 'rm -rf "$$stage"' EXIT; \
+	${MAKE} -C ${TOOLS_PATH} get-catalog ${MAKEOVERRIDES} \
+		CATALOG="$$stage/death.catalog" \
+		DATAGOUV_DATASET=${DATASET} STORAGE_BUCKET=${STORAGE_BUCKET} \
+		STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY} \
+		FILES_PATTERN='${FILES_TO_PROCESS}' >&2; \
+	${MAKE} -C ${TOOLS_PATH} get-catalog ${MAKEOVERRIDES} \
+		CATALOG="$$stage/opposition.catalog" \
+		DATAGOUV_DATASET=${DATASET} STORAGE_BUCKET=${STORAGE_BUCKET} \
+		STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY} \
+		FILES_PATTERN='${OPPOSITION_FILES_PATTERN}' >&2; \
+	if [ ! -s "$$stage/death.catalog" ]; then \
+		echo "No death files matched ${FILES_TO_PROCESS} in ${STORAGE_BUCKET}" >&2; exit 1; \
+	fi; \
+	if [ ! -s "$$stage/opposition.catalog" ]; then \
+		echo "No opposition register matched ${OPPOSITION_FILES_PATTERN} in ${STORAGE_BUCKET}" >&2; exit 1; \
+	fi; \
+	mkdir -p "$$stage/oppositions"; \
+	while IFS= read -r file; do \
+		${MAKE} -C ${TOOLS_PATH} storage-pull ${MAKEOVERRIDES} \
+			STORAGE_BUCKET=${STORAGE_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY} \
+			FILE="$$file" DATA_DIR="$$stage/oppositions" >&2; \
+	done < "$$stage/opposition.catalog"; \
+	bash "${DATAPREP_PATH}/data-version.sh" catalog \
+		--death-catalog "$$stage/death.catalog" \
+		--opp-catalog "$$stage/opposition.catalog" \
+		--opp-dir "$$stage/oppositions" > "${DATA_VERSION_FILE}"
 endif
 
 data-version: ${DATA_VERSION_FILE}
