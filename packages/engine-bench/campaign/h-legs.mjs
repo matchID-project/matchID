@@ -179,7 +179,7 @@ async function batches(rows, ctx, deadline) {
     failed ||= Boolean(requestError || itemErrors || cpu_us === null);
     const unsafeToContinue = ['timeout', 'transport'].includes(requestError) || itemTimeouts > 0;
     completed++;
-    appendFileSync(join(ctx.out, 'h-msearch.jsonl'), `${JSON.stringify({
+    appendFileSync(join(ctx.out, `${ctx.prefix}-msearch.jsonl`), `${JSON.stringify({
       engine: ctx.engine, envelope: 'P1', batch: completed - 1, start_index: start,
       queries: part.length, wall_ms: wall, cpu_us, matched_rows: matched, zero_match_rows: zero,
       item_errors: itemErrors, item_timeouts: itemTimeouts, request_error: requestError,
@@ -251,12 +251,12 @@ export function saturation(stages) {
     { concurrency: null, status: 'not_observed' };
 }
 
-async function measure([file, extra, out, privateDir, engine, url, index, cgroup, budgetMs, timeoutMs, durationMs]) {
+async function measure([file, extra, out, privateDir, engine, url, index, cgroup, budgetMs, timeoutMs, durationMs, prefix = 'h']) {
   const deadline = performance.now() + Number(budgetMs);
   const timeout = Number(timeoutMs);
   const duration = Number(durationMs);
   const { all, median } = await inputs(file, extra);
-  const ctx = { out, privateDir, engine, cgroup, timeout, key: readFileSync(join(privateDir, 'parity.key')),
+  const ctx = { out, privateDir, engine, cgroup, timeout, prefix, key: readFileSync(join(privateDir, 'parity.key')),
     search: timedSearchUrl(url, index), multi: timedSearchUrl(url, index, '_msearch', engine) };
   const legs = {};
   async function withCache(name, run) {
@@ -303,8 +303,8 @@ async function measure([file, extra, out, privateDir, engine, url, index, cgroup
   legs.throughput ??= { status: 'skipped_after_timeout_or_transport', cache: null };
   const finish = { engine, envelope: 'P1', stages, saturation: legs.throughput.cache?.valid ? saturation(stages) :
     { concurrency: null, status: legs.throughput.status } };
-  writeFileSync(join(out, `h-throughput-${engine}.json`), `${JSON.stringify(finish, null, 2)}\n`);
-  writeFileSync(join(out, `h-p1-${engine}.json`), `${JSON.stringify(legs, null, 2)}\n`);
+  writeFileSync(join(out, `${prefix}-throughput-${engine}.json`), `${JSON.stringify(finish, null, 2)}\n`);
+  writeFileSync(join(out, `${prefix}-p1-${engine}.json`), `${JSON.stringify(legs, null, 2)}\n`);
   if (Object.values(legs).some(({ status }) => status !== 'complete')) process.exitCode = 1;
 }
 

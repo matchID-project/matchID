@@ -14,6 +14,8 @@ const FAMILY = /^(?:GET \/id\/:id *|GET \/search(?: (?:\+?(?:fuzziness|prefix|ra
 const key = ({ kind, i }) => `${kind}:${i}`;
 const number = (value) => Number.isFinite(value) ? value : null;
 
+const isHLike = (role) => role === 'h' || role === 'j';
+
 export async function readBodies(file) {
   const { objets, illisibles } = await lireNdjson(file);
   const seen = new Set();
@@ -135,7 +137,7 @@ async function measure([file, out, meta, engine, envelope, url, index, dir, idle
           const row = {
             engine, envelope, pass, ...labels, wall, status,
             cpu_delta: after !== null && after >= before ? after - before : null,
-            ...(role === 'h' ? {} : { total: number(typeof total === 'number' ? total : total?.value) }),
+            ...(isHLike(role) ? {} : { total: number(typeof total === 'number' ? total : total?.value) }),
             took: number(response?.took), timedOut, invalid_response: invalidResponse,
           };
           if (pass === 'cold') {
@@ -148,13 +150,13 @@ async function measure([file, out, meta, engine, envelope, url, index, dir, idle
           if (pass === 'cold' && row.read_bytes === null) return 'io_stat_unavailable';
         }
         if (budgetLimited && signal.aborted) return 'budget';
-        if (role === 'h' && timedOut) return 'timeout';
+        if (isHLike(role) && timedOut) return 'timeout';
       }
     }
     return 'complete';
   }
 
-  const beforeCache = role === 'h' ? await cacheSnapshot(url, index, engine) : null;
+  const beforeCache = isHLike(role) ? await cacheSnapshot(url, index, engine) : null;
   const coldStatus = beforeCache && !cacheReady(engine, beforeCache) ? 'cache_policy_invalid' : await replay(['cold']);
   // Mesurer le bruit de fond après le premier accès et avant la chauffe.
   const idleStatus = coldStatus === 'complete' ? await sampleBackground() : coldStatus;
@@ -176,7 +178,7 @@ async function measure([file, out, meta, engine, envelope, url, index, dir, idle
       else report.stop_reason = performance.now() >= deadline ? 'budget' : 'count_mismatch';
     }
   }
-  if (role === 'h') {
+  if (isHLike(role)) {
     const afterCache = await cacheSnapshot(url, index, engine, { settings: false });
     report.cache = cacheEvidence(engine, beforeCache, afterCache);
     if (!report.cache.valid) report.stop_reason = 'cache_policy_invalid';
@@ -250,7 +252,7 @@ async function summarize([file, measurements, containers, out, role = 'g']) {
       const byPass = Array.from({ length: PASSES }, (_, i) => engines.map((engine) =>
         observed.find((row) => row.pass === i + 1 && row.engine === engine)));
       const completed = byPass.filter((pair) => pair.every((row) =>
-        row && !row.timedOut && !row.invalid_response && (role === 'h' ? row.status === 200 : row.status > 0)));
+        row && !row.timedOut && !row.invalid_response && (isHLike(role) ? row.status === 200 : row.status > 0)));
       const comparable = engines.length === 2 ? completed.filter((pair) => pair.every((row) => row.status >= 400 || row.total !== null)
         || pair[0].status !== pair[1].status) : [];
       const mismatch = comparable.filter(([es, surch]) => es.status !== surch.status || es.total !== surch.total).length;
@@ -273,7 +275,7 @@ async function summarize([file, measurements, containers, out, role = 'g']) {
     return [envelope, {
       cpus: shared('cpus'), memory: shared('memory'), es_heap: legs.find((leg) => leg.engine === 'es')?.es_heap ?? null,
       families,
-      ...(role === 'h' ? {} : { parity: engines.length === 2 ? {
+      ...(isHLike(role) ? {} : { parity: engines.length === 2 ? {
         equal: comparisons.filter((row) => row.parity.equal === true).length,
         mismatched: comparisons.filter((row) => row.parity.equal === false).length,
         incomplete: comparisons.filter((row) => row.parity.equal === null).length,
@@ -299,7 +301,7 @@ async function summarize([file, measurements, containers, out, role = 'g']) {
       cold: 'one pass before idle sampling and warm-up; io.stat rbytes delta summed across devices; family percentiles use successful requests and nearest-rank p95',
       family: 'median of per-body medians over completed passes, paired where both engines are configured',
       weighted_median: 'share-weighted means of per-body medians for kind=median; each family share is divided among its sampled bodies',
-      ...(role === 'h' ? {} : {
+      ...(isHLike(role) ? {} : {
         parity: 'status and hits.total value per matched pass; timeouts and missing results are incomplete',
       }),
     },

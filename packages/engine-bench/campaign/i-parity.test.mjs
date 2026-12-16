@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { comparePosition, extractHits, familyForIndex, isTieEquivalent, queryPagination, summarizeComparisons } from './i-parity.mjs';
+import { comparePosition, extractHits, familyForIndex, isTieEquivalent, isTieEquivalentV1, queryPagination, summarizeComparisons } from './i-parity.mjs';
 
 const exec = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
@@ -31,6 +31,8 @@ test('comparator classifies all six fixtures and applies tie_equivalent and scor
   );
   assert.equal(eq.class, 'equal');
   assert.equal(eq.tie_equivalent, true);
+  assert.equal(eq.tie_equivalent_v1, true);
+  assert.equal(eq.boundary, undefined);
   assert.equal(eq.score_max_rel_diff, 0);
   assert.equal(eq.page_size_es, 2);
   assert.equal(eq.page_size_surch, 2);
@@ -130,6 +132,50 @@ test('comparator classifies all six fixtures and applies tie_equivalent and scor
   );
   assert.equal(tinyScore.class, 'equal');
   assert.equal(tinyScore.score_max_rel_diff, 1);
+
+  // 7. Run J from-boundary fixture (from > 0: first group cut by `from` on a non-size-cut end page, e.g. index 9)
+  const fromBoundary = comparePosition(
+    rec(188, 'eq', [['a', 8], ['b', 8], ['c', 5]]),
+    rec(188, 'eq', [['a', 8], ['x', 8], ['c', 5]]),
+    { index: 10, family: 'g', from: 100, size: 100 },
+  );
+  assert.equal(fromBoundary.class, 'set_diff');
+  assert.equal(fromBoundary.tie_equivalent, true);
+  assert.equal(fromBoundary.tie_equivalent_v1, false);
+  assert.deepEqual(fromBoundary.boundary, {
+    from: 100,
+    size: 100,
+    es: { first_score: 8, last_score: 5, group_sizes: [2, 1] },
+    surch: { first_score: 8, last_score: 5, group_sizes: [2, 1] },
+  });
+
+  // 8. Negative fixture on from > 0 page: non-first group differs (middle or un-cut last group) -> NOT tie_equivalent
+  const fromNonFirst = comparePosition(
+    rec(188, 'eq', [['a', 8], ['b', 5], ['c', 5]]),
+    rec(188, 'eq', [['a', 8], ['b', 5], ['d', 5]]),
+    { index: 11, family: 'g', from: 100, size: 100 },
+  );
+  assert.equal(fromNonFirst.class, 'set_diff');
+  assert.equal(fromNonFirst.tie_equivalent, false);
+  assert.equal(fromNonFirst.tie_equivalent_v1, false);
+
+  // Negative fixture: middle group differs on a from > 0 page even when both first and last groups are cut
+  assert.equal(isTieEquivalent(
+    rec(500, 'eq', [['a', 10], ['b', 7], ['c', 5]]),
+    rec(500, 'eq', [['x', 10], ['y', 7], ['z', 5]]),
+    { from: 100, size: 3 },
+  ), false);
+  // First + last group cut tolerated when middle group matches
+  assert.equal(isTieEquivalent(
+    rec(500, 'eq', [['a', 10], ['b', 7], ['c', 5]]),
+    rec(500, 'eq', [['x', 10], ['b', 7], ['z', 5]]),
+    { from: 100, size: 3 },
+  ), true);
+  assert.equal(isTieEquivalentV1(
+    rec(500, 'eq', [['a', 10], ['b', 7], ['c', 5]]),
+    rec(500, 'eq', [['x', 10], ['b', 7], ['z', 5]]),
+    { from: 100, size: 3 },
+  ), false);
 });
 
 test('summarizeComparisons aggregates counts, tie_equivalent_parity, index lists and engine metadata', () => {
@@ -138,6 +184,7 @@ test('summarizeComparisons aggregates counts, tie_equivalent_parity, index lists
     { index: 1, family: familyForIndex(1), ...queryPagination({ size: 10 }) },
     { index: 88, family: familyForIndex(88), ...queryPagination({ size: 10 }) },
     { index: 89, family: familyForIndex(89), ...queryPagination({ size: 2 }) },
+    { index: 90, family: familyForIndex(90), ...queryPagination({ from: 100, size: 100 }) },
     { index: 288, family: familyForIndex(288), ...queryPagination({ size: 10 }) },
     { index: 289, family: familyForIndex(289), ...queryPagination({ size: 10 }) },
     { index: 290, family: familyForIndex(290), ...queryPagination({ size: 10 }) },
@@ -147,6 +194,7 @@ test('summarizeComparisons aggregates counts, tie_equivalent_parity, index lists
     rec(10000, 'gte', [['a', 5]]),
     rec(2, 'eq', [['a', 5], ['b', 5]]),
     rec(5, 'eq', [['a', 5], ['b', 5]]),
+    rec(188, 'eq', [['a', 8], ['b', 5]]),
     rec(2, 'eq', [['a', 10], ['b', 8]]),
     rec(3, 'eq', [['a', 10], ['b', 5]]),
     rec(3, 'eq', [['a', 10], ['b', 5]]),
@@ -156,6 +204,7 @@ test('summarizeComparisons aggregates counts, tie_equivalent_parity, index lists
     rec(10500, 'eq', [['a', 5]]),
     rec(2, 'eq', [['b', 5], ['a', 5]]),
     rec(5, 'eq', [['a', 5], ['c', 5]]),
+    rec(188, 'eq', [['x', 8], ['b', 5]]),
     rec(2, 'eq', [['b', 9], ['a', 8]]),
     rec(3, 'eq', [['a', 9], ['c', 4]]),
     rec(3, 'eq', [['a', 10], ['c', 5]]),
@@ -176,17 +225,21 @@ test('summarizeComparisons aggregates counts, tie_equivalent_parity, index lists
     total_diff: 1,
     order_tie: 1,
     order_score: 1,
-    set_diff: 3,
+    set_diff: 4,
     incomplete: 0,
   });
-  // equal (0) + order_tie (88) + boundary tie_equivalent set_diff (89) = 3;
-  // total_diff (1) is tie_equivalent at page level (page_count=4) but excluded from tie_equivalent_parity.
-  assert.equal(summary.tie_equivalent_page_count, 4);
-  assert.equal(summary.tie_equivalent_parity, 3);
+  // equal (0) + order_tie (88) + size-cut (89) + from-cut (90) = 4 under extended rule, 3 under v1.
+  // total_diff (1) is tie_equivalent at page level (+1) but excluded from tie_equivalent_parity.
+  assert.equal(summary.tie_equivalent_page_count, 5);
+  assert.equal(summary.tie_equivalent_parity, 4);
+  assert.equal(summary.tie_equivalent_v1_page_count, 4);
+  assert.equal(summary.tie_equivalent_v1_parity, 3);
+  assert.equal(summary.by_family['nested-msm'].tie_equivalent_parity, 3);
+  assert.equal(summary.by_family['nested-msm'].tie_equivalent_v1_parity, 2);
   assert.deepEqual(summary.total_diff_indices, [1]);
   assert.deepEqual(summary.order_tie_indices, [88]);
   assert.deepEqual(summary.order_score_indices, [288]);
-  assert.deepEqual(summary.set_diff_indices, [89, 289, 290]);
+  assert.deepEqual(summary.set_diff_indices, [89, 90, 289, 290]);
   assert.deepEqual(summary.order_score_nonzero_score_indices, [288]);
   assert.deepEqual(summary.set_diff_nonzero_score_indices, [289]);
   assert.deepEqual(summary.order_score_or_set_diff_nonzero_score_indices, [288, 289]);
@@ -311,6 +364,14 @@ test('Run I measure and summary enforce cache discipline, HMAC IDs, and emit zer
     incomplete: 0,
   });
   assert.equal(summary.tie_equivalent_parity, 289);
+  assert.equal(summary.tie_equivalent_v1_parity, 289);
+  assert.equal(summary.results.find((r) => r.index === 0).boundary, undefined);
+  assert.deepEqual(summary.results.find((r) => r.index === 4).boundary, {
+    from: 0,
+    size: 3,
+    es: { first_score: 10, last_score: 5, group_sizes: [1, 2] },
+    surch: { first_score: 10, last_score: 5, group_sizes: [1, 2] },
+  });
   assert.deepEqual(summary.total_diff_indices, [1]);
   assert.deepEqual(summary.order_tie_indices, [2]);
   assert.deepEqual(summary.order_score_indices, [288]);

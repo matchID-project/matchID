@@ -77,10 +77,10 @@ function sameSet(a, b) {
 /**
  * Surch tie-equivalence rule: split each page into contiguous groups of equal
  * returned _score; require same group order (scores) and same ID set per group;
- * only the last group cut by `size` may have a different ID set if it has the
- * same size and same score on both sides.
+ * tolerating the last group cut by `size` (same size and score on both sides)
+ * and, when allowFromCut is true and from > 0, the first group cut by `from`.
  */
-export function isTieEquivalent(esRec, suRec, { from = 0, size = DEFAULT_SIZE } = {}) {
+function checkTieEquivalence(esRec, suRec, { from = 0, size = DEFAULT_SIZE, allowFromCut = true } = {}) {
   if (!esRec || !suRec) return false;
   if (esRec.hits.length !== suRec.hits.length) return false;
   const pageSize = esRec.hits.length;
@@ -95,15 +95,25 @@ export function isTieEquivalent(esRec, suRec, { from = 0, size = DEFAULT_SIZE } 
   const suCut = pageSize > 0 && pageSize === size &&
     (suRec.total.relation === 'gte' || suRec.total.value > from + pageSize);
   const cutBySize = esCut && suCut;
+  const cutByFrom = allowFromCut && Number.isSafeInteger(from) && from > 0;
 
   for (let i = 0; i < gEs.length; i += 1) {
     if (gEs[i].score !== gSu[i].score) return false;
     if (gEs[i].size !== gSu[i].size) return false;
     if (!sameSet(gEs[i].ids, gSu[i].ids)) {
-      if (!(i === gEs.length - 1 && cutBySize)) return false;
+      const tolerated = (i === 0 && cutByFrom) || (i === gEs.length - 1 && cutBySize);
+      if (!tolerated) return false;
     }
   }
   return true;
+}
+
+export function isTieEquivalentV1(esRec, suRec, opts = {}) {
+  return checkTieEquivalence(esRec, suRec, { ...opts, allowFromCut: false });
+}
+
+export function isTieEquivalent(esRec, suRec, opts = {}) {
+  return checkTieEquivalence(esRec, suRec, { ...opts, allowFromCut: true });
 }
 
 function maxScoreRelDiff(esHits, suHits) {
@@ -133,6 +143,7 @@ export function comparePosition(esRec, suRec, meta) {
       family,
       class: 'incomplete',
       tie_equivalent: null,
+      tie_equivalent_v1: null,
       score_max_rel_diff: null,
       page_size_es: esRec ? esRec.hits.length : null,
       page_size_surch: suRec ? suRec.hits.length : null,
@@ -152,6 +163,7 @@ export function comparePosition(esRec, suRec, meta) {
   const relationEs = esRec.total.relation;
   const relationSu = suRec.total.relation;
   const tieEquivalent = isTieEquivalent(esRec, suRec, { from, size });
+  const tieEquivalentV1 = isTieEquivalentV1(esRec, suRec, { from, size });
   const scoreMaxRelDiff = maxScoreRelDiff(esRec.hits, suRec.hits);
 
   let cls;
@@ -170,11 +182,32 @@ export function comparePosition(esRec, suRec, meta) {
     cls = 'set_diff';
   }
 
+  let boundary = null;
+  if (cls !== 'equal') {
+    const gEs = scoreGroups(esRec.hits);
+    const gSu = scoreGroups(suRec.hits);
+    boundary = {
+      from,
+      size,
+      es: {
+        first_score: esRec.hits[0]?.score ?? null,
+        last_score: esRec.hits[esRec.hits.length - 1]?.score ?? null,
+        group_sizes: gEs.map((g) => g.size),
+      },
+      surch: {
+        first_score: suRec.hits[0]?.score ?? null,
+        last_score: suRec.hits[suRec.hits.length - 1]?.score ?? null,
+        group_sizes: gSu.map((g) => g.size),
+      },
+    };
+  }
+
   return {
     index,
     family,
     class: cls,
     tie_equivalent: tieEquivalent,
+    tie_equivalent_v1: tieEquivalentV1,
     score_max_rel_diff: scoreMaxRelDiff,
     page_size_es: pageSizeEs,
     page_size_surch: pageSizeSu,
@@ -184,10 +217,11 @@ export function comparePosition(esRec, suRec, meta) {
     relation_surch: relationSu,
     shards_es: esRec.shards ?? null,
     shards_surch: suRec.shards ?? null,
+    ...(boundary ? { boundary } : {}),
   };
 }
 
-export function summarizeComparisons({ esRecords, surchRecords, metas, esMeta = null, surchMeta = null, manifest = null }) {
+export function summarizeComparisons({ esRecords, surchRecords, metas, esMeta = null, surchMeta = null, manifest = null, schema = 'campaign-v1/i-parity' }) {
   const results = metas.map((meta, i) => comparePosition(esRecords[i] ?? null, surchRecords[i] ?? null, meta));
   const counts = Object.fromEntries(CLASSES.map((c) => [c, 0]));
   const byFamily = Object.fromEntries(FAMILIES.map((f) => [f, {
@@ -195,6 +229,8 @@ export function summarizeComparisons({ esRecords, surchRecords, metas, esMeta = 
     ...Object.fromEntries(CLASSES.map((c) => [c, 0])),
     tie_equivalent_page_count: 0,
     tie_equivalent_parity: 0,
+    tie_equivalent_v1_page_count: 0,
+    tie_equivalent_v1_parity: 0,
   }]));
 
   const divergingIndices = [];
@@ -208,6 +244,8 @@ export function summarizeComparisons({ esRecords, surchRecords, metas, esMeta = 
   const incompleteIndices = [];
   let tieEquivalentPageCount = 0;
   let tieEquivalentParity = 0;
+  let tieEquivalentV1PageCount = 0;
+  let tieEquivalentV1Parity = 0;
 
   for (const row of results) {
     counts[row.class] += 1;
@@ -229,6 +267,14 @@ export function summarizeComparisons({ esRecords, surchRecords, metas, esMeta = 
         if (fam) fam.tie_equivalent_parity += 1;
       }
     }
+    if (row.tie_equivalent_v1 === true) {
+      tieEquivalentV1PageCount += 1;
+      if (fam) fam.tie_equivalent_v1_page_count += 1;
+      if (row.class !== 'total_diff') {
+        tieEquivalentV1Parity += 1;
+        if (fam) fam.tie_equivalent_v1_parity += 1;
+      }
+    }
     if (row.class !== 'equal') divergingIndices.push(row.index);
     if (row.class === 'total_diff') totalDiffIndices.push(row.index);
     else if (row.class === 'order_tie') orderTieIndices.push(row.index);
@@ -248,7 +294,7 @@ export function summarizeComparisons({ esRecords, surchRecords, metas, esMeta = 
   }
 
   return {
-    schema: 'campaign-v1/i-parity',
+    schema,
     reference: 'es',
     expected: results.length,
     compared: results.length - counts.incomplete,
@@ -256,6 +302,8 @@ export function summarizeComparisons({ esRecords, surchRecords, metas, esMeta = 
     by_family: byFamily,
     tie_equivalent_page_count: tieEquivalentPageCount,
     tie_equivalent_parity: tieEquivalentParity,
+    tie_equivalent_v1_page_count: tieEquivalentV1PageCount,
+    tie_equivalent_v1_parity: tieEquivalentV1Parity,
     diverging_indices: divergingIndices,
     total_diff_indices: totalDiffIndices,
     order_tie_indices: orderTieIndices,
@@ -326,7 +374,7 @@ async function readEngineMeta(url, index, engine) {
   };
 }
 
-async function measure([gFile, extraFile, out, privateDir, engine, url, index, budgetMs, timeoutMs]) {
+async function measure([gFile, extraFile, out, privateDir, engine, url, index, budgetMs, timeoutMs, prefix = 'i']) {
   const deadline = performance.now() + Number(budgetMs);
   const timeout = Number(timeoutMs);
   const { all } = await inputs(gFile, extraFile);
@@ -342,8 +390,8 @@ async function measure([gFile, extraFile, out, privateDir, engine, url, index, b
 
   if (!cacheReady(engine, beforeCache)) {
     const cache = cacheEvidence(engine, beforeCache, null);
-    writeFileSync(join(out, `i-p1-${engine}.json`), `${JSON.stringify({
-      schema: 'campaign-v1/i-engine', engine, envelope: 'P1', status: 'cache_policy_invalid',
+    writeFileSync(join(out, `${prefix}-p1-${engine}.json`), `${JSON.stringify({
+      schema: `campaign-v1/${prefix}-engine`, engine, envelope: 'P1', status: 'cache_policy_invalid',
       ...meta, cache, completed: 0, expected: all.length, unsafe_to_continue: false,
     }, null, 2)}\n`);
     process.exitCode = 1;
@@ -378,8 +426,8 @@ async function measure([gFile, extraFile, out, privateDir, engine, url, index, b
   if (cache.valid) {
     writeFileSync(join(privateDir, `parity-${engine}.json`), JSON.stringify(records), { mode: 0o600 });
   }
-  writeFileSync(join(out, `i-p1-${engine}.json`), `${JSON.stringify({
-    schema: 'campaign-v1/i-engine',
+  writeFileSync(join(out, `${prefix}-p1-${engine}.json`), `${JSON.stringify({
+    schema: `campaign-v1/${prefix}-engine`,
     engine,
     envelope: 'P1',
     status,
@@ -400,7 +448,7 @@ function readJsonOptional(path) {
   }
 }
 
-async function summarize([gFile, extraFile, privateDir, outDir, outputJson, manifestFile]) {
+async function summarize([gFile, extraFile, privateDir, outDir, outputJson, manifestFile, prefix = 'i']) {
   const { all } = await inputs(gFile, extraFile);
   if (all.length !== PARITY_COUNT) throw new Error(`Expected ${PARITY_COUNT} parity queries, got ${all.length}`);
   const metas = all.map(({ body }, index) => ({
@@ -410,11 +458,12 @@ async function summarize([gFile, extraFile, privateDir, outDir, outputJson, mani
   }));
   const esRecords = readJsonOptional(join(privateDir, 'parity-es.json')) ?? [];
   const surchRecords = readJsonOptional(join(privateDir, 'parity-surch.json')) ?? [];
-  const esMeta = readJsonOptional(join(outDir, 'i-p1-es.json'));
-  const surchMeta = readJsonOptional(join(outDir, 'i-p1-surch.json'));
+  const esMeta = readJsonOptional(join(outDir, `${prefix}-p1-es.json`));
+  const surchMeta = readJsonOptional(join(outDir, `${prefix}-p1-surch.json`));
   const manifest = manifestFile ? readJsonOptional(manifestFile) : null;
+  const schema = prefix === 'i' ? 'campaign-v1/i-parity' : `campaign-v1/${prefix.replace(/-parity$/, '')}-parity`;
 
-  const report = summarizeComparisons({ esRecords, surchRecords, metas, esMeta, surchMeta, manifest });
+  const report = summarizeComparisons({ esRecords, surchRecords, metas, esMeta, surchMeta, manifest, schema });
   writeFileSync(outputJson, `${JSON.stringify(report, null, 2)}\n`);
 
   const cachesOk = esMeta?.cache?.valid === true && surchMeta?.cache?.valid === true;

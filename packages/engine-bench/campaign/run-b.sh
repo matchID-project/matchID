@@ -238,6 +238,9 @@ now_ms() { date +%s%3N; }
 # de la VM A en portait, valeurs non relevées, que le restauré n'avait pas). Les
 # deux moteurs de la campagne tournent sans ces variables.
 SURCH_TOGGLES_RE='^SURCH_(FUZZY_UNION|ORDERED_SORT|SOURCE_FETCH_PROFILE)'
+if [ "${RUN_J:-0}" = 1 ]; then
+  SURCH_TOGGLES_RE='^SURCH_(FUZZY_UNION|ORDERED_SORT|SOURCE_FETCH_PROFILE|PHASE_METRICS)'
+fi
 SURCH_TOGGLES_STRIPPED=
 for _v in $(compgen -v | grep -E "$SURCH_TOGGLES_RE" || true); do
   SURCH_TOGGLES_STRIPPED="$SURCH_TOGGLES_STRIPPED $_v"
@@ -843,10 +846,14 @@ surch_image_record() {
   fi
   local conditions='[]'
   [ -s "$OUT/surch-conditions.jsonl" ] && conditions=$(jq -sc '.' "$OUT/surch-conditions.jsonl" 2>/dev/null || echo '[]')
+  local toggles_required="unset (defaults: fuzzy union on, ordered sort on; SURCH_SOURCE_FETCH_PROFILE* unset)"
+  if [ "${RUN_J:-0}" = 1 ]; then
+    toggles_required="unset (defaults: fuzzy union on, ordered sort on; SURCH_SOURCE_FETCH_PROFILE* and SURCH_PHASE_METRICS* unset)"
+  fi
   jq -n --arg tag "$SURCH_IMAGE" --arg id "$id" --arg revision "$revision" --arg repo "$repo_digests" \
     --arg pinnedDigest "$pinned_digest" --arg pinnedRef "$pinned_ref" --arg commit "$commit" \
     --arg configDigest "$config_digest" --arg archiveManifest "${archive_manifest:-}" --arg stripped "$SURCH_TOGGLES_STRIPPED" \
-    --argjson conditions "$conditions" --arg required "$SURCH_ENV_REQUIRED" \
+    --argjson conditions "$conditions" --arg required "$SURCH_ENV_REQUIRED" --arg togglesReq "$toggles_required" \
     '{schema:"campaign-v1/surch-image",
       tag:$tag, image_id:$id,
       repo_digests:($repo | split(" ") | map(select(length > 0))),
@@ -861,7 +868,7 @@ surch_image_record() {
         id_or_repo_digest_matches_pin:(if $pinnedDigest == "" or $id == "absent" then null
           else (($id == $pinnedDigest) or (($repo | split(" ")) | any(endswith("@" + $pinnedDigest)))) end),
         revision_matches_commit:(if $revision == "" or $revision == "<no value>" or $commit == "" then null else ($revision == $commit) end)},
-      toggles:{required:"unset (defaults: fuzzy union on, ordered sort on; SURCH_SOURCE_FETCH_PROFILE* unset)",
+      toggles:{required:$togglesReq,
                stripped_from_runner_env:($stripped | split(" ") | map(select(length > 0))),
                per_container:$conditions,
                all_containers_clean:(if ($conditions | length) == 0 then null
@@ -1541,7 +1548,11 @@ collect_evidence() {
     echo "zstd: $(zstd --version 2>/dev/null | head -1 || echo unknown)"
     echo "es image: $ES_IMAGE $(docker image inspect -f '{{.Id}}' "$ES_IMAGE" 2>/dev/null || echo absent)"
     echo "surch image: $SURCH_IMAGE $(docker image inspect -f '{{.Id}}' "$SURCH_IMAGE" 2>/dev/null || echo absent) (pin $(jq -r '.surch.pinnedDigest // .surch.digest // "absent"' "$IN/manifest.json" 2>/dev/null || echo absent), voir surch-image.json)"
-    echo "surch toggles: SURCH_FUZZY_UNION/SURCH_ORDERED_SORT unset, SURCH_SOURCE_FETCH_PROFILE* unset (stripped from runner env: ${SURCH_TOGGLES_STRIPPED:-none})"
+    if [ "${RUN_J:-0}" = 1 ]; then
+      echo "surch toggles: SURCH_FUZZY_UNION/SURCH_ORDERED_SORT unset, SURCH_SOURCE_FETCH_PROFILE* unset, SURCH_PHASE_METRICS* unset (stripped from runner env: ${SURCH_TOGGLES_STRIPPED:-none})"
+    else
+      echo "surch toggles: SURCH_FUZZY_UNION/SURCH_ORDERED_SORT unset, SURCH_SOURCE_FETCH_PROFILE* unset (stripped from runner env: ${SURCH_TOGGLES_STRIPPED:-none})"
+    fi
     echo "snapshot: campaigndepot/$SNAP_NAME base_path=$S3_SNAP_PATH"
     echo "backend image: $BACKEND_IMAGE $(docker image inspect -f '{{.Id}}' "$BACKEND_IMAGE" 2>/dev/null || echo absent)"
     echo "corpus: $CORPUS_ZST $(stat -c %s "$CORPUS_ZST" 2>/dev/null || echo absent) octets"
@@ -1720,7 +1731,7 @@ on_exit() {
 ingest_engine() {
   local side=$1 url=$2
   local settings='{"refresh_interval":"30s","number_of_replicas":0}'
-  if { [ "${RUN_H:-0}" = 1 ] || [ "${RUN_I:-0}" = 1 ]; } && [ "$side" = es ]; then
+  if { [ "${RUN_H:-0}" = 1 ] || [ "${RUN_I:-0}" = 1 ] || [ "${RUN_J:-0}" = 1 ]; } && [ "$side" = es ]; then
     settings='{"refresh_interval":"30s","number_of_replicas":0,"queries.cache.enabled":false}'
   fi
   log "ingestion $side seule (profil $CONCURRENCY × $DOCS, --ingest-order sequential)"

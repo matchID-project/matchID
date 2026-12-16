@@ -139,12 +139,13 @@ function bulk(rows, cache) {
   };
 }
 
-async function main([bodyFile, containerFile, out]) {
+async function main([bodyFile, containerFile, out, role = 'h']) {
+  const prefix = role || 'h';
   const bodies = (await readBodies(bodyFile)).map(({ body, ...labels }) => labels);
   const sample = bodies.filter(({ kind }) => kind === 'median');
   const weightPlan = [...Map.groupBy(sample, ({ family }) => family).values()].flatMap((group) =>
     group.map((row) => ({ ...row, weight: row.share / group.length })));
-  const cpu = ndjson(join(out, 'h-cpu.jsonl'));
+  const cpu = ndjson(join(out, `${prefix}-cpu.jsonl`));
   const runs = ndjson(containerFile);
   const memoryReport = json(join(out, 'memoire.json'));
   const envelopes = Object.fromEntries(Object.entries(ENVELOPES).map(([envelope, engines]) => {
@@ -173,23 +174,26 @@ async function main([bodyFile, containerFile, out]) {
       })),
     }];
   }));
-  const batches = ndjson(join(out, 'h-msearch.jsonl'));
+  const batches = ndjson(join(out, `${prefix}-msearch.jsonl`));
   const supplemental = Object.fromEntries(ENGINES.map((engine) => {
-    const legs = json(join(out, `h-p1-${engine}.json`));
+    const legs = json(join(out, `${prefix}-p1-${engine}.json`));
     return [engine, {
       cache_and_leg_status: legs,
       bulk_matching: bulk(batches.filter((row) => row.engine === engine), legs?.msearch?.cache),
-      throughput: json(join(out, `h-throughput-${engine}.json`)) ??
+      throughput: json(join(out, `${prefix}-throughput-${engine}.json`)) ??
         { stages: [], saturation: { concurrency: null, status: 'missing' } },
     }];
   }));
-  const parity = json(join(out, 'h-parity.json')) ?? {
+  const parity = json(join(out, `${prefix}-parity.json`)) ?? {
     reference: 'es', expected: PARITY_COUNT, compared: 0, equal: 0, diverging: 0, incomplete: PARITY_COUNT,
     diverging_indices: [], incomplete_indices: Array.from({ length: PARITY_COUNT }, (_, i) => i),
   };
-  writeFileSync(join(out, 'h-summary.json'), JSON.stringify({
-    schema: 'campaign-v1/h-summary', envelopes, p1_supplemental: supplemental, parity,
-    restore_first_query: json(join(out, 'restore-timing.json')),
+  const surchIngest = json(join(out, 'surch-ingest.json'));
+  const restoreTiming = json(join(out, 'restore-timing.json'));
+  writeFileSync(join(out, `${prefix}-summary.json`), JSON.stringify({
+    schema: `campaign-v1/${prefix}-summary`, envelopes, p1_supplemental: supplemental, parity,
+    ...(surchIngest ? { surch_ingest: surchIngest } : {}),
+    ...(restoreTiming !== null || prefix === 'h' ? { restore_first_query: restoreTiming } : {}),
     plan: {
       parity: { run_g: 88, distinct_nested_msm: 200, distinct_fuzzy_only: 4, positions: PARITY_COUNT,
         intentional_g_duplicate: [21, 25] },

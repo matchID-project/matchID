@@ -100,7 +100,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$VM" ] || die "usage : collect.sh <vm> --until <iso8601> --since <iso8601> --expect-host <motif> [--interval 300] [--source local:<dir>] [--once]"
-case "$VM" in a|b|c|d|e|g|h|i) ;; *) die "vm doit valoir a, b, c, d, e, g, h ou i (reçu : $VM)" ;; esac
+case "$VM" in a|b|c|d|e|g|h|i|j) ;; *) die "vm doit valoir a, b, c, d, e, g, h, i ou j (reçu : $VM)" ;; esac
 # Sans ce défaut, `collect.sh c` listait campaign-v1/results/c/ (vide pour
 # toujours) et finissait par un ordre NONE alors que les preuves étaient sous
 # campaign-v1-c/results/c/.
@@ -111,6 +111,7 @@ case "$VM" in
   g) S3_PREFIX=${S3_PREFIX_GIVEN:-campaign-v1-g} ;;
   h) S3_PREFIX=${S3_PREFIX_GIVEN:-campaign-v1-h} ;;
   i) S3_PREFIX=${S3_PREFIX_GIVEN:-campaign-v1-i} ;;
+  j) S3_PREFIX=${S3_PREFIX_GIVEN:-campaign-v1-j} ;;
   *) S3_PREFIX=${S3_PREFIX_GIVEN:-campaign-v1} ;;
 esac
 # Minuteur de couche 3 du rôle (bootstrap.sh : a 25200 s, b 27000 s, c 18900 s).
@@ -121,11 +122,12 @@ case "$VM" in
   g) ROLE_RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_G:-21600}} ;;
   h) ROLE_RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_H:-12000}} ;;
   i) ROLE_RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_I:-9000}} ;;
+  j) ROLE_RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_J:-9600}} ;;
   *) ROLE_RUN_MAX_S=${RUN_MAX_S:-25200} ;;
 esac
 SAFE_AFTER_T0_S=$(( ROLE_RUN_MAX_S + STOP_PACK_S + PUSH_RETRY_S + COLLECT_MARGIN_S ))
 ZONE=${BENCH_ZONE:-fr-par-2}
-if [ "$VM" = h ] || [ "$VM" = i ]; then ZONE=${BENCH_ZONE:-fr-par-1}; fi
+if [ "$VM" = h ] || [ "$VM" = i ] || [ "$VM" = j ]; then ZONE=${BENCH_ZONE:-fr-par-1}; fi
 [[ "$ZONE" =~ ^fr-par-[123]$ ]] || die "zone invalide"
 
 mkdir -p "$OUT/$VM"
