@@ -593,6 +593,35 @@ avec_cale_c env S3_PREFIX=campaign-v1 BUNDLE=$W2/bundle-c-x7 timeout 280 "$BUNDL
   --require=c --user-data=c --base-prefix=campaign-v1 > "$W2/run-c-x7.log" 2>&1
 [ $? -ne 0 ] && grep -q 'un seul préfixe' "$W2/run-c-x7.log" && ok "--base-prefix = S3_PREFIX : refusé" || fail "--base-prefix = S3_PREFIX accepté"
 
+# ---- Run K variant (RUN_J_VARIANT=j|k, default j) ---------------------------
+# Run K reuses the Run J harness unchanged on surch 77f8027. These are static
+# checks on bundle.sh: the k pins, prefix and collector, and the unchanged j
+# defaults. No docker, no network, no bundle build here.
+log "Run K variant: RUN_J_VARIANT switch, k pins, collector, j unchanged"
+grep -q 'RUN_J_VARIANT=${RUN_J_VARIANT:-j}' "$BUNDLE_SH" \
+  && ok "RUN_J_VARIANT defaults to j" || fail "RUN_J_VARIANT default missing"
+grep -q 'RUN_J_VARIANT must be j or k' "$BUNDLE_SH" \
+  && ok "invalid RUN_J_VARIANT rejected" || fail "RUN_J_VARIANT guard missing"
+grep -q 'SURCH_IMAGE_COMMIT=77f802709d89fd545f2337d7ede675fd15b5c50c' "$BUNDLE_SH" \
+  && ok "Run K surch commit 77f8027 pinned" || fail "Run K commit missing"
+grep -q 'SURCH_DIGEST=sha256:5466dfc4937ca1c113dd6fecc8e27de2075f07456a441805808cd6e73746c5bf' "$BUNDLE_SH" \
+  && ok "Run K surch digest 5466dfc4 pinned" || fail "Run K digest missing"
+grep -q 'H_SURCH_CONFIG=sha256:7d4c08a0f13aa5febf00e29d73f75c15e65e217d0c2d7f875ed34f2dba5b6d35' "$BUNDLE_SH" \
+  && ok "Run K image config 7d4c08a0 pinned" || fail "Run K config missing"
+grep -q 'S3_PREFIX=campaign-v1-k' "$BUNDLE_SH" \
+  && ok "Run K S3 prefix campaign-v1-k" || fail "Run K prefix missing"
+grep -q 'collector-k.json' "$BUNDLE_SH" \
+  && grep -q 'host:"bench-engine-2026-12-k"' "$BUNDLE_SH" \
+  && grep -q 'output:"tmp/bench-cache/campaign-v1/results-k"' "$BUNDLE_SH" \
+  && ok "Run K collector (host bench-engine-2026-12-k, output results-k)" \
+  || fail "Run K collector missing"
+grep -q 'SURCH_IMAGE_COMMIT=89f893ac80480e250ccfff5be4c553e35f5efb30' "$BUNDLE_SH" \
+  && grep -q 'S3_PREFIX=campaign-v1-j' "$BUNDLE_SH" \
+  && grep -q 'H_SURCH_CONFIG=sha256:8f35eed2da7402874619cae941757c6598d0fa5a8e5dd0d010f5fbdcc85b250f' "$BUNDLE_SH" \
+  && grep -q 'host:"bench-engine-2026-12-j"' "$BUNDLE_SH" \
+  && ok "Run J unchanged (89f893a pins, campaign-v1-j, collector-j host)" \
+  || fail "Run J defaults changed"
+
 if [ "$RC" -eq 0 ]; then
   printf 'PASS bundle.test.sh (%s)\n' "$W"
 else
