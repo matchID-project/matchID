@@ -86,7 +86,7 @@ S3_BASE_PREFIX=${S3_BASE_PREFIX:-}
 TOOLCHAIN_KEY=${TOOLCHAIN_KEY:-$S3_PREFIX/toolchain.tar.zst}
 CORPUS_KEY=${CORPUS_KEY:-$S3_PREFIX/corpus/deces-28M.ndjson.zst}
 VM_ROLE=${VM_ROLE:-}
-is_hi_role() { [ "${1:-$VM_ROLE}" = h ] || [ "${1:-$VM_ROLE}" = i ]; }
+is_hi_role() { [ "${1:-$VM_ROLE}" = h ] || [ "${1:-$VM_ROLE}" = i ] || [ "${1:-$VM_ROLE}" = j ]; }
 if is_hi_role; then STOP_SCRIPT=$TRUSTED/stop.sh; fi
 # Empreintes attendues, fournies par le user-data (revue R4). `ALLOW_UNPINNED=1`
 # n'existe que pour rejouer le chemin en local (L1) sans user-data : il est
@@ -119,6 +119,7 @@ case "$VM_ROLE" in
   g) ROLE_RUN_MAX_S=21600 ;;
   h) ROLE_RUN_MAX_S=12000 ;;
   i) ROLE_RUN_MAX_S=9000 ;;
+  j) ROLE_RUN_MAX_S=9600 ;;
 esac
 RUN_MAX_S=${RUN_MAX_S:-${ROLE_RUN_MAX_S:-21600}}
 NO_STOP=${NO_STOP:-0}
@@ -137,7 +138,7 @@ for arg in "$@"; do
     --emit-helpers=*) MODE=emit-helpers; EMIT_DIR=${arg#*=} ;;
     --image-check) MODE=image-check ;;
     -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) printf 'usage : [VM_ROLE=a|b|c|d|e|g|h|i] %s [--dry-run] [--force] [--check-s3env] [--emit-helpers=<dir>] [--image-check]\n' "$0" >&2; exit 2 ;;
+    *) printf 'usage : [VM_ROLE=a|b|c|d|e|g|h|i|j] %s [--dry-run] [--force] [--check-s3env] [--emit-helpers=<dir>] [--image-check]\n' "$0" >&2; exit 2 ;;
   esac
 done
 if [ "$MODE" = emit-helpers ] && [ -z "$EMIT_DIR" ]; then
@@ -381,7 +382,7 @@ export TMPDIR=$RUN
 # `util-linux` (flock) et l'outillage du bundle : une unité systemd n'a que
 # /usr/bin dans son PATH, et s5cmd n'y est pas.
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-if [ "$ROLE" != h ] && [ "$ROLE" != i ]; then export PATH="$IN/toolchain/bin:$PATH"; fi
+if [ "$ROLE" != h ] && [ "$ROLE" != i ] && [ "$ROLE" != j ]; then export PATH="$IN/toolchain/bin:$PATH"; fi
 log() { printf '[stop %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 
 # 0. un seul stop.sh à la fois (revue W1-10) : le minuteur et le trap ERR de
@@ -424,9 +425,9 @@ fi
 #    refuse de pousser (une clé `results/?/…` ne se relit pas).
 PACK_OK=0
 case "$ROLE" in
-  a|b|c|d|e|g|h|i) ;;
+  a|b|c|d|e|g|h|i|j) ;;
   *)
-    log "REFUS : rôle '${ROLE:-<vide>}' (attendu a, b, c, d, e, g, h ou i) — rien n'est poussé sous une clé invalide"
+    log "REFUS : rôle '${ROLE:-<vide>}' (attendu a, b, c, d, e, g, h, i ou j) — rien n'est poussé sous une clé invalide"
     mkdir -p "$OUT/pack" 2>/dev/null || true
     printf 'rôle : %s\nraison : %s\nbench.env : %s\n' "${ROLE:-<vide>}" "$REASON" \
       "$([ -s "$RUN/bench.env" ] && echo présent || echo absent)" > "$OUT/pack/STOP-no-role.txt" 2>/dev/null || true
@@ -436,7 +437,7 @@ case "$ROLE" in
 esac
 # W1-04 : les bits d'exécution ne survivent pas au bucket. On ne les suppose
 # jamais : `bash <script>` partout.
-if [ "$ROLE" != h ] && [ "$ROLE" != i ] && [ -s "$IN/scripts/pack.sh" ]; then
+if [ "$ROLE" != h ] && [ "$ROLE" != i ] && [ "$ROLE" != j ] && [ -s "$IN/scripts/pack.sh" ]; then
   chmod 755 "$IN"/scripts/*.sh 2>/dev/null || true
   if REASON="$REASON" timeout 900 bash "$IN/scripts/pack.sh" --role "$ROLE" --partial --push --reason "$REASON"; then
     PACK_OK=1
@@ -602,7 +603,7 @@ stale_bucket_preflight() {
   # occupée. `ALLOW_STALE_BUCKET=1` sert aux répétitions assumées.
   local role=${VM_ROLE:-} sub body
   case "$role" in
-    a|b|c|d|e|g|h|i) ;;
+    a|b|c|d|e|g|h|i|j) ;;
     *) die "VM_ROLE invalide ('${role}') : les clés S3 en dépendent, rien ne démarre" ;;
   esac
   if [ "${ALLOW_STALE_BUCKET:-0}" = "1" ]; then
@@ -680,7 +681,9 @@ step_toolchain() {
 
 h_manifest() {
   local manifest=$1 role_field=runH
-  if [ "$VM_ROLE" = i ]; then role_field=runI; fi
+  if [ "$VM_ROLE" = i ]; then role_field=runI
+  elif [ "$VM_ROLE" = j ]; then role_field=runJ
+  fi
   [[ "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] && [ -f "$manifest" ] && [ ! -L "$manifest" ] \
     && [ "$(sha256sum "$manifest" | cut -d' ' -f1)" = "$MANIFEST_SHA256" ] \
     || die "Run ${VM_ROLE^^} manifest hash mismatch"
@@ -720,7 +723,9 @@ h_inputs() {
     return
   fi
   local stage commands prefix path role_field=runH
-  if [ "$VM_ROLE" = i ]; then role_field=runI; fi
+  if [ "$VM_ROLE" = i ]; then role_field=runI
+  elif [ "$VM_ROLE" = j ]; then role_field=runJ
+  fi
   stage=$(mktemp -d "$RUN/.inputs.XXXXXX")
   commands=$(mktemp "$TRUSTED/.downloads.XXXXXX")
   s3_get "$S3_PREFIX/manifest.json" "$stage/manifest.json" 300 || die "Run ${VM_ROLE^^} manifest download failed"
@@ -983,8 +988,8 @@ image_identity() {
 
 step_run() {
   case "${VM_ROLE:-}" in
-    a|b|c|d|e|g|h|i) ;;
-    *) die "VM_ROLE doit valoir a, b, c, d, e, g, h ou i (reçu : '${VM_ROLE:-}')" ;;
+    a|b|c|d|e|g|h|i|j) ;;
+    *) die "VM_ROLE doit valoir a, b, c, d, e, g, h, i ou j (reçu : '${VM_ROLE:-}')" ;;
   esac
   local runner="$IN/scripts/run-$VM_ROLE.sh"
   [ -s "$runner" ] || die "runner absent du bundle : $runner"

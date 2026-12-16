@@ -4,6 +4,7 @@ H_EXTRA_BUDGET_S=${H_EXTRA_BUDGET_S:-930}
 H_REQUEST_TIMEOUT_MS=${H_REQUEST_TIMEOUT_MS:-30000}
 H_THROUGHPUT_MS=${H_THROUGHPUT_MS:-45000}
 H_PRIVATE_DIR=
+H_PREFIX=${H_PREFIX:-${G_ROLE:-h}}
 
 for h_setting in H_EXTRA_BUDGET_S H_REQUEST_TIMEOUT_MS H_THROUGHPUT_MS; do
   [[ "${!h_setting}" =~ ^[1-9][0-9]{0,8}$ ]] || die "$h_setting must be a positive integer"
@@ -25,9 +26,10 @@ h_init() {
   done
   H_EXPECTED=$(node "$G_DIR/h-legs.mjs" check "$G_BODIES_FILE" "$H_EXTRA_BODIES_FILE") || die "Run H private sample invalid"
   [ "$H_EXPECTED" = 292 ] || die "Run H requires 88 G, 200 nested and 4 fuzzy positions"
-  H_PRIVATE_DIR=$(mktemp -d "$RUN/h-parity.XXXXXX")
+  H_PRIVATE_DIR=
+H_PREFIX=${H_PREFIX:-${G_ROLE:-h}}$(mktemp -d "$RUN/h-parity.XXXXXX")
   node "$G_DIR/h-legs.mjs" key "$H_PRIVATE_DIR"
-  : > "$OUT/h-msearch.jsonl"
+  : > "$OUT/${H_PREFIX}-msearch.jsonl"
 }
 
 h_measure() {
@@ -38,11 +40,13 @@ h_measure() {
   [ "$remaining" -gt 0 ] || return 1
   timeout "$(( (remaining + 999) / 1000 + 2 ))" node "$G_DIR/h-legs.mjs" measure \
     "$G_BODIES_FILE" "$H_EXTRA_BODIES_FILE" "$OUT" "$H_PRIVATE_DIR" "$engine" "$url" "$INDEX" "$cgroup" \
-    "$remaining" "$H_REQUEST_TIMEOUT_MS" "$H_THROUGHPUT_MS"
+    "$remaining" "$H_REQUEST_TIMEOUT_MS" "$H_THROUGHPUT_MS" "$H_PREFIX"
 }
 
 h_finish() {
-  node "$G_DIR/h-legs.mjs" summary "$H_PRIVATE_DIR" "$OUT/h-parity.json" || G_MARKER=PARTIAL
+  local parity_out=$OUT/h-parity.json
+  if [ "$H_PREFIX" != h ]; then parity_out=$OUT/${H_PREFIX}-strict-parity.json; fi
+  node "$G_DIR/h-legs.mjs" summary "$H_PRIVATE_DIR" "$parity_out" || G_MARKER=PARTIAL
   h_clean
 }
 
@@ -51,5 +55,6 @@ h_clean() {
     rm -f -- "$H_PRIVATE_DIR/parity.key" "$H_PRIVATE_DIR/parity-es.json" "$H_PRIVATE_DIR/parity-surch.json"
     rmdir -- "$H_PRIVATE_DIR"
     H_PRIVATE_DIR=
+H_PREFIX=${H_PREFIX:-${G_ROLE:-h}}
   fi
 }

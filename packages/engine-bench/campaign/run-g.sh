@@ -17,7 +17,8 @@ export HOME=${HOME:-/root}
 
 G_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 G_ROLE=g
-if [ "${RUN_I:-0}" = 1 ]; then G_ROLE=i
+if [ "${RUN_J:-0}" = 1 ]; then G_ROLE=j
+elif [ "${RUN_I:-0}" = 1 ]; then G_ROLE=i
 elif [ "${RUN_H:-0}" = 1 ]; then G_ROLE=h
 fi
 RUN_ID=${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$G_ROLE}
@@ -40,6 +41,7 @@ RUNNER_TAG=run-$G_ROLE
 C_PROTOCOL_ID=g-cpu-v1
 if [ "$G_ROLE" = h ]; then C_PROTOCOL_ID=h-v1
 elif [ "$G_ROLE" = i ]; then C_PROTOCOL_ID=i-parity-v1
+elif [ "$G_ROLE" = j ]; then C_PROTOCOL_ID=j-v1
 fi
 G_BODIES_FILE=${G_BODIES_FILE:-$IN/private/realq/g-bodies.ndjson}
 G_ES_ENVELOPES=${G_ES_ENVELOPES:-${G_ENVELOPES:-P1:2.5:8g:4g P2:2:4g:2g}}
@@ -50,7 +52,7 @@ G_IDLE_S=${G_IDLE_S:-30}
 G_PACK_RESERVE_S=${G_PACK_RESERVE_S:-900}
 CGROUP_ROOT=${CGROUP_ROOT:-/sys/fs/cgroup}
 G_MARKER=DONE
-if [ "$G_ROLE" = h ]; then
+if [ "$G_ROLE" = h ] || [ "$G_ROLE" = j ]; then
   # shellcheck source=h-runner.sh
   . "$G_DIR/h-runner.sh"
 fi
@@ -147,10 +149,10 @@ g_leg() {
     if [ "$envelope" = P1t ]; then SURCH_MANIFEST_ENV+=(SURCH_SEARCH_THREADS=3); fi
   fi
 
-  if [ "$DRY" = "1" ]; then
+    if [ "$DRY" = "1" ]; then
     drop_caches "$label"
     log "DRY $label : conteneur neuf --cpus=$cpus --memory=$mem --memory-swap=$mem (tas ES ${heap:--}), passe à froid, repos ${G_IDLE_S}s, chauffe puis 3 passes séquentielles, délai ${G_TIMEOUT_MS}ms, budget ${G_BUDGET_S}s"
-    if [ "$G_ROLE" = h ] && [ "$envelope" = P1 ]; then h_plan "$engine"; fi
+    if { [ "$G_ROLE" = h ] || [ "$G_ROLE" = j ]; } && [ "$envelope" = P1 ]; then h_plan "$engine"; fi
     return 0
   fi
 
@@ -183,6 +185,11 @@ g_leg() {
     transition_end start "$name"
     dir=$(g_cgroup "$name") || dir=
     if [ "$status" = ready ]; then
+      if [ "$G_ROLE" = j ] && [ "$engine" = surch ]; then
+        c_index_state "cpu-$envelope" "$SURCH_NAME" reopened
+        c_reopen_check "cpu-$envelope-surch" "$SURCH_NAME"
+        surch_conditions_record "$SURCH_NAME"
+      fi
       status=cgroup_unavailable
       if [ -n "$dir" ]; then
         remaining=$(( deadline - $(now_ms) ))
@@ -194,7 +201,7 @@ g_leg() {
               "$(( G_IDLE_S * 1000 ))" "$G_TIMEOUT_MS" "$remaining" "$EXPECT_COUNT" "$G_ROLE"; then
             status=$(jq -r '.stop_reason' "$meta")
           fi
-          if [ "$G_ROLE" = h ] && [ "$envelope" = P1 ]; then
+          if { [ "$G_ROLE" = h ] || [ "$G_ROLE" = j ]; } && [ "$envelope" = P1 ]; then
             case "$status" in
               complete|partial_coverage)
                 if h_measure "$engine" "$url" "$dir" "$run_deadline"; then :
@@ -261,7 +268,7 @@ g_cpu() {
     done
   done
   if [ "$DRY" != 1 ]; then
-    if [ "$G_ROLE" = h ]; then h_finish
+    if [ "$G_ROLE" = h ] || [ "$G_ROLE" = j ]; then h_finish
     else node "$G_DIR/g-cpu.mjs" summary "$G_BODIES_FILE" "$OUT/$G_ROLE-cpu.jsonl" "$RUN/$G_ROLE-containers.jsonl" "$OUT/$G_ROLE-summary.json" "$G_ROLE"
     fi
   fi
@@ -270,10 +277,10 @@ g_cpu() {
 # Preuves du runner de base et du chargement partagé avec E.
 collect_evidence() {
   lib_collect_evidence || log "collecte de la bibliothèque partielle"
-  if [ "$G_ROLE" = h ] && [ -f "$G_BODIES_FILE" ]; then
+  if { [ "$G_ROLE" = h ] || [ "$G_ROLE" = j ]; } && [ -f "$G_BODIES_FILE" ]; then
     if [ -n "$H_PRIVATE_DIR" ]; then h_finish; fi
-    node "$G_DIR/h-report.mjs" "$G_BODIES_FILE" "$RUN/$G_ROLE-containers.jsonl" "$OUT" \
-      || log "Run H report unavailable"
+    node "$G_DIR/h-report.mjs" "$G_BODIES_FILE" "$RUN/$G_ROLE-containers.jsonl" "$OUT" "$G_ROLE" \
+      || log "Run ${G_ROLE^^} report unavailable"
   fi
   c_write_reopen_report || true
   c_write_surch_env_report || true
