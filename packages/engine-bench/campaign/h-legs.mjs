@@ -10,9 +10,9 @@ import { cacheEvidence, cacheReady, cacheSnapshot, postSearch, searchResult, tim
 
 const CONCURRENCIES = [1, 4, 8, 16];
 const BATCH_SIZE = 50;
-const NESTED_COUNT = 200;
-const FUZZY_COUNT = 4;
-const G_COUNT = 88;
+export const NESTED_COUNT = 200;
+export const FUZZY_COUNT = 4;
+export const G_COUNT = 88;
 export const PARITY_COUNT = G_COUNT + NESTED_COUNT + FUZZY_COUNT;
 export const BATCH_SIZES = [50, 50, 50, 50, 50, 42];
 export const MATCH_RULE = 'Count a valid input row once when its returned candidate page is nonempty. Application scoring and CSV acceptance are outside this metric.';
@@ -75,7 +75,7 @@ async function select([parityFile, fuzzyFile, output]) {
   writeFileSync(output, extra.map((row) => JSON.stringify(row) + '\n').join(''), { mode: 0o600, flag: 'wx' });
 }
 
-async function gSample(file) {
+export async function gSample(file) {
   privateFile(file);
   const g = await readBodies(file);
   const median = g.filter(({ kind }) => kind === 'median');
@@ -83,7 +83,7 @@ async function gSample(file) {
   return { g, median };
 }
 
-async function inputs(file, extra) {
+export async function inputs(file, extra) {
   const { g, median } = await gSample(file);
   privateFile(extra);
   const { objets, illisibles } = await lireNdjson(extra);
@@ -103,7 +103,7 @@ function cpuDelta(before, after) {
   return Number.isFinite(before) && Number.isFinite(after) && after >= before ? after - before : null;
 }
 
-async function request(url, body, timeout, ndjson = false) {
+export async function request(url, body, timeout, ndjson = false) {
   const signal = AbortSignal.timeout(timeout);
   try {
     const { status, text } = await postSearch(url, body, signal, ndjson);

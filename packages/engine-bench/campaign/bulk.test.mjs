@@ -586,3 +586,70 @@ test('R20 : docs_deleted est lu sur ES (_stats réel) comme sur surch (_cat seul
     }
   }
 });
+
+test('Run I : _bulk enrichi (_version, _seq_no, result, _shards) — seuls errors et items[].status sont lus', async () => {
+  let appel = 0;
+  const moteur = await demarrerMoteur({
+    bulk: (etat, documents) => {
+      appel += 1;
+      if (appel === 1) {
+        etat.docsIndexes += documents;
+        return {
+          corps: {
+            took: 4,
+            errors: false,
+            items: Array.from({ length: documents }, (_, i) => ({
+              index: {
+                _index: 'deces',
+                _id: `ins_${i}`,
+                _version: 1,
+                result: 'created',
+                _shards: { total: 1, successful: 1, failed: 0 },
+                _seq_no: i,
+                _primary_term: 1,
+                status: 201,
+              },
+            })),
+          },
+        };
+      }
+      if (appel === 2) {
+        etat.docsIndexes += documents - 1;
+        const items = Array.from({ length: documents }, (_, i) => ({
+          index: {
+            _index: 'deces',
+            _id: `ins_b_${i}`,
+            _version: 1,
+            result: 'created',
+            _shards: { total: 1, successful: 1, failed: 0 },
+            _seq_no: i,
+            _primary_term: 1,
+            status: 201,
+          },
+        }));
+        items[1] = { index: { _index: 'deces', _id: 'ins_b_1', status: 400, _version: 0, result: 'failed' } };
+        return { corps: { took: 5, errors: true, items } };
+      }
+      return null;
+    },
+  });
+  const dossier = dossierTemporaire('bulk-run-i-');
+  try {
+    const corpus = ecrireCorpus(dossier, 10);
+    const out = join(dossier, 'bulk.json');
+    const run = await lancer([
+      '--url', moteur.url, '--index', 'deces', '--corpus', corpus,
+      '--docs', '5', '--concurrency', '1', '--expect', '9', '--recreate',
+      '--backoff-ms', '0,0,0', '--out', out,
+    ]);
+    assert.equal(run.status, 0, run.stderr || run.stdout);
+    const rapport = rapportDe(out);
+    assert.equal(rapport.docs, 10);
+    assert.equal(rapport.item_errors, 1);
+    assert.equal(rapport.erreurs_items[0].statut, 400);
+    assert.equal(rapport.count.value, 9);
+  } finally {
+    rmSync(dossier, { recursive: true, force: true });
+    await moteur.fermer();
+  }
+});

@@ -86,7 +86,8 @@ S3_BASE_PREFIX=${S3_BASE_PREFIX:-}
 TOOLCHAIN_KEY=${TOOLCHAIN_KEY:-$S3_PREFIX/toolchain.tar.zst}
 CORPUS_KEY=${CORPUS_KEY:-$S3_PREFIX/corpus/deces-28M.ndjson.zst}
 VM_ROLE=${VM_ROLE:-}
-if [ "$VM_ROLE" = h ]; then STOP_SCRIPT=$TRUSTED/stop.sh; fi
+is_hi_role() { [ "${1:-$VM_ROLE}" = h ] || [ "${1:-$VM_ROLE}" = i ]; }
+if is_hi_role; then STOP_SCRIPT=$TRUSTED/stop.sh; fi
 # Empreintes attendues, fournies par le user-data (revue R4). `ALLOW_UNPINNED=1`
 # n'existe que pour rejouer le chemin en local (L1) sans user-data : il est
 # inscrit dans image-identity.json.
@@ -117,6 +118,7 @@ case "$VM_ROLE" in
   e) ROLE_RUN_MAX_S=28800 ;;
   g) ROLE_RUN_MAX_S=21600 ;;
   h) ROLE_RUN_MAX_S=12000 ;;
+  i) ROLE_RUN_MAX_S=9000 ;;
 esac
 RUN_MAX_S=${RUN_MAX_S:-${ROLE_RUN_MAX_S:-21600}}
 NO_STOP=${NO_STOP:-0}
@@ -135,7 +137,7 @@ for arg in "$@"; do
     --emit-helpers=*) MODE=emit-helpers; EMIT_DIR=${arg#*=} ;;
     --image-check) MODE=image-check ;;
     -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) printf 'usage : [VM_ROLE=a|b|c|d|e|g|h] %s [--dry-run] [--force] [--check-s3env] [--emit-helpers=<dir>] [--image-check]\n' "$0" >&2; exit 2 ;;
+    *) printf 'usage : [VM_ROLE=a|b|c|d|e|g|h|i] %s [--dry-run] [--force] [--check-s3env] [--emit-helpers=<dir>] [--image-check]\n' "$0" >&2; exit 2 ;;
   esac
 done
 if [ "$MODE" = emit-helpers ] && [ -z "$EMIT_DIR" ]; then
@@ -172,7 +174,7 @@ fail_stop() {
   # `bash <script>` et non `<script>` : les bits d'exécution ne survivent pas
   # au bucket S3 (revue W1-04), et stop.sh doit marcher même si le chmod de
   # l'étape `inputs` n'a pas eu lieu.
-  if [ "$VM_ROLE" = h ]; then
+  if is_hi_role; then
     install -d -m 700 "$TRUSTED"
     write_stop_sh "$TRUSTED"
   fi
@@ -304,16 +306,16 @@ EOF
 
 step_timer() {
   local seconds=$RUN_MAX_S deadline now
-  if [ "$VM_ROLE" = h ]; then
+  if is_hi_role; then
     install -d -m 700 "$TRUSTED"
     now=$(date +%s)
     if [ ! -s "$TRUSTED/deadline" ]; then
       printf '%s\n' "$((now + RUN_MAX_S))" > "$TRUSTED/deadline"
     fi
     read -r deadline < "$TRUSTED/deadline"
-    [[ "$deadline" =~ ^[0-9]+$ ]] || die "Invalid Run H timer deadline"
+    [[ "$deadline" =~ ^[0-9]+$ ]] || die "Invalid Run ${VM_ROLE^^} timer deadline"
     seconds=$((deadline - now))
-    [ "$seconds" -gt 0 ] || fail_stop "Run H timer expired"
+    [ "$seconds" -gt 0 ] || fail_stop "Run ${VM_ROLE^^} timer expired"
   fi
   log "minuteur d'arrêt : $STOP_SCRIPT dans ${seconds}s (systemd-run --on-active)"
   write_stop_sh "$(dirname -- "$STOP_SCRIPT")"
@@ -379,7 +381,7 @@ export TMPDIR=$RUN
 # `util-linux` (flock) et l'outillage du bundle : une unité systemd n'a que
 # /usr/bin dans son PATH, et s5cmd n'y est pas.
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-if [ "$ROLE" != h ]; then export PATH="$IN/toolchain/bin:$PATH"; fi
+if [ "$ROLE" != h ] && [ "$ROLE" != i ]; then export PATH="$IN/toolchain/bin:$PATH"; fi
 log() { printf '[stop %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 
 # 0. un seul stop.sh à la fois (revue W1-10) : le minuteur et le trap ERR de
@@ -422,9 +424,9 @@ fi
 #    refuse de pousser (une clé `results/?/…` ne se relit pas).
 PACK_OK=0
 case "$ROLE" in
-  a|b|c|d|e|g|h) ;;
+  a|b|c|d|e|g|h|i) ;;
   *)
-    log "REFUS : rôle '${ROLE:-<vide>}' (attendu a, b, c, d, e, g ou h) — rien n'est poussé sous une clé invalide"
+    log "REFUS : rôle '${ROLE:-<vide>}' (attendu a, b, c, d, e, g, h ou i) — rien n'est poussé sous une clé invalide"
     mkdir -p "$OUT/pack" 2>/dev/null || true
     printf 'rôle : %s\nraison : %s\nbench.env : %s\n' "${ROLE:-<vide>}" "$REASON" \
       "$([ -s "$RUN/bench.env" ] && echo présent || echo absent)" > "$OUT/pack/STOP-no-role.txt" 2>/dev/null || true
@@ -434,7 +436,7 @@ case "$ROLE" in
 esac
 # W1-04 : les bits d'exécution ne survivent pas au bucket. On ne les suppose
 # jamais : `bash <script>` partout.
-if [ "$ROLE" != h ] && [ -s "$IN/scripts/pack.sh" ]; then
+if [ "$ROLE" != h ] && [ "$ROLE" != i ] && [ -s "$IN/scripts/pack.sh" ]; then
   chmod 755 "$IN"/scripts/*.sh 2>/dev/null || true
   if REASON="$REASON" timeout 900 bash "$IN/scripts/pack.sh" --role "$ROLE" --partial --push --reason "$REASON"; then
     PACK_OK=1
@@ -600,7 +602,7 @@ stale_bucket_preflight() {
   # occupée. `ALLOW_STALE_BUCKET=1` sert aux répétitions assumées.
   local role=${VM_ROLE:-} sub body
   case "$role" in
-    a|b|c|d|e|g|h) ;;
+    a|b|c|d|e|g|h|i) ;;
     *) die "VM_ROLE invalide ('${role}') : les clés S3 en dépendent, rien ne démarre" ;;
   esac
   if [ "${ALLOW_STALE_BUCKET:-0}" = "1" ]; then
@@ -644,7 +646,7 @@ step_toolchain() {
   local tc=$IN/toolchain
   log "outillage : téléchargement de s3://…/$TOOLCHAIN_KEY (revue R4 : plus de user-data)"
   # Variante « reprise » : l'outillage déjà dépaqueté et fonctionnel suffit.
-  if [ "$VM_ROLE" = h ]; then
+  if is_hi_role; then
     h_toolchain
     tc=$TRUSTED/toolchain
   elif [ -x "$tc/node/bin/node" ] && [ -x "$tc/bin/s5cmd" ] && [ -e "$tc/tsx/node_modules/tsx/dist/cli.mjs" ]; then
@@ -677,22 +679,23 @@ step_toolchain() {
 }
 
 h_manifest() {
-  local manifest=$1
+  local manifest=$1 role_field=runH
+  if [ "$VM_ROLE" = i ]; then role_field=runI; fi
   [[ "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] && [ -f "$manifest" ] && [ ! -L "$manifest" ] \
     && [ "$(sha256sum "$manifest" | cut -d' ' -f1)" = "$MANIFEST_SHA256" ] \
-    || die "Run H manifest hash mismatch"
-  jq -e --arg payload "$TOOLCHAIN_SHA256" '
+    || die "Run ${VM_ROLE^^} manifest hash mismatch"
+  jq -e --arg payload "$TOOLCHAIN_SHA256" --arg rf "$role_field" --arg role "$VM_ROLE" '
     def input:
       (.path | type == "string" and test("^[A-Za-z0-9_@./-]+$") and
         (split("/") | all(length > 0 and . != "." and . != ".."))) and
       (.bytes | type == "number" and . >= 0 and floor == .) and
       (.sha256 | type == "string" and test("^[0-9a-f]{64}$"));
-    .runH.draft == false and .runH.missing == [] and
+    .[$rf].draft == false and .[$rf].missing == [] and
     .payload.sha256 == $payload and (.corpus | input and .path == "corpus/deces-28M.ndjson.zst") and
     (.files | length > 0 and all(input) and (map(.path) | length == (unique | length))) and
-    (.runH.overlay_inputs | type == "array") and
-    ([.images[] | select(.roles | index("h"))] | length > 0 and all(.missing != true))
-  ' "$manifest" >/dev/null || die "Invalid Run H manifest"
+    (.[$rf].overlay_inputs | type == "array") and
+    ([.images[] | select(.roles | index($role))] | length > 0 and all(.missing != true))
+  ' "$manifest" >/dev/null || die "Invalid Run ${VM_ROLE^^} manifest"
 }
 
 h_verify_inputs() {
@@ -701,10 +704,10 @@ h_verify_inputs() {
   verifier=$(mktemp "$TRUSTED/.verify.XXXXXX.mjs")
   # This function is embedded by the user-data generator. It never reads
   # executable code from the input tree.
-  write_h_verifier > "$verifier" || die "Embedded Run H verifier unavailable"
+  write_h_verifier > "$verifier" || die "Embedded verifier unavailable"
   timeout 3600 "$TRUSTED/toolchain/node/bin/node" "$verifier" "$tree" "$tree/manifest.json" \
-    --strict-tree --require-images=h --json "$OUT/manifest-check.json" > "$OUT/manifest-check.txt" \
-    || die "Run H input verification failed"
+    --strict-tree --require-images="$VM_ROLE" --json "$OUT/manifest-check.json" > "$OUT/manifest-check.txt" \
+    || die "Run ${VM_ROLE^^} input verification failed"
   rm -f -- "$verifier"
   chmod 755 "$tree"/scripts/*.sh "$tree"/surch/deploy/bench-local/*.sh "$tree"/oracle/*
   chmod 700 "$tree/private" "$tree/private/realq"
@@ -716,14 +719,15 @@ h_inputs() {
     h_verify_inputs "$IN"
     return
   fi
-  local stage commands prefix path
+  local stage commands prefix path role_field=runH
+  if [ "$VM_ROLE" = i ]; then role_field=runI; fi
   stage=$(mktemp -d "$RUN/.inputs.XXXXXX")
   commands=$(mktemp "$TRUSTED/.downloads.XXXXXX")
-  s3_get "$S3_PREFIX/manifest.json" "$stage/manifest.json" 300 || die "Run H manifest download failed"
+  s3_get "$S3_PREFIX/manifest.json" "$stage/manifest.json" 300 || die "Run ${VM_ROLE^^} manifest download failed"
   h_manifest "$stage/manifest.json"
   load_s3_env
-  jq -er --arg base "$S3_BASE_PREFIX" --arg overlay "$S3_PREFIX" '
-    .runH.overlay_inputs as $delta | .files[].path as $path |
+  jq -er --arg base "$S3_BASE_PREFIX" --arg overlay "$S3_PREFIX" --arg rf "$role_field" '
+    .[$rf].overlay_inputs as $delta | .files[].path as $path |
     [(if $delta | index($path) then $overlay else $base end), $path] | @tsv
   ' "$stage/manifest.json" > "$commands"
   (
@@ -751,7 +755,7 @@ h_inputs() {
 }
 
 step_inputs() {
-  if [ "$VM_ROLE" = h ]; then h_inputs; return; fi
+  if is_hi_role; then h_inputs; return; fi
   log "entrées : téléchargement de s3://$BENCH_S3_BUCKET/$S3_PREFIX/ vers $IN"
   load_s3_env
   # 1. le manifeste d'abord : il donne la liste et les empreintes attendues
@@ -851,7 +855,7 @@ heartbeat() {
 }
 
 step_images() {
-  if [ "$VM_ROLE" = h ] && [ "$FORCE" != 1 ] && [ -e "$STATE/images.done" ]; then
+  if is_hi_role && [ "$FORCE" != 1 ] && [ -e "$STATE/images.done" ]; then
     image_identity
     return
   fi
@@ -937,7 +941,7 @@ image_identity() {
     verdict=ECART
     if [ "$want" = "absente" ]; then
       verdict=absente
-    elif [ "$VM_ROLE" = h ]; then
+    elif is_hi_role; then
       if h_loaded_config "$tag" "$config_digest" "$want"; then verdict="ok (configuration)"; fi
     elif [ -n "$config_digest" ] && [ "$want" = "$config_digest" ]; then
       verdict="ok (configuration)"
@@ -979,8 +983,8 @@ image_identity() {
 
 step_run() {
   case "${VM_ROLE:-}" in
-    a|b|c|d|e|g|h) ;;
-    *) die "VM_ROLE doit valoir a, b, c, d, e, g ou h (reçu : '${VM_ROLE:-}')" ;;
+    a|b|c|d|e|g|h|i) ;;
+    *) die "VM_ROLE doit valoir a, b, c, d, e, g, h ou i (reçu : '${VM_ROLE:-}')" ;;
   esac
   local runner="$IN/scripts/run-$VM_ROLE.sh"
   [ -s "$runner" ] || die "runner absent du bundle : $runner"
@@ -995,7 +999,7 @@ step_run() {
   # avant toute ligne de journal. Sur la VM les valeurs sont les mêmes
   # (`/srv/bench`) : c'est l'exactitude du chemin qui est garantie ici.
   export BENCH_ROOT=$ROOT BENCH_IN=$IN BENCH_OUT=$OUT BENCH_RUN=$RUN
-  if [ "$VM_ROLE" = h ]; then
+  if is_hi_role; then
     local timer_deadline
     read -r timer_deadline < "$TRUSTED/deadline"
     RUN_DEADLINE_EPOCH=$(( $(date +%s) + RUN_MAX_S - ${C_BOOT_MARGIN_S:-1200} ))
@@ -1042,7 +1046,7 @@ STEPS=(layout timer packages s3env toolchain inputs images run)
 
 step_can_skip() {
   [ "$FORCE" != 1 ] && [ -e "$STATE/$1.done" ] || return 1
-  if [ "$VM_ROLE" = h ]; then
+  if is_hi_role; then
     case "$1" in timer|toolchain|inputs|images) return 1 ;; esac
   fi
 }
@@ -1149,10 +1153,10 @@ fi
 
 [ "$(id -u)" = "0" ] || die "bootstrap.sh doit tourner en root (apt, docker, systemd-run)"
 mkdir -p "$RUN" "$STATE" "$OUT"
-if [ "$VM_ROLE" = h ]; then
+if is_hi_role; then
   chmod 700 "$RUN"
   exec 8>"$RUN/bootstrap.lock"
-  flock -n 8 || { log "Run H bootstrap is already active"; exit 1; }
+  flock -n 8 || { log "Run ${VM_ROLE^^} bootstrap is already active"; exit 1; }
 fi
 export TMPDIR=$RUN
 export XDG_RUNTIME_DIR=$RUN

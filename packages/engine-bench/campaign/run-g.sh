@@ -17,7 +17,9 @@ export HOME=${HOME:-/root}
 
 G_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 G_ROLE=g
-if [ "${RUN_H:-0}" = 1 ]; then G_ROLE=h; fi
+if [ "${RUN_I:-0}" = 1 ]; then G_ROLE=i
+elif [ "${RUN_H:-0}" = 1 ]; then G_ROLE=h
+fi
 RUN_ID=${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$G_ROLE}
 EXPECTED_FILES=${EXPECTED_FILES:-$G_DIR/expected-files-$G_ROLE.txt}
 RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_G:-21600}}
@@ -36,7 +38,9 @@ unset G_ARGS
 ROLE_TAG=$G_ROLE
 RUNNER_TAG=run-$G_ROLE
 C_PROTOCOL_ID=g-cpu-v1
-if [ "$G_ROLE" = h ]; then C_PROTOCOL_ID=h-v1; fi
+if [ "$G_ROLE" = h ]; then C_PROTOCOL_ID=h-v1
+elif [ "$G_ROLE" = i ]; then C_PROTOCOL_ID=i-parity-v1
+fi
 G_BODIES_FILE=${G_BODIES_FILE:-$IN/private/realq/g-bodies.ndjson}
 G_ES_ENVELOPES=${G_ES_ENVELOPES:-${G_ENVELOPES:-P1:2.5:8g:4g P2:2:4g:2g}}
 G_SURCH_ENVELOPES=${G_SURCH_ENVELOPES:-${G_ENVELOPES:-P1:2.5:8g P2:2:4g P3:2:2g P1t:2.5:8g}}

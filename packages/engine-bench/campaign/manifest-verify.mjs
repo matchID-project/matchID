@@ -213,7 +213,8 @@ for (const image of manifest.images ?? []) {
   }
   bilanImages.checked += 1;
   const archive = image.archive ?? {};
-  const legacyRunHSurch = manifest.runH?.draft === false && image.tag === manifest.surch?.tag &&
+  const legacyRunHSurch = (manifest.runH?.draft === false || manifest.runI?.draft === false) &&
+    image.tag === manifest.surch?.tag &&
     archive.layout === 'historique' && archive.platform?.os === 'linux' && archive.platform?.architecture === 'amd64';
   const manques = [];
   if (!image.tag) manques.push('tag');

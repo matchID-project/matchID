@@ -1,0 +1,21 @@
+# expected-files-i.txt — evidence contract for VM I (run-i.sh, campaign v1).
+# One pattern per line, relative to $OUT; any missing file yields PARTIAL.
+versions.txt
+df.txt
+phases.ndjson
+sampler.ndjson
+memoire.json
+caps.json
+manifest-check.json
+image-identity.json
+surch-image.json
+surch-env.json
+surch-index-reopen.json
+cache-vidages.txt
+counts.json
+bulk-es.json
+bulk-surch.json
+surch-ingest.json
+i-p1-es.json
+i-p1-surch.json
+i-parity.json

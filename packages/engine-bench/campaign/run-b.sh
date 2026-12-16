@@ -607,7 +607,7 @@ record_env_names() {
 stop_engine() {
   local name=$1
   transition_begin stop "$name"
-  run docker stop -t 60 "$name"
+  run docker stop -t "${STOP_ENGINE_TIMEOUT_S:-60}" "$name"
   transition_end stop "$name"
   log "$name arrêté"
 }
@@ -1720,7 +1720,7 @@ on_exit() {
 ingest_engine() {
   local side=$1 url=$2
   local settings='{"refresh_interval":"30s","number_of_replicas":0}'
-  if [ "${RUN_H:-0}" = 1 ] && [ "$side" = es ]; then
+  if { [ "${RUN_H:-0}" = 1 ] || [ "${RUN_I:-0}" = 1 ]; } && [ "$side" = es ]; then
     settings='{"refresh_interval":"30s","number_of_replicas":0,"queries.cache.enabled":false}'
   fi
   log "ingestion $side seule (profil $CONCURRENCY × $DOCS, --ingest-order sequential)"
