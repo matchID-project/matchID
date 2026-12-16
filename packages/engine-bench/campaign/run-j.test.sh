@@ -106,5 +106,28 @@ else
   fail "collect.sh j failed ($(cat "$W/collect-j.log"))"
 fi
 
+# h_init/h_clean must run for role j (review run J P1: a corrupted h_init aborted the VM before ingest).
+mkdir -p "$W/hinit/run" "$W/hinit/out" "$W/hinit/bin" "$W/hinit/cwd"
+cat > "$W/hinit/bin/h-legs.mjs" <<'STUB'
+import { writeFileSync } from "node:fs";
+const [cmd, arg] = process.argv.slice(2);
+if (cmd === "check") console.log(292);
+else if (cmd === "key") writeFileSync(arg + "/parity.key", "k", { mode: 0o600 });
+STUB
+printf '{}\n' > "$W/hinit/g.ndjson"; printf '{}\n' > "$W/hinit/x.ndjson"
+if (cd "$W/hinit/cwd" && RUN="$W/hinit/run" OUT="$W/hinit/out" G_DIR="$W/hinit/bin" G_ROLE=j IN=/nonexistent  G_BODIES_FILE="$W/hinit/g.ndjson" H_EXTRA_BODIES_FILE="$W/hinit/x.ndjson" bash -c '
+  set -Eeuo pipefail
+  log() { :; }; die() { echo "die: $*" >&2; exit 1; }
+  source "$1/h-runner.sh"
+  h_init
+  [ "$H_PREFIX" = j ] && [[ "$H_PRIVATE_DIR" == "$RUN"/h-parity.* ]] && [ -s "$H_PRIVATE_DIR/parity.key" ] && [ -e "$OUT/j-msearch.jsonl" ]
+  h_clean
+  [ -z "$H_PRIVATE_DIR" ] && [ -z "$(ls -A "$RUN")" ] && [ ! -e parity.key ]
+' _ "$B") > "$W/hinit.log" 2>&1; then
+  ok "h_init/h_clean for role j: private key under RUN, j-msearch.jsonl created, private dir removed"
+else
+  fail "h_init/h_clean for role j ($(cat "$W/hinit.log"))"
+fi
+
 printf 'run-j.test.sh: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
