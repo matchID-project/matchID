@@ -26,8 +26,7 @@ h_init() {
   done
   H_EXPECTED=$(node "$G_DIR/h-legs.mjs" check "$G_BODIES_FILE" "$H_EXTRA_BODIES_FILE") || die "Run H private sample invalid"
   [ "$H_EXPECTED" = 292 ] || die "Run H requires 88 G, 200 nested and 4 fuzzy positions"
-  H_PRIVATE_DIR=
-H_PREFIX=${H_PREFIX:-${G_ROLE:-h}}$(mktemp -d "$RUN/h-parity.XXXXXX")
+  H_PRIVATE_DIR=$(mktemp -d "$RUN/h-parity.XXXXXX")
   node "$G_DIR/h-legs.mjs" key "$H_PRIVATE_DIR"
   : > "$OUT/${H_PREFIX}-msearch.jsonl"
 }
@@ -55,6 +54,5 @@ h_clean() {
     rm -f -- "$H_PRIVATE_DIR/parity.key" "$H_PRIVATE_DIR/parity-es.json" "$H_PRIVATE_DIR/parity-surch.json"
     rmdir -- "$H_PRIVATE_DIR"
     H_PRIVATE_DIR=
-H_PREFIX=${H_PREFIX:-${G_ROLE:-h}}
   fi
 }
