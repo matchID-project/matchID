@@ -156,6 +156,10 @@ H_EXTRA_BODIES_FILE=${H_EXTRA_BODIES_FILE:-}
 RUN_MAX_H=${RUN_MAX_H:-12000}
 RUN_MAX_I=${RUN_MAX_I:-9000}
 RUN_MAX_J=${RUN_MAX_J:-9600}
+# Run K reuses the Run J harness unchanged on a newer surch image.
+# RUN_J_VARIANT=j keeps Run J byte-identical in effect; k selects the 77f8027
+# pin, the campaign-v1-k prefix and the bench-engine-2026-12-k collector.
+RUN_J_VARIANT=${RUN_J_VARIANT:-j}
 # VM D : échantillon de requêtes réelles (données personnelles : préfixe privé du
 # bucket seulement, jamais dans le dépôt).
 REALQ_FILE=
@@ -201,12 +205,21 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
   *,j,*)
     [ "$REQUIRE,$USER_DATA_ROLES,$NEW_SURCH,$UPLOAD,$SKIP_CORPUS" = j,j,1,0,0 ] && [ "$S3_BASE_PREFIX" = campaign-v1 ] \
       || die "Run J requires --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload and the corpus"
-    [ "${S3_PREFIX_GIVEN:-campaign-v1-j}" = campaign-v1-j ] || die "Unexpected Run J prefix"
+    case "$RUN_J_VARIANT" in j|k) ;; *) die "RUN_J_VARIANT must be j or k (got $RUN_J_VARIANT)" ;; esac
     BUILD_J=1
-    S3_PREFIX=campaign-v1-j
-    SURCH_IMAGE_COMMIT=89f893ac80480e250ccfff5be4c553e35f5efb30
-    SURCH_DIGEST=sha256:8b6074ae542d435e54529d771ad1ca2d5ca3c756eff2804af2cad672a236885c
-    H_SURCH_CONFIG=sha256:8f35eed2da7402874619cae941757c6598d0fa5a8e5dd0d010f5fbdcc85b250f
+    if [ "$RUN_J_VARIANT" = k ]; then
+      [ "${S3_PREFIX_GIVEN:-campaign-v1-k}" = campaign-v1-k ] || die "Unexpected Run K prefix"
+      S3_PREFIX=campaign-v1-k
+      SURCH_IMAGE_COMMIT=77f802709d89fd545f2337d7ede675fd15b5c50c
+      SURCH_DIGEST=sha256:5466dfc4937ca1c113dd6fecc8e27de2075f07456a441805808cd6e73746c5bf
+      H_SURCH_CONFIG=sha256:7d4c08a0f13aa5febf00e29d73f75c15e65e217d0c2d7f875ed34f2dba5b6d35
+    else
+      [ "${S3_PREFIX_GIVEN:-campaign-v1-j}" = campaign-v1-j ] || die "Unexpected Run J prefix"
+      S3_PREFIX=campaign-v1-j
+      SURCH_IMAGE_COMMIT=89f893ac80480e250ccfff5be4c553e35f5efb30
+      SURCH_DIGEST=sha256:8b6074ae542d435e54529d771ad1ca2d5ca3c756eff2804af2cad672a236885c
+      H_SURCH_CONFIG=sha256:8f35eed2da7402874619cae941757c6598d0fa5a8e5dd0d010f5fbdcc85b250f
+    fi
     SURCH_IMAGE_REF=ghcr.io/rhanka/surch:sha-$SURCH_IMAGE_COMMIT@$SURCH_DIGEST
     SURCH_TAG=campaign-v1/surch:sha-${SURCH_IMAGE_COMMIT:0:7}
     [ "$(stat -c %a -- "$G_BODIES_FILE" 2>/dev/null)" = 600 ] || die "Run J requires the Run G bodies in a mode-600 file"
@@ -1504,11 +1517,19 @@ if [ "$BUILD_I" = 1 ]; then
   }' > "$BUNDLE/collector-i.json"
 fi
 if [ "$BUILD_J" = 1 ]; then
-  jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_J" '{
-    role:"j", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-j",
-    host:"bench-engine-2026-12-j", zone:"fr-par-1", interval_s:120, run_max_s:$budget,
-    no_marker_before_t0_s:($budget+1500)
-  }' > "$BUNDLE/collector-j.json"
+  if [ "${RUN_J_VARIANT:-j}" = k ]; then
+    jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_J" '{
+      role:"j", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-k",
+      host:"bench-engine-2026-12-k", zone:"fr-par-1", interval_s:120, run_max_s:$budget,
+      no_marker_before_t0_s:($budget+1500)
+    }' > "$BUNDLE/collector-k.json"
+  else
+    jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_J" '{
+      role:"j", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-j",
+      host:"bench-engine-2026-12-j", zone:"fr-par-1", interval_s:120, run_max_s:$budget,
+      no_marker_before_t0_s:($budget+1500)
+    }' > "$BUNDLE/collector-j.json"
+  fi
 fi
 scan_secrets || die "le bundle contient un secret : rien n'est poussé"
 upload
