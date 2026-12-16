@@ -145,6 +145,22 @@ case "${1:-}" in
             printf '{"snapshots":[{"snapshot":"broken-snap","state":"FAILED"}]}\n200\n'
             exit 0
             ;;
+          list_fails:GET:*/_snapshot/matchID/_all)
+            printf 'curl: (22) The requested URL returned error: 500\n' >&2
+            exit 22
+            ;;
+          put_http500_accepted:GET:*/_snapshot/matchID/*)
+            printf '{"error":"not_found"}\n404\n'
+            exit 0
+            ;;
+          put_http500_accepted:PUT:*/_snapshot/matchID/*)
+            printf '{"accepted":true}\n500\n'
+            exit 0
+            ;;
+          tty_crlf:GET:*/_snapshot/matchID/*)
+            printf '{"snapshots":[{"snapshot":"tty-snap","state":"SUCCESS"}]}\r\n200\r\n'
+            exit 0
+            ;;
           *:PUT:*/deces/_settings)
             printf '{"acknowledged":true}\n'
             exit 0
@@ -345,5 +361,59 @@ if grep -Eq '^DELETE ' "$ES_HTTP_LOG"; then
   echo "Scenario C (failed_snap) issued DELETE" >&2
   exit 1
 fi
+
+echo "Scenario D: Failing snapshot listing stops before worker/indexing/backup; HTTP 500 accepted & CRLF status..."
+: > "$ES_HTTP_LOG"
+rm -f "$STUB_RECIPE_CALLED_MARKER" "$work_dir/repo/packages/deces-dataprep/repository-check"
+if MOCK_ES_MODE=list_fails make --no-print-directory -s -C "$work_dir/repo/packages/deces-dataprep" repository-check \
+  "${COMMON_MAKE_ARGS[@]}" >/dev/null 2>&1; then
+  echo "Expected repository-check to fail when snapshot listing fails" >&2
+  exit 1
+fi
+touch "$work_dir/repo/packages/deces-dataprep/datagouv-to-s3"
+rm -f "$work_dir/repo/packages/deces-dataprep/no-remote" "$work_dir/repo/packages/deces-dataprep/repository-check"
+if MOCK_ES_MODE=list_fails make --no-print-directory -s -o datagouv-to-s3 -C "$work_dir/repo/packages/deces-dataprep" full-check \
+  "${COMMON_MAKE_ARGS[@]}" >/dev/null 2>&1; then
+  echo "Expected full-check to fail when snapshot listing fails" >&2
+  exit 1
+fi
+[ ! -e "$work_dir/repo/packages/deces-dataprep/no-remote" ] || { echo "Scenario D (list_fails) touched no-remote on full-check" >&2; exit 1; }
+rm -f "$work_dir/repo/packages/deces-dataprep/datagouv-to-s3"
+if MOCK_ES_MODE=list_fails make --no-print-directory -s -C "$work_dir/repo/packages/deces-dataprep" all-step1 \
+  EXPECTED_DATA_VERSION="$expected_data" EXPECTED_DATAPREP_VERSION="$expected_prep" \
+  BACKUP_TIMEOUT=4 "${COMMON_MAKE_ARGS[@]}" >/dev/null 2>&1; then
+  echo "Expected all-step1 to fail when snapshot listing fails" >&2
+  exit 1
+fi
+[ ! -e "$STUB_RECIPE_CALLED_MARKER" ] || { echo "Scenario D (list_fails) ran recipe-run despite listing failure" >&2; exit 1; }
+
+: > "$ES_HTTP_LOG"
+rm -f "$work_dir/repo/packages/deces-dataprep/repository-push" \
+  "$work_dir/repo/packages/deces-dataprep/repository-check"
+if MOCK_ES_MODE=list_fails make --no-print-directory -s -C "$work_dir/repo/packages/deces-dataprep" repository-push \
+  EXPECTED_DATA_VERSION="$expected_data" EXPECTED_DATAPREP_VERSION="$expected_prep" \
+  BACKUP_TIMEOUT=4 "${COMMON_MAKE_ARGS[@]}" >/dev/null 2>&1; then
+  echo "Expected repository-push to fail when snapshot listing fails" >&2
+  exit 1
+fi
+assert_zero_destructive_calls "Scenario D (list_fails repository-push)"
+
+: > "$ES_HTTP_LOG"
+if MOCK_ES_MODE=put_http500_accepted make --no-print-directory -s -C "$work_dir/repo/packages/deces-infra" elasticsearch-repository-backup \
+  ES_INDEX=deces ES_BACKUP_NAME="$snapshot_name" BACKUP_TIMEOUT=4 \
+  STORAGE_ACCESS_KEY=fixture STORAGE_SECRET_KEY=fixture REPOSITORY_BUCKET=fixture-repo >/dev/null 2>&1; then
+  echo "Expected PUT HTTP 500 with accepted=true to fail" >&2
+  exit 1
+fi
+if grep -Eq '^DELETE ' "$ES_HTTP_LOG"; then
+  echo "Scenario D (put_http500_accepted) issued DELETE" >&2
+  exit 1
+fi
+
+: > "$ES_HTTP_LOG"
+MOCK_ES_MODE=tty_crlf make --no-print-directory -s -C "$work_dir/repo/packages/deces-infra" elasticsearch-repository-backup \
+  ES_INDEX=deces ES_BACKUP_NAME=tty-snap BACKUP_TIMEOUT=4 \
+  STORAGE_ACCESS_KEY=fixture STORAGE_SECRET_KEY=fixture REPOSITORY_BUCKET=fixture-repo
+assert_zero_destructive_calls "Scenario D (tty_crlf)"
 
 echo "snapshot preservation fixture test: ok (zero destructive calls, existing snapshot preserved)"

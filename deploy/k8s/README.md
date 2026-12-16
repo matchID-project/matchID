@@ -222,12 +222,32 @@ step below. Use the full release workflow for the correction attachment cutover.
    have been published and dispatch **Release Prod** with `release_kind`
    `app_and_data` and the reviewed application SHA as `app_ref`. Leave
    `snapshot_name` empty to build a snapshot on a worker checked out at that
-   exact commit. To reuse a verified snapshot, enter its name and keep the
-   reviewed SHA as `app_ref`. The workflow checks both images in the registry
-   after selecting the snapshot and before accessing the cluster. Keep writes
-   blocked throughout the rollout. To pause writes in the replacement as well, set the
-   Actions variable `CORRECTION_WRITES_PAUSED` to `true` before dispatch and
-   confirm both a user submission and an admin review return HTTP 503 there.
+   exact commit. To reuse an existing snapshot, first verify it independently
+   against the production repository in the Scaleway bucket
+   `fichier-des-personnes-decedees-elasticsearch` from an authorized
+   Elasticsearch endpoint (`ES_URL`) where `matchID` is registered against that
+   bucket (with `SNAPSHOT_NAME` set to the candidate and `EXPECTED_DATA_VERSION`
+   set to the approved run's `data_version`):
+
+   ```bash
+   snapshot_metadata=$(curl -fsS "$ES_URL/_snapshot/matchID/$SNAPSHOT_NAME") &&
+     jq -e --arg name "$SNAPSHOT_NAME" --arg version "$EXPECTED_DATA_VERSION" '
+       .snapshots | any(.snapshot == $name and .state == "SUCCESS"
+         and (.indices | index("deces") != null)
+         and ($version | test("^[0-9a-f]{8}$"))
+         and (.snapshot | test("^esdata_[0-9a-f]{8}_[0-9a-f]{8}$"))
+         and (.snapshot | endswith("_" + $version)))
+     ' <<< "$snapshot_metadata"
+   ```
+
+   Proceed only if the check returns `true`, record the verified name and data
+   version with the cutover evidence, and enter that verified name as
+   `snapshot_name` while keeping the reviewed SHA as `app_ref`. The workflow
+   checks both images in the registry after selecting the snapshot and before
+   accessing the cluster. Keep writes blocked throughout the rollout. To pause
+   writes in the replacement as well, set the Actions variable
+   `CORRECTION_WRITES_PAUSED` to `true` before dispatch and confirm both a user
+   submission and an admin review return HTTP 503 there.
 7. From the new pod or its port-forward, fetch
    `/deces/api/v1/updates/proof/{personId}-{updateId}`
    for each inventory entry. Require HTTP 200 and compare the downloaded SHA-256

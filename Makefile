@@ -353,14 +353,18 @@ ${DATA_VERSION_FILE}: FORCE
 	@printf '%s\n' "${DATA_VERSION_OVERRIDE}" > ${DATA_VERSION_FILE}
 else ifeq (${DATA_VERSION_SOURCE},local)
 ${DATA_VERSION_FILE}: FORCE
-	@if [ -z "${DATA_VERSION_INPUT_DIR}" ]; then\
+	@set -euo pipefail; \
+	if [ -z "${DATA_VERSION_INPUT_DIR}" ]; then\
 		echo "DATA_VERSION_INPUT_DIR is required when DATA_VERSION_SOURCE=local";\
 		exit 1;\
-	fi
-	@bash "${DATAPREP_PATH}/data-version.sh" local \
+	fi; \
+	tmp=$$(mktemp "${DATA_VERSION_FILE}.XXXXXX"); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	bash "${DATAPREP_PATH}/data-version.sh" local \
 		--input-dir "${DATA_VERSION_INPUT_DIR}" \
 		--files-pattern '${FILES_TO_PROCESS}' \
-		--opp-pattern '${OPPOSITION_FILES_PATTERN}' > "${DATA_VERSION_FILE}"
+		--opp-pattern '${OPPOSITION_FILES_PATTERN}' > "$$tmp"; \
+	mv "$$tmp" "${DATA_VERSION_FILE}"
 else
 ${DATA_VERSION_FILE}: FORCE
 	@set -euo pipefail; \
@@ -392,7 +396,8 @@ ${DATA_VERSION_FILE}: FORCE
 	bash "${DATAPREP_PATH}/data-version.sh" catalog \
 		--death-catalog "$$stage/death.catalog" \
 		--opp-catalog "$$stage/opposition.catalog" \
-		--opp-dir "$$stage/oppositions" > "${DATA_VERSION_FILE}"
+		--opp-dir "$$stage/oppositions" > "$$stage/data.sha1"; \
+	mv "$$stage/data.sha1" "${DATA_VERSION_FILE}"
 endif
 
 data-version: ${DATA_VERSION_FILE}

@@ -88,13 +88,13 @@ elasticsearch-repository-backup: elasticsearch-repository-config elasticsearch-f
 		echo "ES_BACKUP_NAME is required";\
 		exit 1;\
 	fi
-	@set -e; \
+	@set -euo pipefail; \
 	check_snapshot() { \
 		docker exec -i ${USE_TTY} deces-elasticsearch curl -s -w '\n%{http_code}' -XGET "localhost:9200/_snapshot/${APP_GROUP}/${ES_BACKUP_NAME}"; \
 	}; \
 	RESP=$$(check_snapshot); \
-	STATUS=$$(printf '%s\n' "$$RESP" | tail -n 1); \
-	BODY=$$(printf '%s\n' "$$RESP" | sed '$$d'); \
+	STATUS=$$(printf '%s\n' "$$RESP" | tail -n 1 | tr -d '\r'); \
+	BODY=$$(printf '%s\n' "$$RESP" | sed '$$d' | tr -d '\r'); \
 	NEED_WAIT=false; \
 	if [ "$$STATUS" = "200" ]; then\
 		STATE=$$(printf '%s\n' "$$BODY" | jq -r '.snapshots[0].state // empty'); \
@@ -112,15 +112,15 @@ elasticsearch-repository-backup: elasticsearch-repository-config elasticsearch-f
 		PUT_RESP=$$(docker exec -i ${USE_TTY} deces-elasticsearch \
 			curl -s -w '\n%{http_code}' -XPUT "localhost:9200/_snapshot/${APP_GROUP}/${ES_BACKUP_NAME}" -H 'Content-Type: application/json' \
 				-d '{"indices": "${ES_INDEX}", "ignore_unavailable": true, "include_global_state": false}'); \
-		PUT_STATUS=$$(printf '%s\n' "$$PUT_RESP" | tail -n 1); \
-		PUT_BODY=$$(printf '%s\n' "$$PUT_RESP" | sed '$$d'); \
-		if printf '%s\n' "$$PUT_BODY" | jq -e '.accepted == true' > /dev/null 2>&1; then\
+		PUT_STATUS=$$(printf '%s\n' "$$PUT_RESP" | tail -n 1 | tr -d '\r'); \
+		PUT_BODY=$$(printf '%s\n' "$$PUT_RESP" | sed '$$d' | tr -d '\r'); \
+		if [ "$$PUT_STATUS" = "200" ] && printf '%s\n' "$$PUT_BODY" | jq -e '.accepted == true' > /dev/null 2>&1; then\
 			echo -n "creating snapshot ${ES_BACKUP_NAME} in elasticsearch repository"; \
 			NEED_WAIT=true; \
 		else\
 			RECHECK_RESP=$$(check_snapshot); \
-			RECHECK_STATUS=$$(printf '%s\n' "$$RECHECK_RESP" | tail -n 1); \
-			RECHECK_BODY=$$(printf '%s\n' "$$RECHECK_RESP" | sed '$$d'); \
+			RECHECK_STATUS=$$(printf '%s\n' "$$RECHECK_RESP" | tail -n 1 | tr -d '\r'); \
+			RECHECK_BODY=$$(printf '%s\n' "$$RECHECK_RESP" | sed '$$d' | tr -d '\r'); \
 			if [ "$$RECHECK_STATUS" = "200" ]; then\
 				RECHECK_STATE=$$(printf '%s\n' "$$RECHECK_BODY" | jq -r '.snapshots[0].state // empty'); \
 				if [ "$$RECHECK_STATE" = "SUCCESS" ]; then\
@@ -144,8 +144,8 @@ elasticsearch-repository-backup: elasticsearch-repository-config elasticsearch-f
 		timeout=${BACKUP_TIMEOUT} ; ret=1 ; dot_count=0 ; \
 		until [ "$$timeout" -le 0 ] || [ "$$ret" -eq 0 ] ; do \
 			POLL_RESP=$$(check_snapshot); \
-			POLL_STATUS=$$(printf '%s\n' "$$POLL_RESP" | tail -n 1); \
-			POLL_BODY=$$(printf '%s\n' "$$POLL_RESP" | sed '$$d'); \
+			POLL_STATUS=$$(printf '%s\n' "$$POLL_RESP" | tail -n 1 | tr -d '\r'); \
+			POLL_BODY=$$(printf '%s\n' "$$POLL_RESP" | sed '$$d' | tr -d '\r'); \
 			POLL_STATE=""; \
 			if [ "$$POLL_STATUS" = "200" ]; then\
 				POLL_STATE=$$(printf '%s\n' "$$POLL_BODY" | jq -r '.snapshots[0].state // empty'); \

@@ -258,19 +258,27 @@ repository-config: config
 	fi && touch repository-config
 
 ${REPOSITORY_CHECK}: repository-config data-tag
-	@ES_BACKUP_NAME=esdata_${DATAPREP_VERSION}_$$(cat ${DATA_TAG});\
+	@set -euo pipefail; \
+	ES_BACKUP_NAME=esdata_${DATAPREP_VERSION}_$$(cat ${DATA_TAG});\
 	if [ -d "${INFRA_PATH}" ]; then\
-		${MAKE} -C ${INFRA_PATH} elasticsearch-repository-list\
+		list_out=$$(${MAKE} -C ${INFRA_PATH} elasticsearch-repository-list\
 			REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
-			${MAKEOVERRIDES} | egrep -qx "$${ES_BACKUP_NAME}";\
+			${MAKEOVERRIDES});\
+		rc=0; grep -Fqx -- "$${ES_BACKUP_NAME}" <<<"$$list_out" || rc=$$?;\
 	else\
-		${MAKE} -C ${DATAPREP_BACKEND_PATH} elasticsearch-repository-check\
+		check_out=$$(${MAKE} -C ${DATAPREP_BACKEND_PATH} elasticsearch-repository-check\
 			REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
-			${DATAPREP_BACKEND_MAKEOVERRIDES} APP=backend ES_BACKUP_NAME=$${ES_BACKUP_NAME} \
-			| egrep -q "^snapshot found";\
-	fi\
-		&& echo "snapshot found for or $${ES_BACKUP_NAME} in elasticsearch repository" && (echo "$${ES_BACKUP_NAME}" > "${REPOSITORY_CHECK}") \
-		|| (echo "no snapshot found for $${ES_BACKUP_NAME} elasticsearch repository")
+			${DATAPREP_BACKEND_MAKEOVERRIDES} APP=backend ES_BACKUP_NAME=$${ES_BACKUP_NAME});\
+		rc=0; grep -Eq "^snapshot found" <<<"$$check_out" || rc=$$?;\
+	fi;\
+	if [ "$$rc" -eq 0 ]; then\
+		echo "snapshot found for or $${ES_BACKUP_NAME} in elasticsearch repository";\
+		printf '%s\n' "$${ES_BACKUP_NAME}" > "${REPOSITORY_CHECK}";\
+	elif [ "$$rc" -eq 1 ]; then\
+		echo "no snapshot found for $${ES_BACKUP_NAME} elasticsearch repository";\
+	else\
+		exit "$$rc";\
+	fi
 
 repository-check: ${REPOSITORY_CHECK}
 
@@ -309,8 +317,9 @@ dataprep-backend-recipe-run:
 		CHUNK_SIZE=${CHUNK_SIZE} RECIPE=${RECIPE} RECIPE_THREADS=${RECIPE_THREADS} RECIPE_QUEUE=${RECIPE_QUEUE} \
 		ES_PRELOAD='${ES_PRELOAD}' ES_THREADS=${ES_THREADS} \
 		STORAGE_BUCKET=${STORAGE_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY} \
+		OPPOSITION_FILES_PATTERN='${OPPOSITION_FILES_PATTERN}' \
 		${DATAPREP_BACKEND_MAKEOVERRIDES} APP=backend \
-		$(if ${EXPECTED_DATA_VERSION},DATAGOUV_CONNECTOR=upload UPLOAD="${SNAPSHOT_INPUT_DIR}" FILES_TO_PROCESS='${FILES_TO_PROCESS}' OPPOSITION_FILES_PATTERN='${OPPOSITION_FILES_PATTERN}')
+		$(if ${EXPECTED_DATA_VERSION},DATAGOUV_CONNECTOR=upload UPLOAD="${SNAPSHOT_INPUT_DIR}" FILES_TO_PROCESS='${FILES_TO_PROCESS}')
 
 dataprep-backend-logs:
 	@(docker logs --tail=200 matchid-backend 2>/dev/null || docker logs --tail=200 matchid-backend-dev)
@@ -424,7 +433,8 @@ backup-push: data-tag backup
 	fi
 
 repository-push: data-tag
-	@if [ ! -f repository-push ];then\
+	@set -euo pipefail; \
+	if [ ! -f repository-push ];then\
 		ES_BACKUP_NAME=esdata_${DATAPREP_VERSION}_$$(cat ${DATA_TAG});\
 		rm -f "${REPOSITORY_CHECK}";\
 		${MAKE} repository-check ${MAKEOVERRIDES};\
@@ -492,7 +502,7 @@ ifneq (${EXPECTED_DATA_VERSION},)
 # Release Prod has already synced the source bucket. Download only the verified catalog.
 .PHONY: snapshot-stage
 snapshot-stage: config
-	@set -e; \
+	@set -euo pipefail; \
 	mkdir -p "${DATA_DIR}"; \
 	stage=$$(mktemp -d "${DATA_DIR}/snapshot-stage.XXXXXX"); \
 	trap 'rm -rf "$$stage"' EXIT; \
@@ -542,7 +552,8 @@ snapshot-stage: config
 	rm -rf "${SNAPSHOT_INPUT_DIR}.prev"
 
 all-step1: snapshot-stage
-	@rm -f "${REPOSITORY_CHECK}"; \
+	@set -euo pipefail; \
+	rm -f "${REPOSITORY_CHECK}"; \
 	${MAKE} repository-check ${MAKEOVERRIDES}; \
 	if [ -s "${REPOSITORY_CHECK}" ]; then\
 		echo "snapshot $$(cat "${REPOSITORY_CHECK}") already exists in repository; skipping recipe-run and backup";\

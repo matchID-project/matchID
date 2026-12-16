@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s inherit_errexit
 export LC_ALL=C
 
 usage() {
@@ -13,7 +14,7 @@ EOF
 
 validate_opposition_file() {
   local filepath="$1"
-  if [ ! -f "$filepath" ] || [ -L "$filepath" ] || [ ! -s "$filepath" ]; then
+  if [ ! -f "$filepath" ] || [ -L "$filepath" ] || [ ! -r "$filepath" ] || [ ! -s "$filepath" ]; then
     printf 'Missing or empty opposition register: %s\n' "$filepath" >&2
     exit 1
   fi
@@ -22,7 +23,7 @@ validate_opposition_file() {
     exit 1
   fi
   local header
-  header=$(gzip -dc "$filepath" | head -n 1 | tr -d '\r')
+  header=$(gzip -dc "$filepath" | awk 'NR == 1 { gsub(/\r/, ""); print }')
   if [ -z "$header" ] ||
     [[ "$header" != *"Code du lieu de décès"* ]] ||
     [[ "$header" != *"Date de décès"* ]] ||
@@ -67,19 +68,34 @@ compute_hash_from_arrays() {
     exit 1
   fi
 
+  local sorted_deaths_str sorted_opps_str
+  sorted_deaths_str=$(printf '%s\n' "${death_files[@]}" | LC_ALL=C sort)
+  sorted_opps_str=$(printf '%s\n' "${opp_files[@]}" | LC_ALL=C sort)
+
+  local -a opp_entries=()
+  local opp_file file_sha1
+  while IFS= read -r opp_file; do
+    [ -n "$opp_file" ] || continue
+    validate_opposition_file "$opp_dir/$opp_file"
+    file_sha1=$(sha1sum "$opp_dir/$opp_file" | awk '{print $1}')
+    if [[ ! "$file_sha1" =~ ^[0-9a-f]{40}$ ]]; then
+      printf 'Failed to hash opposition register: %s\n' "$opp_dir/$opp_file" >&2
+      exit 1
+    fi
+    opp_entries+=("$file_sha1  $opp_file")
+  done <<<"$sorted_opps_str"
+
   local full_hash
   full_hash=$(
     {
-      printf '%s\n' "${death_files[@]}" | LC_ALL=C sort
-      while IFS= read -r opp_file; do
-        [ -n "$opp_file" ] || continue
-        validate_opposition_file "$opp_dir/$opp_file"
-        local file_sha1
-        file_sha1=$(sha1sum "$opp_dir/$opp_file" | awk '{print $1}')
-        printf '%s  %s\n' "$file_sha1" "$opp_file"
-      done < <(printf '%s\n' "${opp_files[@]}" | LC_ALL=C sort)
+      printf '%s\n' "$sorted_deaths_str"
+      printf '%s\n' "${opp_entries[@]}"
     } | sha1sum | awk '{print $1}'
   )
+  if [[ ! "$full_hash" =~ ^[0-9a-f]{40}$ ]]; then
+    printf 'Failed to compute data version hash\n' >&2
+    exit 1
+  fi
   printf '%.8s\n' "$full_hash"
 }
 
@@ -151,11 +167,11 @@ case "$mode" in
     done
     [ -n "$death_catalog" ] && [ -n "$opp_catalog" ] && [ -n "$opp_dir" ] || usage
     [ -d "$opp_dir" ] || { printf 'Missing opposition directory: %s\n' "$opp_dir" >&2; exit 1; }
-    [ -f "$death_catalog" ] || { printf 'Missing death catalog: %s\n' "$death_catalog" >&2; exit 1; }
-    [ -f "$opp_catalog" ] || { printf 'Missing opposition catalog: %s\n' "$opp_catalog" >&2; exit 1; }
+    [ -f "$death_catalog" ] && [ -r "$death_catalog" ] || { printf 'Missing or unreadable death catalog: %s\n' "$death_catalog" >&2; exit 1; }
+    [ -f "$opp_catalog" ] && [ -r "$opp_catalog" ] || { printf 'Missing or unreadable opposition catalog: %s\n' "$opp_catalog" >&2; exit 1; }
 
-    mapfile -t death_files < <(grep -v '^[[:space:]]*$' "$death_catalog" || true)
-    mapfile -t opp_files < <(grep -v '^[[:space:]]*$' "$opp_catalog" || true)
+    mapfile -t death_files < <({ grep -v '^[[:space:]]*$' "$death_catalog" || [ $? -eq 1 ]; })
+    mapfile -t opp_files < <({ grep -v '^[[:space:]]*$' "$opp_catalog" || [ $? -eq 1 ]; })
 
     compute_hash_from_arrays "$opp_dir" "${death_files[@]}" "--" "${opp_files[@]}"
     ;;

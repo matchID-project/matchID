@@ -48,8 +48,42 @@ version:
 
 recipe-run:
 	@set -euo pipefail; \
-	if [ "${DATAGOUV_CONNECTOR}" != "upload" ]; then \
-		echo "Expected DATAGOUV_CONNECTOR=upload, got ${DATAGOUV_CONNECTOR}" >&2; \
+	resolve_dataset_config() { \
+		local yml_file="$$1" compose_file="${CURDIR}/docker-compose-local.yml"; \
+		local connector regex; \
+		connector=$$(awk -F'connector:[[:space:]]*' '/^[[:space:]]*connector:/ { sub(/[[:space:]]*$$/, "", $$2); print $$2; exit }' "$$yml_file"); \
+		regex=$$(awk '/^[[:space:]]*table:/ { in_table=1; next } in_table && /^[[:space:]]*regex:/ { sub(/^[[:space:]]*regex:[[:space:]]*/, ""); sub(/[[:space:]]*$$/, ""); print; exit } in_table && /^[^[:space:]]/ { in_table=0 }' "$$yml_file"); \
+		resolve_env_expr() { \
+			local expr="$$1"; \
+			if [[ "$$expr" =~ ^!ENV[[:space:]]+\$$\{([A-Za-z_][A-Za-z0-9_]*)\}$$ ]]; then \
+				local var="$${BASH_REMATCH[1]}"; \
+				if ! grep -Eq "^[[:space:]]*-[[:space:]]*$${var}(=|$$)" "$$compose_file"; then \
+					echo "docker-compose-local.yml does not export $${var} (referenced in $${yml_file})" >&2; \
+					return 1; \
+				fi; \
+				local val="$${!var:-}"; \
+				if [ -z "$$val" ]; then \
+					echo "Environment variable $${var} referenced by $${yml_file} is unset or empty" >&2; \
+					return 1; \
+				fi; \
+				printf '%s\n' "$$val"; \
+			else \
+				printf '%s\n' "$$expr"; \
+			fi; \
+		}; \
+		RESOLVED_CONNECTOR=$$(resolve_env_expr "$$connector"); \
+		RESOLVED_REGEX=$$(resolve_env_expr "$$regex"); \
+	}; \
+	deces_yml="${CURDIR}/projects/${DATAPREP_PROJECT_NAME}/datasets/deces_src.yml"; \
+	opp_yml="${CURDIR}/projects/${DATAPREP_PROJECT_NAME}/datasets/oppositions_rgpd.yml"; \
+	resolve_dataset_config "$$deces_yml"; \
+	deces_connector="$${RESOLVED_CONNECTOR}"; \
+	deces_regex="$${RESOLVED_REGEX}"; \
+	resolve_dataset_config "$$opp_yml"; \
+	opp_connector="$${RESOLVED_CONNECTOR}"; \
+	opp_regex="$${RESOLVED_REGEX}"; \
+	if [ "$${deces_connector}" != "upload" ] || [ "$${opp_connector}" != "upload" ]; then \
+		echo "Expected upload connector in dataset ymls, got deces=$${deces_connector} opp=$${opp_connector}" >&2; \
 		exit 1; \
 	fi; \
 	mkdir -p "${CURDIR}/log"; \
@@ -57,14 +91,14 @@ recipe-run:
 	death_files=(); \
 	while IFS= read -r -d '' f; do \
 		name=$$(basename "$$f"); \
-		if grep -Eq "^(${FILES_TO_PROCESS})$$" <<<"$$name"; then \
+		if grep -Eq "^($${deces_regex})$$" <<<"$$name"; then \
 			death_files+=("$$f"); \
 		fi; \
 	done < <(find "${UPLOAD}" -maxdepth 1 -type f -print0 | LC_ALL=C sort -z); \
 	opp_files=(); \
 	while IFS= read -r -d '' f; do \
 		name=$$(basename "$$f"); \
-		if grep -Eq "^(${OPPOSITION_FILES_PATTERN})$$" <<<"$$name"; then \
+		if grep -Eq "^($${opp_regex})$$" <<<"$$name"; then \
 			opp_files+=("$$f"); \
 		fi; \
 	done < <(find "${UPLOAD}" -maxdepth 1 -type f -print0 | LC_ALL=C sort -z); \
@@ -115,6 +149,10 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     -q|--progress|--s3-acl=*) shift ;;
     ls)
+      if [ "${MOCK_RCLONE_LS_FAIL:-0}" = "1" ]; then
+        echo "simulated rclone ls failure" >&2
+        exit 1
+      fi
       target="${2#*:}"
       bucket_dir="$FIXTURE_BUCKET_DIR"
       if [ -d "$bucket_dir" ]; then
@@ -207,9 +245,14 @@ COMMON_MAKE_ARGS=(
   REPOSITORY_BUCKET=fixture-repo
 )
 
-echo "1) Verifying missing opposition register fails before indexing..."
+echo "1) Verifying missing opposition register, rclone ls failure, and atomic .data.sha1..."
+printf 'deadbeef\n' > "$work_dir/repo/.data.sha1"
 if make --no-print-directory -s -C "$work_dir/repo" data-version "${COMMON_MAKE_ARGS[@]}" >/dev/null 2>&1; then
   echo "Expected data-version to fail when opposition register is missing" >&2
+  exit 1
+fi
+if [ "$(cat "$work_dir/repo/.data.sha1")" != "deadbeef" ]; then
+  echo "Expected failing data-version not to truncate or overwrite .data.sha1" >&2
   exit 1
 fi
 if make --no-print-directory -s -C "$work_dir/repo/packages/deces-dataprep" snapshot-stage \
@@ -270,7 +313,58 @@ if make --no-print-directory -s -C "$work_dir/repo/packages/deces-dataprep" all-
 fi
 [ ! -e "$STUB_RECIPE_CALLED_MARKER" ] || { echo "Indexing ran despite malformed opposition CSV header" >&2; exit 1; }
 
-# Restore valid opposition register.
+# Restore valid opposition register and verify rclone ls failure propagation.
+cat <<'EOF' | gzip -c > "$work_dir/bucket/fichier-opposition-deces-2026.csv.gz"
+Nom;Prénom;Date de naissance;Code du lieu de naissance;Date de décès;Code du lieu de décès;Numéro d'acte de décès
+OPPOSE;JEAN;19400101;75056;20261001;75056;000123
+EOF
+if MOCK_RCLONE_LS_FAIL=1 make --no-print-directory -s -C "$work_dir/repo" data-version "${COMMON_MAKE_ARGS[@]}" >/dev/null 2>&1; then
+  echo "Expected rclone ls failure to fail data-version" >&2
+  exit 1
+fi
+if MOCK_RCLONE_LS_FAIL=1 make --no-print-directory -s -C "$work_dir/repo/packages/deces-dataprep" snapshot-stage \
+  EXPECTED_DATA_VERSION="$expected_data" "${COMMON_MAKE_ARGS[@]}" >/dev/null 2>&1; then
+  echo "Expected rclone ls failure to fail snapshot-stage" >&2
+  exit 1
+fi
+
+echo "3b) Verifying >64 KB uncompressed opposition register (no SIGPIPE) and unreadable file failure..."
+{
+  printf 'Nom;Prénom;Date de naissance;Code du lieu de naissance;Date de décès;Code du lieu de décès;Numéro d'\''acte de décès\n'
+  printf 'OPPOSE;JEAN;19400101;75056;20261001;75056;000123\n'
+  awk 'BEGIN { for (i = 1; i <= 2500; i++) printf "NOM%05d;PRENOM%05d;19500101;75056;20261001;75056;%06d\n", i, i, i }'
+} | gzip -c > "$work_dir/bucket/fichier-opposition-deces-2026.csv.gz"
+[ "$(gzip -dc "$work_dir/bucket/fichier-opposition-deces-2026.csv.gz" | wc -c)" -gt 65536 ] || {
+  echo "Expected large opposition CSV fixture to exceed 64 KB uncompressed" >&2
+  exit 1
+}
+large_storage_ver=$(make --no-print-directory -s -C "$work_dir/repo" data-version "${COMMON_MAKE_ARGS[@]}" | tail -n 1)
+large_local_ver=$(bash "$work_dir/repo/packages/deces-dataprep/data-version.sh" local \
+  --input-dir "$work_dir/bucket" \
+  --files-pattern 'deces-2026-m10\.txt\.gz' \
+  --opp-pattern 'fichier-opposition-deces-.*\.csv\.gz')
+[ "$large_storage_ver" = "$large_local_ver" ] && [[ "$large_storage_ver" =~ ^[0-9a-f]{8}$ ]] || {
+  echo "Large >64KB opposition register version mismatch: storage=$large_storage_ver local=$large_local_ver" >&2
+  exit 1
+}
+
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir -p "$work_dir/unreadable-dir"
+  cp "$work_dir/bucket/deces-2026-m10.txt.gz" "$work_dir/unreadable-dir/"
+  cp "$work_dir/bucket/fichier-opposition-deces-2026.csv.gz" "$work_dir/unreadable-dir/"
+  chmod 000 "$work_dir/unreadable-dir/fichier-opposition-deces-2026.csv.gz"
+  if bash "$work_dir/repo/packages/deces-dataprep/data-version.sh" local \
+    --input-dir "$work_dir/unreadable-dir" \
+    --files-pattern 'deces-2026-m10\.txt\.gz' \
+    --opp-pattern 'fichier-opposition-deces-.*\.csv\.gz' >/dev/null 2>&1; then
+    chmod 644 "$work_dir/unreadable-dir/fichier-opposition-deces-2026.csv.gz"
+    echo "Expected unreadable opposition register to fail data-version.sh" >&2
+    exit 1
+  fi
+  chmod 644 "$work_dir/unreadable-dir/fichier-opposition-deces-2026.csv.gz"
+fi
+
+# Restore single-entry opposition register for the remaining checks.
 cat <<'EOF' | gzip -c > "$work_dir/bucket/fichier-opposition-deces-2026.csv.gz"
 Nom;Prénom;Date de naissance;Code du lieu de naissance;Date de décès;Code du lieu de décès;Numéro d'acte de décès
 OPPOSE;JEAN;19400101;75056;20261001;75056;000123
@@ -336,5 +430,47 @@ if ! grep -q 'TEMOIN' <<<"$search_json"; then
   printf 'Control synthetic record missing from ES index: %s\n' "$search_json" >&2
   exit 1
 fi
+
+echo "5) Verifying --strict-dir rejection of unexpected staged files..."
+touch "$staged_dir/unexpected.txt"
+if bash "$work_dir/repo/packages/deces-dataprep/data-version.sh" local --strict-dir \
+  --input-dir "$staged_dir" \
+  --files-pattern 'deces-2026-m10\.txt\.gz' \
+  --opp-pattern 'fichier-opposition-deces-.*\.csv\.gz' >/dev/null 2>&1; then
+  echo "Expected --strict-dir to reject unexpected staged file" >&2
+  exit 1
+fi
+if make --no-print-directory -s -C "$work_dir/repo/packages/deces-dataprep" data-tag \
+  EXPECTED_DATA_VERSION="$expected_data" EXPECTED_DATAPREP_VERSION="$expected_prep" \
+  "${COMMON_MAKE_ARGS[@]}" >/dev/null 2>&1; then
+  echo "Expected data-tag --strict-dir to reject unexpected staged file" >&2
+  exit 1
+fi
+rm -f "$staged_dir/unexpected.txt"
+
+echo "6) Verifying custom OPPOSITION_FILES_PATTERN propagates through compose + oppositions_rgpd.yml..."
+mv "$work_dir/bucket/fichier-opposition-deces-2026.csv.gz" "$work_dir/bucket/custom-opp-2026.csv.gz"
+CUSTOM_MAKE_ARGS=(
+  RCLONE="$work_dir/bin/rclone"
+  FILES_TO_PROCESS='deces-2026-m10\.txt\.gz'
+  OPPOSITION_FILES_PATTERN='custom-opp-.*\.csv\.gz'
+  STORAGE_BUCKET=fixture-bucket
+  STORAGE_ACCESS_KEY=fixture
+  STORAGE_SECRET_KEY=fixture
+  REPOSITORY_BUCKET=fixture-repo
+)
+custom_data=$(make --no-print-directory -s -C "$work_dir/repo" data-version "${CUSTOM_MAKE_ARGS[@]}" | tail -n 1)
+rm -f "$STUB_RECIPE_CALLED_MARKER" "$work_dir/repo/packages/deces-dataprep/recipe-run" \
+  "$work_dir/repo/packages/deces-dataprep/s3-pull"
+make --no-print-directory -s -C "$work_dir/repo/packages/deces-dataprep" all-step1 \
+  EXPECTED_DATA_VERSION="$custom_data" EXPECTED_DATAPREP_VERSION="$expected_prep" \
+  "${CUSTOM_MAKE_ARGS[@]}"
+[ -f "$STUB_RECIPE_CALLED_MARKER" ] || { echo "Expected custom pattern recipe-run to execute" >&2; exit 1; }
+custom_search=$(curl -fsS "http://127.0.0.1:${es_port}/deces/_search")
+custom_hits=$(jq -r '.hits.total.value' <<<"$custom_search")
+[ "$custom_hits" -eq 1 ] && ! grep -q 'OPPOSE' <<<"$custom_search" && grep -q 'TEMOIN' <<<"$custom_search" || {
+  printf 'Custom OPPOSITION_FILES_PATTERN filtering failed: %s\n' "$custom_search" >&2
+  exit 1
+}
 
 echo "snapshot privacy fixture test: ok (opposed record absent, control record present)"
