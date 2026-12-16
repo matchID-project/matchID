@@ -147,11 +147,13 @@ G_IMAGE_COMMIT=47f387d2cd4bc8c8e2bbadfdee017770afd315b9
 G_BODIES_FILE=${G_BODIES_FILE:-}
 BUILD_G=0
 BUILD_H=0
+BUILD_I=0
 H_DRAFT=0
 H_MISSING=()
 H_SURCH_PRESENT=1
 H_EXTRA_BODIES_FILE=${H_EXTRA_BODIES_FILE:-}
 RUN_MAX_H=${RUN_MAX_H:-12000}
+RUN_MAX_I=${RUN_MAX_I:-9000}
 # VM D : échantillon de requêtes réelles (données personnelles : préfixe privé du
 # bucket seulement, jamais dans le dépôt).
 REALQ_FILE=
@@ -185,15 +187,32 @@ roles_valides() {
   local liste=$1 r vus=,
   [ -n "$liste" ] || return 1
   for r in ${liste//,/ }; do
-    case "$r" in a|b|c|d|e|g|h) ;; *) return 1 ;; esac
+    case "$r" in a|b|c|d|e|g|h|i) ;; *) return 1 ;; esac
     case "$vus" in *",$r,"*) return 1 ;; esac
     vus="$vus$r,"
   done
   return 0
 }
-roles_valides "$USER_DATA_ROLES" || die "--user-data=$USER_DATA_ROLES : liste de a, b, c, d, e, g, h attendue"
-roles_valides "$REQUIRE" || die "--require=$REQUIRE : liste de a, b, c, d, e, g, h attendue"
+roles_valides "$USER_DATA_ROLES" || die "--user-data=$USER_DATA_ROLES : liste de a, b, c, d, e, g, h, i attendue"
+roles_valides "$REQUIRE" || die "--require=$REQUIRE : liste de a, b, c, d, e, g, h, i attendue"
 case ",$REQUIRE,$USER_DATA_ROLES," in
+  *,i,*)
+    [ "$REQUIRE,$USER_DATA_ROLES,$NEW_SURCH,$UPLOAD,$SKIP_CORPUS" = i,i,1,0,0 ] && [ "$S3_BASE_PREFIX" = campaign-v1 ] \
+      || die "Run I requires --require=i --user-data=i --new-surch --base-prefix=campaign-v1 --no-upload and the corpus"
+    [ "${S3_PREFIX_GIVEN:-campaign-v1-i}" = campaign-v1-i ] || die "Unexpected Run I prefix"
+    BUILD_I=1
+    S3_PREFIX=campaign-v1-i
+    SURCH_IMAGE_COMMIT=5e240cea7974b9f1903f6f3d74a51ed7824ca9cd
+    SURCH_DIGEST=sha256:82aad8ac7aaf93b635ca2aeaa3d1c2201acfc9bfe908a494c42688beeef53936
+    H_SURCH_CONFIG=sha256:f847138d9ce0349e1471b9c14ebfbaf30382eac7dae67948c2bf92a01677183a
+    SURCH_IMAGE_REF=ghcr.io/rhanka/surch:sha-$SURCH_IMAGE_COMMIT@$SURCH_DIGEST
+    SURCH_TAG=campaign-v1/surch:sha-${SURCH_IMAGE_COMMIT:0:7}
+    [ "$(stat -c %a -- "$G_BODIES_FILE" 2>/dev/null)" = 600 ] || die "Run I requires the Run G bodies in a mode-600 file"
+    node "$B/h-legs.mjs" check-g "$G_BODIES_FILE" || die "Invalid Run G bodies"
+    [ -n "$H_EXTRA_BODIES_FILE" ] || die "Run I requires H_EXTRA_BODIES_FILE"
+    node "$B/h-legs.mjs" check "$G_BODIES_FILE" "$H_EXTRA_BODIES_FILE" >/dev/null || die "Invalid Run I sample"
+    [[ "$RUN_MAX_I" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$RUN_MAX_I" -le 9000 ] || die "Run I timer exceeds 9000 seconds"
+    ;;
   *,h,*)
     [ "$REQUIRE,$USER_DATA_ROLES,$NEW_SURCH,$UPLOAD,$SKIP_CORPUS" = h,h,1,0,0 ] && [ "$S3_BASE_PREFIX" = campaign-v1 ] \
       || die "Run H requires --require=h --user-data=h --new-surch --base-prefix=campaign-v1 --no-upload and the corpus"
@@ -309,9 +328,9 @@ if [ -n "$REUSE_DIR" ]; then
       || die "--new-surch : SURCH_IMAGE_REF ($SURCH_IMAGE_REF) ne se termine pas par @SURCH_DIGEST ($SURCH_DIGEST)"
     SURCH_LOCAL_SOURCE=$SURCH_IMAGE_REF
     if ! docker image inspect --format '{{.Id}}' "$SURCH_LOCAL_SOURCE" >/dev/null 2>&1; then
-      if [ "$BUILD_H" = 1 ] && [ "$(docker image inspect --format '{{.Id}}' "$SURCH_TAG" 2>/dev/null || true)" = "$H_SURCH_CONFIG" ]; then
+      if { [ "$BUILD_H" = 1 ] || [ "$BUILD_I" = 1 ]; } && [ "$(docker image inspect --format '{{.Id}}' "$SURCH_TAG" 2>/dev/null || true)" = "$H_SURCH_CONFIG" ]; then
         SURCH_LOCAL_SOURCE=$H_SURCH_CONFIG
-        log "Run H uses the local image with the pinned linux/amd64 config"
+        log "Run ${BUILD_I:+I}${BUILD_H:+H} uses the local image with the pinned linux/amd64 config"
       else
         SURCH_LOCAL_SOURCE=
       fi
@@ -545,7 +564,7 @@ collect_scripts() {
     done
     [ -f "$BUNDLE/inputs/scripts/cas.mjs" ] || die "cas.mjs absent du bundle (VM E, cas de parité)"
   fi
-  if [ "$BUILD_G" = 1 ] || [ "$BUILD_H" = 1 ]; then
+  if [ "$BUILD_G" = 1 ] || [ "$BUILD_H" = 1 ] || [ "$BUILD_I" = 1 ]; then
     local fg
     for fg in run-g.sh run-e.sh run-d.sh run-c.sh run-b.sh expected-files-g.txt g-cpu.mjs realq.mjs; do
       [ -f "$BUNDLE/inputs/scripts/$fg" ] || die "$fg absent du bundle (VM G)"
@@ -555,6 +574,12 @@ collect_scripts() {
     local fh
     for fh in run-h.sh h-runner.sh h-legs.mjs timed-search.mjs expected-files-h.txt; do
       [ -s "$BUNDLE/inputs/scripts/$fh" ] || die "Missing Run H file: $fh"
+    done
+  fi
+  if [ "$BUILD_I" = 1 ]; then
+    local fi
+    for fi in run-i.sh i-parity.mjs h-legs.mjs timed-search.mjs expected-files-i.txt; do
+      [ -s "$BUNDLE/inputs/scripts/$fi" ] || die "Missing Run I file: $fi"
     done
   fi
   install -D -m 644 "$B/compose.ext.yml" "$BUNDLE/inputs/scripts/campaign/compose.ext.yml"
@@ -741,7 +766,7 @@ collect_toolchain_reuse() {
   [ -s "$src" ] || die "--reuse : toolchain.tar.zst absent de $REUSE_DIR"
   got=$(sha "$src")
   [ "$got" = "$want" ] || die "--reuse : toolchain.tar.zst ($got) ≠ manifeste repris ($want)"
-  if [ "$BUILD_H" = 1 ]; then
+  if [ "$BUILD_H" = 1 ] || [ "$BUILD_I" = 1 ]; then
     local runtime
     runtime=$(mktemp -d "$STAGE/h-toolchain.XXXXXX")
     tar --zstd -xf "$src" -C "$runtime" ./bin ./tsx ./node/bin/node ./node/LICENSE
@@ -752,7 +777,7 @@ collect_toolchain_reuse() {
       $0 == "./bin/s5cmd" { s5cmd = 1 }
       $0 == "./tsx/node_modules/tsx/dist/cli.mjs" { tsx = 1 }
       END { exit (forbidden || !node || !s5cmd || !tsx) }
-    ' || die "Unexpected Run H runtime archive members"
+    ' || die "Unexpected runtime archive members"
     "$runtime/bin/tsx" --version >/dev/null
     "$runtime/bin/s5cmd" version >/dev/null
     rm -rf -- "$runtime"
@@ -877,19 +902,19 @@ collect_images_reuse() {
     src=${SURCH_LOCAL_SOURCE:-$SURCH_IMAGE_REF}
     docker tag "$src" "$SURCH_TAG" || die "docker tag $src $SURCH_TAG en échec"
     file="$BUNDLE/inputs/images/$(printf '%s' "$SURCH_TAG" | tr '/:@' '___').tar"
-    if [ "$BUILD_H" = 1 ]; then
+    if [ "$BUILD_H" = 1 ] || [ "$BUILD_I" = 1 ]; then
       docker_api=$(docker version --format '{{.Server.APIVersion}}') || die "Docker API version unavailable"
       if [[ "$docker_api" =~ ^1\.([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -lt 48 ]; then
         [ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$src")" = linux/amd64 ] \
-          || die "Run H requires the pinned linux/amd64 image"
+          || die "Pinned linux/amd64 image required"
         save_platform=()
         archive_options=(--allow-legacy)
-        log "Run H image export: Docker API $docker_api, platform checked against the archive"
+        log "Image export: Docker API $docker_api, platform checked against the archive"
       fi
     fi
     timeout 1800 docker save "${save_platform[@]}" -o "$file" "$SURCH_TAG" || die "docker save en échec : $SURCH_TAG"
     info=$(node "$B/image-digests.mjs" "$file" "${archive_options[@]}") || die "identité illisible dans l'archive de $SURCH_TAG (image-digests.mjs)"
-    if [ "$BUILD_H" = 1 ]; then
+    if [ "$BUILD_H" = 1 ] || [ "$BUILD_I" = 1 ]; then
       jq -e --arg config "$H_SURCH_CONFIG" '
         .platform == {os:"linux", architecture:"amd64"}
         and .config_digest == $config and .config_sha256 == $config
@@ -926,7 +951,7 @@ collect_images_reuse() {
       '. + [{ref:$ref,tag:$tag,digest:$digest,roles:["h"],missing:true}]' <<< "$IMAGES_JSON")
   fi
   local role_de
-  for role_de in d e g h; do
+  for role_de in d e g h i; do
     roles_intersect "$REQUIRE,$USER_DATA_ROLES" "$role_de" || continue
     # run-d, run-e : la VM charge ce que charge C : les images de B, alpine:3
     # (chown du volume surch, --pull=never) et surch.
@@ -1006,13 +1031,13 @@ collect_realq() {
 }
 
 collect_g_bodies() {
-  [ "$BUILD_G" = 1 ] || [ "$BUILD_H" = 1 ] || return 0
+  [ "$BUILD_G" = 1 ] || [ "$BUILD_H" = 1 ] || [ "$BUILD_I" = 1 ] || return 0
   local dest=$BUNDLE/inputs/private/realq/g-bodies.ndjson
   install -d -m 700 "$BUNDLE/inputs/private" "$BUNDLE/inputs/private/realq"
   install -m 600 "$G_BODIES_FILE" "$dest"
   record "$dest"
   log "Run G sample: $(wc -l < "$dest") rows under inputs/private/realq/ (mode 600)"
-  if [ "$BUILD_H" = 1 ] && [ -n "$H_EXTRA_BODIES_FILE" ]; then
+  if { [ "$BUILD_H" = 1 ] || [ "$BUILD_I" = 1 ]; } && [ -n "$H_EXTRA_BODIES_FILE" ]; then
     dest=$BUNDLE/inputs/private/realq/h-extra-bodies.ndjson
     install -m 600 "$H_EXTRA_BODIES_FILE" "$dest"
     record "$dest"
@@ -1020,7 +1045,7 @@ collect_g_bodies() {
 }
 
 manifest_surch_env() {
-  surch_env_json | jq -c --argjson g "$(( BUILD_G + BUILD_H ))" '
+  surch_env_json | jq -c --argjson g "$(( BUILD_G + BUILD_H + BUILD_I ))" '
     if $g == 0 then . else
       .values = ({RUST_LOG:"warn,surch_api=info"} + .values) |
       .values += {SURCH_POSTINGS_DISK:"1", SURCH_IDMAP_DISK:"1",
@@ -1073,7 +1098,7 @@ write_manifest() {
     --arg matchidCommit "$(git -C "$MATCHID_SRC" rev-parse HEAD)" \
     --arg matchidBranch "$(git -C "$MATCHID_SRC" rev-parse --abbrev-ref HEAD)" \
     --arg benchSource "worktree packages/engine-bench" \
-    --argjson h "$BUILD_H" --argjson draft "$H_DRAFT" \
+    --argjson h "$BUILD_H" --argjson i "$BUILD_I" --argjson draft "$H_DRAFT" \
     --argjson hMissing "$(printf '%s\n' "${H_MISSING[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')" \
     --arg surchImageCommit "$SURCH_IMAGE_COMMIT" \
     --arg surchHarnessCommit "$SURCH_HARNESS_COMMIT" \
@@ -1114,13 +1139,15 @@ write_manifest() {
       files: $files,
       totals: { files: ($files | length), bytes: ($files | map(.bytes) | add // 0) }
     } + (if $reuse == null then {} else {reuse: $reuse} end)
-      + (if $h == 1 then {runH:{draft:($draft == 1), missing:$hMissing}} else {} end)' > "$BUNDLE/manifest.json"
-  if [ "$BUILD_H" = 1 ]; then
-    jq --slurpfile prev "$REUSE_DIR/manifest.json" '
+      + (if $h == 1 then {runH:{draft:($draft == 1), missing:$hMissing}} else {} end)
+      + (if $i == 1 then {runI:{draft:false, missing:[]}} else {} end)' > "$BUNDLE/manifest.json"
+  if [ "$BUILD_H" = 1 ] || [ "$BUILD_I" = 1 ]; then
+    jq --slurpfile prev "$REUSE_DIR/manifest.json" --argjson is_i "$BUILD_I" '
       ($prev[0].files | map({key:.path,value:.sha256}) | from_entries) as $base
-      | .runH.overlay_inputs = [.files[] | select($base[.path] != .sha256) | .path]
+      | [.files[] | select($base[.path] != .sha256) | .path] as $delta
+      | (if $is_i == 1 then .runI.overlay_inputs = $delta else .runH.overlay_inputs = $delta end)
       | .reuse.reused |= map(select(. != "toolchain.tar.zst"))
-      | .reuse.s3Layers.rule = "Run H fetches each pinned input from its declared base or overlay layer."
+      | .reuse.s3Layers.rule = (if $is_i == 1 then "Run I fetches each pinned input from its declared base or overlay layer." else "Run H fetches each pinned input from its declared base or overlay layer." end)
     ' "$BUNDLE/manifest.json" > "$BUNDLE/manifest.json.part"
     mv "$BUNDLE/manifest.json.part" "$BUNDLE/manifest.json"
   fi
@@ -1261,13 +1288,13 @@ write_user_data() {
   local role body manifest_sha run_max first=
   [ -s "$BUNDLE/manifest.json" ] || die "manifeste absent : user-data impossible à écrire"
   manifest_sha=$(sha "$BUNDLE/manifest.json")
-  for role in a b c d e g h; do
+  for role in a b c d e g h i; do
     if ! roles_intersect "$USER_DATA_ROLES" "$role"; then
       # bundle 17 : la VM A est terminée, son user-data n'est pas régénéré. Il
       # est repris tel quel (octets et sha256 inchangés) : il épingle le
       # manifeste du bundle repris, donc une VM A lancée avec lui s'arrêterait
       # à l'étape inputs (empreinte du manifeste différente), sans mesurer.
-      if [ "$BUILD_H" = 0 ] && [ -n "$REUSE_DIR" ] && [ -s "$REUSE_DIR/user-data-$role.sh" ]; then
+      if [ "$BUILD_H" = 0 ] && [ "$BUILD_I" = 0 ] && [ -n "$REUSE_DIR" ] && [ -s "$REUSE_DIR/user-data-$role.sh" ]; then
         cp -p "$REUSE_DIR/user-data-$role.sh" "$BUNDLE/user-data-$role.sh"
         [ -s "$REUSE_DIR/user-data-$role.sh.sha256" ] && cp -p "$REUSE_DIR/user-data-$role.sh.sha256" "$BUNDLE/user-data-$role.sh.sha256"
         log "user-data $role : repris tel quel de $REUSE_DIR (sha256 $(sha "$BUNDLE/user-data-$role.sh"), épingle le manifeste repris)"
@@ -1277,7 +1304,7 @@ write_user_data() {
       continue
     fi
     first=${first:-$role}
-    case "$role" in a) run_max=25200 ;; b) run_max=27000 ;; c) run_max=$RUN_MAX_C ;; d) run_max=$RUN_MAX_D ;; e) run_max=$RUN_MAX_E ;; g) run_max=$RUN_MAX_G ;; h) run_max=$RUN_MAX_H ;; esac
+    case "$role" in a) run_max=25200 ;; b) run_max=27000 ;; c) run_max=$RUN_MAX_C ;; d) run_max=$RUN_MAX_D ;; e) run_max=$RUN_MAX_E ;; g) run_max=$RUN_MAX_G ;; h) run_max=$RUN_MAX_H ;; i) run_max=$RUN_MAX_I ;; esac
     body=$BUNDLE/user-data-$role.sh
     {
       printf '#!/usr/bin/env bash\n'
@@ -1308,7 +1335,7 @@ write_user_data() {
           if [ -n "${!setting:-}" ]; then printf 'export %s=%q\n' "$setting" "${!setting}"; fi
         done
       fi
-      if [ "$role" = h ]; then
+      if [ "$role" = h ] || [ "$role" = i ]; then
         printf '\nwrite_h_verifier() {\nbase64 -d <<\x27VERIFIER\x27 | zstd -dqc\n'
         zstd -qc "$B/manifest-verify.mjs" | base64
         printf 'VERIFIER\n}\n'
@@ -1435,6 +1462,13 @@ if [ "$BUILD_H" = 1 ]; then
     host:"bench-engine-2026-12-h", zone:"fr-par-1", interval_s:120, run_max_s:$budget,
     no_marker_before_t0_s:($budget+1500)
   }' > "$BUNDLE/collector-h.json"
+fi
+if [ "$BUILD_I" = 1 ]; then
+  jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_I" '{
+    role:"i", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-i",
+    host:"bench-engine-2026-12-i", zone:"fr-par-1", interval_s:120, run_max_s:$budget,
+    no_marker_before_t0_s:($budget+1500)
+  }' > "$BUNDLE/collector-i.json"
 fi
 scan_secrets || die "le bundle contient un secret : rien n'est poussé"
 upload

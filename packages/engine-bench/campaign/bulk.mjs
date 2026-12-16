@@ -283,6 +283,31 @@ const pairesDe = (ndjson) => {
 };
 
 /**
+ * Extrait les items en échec en ne lisant que `errors` et `items[].status`
+ * (et `error` s'il est présent pour la raison).
+ */
+function extraireEchecsItems(corps, mappingRangs = null, essais = null) {
+  if (corps?.errors === false || !Array.isArray(corps?.items)) return [];
+  const echecs = [];
+  corps.items.forEach((item, rang) => {
+    const resultat = item?.index || item?.create || item?.update || item?.delete || item || {};
+    const statut = typeof resultat.status === 'number'
+      ? resultat.status
+      : (typeof item?.status === 'number' ? item.status : null);
+    if (!resultat.error && !(statut !== null && statut >= 400)) return;
+    const entree = {
+      rang: mappingRangs ? (mappingRangs[rang]?.rang ?? rang) : rang,
+      statut,
+      type: resultat.error?.type || null,
+      raison: String(resultat.error?.reason || '').slice(0, 200),
+    };
+    if (essais !== null) entree.essais = essais;
+    echecs.push(entree);
+  });
+  return echecs;
+}
+
+/**
  * Rejoue les items 429/5xx d'une réponse 200, document par document, dans la
  * limite de `--item-retries`. Ce qui reste en échec au bout du compte est un
  * `item_error` ; ce qui est rejoué avec succès ne l'est pas.
@@ -318,19 +343,13 @@ async function rejouerItems(args, lot, echecs, compteurs, attenteListe) {
     } catch {
       continue;
     }
-    if (!reponse.ok || !Array.isArray(corps.items)) continue;
-    const encore = [];
-    corps.items.forEach((item, rang) => {
-      const resultat = item.index || item.create || item.update || item.delete || {};
-      if (!resultat.error) return;
-      encore.push({
-        rang: transitoires[rang] ? transitoires[rang].rang : rang,
-        statut: typeof resultat.status === 'number' ? resultat.status : null,
-        type: resultat.error.type || null,
-        raison: String(resultat.error.reason || '').slice(0, 200),
-        essais: tour + 1,
-      });
-    });
+    if (!reponse.ok) continue;
+    if (corps.errors === false) {
+      restants = restants.filter((echec) => !transitoires.includes(echec));
+      continue;
+    }
+    if (!Array.isArray(corps.items)) continue;
+    const encore = extraireEchecsItems(corps, transitoires, tour + 1);
     // Les items refusés pour une autre raison qu'un 429/5xx ne sont jamais
     // rejoués : ils restent dans l'attente.
     const definitifs = restants.filter((echec) => !transitoires.includes(echec));
@@ -389,23 +408,14 @@ async function envoyer(args, lot, compteurs, latences, attenteListe) {
       return;
     }
     compteurs.docs += lot.docs;
+    if (corps.errors === false) return;
     if (!Array.isArray(corps.items)) {
       if (corps.errors === true) compteurs.item_errors += lot.docs;
       return;
     }
     // Un item 429/5xx est rejoué doc par doc (R14) ; seuls les refus qui
     // restent après rejeu sont comptés en `item_errors`.
-    let echecsItems = [];
-    corps.items.forEach((item, rang) => {
-      const resultat = item.index || item.create || item.update || item.delete || {};
-      if (!resultat.error) return;
-      echecsItems.push({
-        rang,
-        statut: typeof resultat.status === 'number' ? resultat.status : null,
-        type: resultat.error.type || null,
-        raison: String(resultat.error.reason || '').slice(0, 200),
-      });
-    });
+    let echecsItems = extraireEchecsItems(corps);
     if (echecsItems.length > 0) echecsItems = await rejouerItems(args, lot, echecsItems, compteurs, attenteListe);
     compteurs.item_errors += echecsItems.length;
     for (const echec of echecsItems) {
