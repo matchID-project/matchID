@@ -1,11 +1,13 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import fs from 'node:fs/promises';
 import { chmod, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
 import { basename, delimiter, join } from 'node:path';
+import { Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { BulkCaptureStorage, maxCaptureBytes, maxSegmentBytes } from './bulkCaptureStorage';
 
 vi.setConfig({testTimeout: 15_000});
@@ -298,7 +300,7 @@ it('checks the requested job and rejects missing sequences and counter increases
   await writeFile(join(root, 'backend-a', name), data);
   expect((await run({incremental: true})).code).toBe(0);
   await expect(check()).rejects.toMatchObject({code: 2, stderr: '',
-    stdout: expect.stringMatching(/selectedSha256=b{64}\ninteractive=2 .* missing=1\nbulk busySkips=0 .*\nsearch busySkips=1 .*\nhourComplete=0/),
+    stdout: expect.stringMatching(/selectedSha256=b{64}\ninteractive=2 .* missing=1\nbulk busySkips=0 .*\nsearch busySkips=1 .*\nincompleteInteractive=1\nhourComplete=0/),
   });
 });
 
@@ -385,6 +387,21 @@ it('resolves interleaved scrolls and rotations with setup before the hour', asyn
   expect(stdout).toContain('hourComplete=1');
 });
 
+it('keeps unrelated searches replayable after an indeterminate attempt', async () => {
+  await writeWindow({scrolls: [
+    openScroll('a', 9), {...page('a', 'a', 10), status: 0, cursorOut: undefined},
+    {minute: 11, status: 0}, {minute: 12}, openScroll('b', 13), page('b', 'b', 14),
+  ]});
+  expect((await check()).stdout).toContain('hourComplete=1');
+});
+
+it('ignores interactive loss after the closing snapshot', async () => {
+  await writeWindow({change: entries => {
+    entries.push(JSON.parse(interactive(71, 3, 0)), JSON.parse(heartbeat(71, 3, 0, 1)));
+  }});
+  expect((await check()).stdout).toContain('hourComplete=1');
+});
+
 it.each([
   ['origin before rollout', [page('a', 'b', 11)]],
   ['ambiguous origin', [openScroll('a', 2), openScroll('a', 3), page('a', 'b', 11)]],
@@ -467,6 +484,117 @@ const wrapper = async () => {
     cwd: root, env: {...process.env, NODE_DEBUG: '', NODE_OPTIONS: '', PATH: root + delimiter + process.env.PATH},
   });
 };
+
+it.each(['clean', 'dropped page', 'fresh opening after loss', 'failure before advance', 'broken HTTP 200 read'])(
+  'checks stable cursor history with %s', async scenario => {
+    vi.resetModules();
+    vi.useFakeTimers({toFake: ['setInterval', 'clearInterval']});
+    onTestFinished(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    });
+    vi.stubEnv('BACKEND_CAPTURE_UNTIL', binding.until);
+    vi.stubEnv('BACKEND_BULK_CAPTURE_DIR', root);
+    vi.stubEnv('BACKEND_BULK_CAPTURE_RATIO', '1');
+    vi.stubEnv('BACKEND_SEARCH_CAPTURE_RATIO', '1');
+    let seconds = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => epoch + seconds * 1000);
+    vi.spyOn(process.hrtime, 'bigint').mockImplementation(() => BigInt(seconds) * 1000000000n);
+    // Wait for the writer to finish publishing before advancing the next tick.
+    const heartbeatPath = join(root, '.heartbeat');
+    let publications = 0;
+    vi.doMock('node:fs/promises', () => ({
+      ...fs,
+      rename: async (from: string, to: string) => {
+        await fs.rename(from, to);
+        if (to === heartbeatPath) publications++;
+      },
+    }));
+    onTestFinished(() => { vi.doUnmock('node:fs/promises'); });
+    const writer = await import('./bulkCapture');
+    const {getClient, resetClient} = await import('./elasticsearch');
+    onTestFinished(resetClient);
+    const client = getClient();
+    const options = {context: {captureRoute: 'GET /deces/api/v1/search'}};
+    const open = () => client.search({index: 'deces', scroll: '1m', query: {match_all: {}}}, options);
+    const next = () => client.scroll({scroll_id: 'stable', scroll: '1m'}, options);
+    const loss = scenario === 'dropped page' || scenario === 'fresh opening after loss';
+    const retry = !loss && scenario !== 'clean';
+    let attempts = 0;
+    let advances = 0;
+    const connection = client.connectionPool.connections[0] as import('@elastic/transport').UndiciConnection;
+    vi.spyOn(connection.pool, 'request').mockImplementation((): any => {
+      attempts++;
+      if (attempts === 2 && scenario === 'failure before advance') throw new Error('unavailable');
+      advances++;
+      const fresh = scenario === 'fresh opening after loss' && attempts === 3;
+      const body = attempts === 2 && scenario === 'broken HTTP 200 read'
+        ? new Readable({read() { this.destroy(new Error('interrupted')); }})
+        : Readable.from([JSON.stringify({_scroll_id: fresh ? 'fresh' : 'stable'})]);
+      return Promise.resolve({statusCode: 200, headers: {'content-type': 'application/json', 'x-elastic-product': 'Elasticsearch'}, body});
+    });
+
+    let snapshot = 0;
+    const tick = async (until: number) => {
+      while (snapshot < until) {
+        snapshot += 30;
+        seconds = snapshot;
+        await vi.advanceTimersByTimeAsync(30_000);
+        await vi.waitFor(() => expect(publications).toBe(1 + snapshot / 30), {interval: 2});
+      }
+    };
+    await tick(540);
+    const {BulkCaptureStorage: Storage} = await import('./bulkCaptureStorage');
+    const append = vi.spyOn(Storage.prototype, 'append');
+    seconds = 545;
+    await open();
+    await vi.waitFor(() => expect(append.mock.settledResults[0]?.type).toBe('fulfilled'));
+    if (!retry) {
+      seconds = 555;
+      // Fill every interactive slot before the writer gets another turn.
+      for (let i = 0; i < (loss ? 64 : 63); i++) writer.recordSearch(() => JSON.parse(interactive(0, 0, 0)));
+      await next();
+    }
+    await tick(600);
+    seconds = 601;
+    if (scenario === 'fresh opening after loss') await open();
+    else await next();
+    expect(advances).toBe(scenario === 'failure before advance' ? 2 : 3);
+    await tick(2370);
+    seconds = 2400;
+    expect(writer.sampleBulkCapture()).toBe(true);
+    writer.queueBulkCapture('{}\n{}\n', {responses: []} as any,
+      () => ({job: {chunkId: jobHash + '-0', attempt: 1}, rows: [{}]}), Date.now(), 0, 0);
+    writer.recordBulkCompletion(jobHash, 1, true);
+    await tick(4230);
+
+    const {series} = JSON.parse(await readFile(heartbeatPath, 'utf8'));
+    await bind({...binding, series});
+    const records = [];
+    for (const file of await readdir(root)) {
+      if (!file.endsWith('.ndjson')) continue;
+      const data = await readFile(join(root, file));
+      await writeFile(join(output, createHash('sha256').update(data).digest('hex') + '.ndjson'), data, {mode: 0o600});
+      records.push(...data.toString().trimEnd().split('\n').map(line => JSON.parse(line)));
+    }
+    const baseline = records.find(e => e.elapsedMs === 570_000);
+    expect(baseline.search.busySkips).toBe(Number(loss));
+    const closing = records.find(e => e.elapsedMs === 4_200_000);
+    if (loss) expect(closing.search).toMatchObject({writesOk: 66, eligible: 67});
+    const pages = records.filter(e => e.cursorIn || e.cursorOut).sort((a, b) => a.seq - b.seq);
+    if (loss) expect(pages.map(e => e.seq)).toEqual([1, 67]);
+    if (retry) expect(pages.map(e => e.status)).toEqual([200, 0, 200]);
+    const runWindow = await wrapper();
+    if (scenario === 'clean') {
+      expect((await check()).stdout).toContain('hourComplete=1');
+      expect((await runWindow('--check', windowId, jobHash)).stdout).toContain('hourComplete=1');
+    } else {
+      const incomplete = {code: 2, stdout: expect.stringMatching(/incompleteInteractive=1\nhourComplete=0/)};
+      await expect(check()).rejects.toMatchObject(incomplete);
+      await expect(runWindow('--check', windowId, jobHash)).rejects.toMatchObject(incomplete);
+    }
+  });
 
 it('isolates a fresh window and refuses a stale directory or a different job as the gate', async () => {
   await writeWindow();

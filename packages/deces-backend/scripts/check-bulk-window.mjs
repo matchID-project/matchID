@@ -13,7 +13,7 @@ const count = value => {
 };
 const time = value => count(Date.parse(value));
 
-function checkHour(job, ticks, searches, missingRecords) {
+function checkHour(job, ticks, searches, missingRecords, history) {
   if (!ticks.length) {
     console.log('snapshots=0 hourComplete=0');
     return false;
@@ -58,6 +58,12 @@ function checkHour(job, ticks, searches, missingRecords) {
     });
     console.log(`${stream} ${report.join(' ')}`);
   }
+  // Hourly deltas exclude setup. Require every admission since startup,
+  // including a trailing loss with no subsequent sequence to expose it.
+  if (latest.search.writesOk !== high || history.contiguous < high || history.uncertain) {
+    console.log('incompleteInteractive=1');
+    clean = false;
+  }
   const complete = Boolean(verified && after && total && !missing && !missingRecords && clean);
   console.log(`hourComplete=${Number(complete)}`);
   return complete;
@@ -68,7 +74,17 @@ function checkHour(job, ticks, searches, missingRecords) {
 // from route or adjacency, including when setup predates the measured hour.
 function verifyScrolls(ordered) {
   const live = new Map();
-  for (const [, {at, engineMs, status, cursorIn, cursorOut}] of ordered) {
+  let previous = 0;
+  for (const [seq, {at, engineMs, status, cursorIn, cursorOut}] of ordered) {
+    // Stop at the first gap. No live mapping can cross an unseen page.
+    if (seq !== previous + 1) break;
+    previous = seq;
+    // A connection or response read failure may have advanced the engine.
+    // Only a later attempt relying on that cursor makes replay incomplete.
+    if (cursorIn && live.has(cursorIn)) {
+      if (live.get(cursorIn) === null) return {contiguous: previous, uncertain: true};
+      if (status === 0) live.set(cursorIn, null);
+    }
     if (status < 200 || status >= 300) continue;
     if (cursorIn) {
       if (!live.has(cursorIn) || live.get(cursorIn) > at - engineMs + 1) return false;
@@ -79,14 +95,15 @@ function verifyScrolls(ordered) {
       live.set(cursorOut, at);
     }
   }
-  return true;
+  return {contiguous: previous, uncertain: false};
 }
 
 // Compare each snapshot with the records ahead of it in the writer FIFO.
 // The bulk stream can have calls in flight. Interactive admission is at settlement.
 function verifyCounters(stats, searches, batches, missingRecords) {
   const ordered = [...searches].sort((a, b) => a[1].recordSeq - b[1].recordSeq);
-  if (!verifyScrolls(ordered)) {
+  const history = verifyScrolls(ordered);
+  if (!history) {
     console.error('invalidInteractive=1');
     throw new Error();
   }
@@ -128,6 +145,7 @@ function verifyCounters(stats, searches, batches, missingRecords) {
     if (seq <= lastSeq) throw new Error();
     lastSeq = seq;
   }
+  return history;
 }
 
 // File order is arbitrary. A successful pipeline supplies the exact row count,
@@ -210,7 +228,7 @@ async function check(directory, windowId, target) {
     latest = Math.max(latest, at);
   }
   const missingRecords = highest - sequences.size;
-  verifyCounters(stats, searches, bulk, missingRecords);
+  const history = verifyCounters(stats, searches, bulk, missingRecords);
   console.log(`missingRecords=${missingRecords}`);
   let complete = 0;
   let selected;
@@ -225,7 +243,7 @@ async function check(directory, windowId, target) {
   }
   console.log(`jobs=${jobs.size} complete=${complete}`);
   if (selected) console.log(`selectedSha256=${selected.sha256}`);
-  if (!selected || !checkHour(selected, stats, searches, missingRecords) || !target) process.exitCode = 2;
+  if (!selected || !checkHour(selected, stats, searches, missingRecords, history) || !target) process.exitCode = 2;
 }
 
 check(...process.argv.slice(2)).catch(() => { process.exitCode = 1; });
