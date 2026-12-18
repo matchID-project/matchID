@@ -44,6 +44,11 @@ jobs:
       - name: Check raw production image pins match content versions
         run: bash deploy/k8s/tests/runtime-images.sh
 
+      - name: Check the production capture cutoff against current UTC
+        run: |
+          bash deploy/k8s/tests/prod-manifest.sh
+          bash deploy/k8s/tests/prod-cutoff.sh
+
       - name: Build app images from the checkout
         run: |
           set -euo pipefail

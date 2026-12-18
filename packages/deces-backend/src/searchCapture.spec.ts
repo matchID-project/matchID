@@ -1,4 +1,6 @@
 import { errors, UndiciConnection } from '@elastic/transport';
+import { createHash } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import type { Response } from 'express';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { BodyResponse } from './models/body';
@@ -26,7 +28,7 @@ let append: ReturnType<typeof vi.spyOn>;
 beforeEach(async () => {
   vi.resetModules();
   vi.useFakeTimers({toFake: ['setInterval', 'clearInterval']});
-  vi.stubEnv('BACKEND_CAPTURE_UNTIL', '2099-01-01T00:00:00Z');
+  vi.stubEnv('BACKEND_CAPTURE_UNTIL', new Date(Date.now() + 3600_000).toISOString().replace(/\.\d+Z$/, 'Z'));
   vi.stubEnv('BACKEND_BULK_CAPTURE_DIR', process.cwd() + '/node_modules/.mock-search-storage');
   vi.stubEnv('BACKEND_BULK_CAPTURE_RATIO', '0');
   vi.stubEnv('BACKEND_SEARCH_CAPTURE_RATIO', '1');
@@ -95,6 +97,7 @@ it('captures only the matched template and serialized engine fields, including s
       v: 2, type: 'search', recordSeq: i + 1, seq: i + 1, series: entries[entries.length - 1].series, byteMatch: true,
       at: expect.stringMatching(/Z$/), engineMs: expect.any(Number), engine: expect.any(String),
       method, endpoint: endpoint + (querystring ? '?' + querystring : ''),
+      ...(i === 4 && {cursorIn: expect.stringMatching(/^[a-f0-9]{64}$/)}),
       route: path.replace(' /', ' ' + base + '/'), status: 200, hits: i === 5 ? 14 : 7,
     });
   });
@@ -157,6 +160,94 @@ it('stops both streams and late bulk completions at the cutoff', async () => {
   expect(project).not.toHaveBeenCalled();
   expect(capture.sampleBulkCapture()).toBe(false);
   expect(append).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['1970-01-01T00:00:00Z', false], ['2027-01-02T02:00:00Z', true],
+  ['2027-01-02T02:00:01Z', false], ['2099-01-01T00:00:00Z', false],
+  ['2027-01-01T01:00:00.000Z', false], ['2027-01-01T01:00:00.123Z', false],
+  ['2027-01-01T01:00:00+00:00', false], ['2027-01-01T24:00:00Z', false],
+] as const)('bounds startup admission at fixed UTC for %s', async (until, enabled) => {
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2027-01-01T00:00:00Z'));
+  vi.stubEnv('BACKEND_CAPTURE_UNTIL', until);
+  vi.stubEnv('BACKEND_BULK_CAPTURE_RATIO', '1');
+  const capture = await import('./bulkCapture');
+  expect(capture.sampleBulkCapture()).toBe(enabled);
+  expect(capture.searchCaptureEnabled).toBe(enabled);
+});
+
+it.each(['UTC', 'monotonic'])('latches %s expiry despite a wall clock rollback', async clock => {
+  const until = Date.parse(process.env.BACKEND_CAPTURE_UNTIL);
+  const wall = vi.spyOn(Date, 'now').mockReturnValue(until - 1000);
+  const monotonic = vi.spyOn(process.hrtime, 'bigint').mockReturnValue(0n);
+  vi.stubEnv('BACKEND_BULK_CAPTURE_RATIO', '1');
+  const capture = await import('./bulkCapture');
+  expect(capture.sampleBulkCapture()).toBe(true);
+  if (clock === 'UTC') wall.mockReturnValue(until);
+  else monotonic.mockReturnValue(1_000_000_000n);
+  expect(capture.sampleBulkCapture()).toBe(false);
+  wall.mockReturnValue(until - 2000);
+  const read = vi.fn();
+  capture.recordSearch(read);
+  expect(read).not.toHaveBeenCalled();
+  expect(capture.sampleBulkCapture()).toBe(false);
+});
+
+it('retires route options, request timing and maintenance after expiry', async () => {
+  const {getClient, resetClient} = await import('./elasticsearch');
+  const {searchOptions} = await import('./searchCapture');
+  const route = 'GET /deces/api/v1/search';
+  const [options] = searchOptions(route);
+  const connection = getClient().connectionPool.connections[0];
+  expect(connection.constructor).not.toBe(UndiciConnection);
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse(process.env.BACKEND_CAPTURE_UNTIL));
+  expect(searchOptions(route)).toEqual([]);
+  const timing = vi.spyOn(performance, 'now');
+  await connection.request({method: 'POST', path: '/_search'}, options as any);
+  expect(timing).not.toHaveBeenCalled();
+  timing.mockRestore();
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(vi.getTimerCount()).toBe(0);
+  resetClient();
+  expect(getClient().connectionPool.connections[0].constructor).toBe(UndiciConnection);
+});
+
+it('counts missing scroll identifiers as representation failures', async () => {
+  const {recordSearch} = await import('./bulkCapture');
+  for (const id of [undefined, '', '   ', 42]) {
+    recordSearch(() => ({
+      route: 'GET /deces/api/v1/search', method: 'POST', endpoint: '/_search/scroll',
+      body: JSON.stringify({scroll_id: id}), status: 200, engineMs: 1,
+    }));
+  }
+  expect(await snapshot()).toMatchObject({eligible: 4, representationFailures: 4, writesOk: 0});
+});
+
+it('links interleaved scroll attempts through rotations without copying response cursors', async () => {
+  const {runRequest} = await import('./runRequest');
+  for (const id of ['a', 'b', 'c', 'd', 'e']) {
+    send.mockImplementationOnce(() => reply({...response, _scroll_id: id}));
+  }
+  const open = () => runRequest(request, '1m', access('/search'));
+  const next = (id: string) => runRequest({scroll_id: id, scroll: '1m'}, '1m', access('/search'));
+  await Promise.all([open(), open()]);
+  await Promise.all([next('b'), next('a')]);
+  await next('c');
+  await snapshot();
+  expect(entries.slice(0, 5).some(e => 'issuedCursor' in e || '_scroll_id' in e)).toBe(false);
+  const digest = (id: string) => createHash('sha256').update(entries[0].series + '\0' + id).digest('hex');
+  expect(entries.slice(0, 5).map(e => e.cursorOut)).toEqual(['a', 'b', 'c', 'd', 'e'].map(digest));
+  expect(entries.slice(2, 5).map(e => e.cursorIn)).toEqual(['b', 'a', 'c'].map(digest));
+});
+
+it('skips hit projection above 1 MiB in UTF-8 while keeping large scroll links', async () => {
+  const {runRequest} = await import('./runRequest');
+  const large = {...response, padding: 'é'.repeat(524288), _scroll_id: 'cursor'};
+  send.mockImplementation(() => reply(large));
+  await Promise.all(Array.from({length: 4}, () => runRequest(request, '1m', access('/search'))));
+  await snapshot();
+  expect(entries.slice(0, 4).map(e => e.hits)).toEqual([null, null, null, null]);
+  expect(entries[0].cursorOut).toMatch(/^[a-f0-9]{64}$/);
 });
 
 it('keeps each transport attempt when a search is retried', async () => {

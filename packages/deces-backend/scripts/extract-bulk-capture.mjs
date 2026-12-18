@@ -5,7 +5,7 @@ import { basename, dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { debuglog, parseArgs, promisify } from 'node:util';
 
-import { privateFile, readWindow, validateSearch, validateWindow, windowName } from './capture-window.mjs';
+import { clocksAgree, privateFile, readWindow, validCutoff, validateSearch, validateWindow, windowName } from './capture-window.mjs';
 
 const privateRoot = '/home/antoinefa/src/matchID/matchID/tmp/bench-cache/bulk-capture-private';
 const stop = new Error('Stop and revert');
@@ -16,9 +16,12 @@ async function privateDirectory(path) {
       await realpath(path) !== path) throw new Error();
 }
 
-async function budget(directory) {
+const windowBudget = 10 * 1024 ** 3;
+
+async function budget(directory, init) {
   const {bavail, bsize} = await statfs(privateRoot);
-  const free = bavail * bsize - 60 * 1024 ** 3;
+  const free = bavail * bsize - 50 * 1024 ** 3;
+  if (init && free < windowBudget) throw stop;
   let used = 0;
   for (const name of await readdir(directory)) {
     const path = join(directory, name);
@@ -28,7 +31,7 @@ async function budget(directory) {
       await unlink(path);
     } else used += info.size;
   }
-  const remaining = Math.min(free, 20 * 1024 ** 3 - used);
+  const remaining = Math.min(free, windowBudget - used);
   if (remaining <= 0) throw stop;
   return remaining;
 }
@@ -53,7 +56,7 @@ function diagnosticsEnabled(debuglog) {
 
 // This exact script runs in the backend container. Segment names and hashes
 // are separate arguments and the directory comes from the backend environment.
-async function remoteMain(diagnosticsEnabled, maxBytes) {
+async function remoteMain(diagnosticsEnabled, maxBytes, validCutoff, clocksAgree) {
   const { createHash } = require('node:crypto');
   const { once } = require('node:events');
   const { constants } = require('node:fs');
@@ -173,12 +176,13 @@ async function remoteMain(diagnosticsEnabled, maxBytes) {
         const info = await lstat(path);
         if (!info.isFile() || info.size > 1024 || (info.mode & 0o777) !== 0o600) throw new Error();
         heartbeat = JSON.parse(await readFile(path, 'utf8'));
-        const {series, since, at, until, pid} = heartbeat;
+        const {series, since, at, until, pid, elapsedMs} = heartbeat;
         const now = Date.now();
         if (!series || !pidIsAlive(pid) || process.env.BACKEND_BULK_CAPTURE_RATIO !== '1' ||
             process.env.BACKEND_SEARCH_CAPTURE_RATIO !== '1' || process.env.BACKEND_CAPTURE_UNTIL !== until ||
-            !(Date.parse(since) <= Date.parse(at) && Date.parse(at) <= now &&
-              now - Date.parse(at) <= 90_000 && now < Date.parse(until))) throw new Error();
+            !validCutoff(until, now) || !validCutoff(until, Date.parse(since)) ||
+            !clocksAgree(Date.parse(at) - Date.parse(since), elapsedMs) ||
+            !(Date.parse(at) <= now && now - Date.parse(at) <= 90_000)) throw new Error();
       }
       const names = (await readdir(directory)).filter(entry => segmentName.test(entry) &&
         (!heartbeat || Number(entry.slice(8, 21)) >= Date.parse(heartbeat.since))).sort();
@@ -213,7 +217,7 @@ async function remoteMain(diagnosticsEnabled, maxBytes) {
   });
 }
 
-const remoteScript = `(${remoteMain})(${diagnosticsEnabled}, ${maxSegmentBytes}).catch(() => {
+const remoteScript = `(${remoteMain})(${diagnosticsEnabled}, ${maxSegmentBytes}, ${validCutoff}, ${clocksAgree}).catch(() => {
   process.exitCode = 1;
   process.stderr.write('Bulk capture remote operation failed.\\n');
 });`;
@@ -369,7 +373,7 @@ async function main() {
   try {
     const parsed = parseArgs({
       options: {context: {type: 'string'}, delete: {type: 'boolean'}, incremental: {type: 'boolean'},
-        pod: {type: 'string'}, uid: {type: 'string'}, start: {type: 'string'}, init: {type: 'boolean'},
+        pod: {type: 'string'}, uid: {type: 'string'}, start: {type: 'string'}, until: {type: 'string'}, init: {type: 'boolean'},
         'pass-env': {type: 'string', multiple: true}},
       allowPositionals: true,
     });
@@ -401,7 +405,8 @@ async function main() {
       // Also serialize direct incremental invocations with wrapper polls.
       lock = await open(output, 'r');
       execFileSync('flock', ['-n', '3'], {stdio: ['ignore', 'ignore', 'ignore', lock.fd]});
-      remaining = await budget(output);
+      remaining = await budget(output, values.init);
+      if (values.init && !validCutoff(values.until, Date.now())) throw new Error();
       expected = values.init ? values : await readWindow(output);
       if (expected.context !== values.context || !expected.uid || !expected.pod) throw new Error();
     } else if (values.init || dirname(output) !== privateRoot) throw new Error();
@@ -428,6 +433,7 @@ async function main() {
       }
       if (expected) {
         const {series, since, until} = heartbeat;
+        if (until !== expected.until || !validCutoff(until, Date.now())) throw new Error();
         if (values.init) {
           const {context, uid, start} = expected;
           const binding = validateWindow({windowId: basename(output), pod, uid, context, start, since, until, series}, output);
@@ -435,7 +441,7 @@ async function main() {
           console.log(binding.windowId);
           return;
         }
-        if (series !== expected.series || since !== expected.since || until !== expected.until) throw new Error();
+        if (series !== expected.series || since !== expected.since) throw new Error();
         for (const segment of segments) segment.series = series;
       }
       snapshots.push({args, segments, expired});

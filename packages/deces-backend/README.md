@@ -43,7 +43,7 @@ configuration on all backend replicas.
 
 | Environment variable | Default | Behavior |
 | --- | --- | --- |
-| `BACKEND_CAPTURE_UNTIL` | Unset | UTC cutoff in `YYYY-MM-DDTHH:MM:SSZ`. Both streams stop admitting records at this instant. Missing or invalid values disable capture. |
+| `BACKEND_CAPTURE_UNTIL` | Unset | Only `YYYY-MM-DDTHH:MM:SSZ` with 0 < time remaining ≤ 26 hours at startup enables capture. The disabled sentinel is `1970-01-01T00:00:00Z`. Missing, expired and invalid settings keep both streams off. |
 | `BACKEND_BULK_CAPTURE_DIR` | Unset | Dedicated pod-local directory. The Kubernetes mount is `/var/run/matchid/bulk-capture`. |
 | `BACKEND_BULK_CAPTURE_RATIO` | `0` | Probability per CSV envelope, between 0 and 1. |
 | `BACKEND_SEARCH_CAPTURE_RATIO` | `0` | Independent probability per interactive engine attempt, between 0 and 1. Uses the same directory and limits. |
@@ -51,6 +51,11 @@ configuration on all backend replicas.
 | `BACKEND_BULK_CAPTURE_SEGMENT_BYTES` | `1048576` (1 MiB) | Rotation size. This setting can lower the 1 MiB cap and is limited by the total-byte cap. |
 | `BACKEND_BULK_CAPTURE_ENVELOPE_BYTES` | `131072` | Maximum size of one fully encoded record, limited by the segment size and capped at 256 KiB. |
 | `BACKEND_BULK_CAPTURE_TTL_S` | `604800` | Segment lifetime in seconds from creation. |
+
+The backend closes admission permanently on the first observed UTC expiry
+or once the initial remaining duration elapses on the monotonic clock.
+Queued records drain and seal. New requests omit capture context and new
+CSV chunks omit capture flags. Queued chunks retain their result format.
 
 Limits accept positive integers, with a 512-byte minimum for the total and
 segment limits. Invalid values use the defaults. The 29 MiB cap leaves room for
@@ -87,11 +92,18 @@ a segment lost before discovery visible once a later record exports.
 - `search` stores the engine method, endpoint including query string, exact
   serialized body (empty for bodyless requests), HTTP method and route template
   in `route`, UTC completion `at`, `engineMs`, engine HTTP status (0 if unavailable)
-  and numeric `hits` when available. Multi-search totals are summed. The
+  and numeric `hits` when available. Responses over 1 MiB have `hits: null`.
+  Successful calls use the transport's decoded response. Multi-search totals
+  are summed. The
   process `series` and completion sequence `seq` identify gaps. The client sends
   uncompressed requests for search, scroll, ID lookup, aggregation, updated IDs
   and version queries. Each transport attempt has its own record. The shared
   writer accepts up to 64 pending interactive records independently of CSV slots.
+  `cursorIn` and `cursorOut` are private SHA-256 digests of the series UUID,
+  a NUL byte and the UTF-8 cursor received or issued, respectively. Scoping
+  to the series allows the checker to verify the exact saved request without
+  exporting a key. The digests are correlation data. The private request
+  still contains its original cursor. No raw response cursor is added.
 
 - `capture` stores the exact NDJSON request in `body`, the UTC completion time,
   engine label, engine call wall time, item count, and per-item took and status.
@@ -125,6 +137,9 @@ a segment lost before discovery visible once a later record exports.
   the next stats record includes counters accrued during the outage.
   With interactive capture enabled, snapshots include separate `search`
   counters and process start time every 30 seconds, even in quiet periods.
+  Snapshots and the private heartbeat include monotonic `elapsedMs` since
+  startup. After publishing startup identity the writer renews health only
+  when both the stats append and seal succeed.
 
 For the temporary window, the workstation checker verifies the requested job
 and rejects mixed process series and gaps in exported records since startup.
@@ -133,12 +148,19 @@ to the last batch completion, shifting the start forward to process startup
 if necessary. It counts interactive completions in the half-open hour and
 checks sequence continuity and counter changes across the bracketing snapshots.
 Failed interactive attempts are counted and retained. A missing sequence,
-capture loss or missing closing snapshot prevents confirmation.
+capture loss or missing closing snapshot prevents confirmation. The checker
+allows 1 ms for timestamp rounding in writer order. It rejects snapshot gaps
+over 90 seconds from startup onward and clock drift over 2 seconds plus 1%
+of monotonic elapsed time, both between snapshots and since startup.
 
 Replay `capture` and `search` records using `at` minus `engineMs` for approximate
-start times. Send each `body` as-is to Elasticsearch and surch with identical
-envelope boundaries. Scroll IDs are engine-specific and must be mapped to
-the corresponding replay cursors. Compare the paired benchmark results and
+start times. Preserve envelope boundaries and request bytes except for scroll
+cursor substitution. On each engine, map each successful opening search's
+`cursorOut` to its replay cursor. For each successful continuation, consume
+the matching `cursorIn`, substitute that engine's cursor and register the new
+`cursorOut`, including rotations. Retain and replay any earlier setup from the
+same series before measuring. Missing, overlapping or ambiguous chains fail
+certification with `invalidInteractive=1` in the direct checker. Compare the paired benchmark results and
 compare bench Elasticsearch with the captured production Elasticsearch metrics
 to check representativeness.
 
@@ -178,18 +200,21 @@ For example, `--pass-env AWS_PROFILE` forwards the current `AWS_PROFILE` to
 kubectl and its credential plugin during discovery and export. Use names only.
 
 For the production window set the cutoff at merge to UTC merge time plus
-26 hours. Record `start=$(date -u +%FT%TZ)` immediately before rollout.
+26 hours. Save that exact approved UTC string as `cutoff`. Require at least
+60 GiB free on the private workstation filesystem before initialization.
+Record `start=$(date -u +%FT%TZ)` immediately before rollout.
 Identify the sole new backend pod and UID and initialize once it is running.
 Use the same context, script and window ID throughout.
 
 ```bash
-window=$(bash scripts/export-bulk-window.sh --init "$KUBE_CONTEXT" "$pod" "$uid" "$start")
+window=$(bash scripts/export-bulk-window.sh --init "$KUBE_CONTEXT" "$pod" "$uid" "$start" "$cutoff")
 bash scripts/export-bulk-window.sh "$KUBE_CONTEXT" "$window"
 bash scripts/export-bulk-window.sh --check "$window" "$job_sha256"
 ```
 
 Initialization binds the private subdirectory to the rollout and process
-series. It rejects a process that predates the start. Schedule the second
+series. It rejects a process that predates the start, a cutoff different
+from the approved value or more than 26 hours remaining. Schedule the second
 command every 10 seconds. A nonblocking workstation flock covers the whole
 poll. The remote helper has a 6 s watchdog, kubectl has a 7 s deadline and
 the poll times out at 9 s with a 1 s kill grace period. Exit 3 flags overlap,
@@ -199,7 +224,7 @@ Incremental exports publish verified mode-0600 files by SHA-256, skip matching
 files and never delete pod data. A poll rejects an unexpected pod or series,
 disabled capture or a heartbeat older than 90 seconds. The poll lock protects
 cleanup of owned 0600 exporter partials. Exit 4 means stop and revert for
-the 60 GiB free-space floor or 20 GiB window budget. Abort and revert on
+the 50 GiB free-space floor or 10 GiB window budget. Abort and revert on
 permanent gaps, source changes, unresolved poll failures or the deadline.
 Follow the deployment notes for the same revert after success.
 

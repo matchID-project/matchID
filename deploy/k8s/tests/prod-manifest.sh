@@ -20,8 +20,24 @@ if grep -Eq '`(packages/deces-backend/scripts/)?export-bulk-window\.sh ' "$repo_
   echo "Invoke the capture wrapper with bash" >&2
   exit 1
 fi
-cutoff=$(awk '$3 == "BACKEND_CAPTURE_UNTIL" { getline; gsub(/"/, "", $2); print $2 }' "$rendered")
-[[ -n $cutoff && $(date -u -d "$cutoff" +%FT%TZ) == "$cutoff" ]] || { echo "Invalid capture cutoff" >&2; exit 1; }
+cutoff=$(awk '
+  $3 == "BACKEND_CAPTURE_UNTIL" {
+    getline
+    if (NF != 2 || $1 != "value:") { print "invalid"; next }
+    if ($2 ~ /^"[^"]*"$/) $2 = substr($2, 2, length($2) - 2)
+    print $2
+  }
+' "$rendered")
+if [[ $cutoff != 1970-01-01T00:00:00Z ]]; then
+  reference=${CAPTURE_REFERENCE_EPOCH:-$(date -u +%s)}
+  if ! [[ $reference =~ ^[0-9]+$ && $cutoff =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
+     ! deadline=$(date -u -d "$cutoff" +%s 2>/dev/null) ||
+     [[ $(date -u -d "@$deadline" +%FT%TZ) != "$cutoff" ]] ||
+     (( deadline > reference + 26 * 3600 )); then
+    echo "Invalid capture cutoff" >&2
+    exit 1
+  fi
+fi
 awk '
   /^---$/ { backend=0 }
   /^  name: deces-backend$/ { backend=1 }
