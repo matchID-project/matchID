@@ -28,7 +28,7 @@ import { createCsvParser, isBlockJson, readCsvHeaders, resolveCsvDateFormat, res
 
 import timer from './timer';
 import { buildRedisConnectionOptions, getRedisClient } from './redisClient';
-import { bulkCaptureEnabled, captureBlock, fullBulkCapture, recordBulkCompletion, selectBulkCapture, type BulkCaptureOptions } from './bulkCapture';
+import { bulkCaptureActive, captureBlock, fullBulkCapture, recordBulkCompletion, selectBulkCapture, type BulkCaptureOptions } from './bulkCapture';
 
 const timerRunBulkRequest = timer(runBulkRequest, 'runBulkRequest', 1);
 const BULK_CHUNK_SIZE = 50;
@@ -406,7 +406,7 @@ const workerChunks = new Worker('chunks', (chunkJob: Job) => runCsvWorker(async 
       esIndex: data.esIndex,
       blockDefault: data.blockDefault,
       mappedJsonHeaders: data.mappedJsonHeaders,
-    }, bulkCaptureEnabled ? {
+    }, bulkCaptureActive() ? {
       selected: data.captureSelected,
       // Older chunks can store these options outside the capture metadata.
       job: () => ({
@@ -532,7 +532,7 @@ export class ProcessStream extends Transform {
     const jobId = `${this.job.id}-${this.batchNumber++}`;
     const chunk = this.batch.map(record => this.toRequest(record));
     const rows = this.batch[this.batch.length - 1].sourceLineNumber;
-    const captureSelected = bulkCaptureEnabled ? selectBulkCapture() : undefined;
+    const captureSelected = selectBulkCapture();
     if (captureSelected && !this.captureJob) {
       const mappedFields = this.inputHeaders.map(column => this.mapField[column])
         .filter(field => validFields.some(known => known === field));
@@ -558,7 +558,7 @@ export class ProcessStream extends Transform {
       esIndex: this.esIndex,
       ...(captureSelected !== undefined && {captureSelected}),
       ...(captureSelected && {captureJob: this.captureJob}),
-      ...(fullBulkCapture && {reportAttempt: true}),
+      ...(captureSelected && fullBulkCapture && {reportAttempt: true}),
     }, {attempts: 2, jobId, priority: this.job.opts.priority});
 
     let records: Record[][];

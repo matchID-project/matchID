@@ -1,5 +1,5 @@
 import type { estypes } from '@elastic/elasticsearch';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { rename, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { BulkCaptureStorage, maxCaptureBytes, maxSegmentBytes } from './bulkCaptureStorage';
@@ -95,14 +95,29 @@ const boundedInteger = (value: string | undefined, fallback: number, max: number
 
 const directory = process.env.BACKEND_BULK_CAPTURE_DIR;
 const until = process.env.BACKEND_CAPTURE_UNTIL;
+const maxDurationMs = 26 * 60 * 60 * 1000;
+const started = process.hrtime.bigint();
+const startup = Date.now();
+const elapsedMs = () => Number((process.hrtime.bigint() - started) / 1_000_000n);
 const cutoff = Date.parse(until);
-const configured = directory && isAbsolute(directory) && Number.isFinite(cutoff) &&
-  new Date(cutoff).toISOString() === until.replace(/(:\d\d)Z$/, '$1.000Z') && Date.now() < cutoff;
+const duration = cutoff - startup;
+const configured = directory && isAbsolute(directory) && until !== '1970-01-01T00:00:00Z' &&
+  duration > 0 && duration <= maxDurationMs && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(until) &&
+  new Date(cutoff).toISOString() === until.replace('Z', '.000Z');
+
+// Either clock can end admission. Neither can reopen it during this process.
+let closed = !configured;
+const active = (now = Date.now(), elapsed = elapsedMs()): boolean => {
+  if (now >= cutoff || elapsed >= duration) closed = true;
+  return !closed;
+};
 const ratio = Number(process.env.BACKEND_BULK_CAPTURE_RATIO);
 export const bulkCaptureEnabled = Boolean(configured && ratio > 0 && ratio <= 1);
 export const fullBulkCapture = bulkCaptureEnabled && ratio === 1;
 const searchRatio = Number(process.env.BACKEND_SEARCH_CAPTURE_RATIO);
 export const searchCaptureEnabled = Boolean(configured && searchRatio > 0 && searchRatio <= 1);
+export const searchCaptureActive = (): boolean => searchCaptureEnabled && !closed && active();
+export const bulkCaptureActive = (): boolean => bulkCaptureEnabled && !closed && active();
 const maxBytes = Math.min(maxCaptureBytes,
   boundedInteger(process.env.BACKEND_BULK_CAPTURE_MAX_BYTES, maxCaptureBytes, Number.MAX_SAFE_INTEGER, 512));
 const segmentBytes = Math.min(maxBytes,
@@ -119,14 +134,16 @@ const baseCounters = {
   writesOk: 0, writeErrors: 0,
 };
 const counters = {...baseCounters, lostMarkers: 0};
-const search = {...baseCounters, since: new Date(Date.now()).toISOString()};
+const search = {...baseCounters, since: new Date(startup).toISOString()};
 
 // A pod restart can leave sealed files on the same volume. Publish identity
 // atomically at startup and only renew it after a successful maintenance tick.
 const heartbeat = async (): Promise<void> => {
-  if (!fullBulkCapture || !searchCaptureEnabled || searchRatio !== 1 || Date.now() >= cutoff) return;
+  const now = Date.now();
+  const elapsed = elapsedMs();
+  if (!fullBulkCapture || !searchCaptureEnabled || searchRatio !== 1 || !active(now, elapsed)) return;
   const path = join(directory, '.heartbeat');
-  const data = {series, since: search.since, until, at: new Date(Date.now()).toISOString(), pid: process.pid};
+  const data = {series, since: search.since, until, at: new Date(now).toISOString(), elapsedMs: elapsed, pid: process.pid};
   await writeFile(path + '.new', JSON.stringify(data), {mode: 0o600});
   await rename(path + '.new', path);
 };
@@ -142,13 +159,14 @@ let queuedBytes = 0;
 let markersPending = 0;
 let recordSeq = 0;
 
-export const selectBulkCapture = (): boolean => Date.now() < cutoff && (ratio === 1 || Math.random() < ratio);
+const selectedByRatio = () => ratio === 1 || Math.random() < ratio;
+export const selectBulkCapture = (): boolean | undefined => bulkCaptureActive() ? selectedByRatio() : undefined;
 
 export const sampleBulkCapture = (selected?: boolean): boolean => {
-  if (!bulkCaptureEnabled || Date.now() >= cutoff) return false;
+  if (!bulkCaptureActive()) return false;
   counters.eligible++;
   statsDirty = true;
-  if (!(selected ?? selectBulkCapture())) return false;
+  if (!(selected ?? selectedByRatio())) return false;
   counters.sampled++;
   if (pending >= pendingLimit) {
     counters.busySkips++;
@@ -159,10 +177,10 @@ export const sampleBulkCapture = (selected?: boolean): boolean => {
 };
 
 export const recordBulkEngineFailure = (sampled: boolean): void => {
-  if (!bulkCaptureEnabled) return;
+  if (sampled) pending--;
+  if (!bulkCaptureActive()) return;
   counters.engineFailures++;
   statsDirty = true;
-  if (sampled) pending--;
 };
 
 // Only an encoded line crosses the asynchronous boundary. Never close over a
@@ -213,7 +231,8 @@ const writeStats = (): void => {
   // Freeze admissions and completion time at the queue boundary. The FIFO
   // settles earlier disk writes before we read their success/error counts.
   const now = Date.now();
-  const seq = now < cutoff && (statsDirty || searchCaptureEnabled) ? ++recordSeq : undefined;
+  const elapsed = elapsedMs();
+  const seq = active(now, elapsed) && (statsDirty || searchCaptureEnabled) ? ++recordSeq : undefined;
   const snapshot = {...counters};
   const interactive = {...search};
   writes = writes.then(async () => {
@@ -223,30 +242,33 @@ const writeStats = (): void => {
         interactive[key] = search[key];
       }
       snapshot.lostMarkers = counters.lostMarkers;
-      const line = JSON.stringify({v: 2, type: 'stats', at: new Date(now).toISOString(), series, recordSeq: seq, ...snapshot,
+      const line = JSON.stringify({v: 2, type: 'stats', at: new Date(now).toISOString(), elapsedMs: elapsed, series, recordSeq: seq, ...snapshot,
         search: searchCaptureEnabled ? interactive : undefined}) + '\n';
       statsDirty = false;
       try {
         await storage.append(line, Buffer.byteLength(line));
-      } catch {
-        counters.writeErrors++;
-        statsDirty = true;
+      } finally {
+        await storage.seal();
       }
+      await heartbeat();
+    } else {
+      // The final seal follows all admitted data in the FIFO.
+      await storage.seal();
+      if (closed) clearInterval(maintenance);
     }
-    await storage.seal();
-    if (seq) await heartbeat();
   }).catch(() => {
     counters.writeErrors++;
     statsDirty = true;
   }).finally(() => { maintaining = false; });
 };
 
-if (storage) setInterval(writeStats, statsIntervalMs).unref();
+const maintenance = storage && setInterval(writeStats, statsIntervalMs).unref();
 
 export const recordBulkCompletion = (jobId: string, rows: number, singleAttempt: boolean): void => {
-  if (!fullBulkCapture || Date.now() >= cutoff || !/^[a-f0-9]{64}$/.test(jobId) || !rows) return;
+  const now = Date.now();
+  if (!fullBulkCapture || !active(now) || !/^[a-f0-9]{64}$/.test(jobId) || !rows) return;
   statsDirty = true;
-  enqueueLine(JSON.stringify({v: 2, type: 'jobEnd', at: new Date(Date.now()).toISOString(), series, recordSeq: recordSeq + 1,
+  enqueueLine(JSON.stringify({v: 2, type: 'jobEnd', at: new Date(now).toISOString(), series, recordSeq: recordSeq + 1,
     jobId, rows, singleAttempt}) + '\n', 'jobEnd');
 };
 
@@ -283,14 +305,19 @@ interface SearchRecord {
   endpoint: string;
   body: string;
   status: number;
-  hits?: number;
+  hits?: number | null;
+  issuedCursor?: string;
   engineMs: number;
 }
 
+// Scope equality to this random series and let the checker verify the saved
+// request bytes. Never include the response cursor itself in a record.
+const cursorDigest = (id: unknown): string | undefined =>
+  typeof id === 'string' && id.trim() ? createHash('sha256').update(series + '\0' + id).digest('hex') : undefined;
+
 // Admit completed requests only. A slow engine consumes no writer slots.
-export const recordSearch = (read: () => SearchRecord): void => {
-  const at = Date.now();
-  if (!searchCaptureEnabled || at >= cutoff) return;
+export const recordSearch = (read: () => SearchRecord, at = Date.now()): void => {
+  if (!searchCaptureActive() || at >= cutoff) return;
   const seq = ++search.eligible;
   if (searchRatio !== 1 && Math.random() >= searchRatio) return;
   search.sampled++;
@@ -299,14 +326,20 @@ export const recordSearch = (read: () => SearchRecord): void => {
     return;
   }
   try {
-    const {route, method, endpoint, body, status, hits, engineMs} = read();
+    const {route, method, endpoint, body, status, hits, issuedCursor, engineMs} = read();
     if (!status || status >= 400) search.engineFailures++;
     if (body.length + endpoint.length > envelopeBytes) {
       search.oversizeDrops++;
       return;
     }
+    let cursorIn: string | undefined;
+    if (endpoint.split('?')[0] === '/_search/scroll') {
+      cursorIn = cursorDigest(JSON.parse(body)?.scroll_id);
+      if (!cursorIn) throw new Error();
+    }
     const line = JSON.stringify({v: 2, type: 'search', series, recordSeq: recordSeq + 1, seq, at: new Date(at).toISOString(),
-      engine: engineLabel, engineMs, route, method, endpoint, status, hits: countOption(hits), body}) + '\n';
+      engine: engineLabel, engineMs, route, method, endpoint, status, hits: hits === null ? null : countOption(hits),
+      cursorIn, cursorOut: cursorDigest(issuedCursor), body}) + '\n';
     enqueueLine(line, 'search');
   } catch {
     search.representationFailures++;
@@ -322,7 +355,7 @@ export const queueBulkCapture = (
   transportRetries?: number,
 ): void => {
   if (!bulkCaptureEnabled) return;
-  if (Date.now() >= cutoff) {
+  if (!active()) {
     pending--;
     return;
   }

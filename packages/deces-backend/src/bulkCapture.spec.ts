@@ -18,7 +18,7 @@ vi.mock('./elasticsearch', () => ({
 }));
 vi.mock('node:fs/promises', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs/promises')>();
-  return {...fs, readdir: vi.fn(fs.readdir), lstat: vi.fn(fs.lstat)};
+  return {...fs, writeFile: vi.fn(fs.writeFile), readdir: vi.fn(fs.readdir), lstat: vi.fn(fs.lstat)};
 });
 vi.mock('./mail', () => ({sendJobUpdate: vi.fn()}));
 vi.mock('./webhook', () => ({sendWebhook: vi.fn()}));
@@ -57,7 +57,7 @@ beforeEach(async () => {
   vi.useFakeTimers({toFake: ['setInterval', 'clearInterval']});
   directory = await mkdtemp(join(process.cwd(), 'node_modules', '.bulk-capture-'));
   vi.stubEnv('BACKEND_SEARCH_CAPTURE_RATIO', '0');
-  vi.stubEnv('BACKEND_CAPTURE_UNTIL', '2099-01-01T00:00:00Z');
+  vi.stubEnv('BACKEND_CAPTURE_UNTIL', new Date(Date.now() + 3600_000).toISOString().replace(/\.\d+Z$/, 'Z'));
   vi.stubEnv('BACKEND_BULK_CAPTURE_DIR', directory);
   vi.stubEnv('BACKEND_BULK_CAPTURE_RATIO', '1');
   vi.stubEnv('BACKEND_BULK_CAPTURE_MAX_BYTES', undefined);
@@ -493,6 +493,60 @@ describe('bulk search capture', () => {
     expect(JSON.stringify(stats)).not.toContain(marker);
   });
 
+  it('drops new chunk flags after expiry and honors already queued result contracts', async () => {
+    const {ProcessStream} = await import('./processStream');
+    const worker = registerWorker.mock.calls.find(([name]) => name === 'chunks')[1];
+    const attempts: number[] = [];
+    addChunk.mockImplementation((id, data) => ({
+      waitUntilFinished: async () => {
+        vi.spyOn(Date, 'now').mockReturnValue(Date.parse(process.env.BACKEND_CAPTURE_UNTIL));
+        const result = await worker({id, attemptsStarted: 1, data});
+        attempts.push(Array.isArray(result) ? 0 : result.attempt);
+        return result;
+      },
+      remove: vi.fn(),
+    }));
+    backendResponse.mockReturnValueOnce({responses: Array(50).fill(success)}).mockReturnValue({responses: [success]});
+    const stream = new ProcessStream({
+      id: 'expiry', data: {totalRows: 51}, opts: {}, updateProgress: vi.fn(),
+    } as any, {name: 'lastName'});
+    stream.resume();
+    for (let row = 0; row < 50; row++) stream.write({name: marker});
+    stream.end({name: marker});
+    await finished(stream);
+    expect(attempts).toEqual([1, 0]);
+    const next = addChunk.mock.calls[1][1];
+    for (const flag of ['captureSelected', 'captureJob', 'reportAttempt']) expect(flag in next).toBe(false);
+  });
+
+  it.each([false, true])('withholds health on append failure with recovery=%s', async recover => {
+    vi.stubEnv('BACKEND_SEARCH_CAPTURE_RATIO', '1');
+    const {BulkCaptureStorage} = await import('./bulkCaptureStorage');
+    const append = vi.spyOn(BulkCaptureStorage.prototype, 'append');
+    const seal = vi.spyOn(BulkCaptureStorage.prototype, 'seal');
+    append.mockRejectedValueOnce(new Error());
+    if (!recover) append.mockRejectedValueOnce(new Error());
+    const wall = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+    await import('./bulkCapture');
+    const read = async () => JSON.parse(await readFile(join(directory, '.heartbeat'), 'utf8'));
+    await vi.waitFor(async () => expect((await read()).pid).toBe(process.pid));
+    const initial = await read();
+    for (let tick = 1; tick <= 2; tick++) {
+      wall.mockReturnValue(Date.now() + 30_000);
+      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.waitFor(() => expect(seal.mock.settledResults[tick - 1]?.type).toBe('fulfilled'));
+      expect(append.mock.calls.length).toBe(tick);
+      if (tick === 1 || !recover) {
+        expect(vi.mocked(writeFile).mock.calls.length).toBe(1);
+        expect((await read()).at).toBe(initial.at);
+      }
+    }
+    if (recover) {
+      await vi.waitFor(async () => expect((await read()).at).not.toBe(initial.at));
+      expect((await records(true))[0].writeErrors).toBe(1);
+    } else expect((await records(true)).length).toBe(0);
+  });
+
   it('publishes the current series heartbeat and freezes search counters at the seal boundary', async () => {
     vi.stubEnv('BACKEND_SEARCH_CAPTURE_RATIO', '1');
     const {recordSearch} = await import('./bulkCapture');
@@ -507,6 +561,8 @@ describe('bulk search capture', () => {
     submit();
     await vi.waitFor(async () => expect(await records(true)).toHaveLength(2));
     const tick = (await records(true))[1];
+    expect(initial.elapsedMs).toEqual(expect.any(Number));
+    expect(tick.elapsedMs).toBeGreaterThanOrEqual(initial.elapsedMs);
     expect(tick).toMatchObject({type: 'stats', recordSeq: 2, series: initial.series,
       search: {eligible: 1, sampled: 1, writesOk: 1, since: initial.since}});
     await vi.waitFor(async () => expect((await readHeartbeat()).at).not.toBe(initial.at));
@@ -605,6 +661,7 @@ describe('capture segment storage', () => {
       }));
     }
     vi.spyOn(Date, 'now').mockReturnValue(1_800_000_005_000);
+    vi.stubEnv('BACKEND_CAPTURE_UNTIL', '2027-01-15T09:00:00Z');
     const {runBulkRequest} = await import('./runRequest');
     await runBulkRequest(request, undefined, true);
     await vi.waitFor(async () => expect(await records()).toHaveLength(1), {timeout: 5_000});

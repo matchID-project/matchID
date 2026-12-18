@@ -88,7 +88,7 @@ spec:
               mountPath: /data
       containers:
         - name: deces-backend
-          image: matchid/deces-backend:1.0.0-421256
+          image: matchid/deces-backend:1.0.0-cc34e9
           env:
             - name: APP_DNS
               value: deces.matchid.io

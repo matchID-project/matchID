@@ -9,9 +9,9 @@ private_dir() {
   [[ -d $1 && ! -L $1 && -O $1 && $(stat -c %a "$1") == 700 ]]
 }
 private_dir "$base"
-if [[ $# == 5 && $1 == --init ]]; then
+if [[ $# == 6 && $1 == --init ]]; then
   dir=$(mktemp -d "$base/window-XXXXXXXXXXXX")
-  exec node "$scripts/extract-bulk-capture.mjs" --context "$2" --init --pod "$3" --uid "$4" --start "$5" --incremental "$dir"
+  exec node "$scripts/extract-bulk-capture.mjs" --context "$2" --init --pod "$3" --uid "$4" --start "$5" --until "$6" --incremental "$dir"
 fi
 [[ $# -ge 2 && $2 =~ ^window-[a-zA-Z0-9]{12}$ ]]
 dir="$base/$2"
