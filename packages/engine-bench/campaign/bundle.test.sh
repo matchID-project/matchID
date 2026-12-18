@@ -593,14 +593,11 @@ avec_cale_c env S3_PREFIX=campaign-v1 BUNDLE=$W2/bundle-c-x7 timeout 280 "$BUNDL
   --require=c --user-data=c --base-prefix=campaign-v1 > "$W2/run-c-x7.log" 2>&1
 [ $? -ne 0 ] && grep -q 'un seul préfixe' "$W2/run-c-x7.log" && ok "--base-prefix = S3_PREFIX : refusé" || fail "--base-prefix = S3_PREFIX accepté"
 
-# ---- Run K variant (RUN_J_VARIANT=j|k, default j) ---------------------------
-# Run K reuses the Run J harness unchanged on surch 77f8027. These are static
-# checks on bundle.sh: the k pins, prefix and collector, and the unchanged j
-# defaults. No docker, no network, no bundle build here.
-log "Run K variant: RUN_J_VARIANT switch, k pins, collector, j unchanged"
+# ---- Run J variants (RUN_J_VARIANT=j|k|l, default j) ------------------------
+log "Run J variants: switch, K and L pins and collectors, J unchanged"
 grep -q 'RUN_J_VARIANT=${RUN_J_VARIANT:-j}' "$BUNDLE_SH" \
   && ok "RUN_J_VARIANT defaults to j" || fail "RUN_J_VARIANT default missing"
-grep -q 'RUN_J_VARIANT must be j or k' "$BUNDLE_SH" \
+grep -q 'RUN_J_VARIANT must be j, k or l' "$BUNDLE_SH" \
   && ok "invalid RUN_J_VARIANT rejected" || fail "RUN_J_VARIANT guard missing"
 grep -q 'SURCH_IMAGE_COMMIT=77f802709d89fd545f2337d7ede675fd15b5c50c' "$BUNDLE_SH" \
   && ok "Run K surch commit 77f8027 pinned" || fail "Run K commit missing"
@@ -615,6 +612,19 @@ grep -q 'collector-k.json' "$BUNDLE_SH" \
   && grep -q 'output:"tmp/bench-cache/campaign-v1/results-k"' "$BUNDLE_SH" \
   && ok "Run K collector (host bench-engine-2026-12-k, output results-k)" \
   || fail "Run K collector missing"
+grep -q 'SURCH_IMAGE_COMMIT=6f21b856f8303b0fe43ea3657022e32629977cb7' "$BUNDLE_SH" \
+  && ok "Run L surch commit 6f21b85 pinned" || fail "Run L commit missing"
+grep -q 'SURCH_DIGEST=sha256:b5aacb78363de4e66c949b3e6f1591d7b91b16e9751134f16f3f5715b5bb14d9' "$BUNDLE_SH" \
+  && ok "Run L surch digest b5aacb78 pinned" || fail "Run L digest missing"
+grep -q 'H_SURCH_CONFIG=sha256:5c3b6dd37e3cba187fd2c6a72d45213244dea1e9176655d0fc3228ece1bd11de' "$BUNDLE_SH" \
+  && ok "Run L image config 5c3b6dd3 pinned" || fail "Run L config missing"
+grep -q 'S3_PREFIX=campaign-v1-l' "$BUNDLE_SH" \
+  && ok "Run L S3 prefix campaign-v1-l" || fail "Run L prefix missing"
+grep -q 'collector-l.json' "$BUNDLE_SH" \
+  && grep -q 'host:"bench-engine-2026-12-l"' "$BUNDLE_SH" \
+  && grep -q 'output:"tmp/bench-cache/campaign-v1/results-l"' "$BUNDLE_SH" \
+  && ok "Run L collector (host bench-engine-2026-12-l, output results-l)" \
+  || fail "Run L collector missing"
 grep -q 'SURCH_IMAGE_COMMIT=89f893ac80480e250ccfff5be4c553e35f5efb30' "$BUNDLE_SH" \
   && grep -q 'S3_PREFIX=campaign-v1-j' "$BUNDLE_SH" \
   && grep -q 'H_SURCH_CONFIG=sha256:8f35eed2da7402874619cae941757c6598d0fa5a8e5dd0d010f5fbdcc85b250f' "$BUNDLE_SH" \
