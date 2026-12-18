@@ -299,9 +299,30 @@ restore only when that snapshot differs or `FORCE_RESTORE=true`.
 the existing remote dataprep producer, captures the new snapshot metadata, then
 deploys the refreshed snapshot through `overlays/prod/` with the same K8s
 secrets, health checks, certificate wait and S3/New Relic log verification as
-the release workflow. It compares with the latest monthly metadata when
-available, falling back to the latest release metadata, and only forces the ES
-restore when the snapshot name changes.
+the release workflow. It reads the metadata of the latest successful Release
+Prod run (its `release-prod-metadata` artifact, or the annotation of the final
+prod tag created by the same run once the artifact has expired) and dispatches
+a `data_only` release only when the data suffix of the snapshot name changes.
+
+Monthly pauses, without failing, in three cases. Each paused run ends green
+with a warning or error annotation and a "Dataprep Monthly paused" entry in the
+job summary:
+
+- Manual hold: set the repository variable `DATAPREP_MONTHLY_HOLD` to any
+  non-empty value (for example the reason and date). Monthly neither processes
+  nor dispatches until the variable is cleared. The dispatch job checks it
+  again just before dispatching.
+- Rollback hold: when the latest successful Release Prod has
+  `release_kind=rollback`, Monthly does not dispatch newer data over the
+  rollback. It resumes after the next `data_only` or `app_and_data` release,
+  or for a single run dispatched with `resume_after_rollback=true`.
+- Legacy producer: a prod tag without `packages/deces-dataprep/checked-snapshot.sh`
+  and `packages/tools/datagouv-download.sh` receives no new death files and no
+  RGPD opposition updates until an `app_and_data` Release Prod from a commit
+  that contains them.
+
+If neither the artifact nor a tag annotation records the latest release run,
+Monthly also pauses with an error annotation until the next Release Prod.
 
 ## Dev log forwarding
 

@@ -3,6 +3,13 @@ name: Dataprep Monthly
 on:
   # Polls data.gouv every 4 hours. A run with no new data only checks the
   # snapshot catalog: remote-all is skipped and no release is dispatched.
+  # Holds (each run then ends green with a warning or error annotation and a
+  # job summary entry, see deploy/k8s/README.md):
+  # - repository variable DATAPREP_MONTHLY_HOLD set to any non-empty value;
+  # - latest successful Release Prod is a rollback (release_kind=rollback in
+  #   its metadata), until a later data_only or app_and_data release, or a
+  #   manual run with resume_after_rollback=true;
+  # - production tag older than the verified register producer.
   schedule:
     - cron: '3 */4 * * *'
   workflow_dispatch:
@@ -11,6 +18,11 @@ on:
         description: Optional prod tag to refresh
         required: false
         type: string
+      resume_after_rollback:
+        description: Process once even though the latest Release Prod is a rollback
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: dataprep-monthly
@@ -39,17 +51,52 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_PROD_TAG: ${{ inputs.prod_tag }}
+          INPUT_RESUME_AFTER_ROLLBACK: ${{ inputs.resume_after_rollback }}
+          MONTHLY_HOLD: ${{ vars.DATAPREP_MONTHLY_HOLD }}
         run: |
           set -euo pipefail
+          # A pause is not a failure: annotate it and write it to the job
+          # summary so that it stays visible without alerting every 4 hours.
+          pause() {
+            echo "::$1::$2"
+            printf '### Dataprep Monthly paused\n\n%s\n' "$2" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            exit 0
+          }
+          if [[ -n ${MONTHLY_HOLD:-} ]]; then
+            pause warning "Repository variable DATAPREP_MONTHLY_HOLD is set: no data refresh and no release dispatch. Clear the variable to resume."
+          fi
           # Only a successful release describes what production serves.
           release=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release-prod.yml/runs?status=success&per_page=50" |
             jq -er '.workflow_runs | max_by(.updated_at) | select(.id and .run_attempt) | "\(.id) \(.run_attempt)"')
           read -r run attempt <<< "$release"
-          gh run download "$run" -n release-prod-metadata -D .release
-          tag=$(sed -n 's/^prod_tag=//p' .release/release-prod-metadata.txt)
-          previous=$(sed -n 's/^snapshot_name=//p' .release/release-prod-metadata.txt)
+          metadata=.release/release-prod-metadata.txt
+          if ! gh run download "$run" -n release-prod-metadata -D .release; then
+            # Artifacts expire. The final prod tag annotation carries the same
+            # metadata, including the run that created it.
+            echo "::warning::Release metadata artifact of run $run is unavailable; reading the prod tag annotation"
+            found=
+            while IFS= read -r candidate; do
+              if git tag -l --format='%(contents)' "$candidate" | grep -Fxq "workflow_run_id=$run"; then
+                found=$candidate
+                break
+              fi
+            done < <(git tag -l 'v[0-9]*' --sort=-creatordate | head -n 100)
+            if [[ -z $found ]]; then
+              pause error "No metadata for the latest successful Release Prod run $run: its artifact is unavailable and no prod tag annotation records it. Prod receives no new data until a Release Prod publishes metadata."
+            fi
+            mkdir -p .release
+            git tag -l --format='%(contents)' "$found" > "$metadata"
+            [[ $(sed -n 's/^prod_tag=//p' "$metadata") == "$found" ]]
+          fi
+          tag=$(sed -n 's/^prod_tag=//p' "$metadata")
+          previous=$(sed -n 's/^snapshot_name=//p' "$metadata")
+          kind=$(sed -n 's/^release_kind=//p' "$metadata")
           [[ $tag =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+$ ]]
           [[ $previous =~ ^esdata_[0-9a-f]{8}_[0-9a-f]{8}$ ]]
+          # A rollback is a deliberate choice of older data. Do not undo it.
+          if [[ $kind == rollback && ${INPUT_RESUME_AFTER_ROLLBACK:-false} != true ]]; then
+            pause warning "Production was rolled back to $previous by Release Prod run $run. Monthly holds until a data_only or app_and_data Release Prod, or a manual Monthly run with resume_after_rollback=true."
+          fi
           selected=${INPUT_PROD_TAG:-$tag}
           [[ $selected =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+$ ]]
           sha=$(git rev-parse "refs/tags/$selected^{commit}")
@@ -58,8 +105,7 @@ jobs:
           # Resume polling after an app_and_data release with the safe producer.
           if ! git cat-file -e "$sha:packages/deces-dataprep/checked-snapshot.sh" 2>/dev/null ||
              ! git cat-file -e "$sha:packages/tools/datagouv-download.sh" 2>/dev/null; then
-            echo "::warning::Skipping legacy producer $selected until a verified producer is released"
-            exit 0
+            pause error "Production tag $selected predates the verified register producer. Prod receives no new death files and no new RGPD opposition updates until an app_and_data Release Prod from a commit that contains packages/deces-dataprep/checked-snapshot.sh and packages/tools/datagouv-download.sh."
           fi
           {
             echo "supported=true"
@@ -363,12 +409,17 @@ jobs:
           SOURCE_ATTEMPT: ${{ needs.production.outputs.source_attempt }}
           PREVIOUS_SNAPSHOT_NAME: ${{ needs.production.outputs.previous_snapshot_name }}
           GH_REPO: ${{ github.repository }}
+          MONTHLY_HOLD: ${{ vars.DATAPREP_MONTHLY_HOLD }}
           PROD_TAG: ${{ needs.dataprep-monthly.outputs.prod_tag }}
           SNAPSHOT_NAME: ${{ needs.dataprep-monthly.outputs.snapshot_name }}
         run: |
           set -euo pipefail
           [[ $PREVIOUS_SNAPSHOT_NAME =~ ^esdata_[0-9a-f]{8}_([0-9a-f]{8})$ &&
              ${BASH_REMATCH[1]} != "$DATA_VERSION" && $SNAPSHOT_NAME == "esdata_${DATAPREP_VERSION}_${DATA_VERSION}" ]]
+          if [[ -n ${MONTHLY_HOLD:-} ]]; then
+            echo "::warning::DATAPREP_MONTHLY_HOLD was set during dataprep. Release not dispatched."
+            exit 0
+          fi
           latest=$(gh api "repos/$GH_REPO/actions/workflows/release-prod.yml/runs?status=success&per_page=50" |
             jq -er '.workflow_runs | max_by(.updated_at) | select(.id and .run_attempt) | "\(.id) \(.run_attempt)"')
           if [[ $latest != "$SOURCE_RUN $SOURCE_ATTEMPT" ]]; then
