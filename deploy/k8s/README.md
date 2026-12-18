@@ -395,14 +395,60 @@ Aligned with the poc-k8s intake (`requests/matchid.md`) :
 Totals : **425m / 2300m CPU, 864Mi / 1856Mi RAM**. Quota tuning per
 overlay is part of M1 (see `K8S_READINESS_AUDIT.md`).
 
-## Bulk-match replay capture
+## Bulk-match and interactive replay capture
 
 The base backend Deployment mounts a dedicated `emptyDir` at
 `/var/run/matchid/bulk-capture` with a `64Mi` size limit. The mount is present
-only in the backend container. The production overlay sets
-`BACKEND_BULK_CAPTURE_RATIO=0` and leaves `BACKEND_BULK_CAPTURE_DIR` unset.
-To collect an authorized sample, configure the mount path as
-`BACKEND_BULK_CAPTURE_DIR` and set a nonzero ratio in the target Deployment.
+only in the backend container. During the authorized production window the
+overlay sets `BACKEND_BULK_CAPTURE_DIR` to that mount, `BACKEND_BULK_CAPTURE_RATIO=1`,
+`BACKEND_SEARCH_CAPTURE_RATIO=1` and `BACKEND_BULK_CAPTURE_ENVELOPE_BYTES=262144`.
+Both streams contain personal data. Never display the bodies. At merge replace
+the disabled `1970-01-01T00:00:00Z` sentinel for `BACKEND_CAPTURE_UNTIL` in
+`overlays/prod/deces-backend.prod.yaml` with the approved UTC merge time plus
+26 hours. Save the exact value as `cutoff` in `YYYY-MM-DDTHH:MM:SSZ` format.
+Run `bash deploy/k8s/tests/prod-manifest.sh` at merge. CI uses current UTC
+and rejects deadlines beyond 26 hours. Missing, invalid, expired or more
+distant values disable backend admission. Expiry on either the UTC or
+monotonic clock closes both streams for that process.
+Squash the window into one commit. Record `start=$(date -u +%FT%TZ)` immediately
+before rollout. Once the sole new backend is running, verify its image and
+supply its name and UID from that rollout. Require at least 60 GiB free on
+the designated private workstation filesystem before initialization.
+
+```bash
+script=packages/deces-backend/scripts/export-bulk-window.sh
+context=poc-979c11ad-9f84-4847-a334-c42a5e797976
+window=$(bash "$script" --init "$context" "$pod" "$uid" "$start" "$cutoff") || exit $?
+bash "$script" "$context" "$window"
+bash "$script" --check "$window"
+bash "$script" --check "$window" "$job_sha256"
+```
+
+Initialize once and poll every 10 seconds. Initialization binds the private
+0700 directory to the context, pod UID, start, cutoff and process series.
+The approved cutoff must match the pod and have at most 26 hours remaining.
+Polls require both ratios at 1 and a live heartbeat at most 90 seconds old.
+The poll lock covers both streams and cleanup of abandoned private exporter
+partials. Keep files at 0600. Check exit 2 means discovery or incomplete
+coverage. Independently confirm the successful client download and its job
+SHA-256. Require targeted exit 0, `missingRecords=0`, `missing=0` and
+`hourComplete=1`. CSV retries disqualify the job. Review the 60 minute
+counts, loss counters, poll results and pod restarts. Retain the entire
+series for scroll setup before the measured hour. An unresolved cursor,
+inconsistent clocks or a snapshot gap over 90 seconds prevents certification.
+
+**Stop and revert** immediately on poll exit 4 (50 GiB free-space floor or
+10 GiB window budget), a permanent gap, rollout mismatch, stale heartbeat,
+disabled capture or the deadline. Investigate poll exit 1 (failure) or 3
+(overlap or delay) immediately. Abort if continuity cannot be established.
+Never extend the cutoff to compensate. On success or abort, stop the timer,
+wait for the service to finish and recheck any successful target. Revert the
+squashed window commit on a branch from main, merge and release through
+`app_and_data` with the verified served snapshot. Verify bulk ratio 0 and
+absent search ratio, directory, cutoff and envelope overrides. Stopping the
+timer alone leaves capture active until the cutoff. Preserve verified files
+only under the authorized private retention policy.
+
 The default and maximum application byte budget is 29 MiB per pod. The writer
 reserves 16 MiB for 4 KiB block rounding across up to 4,096 files, 1 MiB for
 directory overhead, and 2 MiB for reader headroom. Segments are at most 1 MiB

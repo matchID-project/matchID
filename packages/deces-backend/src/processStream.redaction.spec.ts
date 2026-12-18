@@ -13,6 +13,7 @@ import type { JobsOptions, MinimalQueue } from 'bullmq';
 import iconv from 'iconv-lite';
 import supertest from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as capture from './bulkCapture';
 import { app } from './server';
 import { createCsvFileReconciler } from './processStream';
 import { sendJobUpdate } from './mail';
@@ -763,6 +764,19 @@ describe('CSV worker error redaction', () => {
     }
     expect(JSON.parse(persisted)).toMatchObject({csvOutcome: 'cancelled'});
     expect(postWebhook.mock.calls.map(([, payload]) => payload.event)).toEqual(['started']);
+  });
+
+  it.each([true, false])('requires a terminal claim for capture with cancellation during cleanup = %s', async cancel => {
+    const completed = vi.spyOn(capture, 'recordBulkCompletion');
+    await upload('firstName\nAri\n');
+    const remove = fs.promises.rm;
+    vi.spyOn(fs.promises, 'rm').mockImplementationOnce(async (path, options) => {
+      if (cancel) persisted = JSON.stringify({...JSON.parse(persisted), cancelled: true, csvOutcome: 'cancelled'});
+      await remove(path, options);
+    });
+    await parent.waitUntilFinished(undefined);
+    expect(JSON.parse(persisted).csvOutcome).toBe(cancel ? 'cancelled' : 'completed');
+    expect(completed).toHaveBeenCalledTimes(cancel ? 0 : 1);
   });
 
   it('removes the upload after a confirmed enqueue rejection', async () => {
