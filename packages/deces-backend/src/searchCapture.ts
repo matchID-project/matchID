@@ -2,7 +2,7 @@ import type { Client } from '@elastic/elasticsearch';
 import { UndiciConnection, type ConnectionRequestOptions, type ConnectionRequestOptionsAsStream,
   type ConnectionRequestParams, type ConnectionRequestResponse, type ConnectionRequestResponseAsStream } from '@elastic/transport';
 import { performance } from 'node:perf_hooks';
-import { recordSearch, searchCaptureActive } from './bulkCapture';
+import { recordSearch, searchCaptureActive, trackScroll } from './bulkCapture';
 
 // Only pass a matched Express template to the client, never the URL or request.
 export const searchOptions = (route?: string): [{context: {captureRoute: string}}] | [] =>
@@ -68,12 +68,14 @@ class CaptureConnection extends UndiciConnection {
   async request(params: ConnectionRequestParams, options: ConnectionRequestOptions): Promise<ConnectionRequestResponse | ConnectionRequestResponseAsStream> {
     const route = options.context?.captureRoute;
     if (!route || 'asStream' in options || !searchCaptureActive()) return super.request(params, options);
+    const finishScroll = params.path === '/_search/scroll' ? trackScroll(params.body) : undefined;
     const start = performance.now();
     let response: ConnectionRequestResponse;
     try {
       response = await super.request(params, options);
       return response;
     } finally {
+      finishScroll?.();
       if (searchCaptureActive()) settle(params, route, performance.now() - start, response);
     }
   }

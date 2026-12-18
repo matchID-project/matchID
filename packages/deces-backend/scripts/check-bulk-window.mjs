@@ -13,7 +13,7 @@ const count = value => {
 };
 const time = value => count(Date.parse(value));
 
-function checkHour(job, ticks, searches, missingRecords, history) {
+function checkHour(job, ticks, searches, missingRecords, verifiedThrough) {
   if (!ticks.length) {
     console.log('snapshots=0 hourComplete=0');
     return false;
@@ -23,7 +23,9 @@ function checkHour(job, ticks, searches, missingRecords, history) {
   const start = Math.max(since, Math.floor((job.start + job.last - hour) / 2));
   const end = start + hour;
   const before = ticks.filter(s => s.at < start).at(-1);
-  const after = ticks.find(s => s.at >= end);
+  // A continuation can start inside the hour and settle after it. Wait
+  // for the first idle snapshot so its outcome is included in the evidence.
+  const after = ticks.find(s => s.at >= end && s.search.scrollInFlight === 0);
   const latest = after ?? ticks.at(-1);
   if (after && !clocksAgree(after.at - (before?.at ?? since), after.elapsedMs - (before?.elapsedMs ?? 0))) {
     throw new Error();
@@ -60,7 +62,8 @@ function checkHour(job, ticks, searches, missingRecords, history) {
   }
   // Hourly deltas exclude setup. Require every admission since startup,
   // including a trailing loss with no subsequent sequence to expose it.
-  if (latest.search.writesOk !== high || history.contiguous < high || history.uncertain) {
+  if (latest.search.writesOk !== high || verifiedThrough < high || latest.search.scrollOverlap !== 0 ||
+      (latest.at >= end && latest.search.scrollInFlight !== 0)) {
     console.log('incompleteInteractive=1');
     clean = false;
   }
@@ -69,22 +72,25 @@ function checkHour(job, ticks, searches, missingRecords, history) {
   return complete;
 }
 
-// Walk the whole series in FIFO order. A successful page consumes one live
-// cursor and may issue the same ID again or rotate it. Never infer a link
-// from route or adjacency, including when setup predates the measured hour.
-function verifyScrolls(ordered) {
+// Return the last verified sequence so later uncertainty cannot invalidate
+// an earlier snapshot. Include all setup from the start of the series.
+function verifyScrolls(ordered, limit) {
   const live = new Map();
+  const lastEnd = new Map();
   let previous = 0;
   for (const [seq, {at, engineMs, status, cursorIn, cursorOut}] of ordered) {
     // Stop at the first gap. No live mapping can cross an unseen page.
-    if (seq !== previous + 1) break;
-    previous = seq;
-    // A connection or response read failure may have advanced the engine.
-    // Only a later attempt relying on that cursor makes replay incomplete.
-    if (cursorIn && live.has(cursorIn)) {
-      if (live.get(cursorIn) === null) return {contiguous: previous, uncertain: true};
-      if (status === 0) live.set(cursorIn, null);
+    if (seq > limit || seq !== previous + 1) break;
+    if (cursorIn) {
+      // Completion order can reverse start order. Check every attempt,
+      // even if a success already rotated the input out of the live map.
+      const end = lastEnd.get(cursorIn) ?? 0;
+      if (end > at - engineMs + 1 || live.get(cursorIn) === null) break;
+      lastEnd.set(cursorIn, Math.max(end, at));
+      // A failed read may have advanced the engine. Reject dependent reuse.
+      if (status === 0 && live.has(cursorIn)) live.set(cursorIn, null);
     }
+    previous = seq;
     if (status < 200 || status >= 300) continue;
     if (cursorIn) {
       if (!live.has(cursorIn) || live.get(cursorIn) > at - engineMs + 1) return false;
@@ -95,21 +101,17 @@ function verifyScrolls(ordered) {
       live.set(cursorOut, at);
     }
   }
-  return {contiguous: previous, uncertain: false};
+  return previous;
 }
 
 // Compare each snapshot with the records ahead of it in the writer FIFO.
 // The bulk stream can have calls in flight. Interactive admission is at settlement.
 function verifyCounters(stats, searches, batches, missingRecords) {
   const ordered = [...searches].sort((a, b) => a[1].recordSeq - b[1].recordSeq);
-  const history = verifyScrolls(ordered);
-  if (!history) {
-    console.error('invalidInteractive=1');
-    throw new Error();
-  }
   batches.sort((a, b) => a - b);
   stats.sort((a, b) => a.recordSeq - b.recordSeq);
   let previous;
+  let limit = Infinity;
   let lastSeq = 0;
   const since = stats.length ? time(stats[0].search.since) : 0;
   let written = 0;
@@ -129,6 +131,14 @@ function verifyCounters(stats, searches, batches, missingRecords) {
           current.engineFailures > current.eligible) throw new Error();
     }
     const s = tick.search;
+    // Older snapshots lack both fields and cannot establish an idle close.
+    if (s.scrollOverlap !== undefined || s.scrollInFlight !== undefined || previous?.search.scrollOverlap !== undefined) {
+      count(s.scrollInFlight);
+      if (count(s.scrollOverlap) < (previous?.search.scrollOverlap ?? 0)) throw new Error();
+    }
+    // A known race can itself cause a broken chain, even within the 1 ms
+    // tolerance. Only earlier snapshots can still certify a cursor history.
+    if (s.scrollOverlap > 0 && limit === Infinity) limit = previous?.search.eligible ?? 0;
     if (s.writesOk + s.busySkips + s.oversizeDrops + s.representationFailures + s.writeErrors !== s.eligible) throw new Error();
     while (written < ordered.length && ordered[written][1].recordSeq < tick.recordSeq) {
       const [seq] = ordered[written++];
@@ -145,7 +155,12 @@ function verifyCounters(stats, searches, batches, missingRecords) {
     if (seq <= lastSeq) throw new Error();
     lastSeq = seq;
   }
-  return history;
+  const verifiedThrough = verifyScrolls(ordered, limit);
+  if (verifiedThrough === false) {
+    console.error('invalidInteractive=1');
+    throw new Error();
+  }
+  return verifiedThrough;
 }
 
 // File order is arbitrary. A successful pipeline supplies the exact row count,
@@ -228,7 +243,7 @@ async function check(directory, windowId, target) {
     latest = Math.max(latest, at);
   }
   const missingRecords = highest - sequences.size;
-  const history = verifyCounters(stats, searches, bulk, missingRecords);
+  const verifiedThrough = verifyCounters(stats, searches, bulk, missingRecords);
   console.log(`missingRecords=${missingRecords}`);
   let complete = 0;
   let selected;
@@ -243,7 +258,7 @@ async function check(directory, windowId, target) {
   }
   console.log(`jobs=${jobs.size} complete=${complete}`);
   if (selected) console.log(`selectedSha256=${selected.sha256}`);
-  if (!selected || !checkHour(selected, stats, searches, missingRecords, history) || !target) process.exitCode = 2;
+  if (!selected || !checkHour(selected, stats, searches, missingRecords, verifiedThrough) || !target) process.exitCode = 2;
 }
 
 check(...process.argv.slice(2)).catch(() => { process.exitCode = 1; });

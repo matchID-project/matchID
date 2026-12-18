@@ -141,9 +141,12 @@ a segment lost before discovery visible once a later record exports.
   the next stats record includes counters accrued during the outage.
   With interactive capture enabled, snapshots include separate `search`
   counters and process start time every 30 seconds, even in quiet periods.
-  Snapshots and the private heartbeat include monotonic `elapsedMs` since
-  startup. After publishing startup identity the writer renews health only
-  when both the stats append and seal succeed.
+  The `search` counters and private heartbeat include `scrollInFlight` for
+  pending continuations and cumulative `scrollOverlap` for attempts that
+  started while the same input cursor was in use. Both snapshots and the
+  heartbeat include monotonic `elapsedMs` since startup. After publishing
+  startup identity the writer renews health only when both the stats append
+  and seal succeed.
 
 For the temporary window, the workstation checker verifies the requested job
 and rejects mixed process series and gaps in exported records since startup.
@@ -155,9 +158,11 @@ requires every interactive attempt from process startup through the closing
 snapshot. Any admission loss or search sequence gap in that interval makes
 the series incomplete, even if only fresh searches open after the gap.
 This conservative rule protects setup pages before the measured hour.
-Failed attempts with records still count. A missing closing snapshot also
-prevents confirmation. The checker
-allows 1 ms for timestamp rounding in writer order. It rejects snapshot gaps
+Failed attempts with records still count. The first snapshot at or after
+hour end with zero pending continuations closes the hour. Until then the
+hour stays incomplete. Older snapshots without scroll counters cannot
+establish closure. The checker allows 1 ms for timestamp rounding in writer
+order. It rejects snapshot gaps
 over 90 seconds from startup onward and clock drift over 2 seconds plus 1%
 of monotonic elapsed time, both between snapshots and since startup.
 
@@ -169,11 +174,14 @@ the matching `cursorIn`, substitute that engine's cursor and register the new
 `cursorOut`, including rotations. Retain and replay any earlier setup from the
 same series before measuring. A continuation with status 0 has no complete
 response. The engine may have advanced even if the connection failed while
-reading an HTTP 200 response. Any later use of that cursor, including a
-successful retry with an unchanged ID, makes the history incomplete.
-Both this dependency and interactive loss produce `incompleteInteractive=1`
-and exit 2 on a targeted check. Missing, overlapping or ambiguous chains fail
-with `invalidInteractive=1` in the direct checker. Compare the paired benchmark results and
+reading an HTTP 200 response. Reuse of that cursor through the closing
+snapshot makes the history incomplete. Concurrent use of the same input
+cursor also prevents certification, regardless of completion order or
+rotation. The checker compares recorded intervals with 1 ms tolerance and
+requires a zero cumulative overlap count. These cases and interactive loss
+produce `incompleteInteractive=1` and exit 2 on a targeted check. Missing or
+ambiguous chains fail with `invalidInteractive=1` in the direct checker.
+Compare the paired benchmark results and
 compare bench Elasticsearch with the captured production Elasticsearch metrics
 to check representativeness.
 

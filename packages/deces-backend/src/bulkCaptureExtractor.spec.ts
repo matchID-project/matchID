@@ -34,7 +34,8 @@ const bind = async (settings = binding) => {
 const counters = {eligible: 1, sampled: 1, writesOk: 1, busySkips: 0, oversizeDrops: 0, engineFailures: 0, representationFailures: 0, writeErrors: 0};
 const heartbeat = (minute: number, eligible: number, recordSeq: number, busySkips = 0) => JSON.stringify({
   v: 2, type: 'stats', series: 'one', recordSeq, lostMarkers: 0, elapsedMs: minute * 60_000, at: at(minute), ...counters,
-  search: {...counters, since: at(0), eligible, sampled: eligible, writesOk: eligible - busySkips, busySkips},
+  search: {...counters, since: at(0), eligible, sampled: eligible, writesOk: eligible - busySkips, busySkips,
+    scrollOverlap: 0, scrollInFlight: 0},
 }) + '\n';
 const interactive = (minute: number, seq: number, recordSeq: number) => JSON.stringify({
   v: 2, type: 'search', series: 'one', recordSeq, seq, at: at(minute), body: JSON.stringify({query: marker}),
@@ -402,11 +403,76 @@ it('ignores interactive loss after the closing snapshot', async () => {
   expect((await check()).stdout).toContain('hourComplete=1');
 });
 
+const incomplete = {code: 2, stdout: expect.stringMatching(/incompleteInteractive=1\nhourComplete=0/), stderr: ''};
+
+it.each([
+  ['success first, stable', 'a', false], ['success first, rotated', 'b', false],
+  ['timeout first, stable', 'a', true], ['timeout first, rotated', 'b', true],
+] as const)('rejects overlapping attempts offline with %s', async (_label, next, timeoutFirst) => {
+  const timeout = {...page('a', 'a', 21), status: 0, cursorOut: undefined, engineMs: 30_000};
+  const success = {...page('a', next, 21), engineMs: 40};
+  // Both finish before the same tick. Leave the live overlap counter zero.
+  const [first, last] = timeoutFirst ? [timeout, success] : [success, timeout];
+  await writeWindow({scrolls: [openScroll('a', 20), {...first, at: at(21 - 20 / 60_000)}, last]});
+  await expect(check()).rejects.toMatchObject(incomplete);
+  const runWindow = await wrapper();
+  await expect(runWindow('--check', windowId, jobHash)).rejects.toMatchObject(incomplete);
+});
+
+it.each(['a', 'b'])('rejects a sticky overlap from setup within 1 ms when the first page issues %s', async next => {
+  await writeWindow({scrolls: [openScroll('a', 2), page('a', next, 3), page('a', 'a', 3), {minute: 11}],
+    change: entries => {
+      for (const entry of entries) if (entry.elapsedMs >= 180_000) entry.search.scrollOverlap = 1;
+    }});
+  await expect(check()).rejects.toMatchObject(incomplete);
+});
+
+it('keeps an hour incomplete without scroll counters', async () => {
+  await writeWindow({change: entries => {
+    for (const entry of entries) if (entry.type === 'stats') {
+      delete entry.search.scrollInFlight;
+      delete entry.search.scrollOverlap;
+    }
+  }});
+  await expect(check()).rejects.toMatchObject(incomplete);
+});
+
+it('waits for a pending continuation and accepts an unused timeout after settlement', async () => {
+  let lastSeq: number;
+  await writeWindow({scrolls: [openScroll('a', 69)], change: entries => {
+    lastSeq = entries.length;
+    entries[lastSeq - 1].search.scrollInFlight = 1;
+  }});
+  const runWindow = await wrapper();
+  await expect(check()).rejects.toMatchObject(incomplete);
+  await expect(runWindow('--check', windowId, jobHash)).rejects.toMatchObject(incomplete);
+  await saveSeries([{...JSON.parse(interactive(70.1, 2, lastSeq + 1)), ...page('a', 'a', 71),
+    status: 0, cursorOut: undefined, engineMs: 30_000}, JSON.parse(heartbeat(71, 2, lastSeq + 2))]);
+  expect((await check()).stdout).toContain('hourComplete=1');
+  expect((await runWindow('--check', windowId, jobHash)).stdout).toContain('hourComplete=1');
+});
+
+it('ignores unrelated timeout and reuse after the closing snapshot', async () => {
+  await writeWindow({scrolls: [{minute: 11}], change: entries => {
+    const later = [openScroll('a', 71), {...page('a', 'a', 71), status: 0, cursorOut: undefined}, page('a', 'a', 71)];
+    later.forEach((entry, i) => entries.push({...JSON.parse(interactive(70 + (i + 1) / 60, i + 2, 0)), ...entry}));
+    entries.push(JSON.parse(heartbeat(71, 4, 0)));
+  }});
+  expect((await check()).stdout).toContain('hourComplete=1');
+  const runWindow = await wrapper();
+  expect((await runWindow('--check', windowId, jobHash)).stdout).toContain('hourComplete=1');
+});
+
+it.each([1, 2])('checks the offline tolerance for successes overlapping by %i ms', async ms => {
+  await writeWindow({scrolls: [openScroll('a', 2), page('a', 'a', 11), {...page('a', 'c', 12), engineMs: 60_000 + ms}]});
+  if (ms === 1) expect((await check()).stdout).toContain('hourComplete=1');
+  else await expect(check()).rejects.toMatchObject(incomplete);
+});
+
 it.each([
   ['origin before rollout', [page('a', 'b', 11)]],
   ['ambiguous origin', [openScroll('a', 2), openScroll('a', 3), page('a', 'b', 11)]],
   ['reused rotated cursor', [openScroll('a', 2), page('a', 'b', 11), page('a', 'c', 12)]],
-  ['overlapping reuse', [openScroll('a', 2), page('a', 'a', 11), {...page('a', 'c', 12), engineMs: 61_000}]],
   ['future origin', [page('a', 'b', 11), openScroll('a', 12)]],
   ['missing cursor', [{endpoint: '/_search/scroll', minute: 11}]],
   ['empty cursor', [openScroll(' ', 2), page(' ', 'b', 11)]],
@@ -485,7 +551,7 @@ const wrapper = async () => {
   });
 };
 
-it.each(['clean', 'dropped page', 'fresh opening after loss', 'failure before advance', 'broken HTTP 200 read'])(
+it.each(['clean', 'dropped page', 'fresh opening after loss', 'failure before advance', 'broken HTTP 200 read', 'pending overlap'])(
   'checks stable cursor history with %s', async scenario => {
     vi.resetModules();
     vi.useFakeTimers({toFake: ['setInterval', 'clearInterval']});
@@ -518,17 +584,18 @@ it.each(['clean', 'dropped page', 'fresh opening after loss', 'failure before ad
     const client = getClient();
     const options = {context: {captureRoute: 'GET /deces/api/v1/search'}};
     const open = () => client.search({index: 'deces', scroll: '1m', query: {match_all: {}}}, options);
-    const next = () => client.scroll({scroll_id: 'stable', scroll: '1m'}, options);
+    const next = (id = 'stable') => client.scroll({scroll_id: id, scroll: '1m'}, options);
     const loss = scenario === 'dropped page' || scenario === 'fresh opening after loss';
-    const retry = !loss && scenario !== 'clean';
+    const overlap = scenario === 'pending overlap';
+    const retry = !loss && !overlap && scenario !== 'clean';
     let attempts = 0;
     let advances = 0;
     const connection = client.connectionPool.connections[0] as import('@elastic/transport').UndiciConnection;
-    vi.spyOn(connection.pool, 'request').mockImplementation((): any => {
+    const send = vi.spyOn(connection.pool, 'request').mockImplementation((): any => {
       attempts++;
       if (attempts === 2 && scenario === 'failure before advance') throw new Error('unavailable');
       advances++;
-      const fresh = scenario === 'fresh opening after loss' && attempts === 3;
+      const fresh = (scenario === 'fresh opening after loss' && attempts === 3) || (overlap && seconds >= 4171);
       const body = attempts === 2 && scenario === 'broken HTTP 200 read'
         ? new Readable({read() { this.destroy(new Error('interrupted')); }})
         : Readable.from([JSON.stringify({_scroll_id: fresh ? 'fresh' : 'stable'})]);
@@ -567,6 +634,25 @@ it.each(['clean', 'dropped page', 'fresh opening after loss', 'failure before ad
     writer.queueBulkCapture('{}\n{}\n', {responses: []} as any,
       () => ({job: {chunkId: jobHash + '-0', attempt: 1}, rows: [{}]}), Date.now(), 0, 0);
     writer.recordBulkCompletion(jobHash, 1, true);
+    if (overlap) {
+      await tick(4170);
+      seconds = 4171;
+      await open();
+      let timeout: () => void;
+      send.mockImplementationOnce((): any => new Promise((_, reject) => {
+        timeout = () => reject(Object.assign(new Error(), {code: 'UND_ERR_HEADERS_TIMEOUT'}));
+      }));
+      seconds = 4180;
+      const pending = next('fresh');
+      await vi.waitFor(() => expect(timeout).toBeDefined());
+      seconds = 4190;
+      await next('fresh');
+      await tick(4200);
+      expect(JSON.parse(await readFile(heartbeatPath, 'utf8'))).toMatchObject({scrollInFlight: 1, scrollOverlap: 1});
+      seconds = 4210;
+      timeout();
+      await expect(pending).rejects.toMatchObject({name: 'TimeoutError'});
+    }
     await tick(4230);
 
     const {series} = JSON.parse(await readFile(heartbeatPath, 'utf8'));
@@ -581,6 +667,10 @@ it.each(['clean', 'dropped page', 'fresh opening after loss', 'failure before ad
     const baseline = records.find(e => e.elapsedMs === 570_000);
     expect(baseline.search.busySkips).toBe(Number(loss));
     const closing = records.find(e => e.elapsedMs === 4_200_000);
+    if (overlap) {
+      expect(closing.search).toMatchObject({scrollInFlight: 1, scrollOverlap: 1});
+      expect(records.find(e => e.elapsedMs === 4_230_000).search).toMatchObject({scrollInFlight: 0, scrollOverlap: 1});
+    }
     if (loss) expect(closing.search).toMatchObject({writesOk: 66, eligible: 67});
     const pages = records.filter(e => e.cursorIn || e.cursorOut).sort((a, b) => a.seq - b.seq);
     if (loss) expect(pages.map(e => e.seq)).toEqual([1, 67]);
@@ -590,7 +680,6 @@ it.each(['clean', 'dropped page', 'fresh opening after loss', 'failure before ad
       expect((await check()).stdout).toContain('hourComplete=1');
       expect((await runWindow('--check', windowId, jobHash)).stdout).toContain('hourComplete=1');
     } else {
-      const incomplete = {code: 2, stdout: expect.stringMatching(/incompleteInteractive=1\nhourComplete=0/)};
       await expect(check()).rejects.toMatchObject(incomplete);
       await expect(runWindow('--check', windowId, jobHash)).rejects.toMatchObject(incomplete);
     }

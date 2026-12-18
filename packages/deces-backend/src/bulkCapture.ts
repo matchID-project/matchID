@@ -134,7 +134,7 @@ const baseCounters = {
   writesOk: 0, writeErrors: 0,
 };
 const counters = {...baseCounters, lostMarkers: 0};
-const search = {...baseCounters, since: new Date(startup).toISOString()};
+const search = {...baseCounters, since: new Date(startup).toISOString(), scrollOverlap: 0, scrollInFlight: 0};
 
 // A pod restart can leave sealed files on the same volume. Publish identity
 // atomically at startup and only renew it after a successful maintenance tick.
@@ -143,7 +143,8 @@ const heartbeat = async (): Promise<void> => {
   const elapsed = elapsedMs();
   if (!fullBulkCapture || !searchCaptureEnabled || searchRatio !== 1 || !active(now, elapsed)) return;
   const path = join(directory, '.heartbeat');
-  const data = {series, since: search.since, until, at: new Date(now).toISOString(), elapsedMs: elapsed, pid: process.pid};
+  const data = {series, since: search.since, until, at: new Date(now).toISOString(), elapsedMs: elapsed, pid: process.pid,
+    scrollOverlap: search.scrollOverlap, scrollInFlight: search.scrollInFlight};
   await writeFile(path + '.new', JSON.stringify(data), {mode: 0o600});
   await rename(path + '.new', path);
 };
@@ -314,6 +315,28 @@ interface SearchRecord {
 // request bytes. Never include the response cursor itself in a record.
 const cursorDigest = (id: unknown): string | undefined =>
   typeof id === 'string' && id.trim() ? createHash('sha256').update(series + '\0' + id).digest('hex') : undefined;
+
+// Count even unrepresentable continuations until settlement. Only digests
+// of active inputs are retained, including when the first caller finishes first.
+const activeScrolls = new Map<string, number>();
+export const trackScroll = (body: unknown): (() => void) => {
+  const input = typeof body === 'string' && body.length <= envelopeBytes
+    ? parseQuery(body) as {scroll_id?: unknown} : undefined;
+  const digest = cursorDigest(input?.scroll_id);
+  search.scrollInFlight++;
+  if (digest) {
+    const concurrent = activeScrolls.get(digest) ?? 0;
+    if (concurrent) search.scrollOverlap++;
+    activeScrolls.set(digest, concurrent + 1);
+  }
+  return () => {
+    search.scrollInFlight--;
+    if (!digest) return;
+    const remaining = activeScrolls.get(digest) - 1;
+    if (remaining) activeScrolls.set(digest, remaining);
+    else activeScrolls.delete(digest);
+  };
+};
 
 // Admit completed requests only. A slow engine consumes no writer slots.
 export const recordSearch = (read: () => SearchRecord, at = Date.now()): void => {
