@@ -310,6 +310,73 @@ jobs:
         run: echo "No publish needed for deces-ui (${{
           steps.resolve.outputs.reason }})"
 
+  # Decide outside the shared dev writer queue whether each producer must run,
+  # so that a run with nothing to produce never waits behind another writer.
+  dataprep-snapshot-plan:
+    name: dataprep-snapshot-plan
+    needs:
+      - changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      small: ${{ steps.resolve.outputs.should_run }}
+      small_reason: ${{ steps.resolve.outputs.reason }}
+      year: ${{ steps.year_context.outputs.should_run }}
+      year_reason: ${{ steps.year_context.outputs.reason }}
+    steps:
+      - name: Resolve dataprep small execution
+        id: resolve
+        run: |
+          SHOULD_RUN=false
+          REASON=unchanged
+          if [ "${GITHUB_EVENT_NAME}" = "repository_dispatch" ] && [ "${DISPATCH_REF}" = "main" ]; then
+            SHOULD_RUN=true
+            REASON=repository_dispatch_main
+          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && { [ "${INPUT_DATAPREP_SCOPE}" = "all" ] || [ "${INPUT_DATAPREP_SCOPE}" = "small" ]; }; then
+            SHOULD_RUN=true
+            REASON=explicit_small_dispatch
+          elif [ "${GITHUB_REF}" = "refs/heads/main" ] && [ "${ARTIFACT_CHANGED}" = "true" ]; then
+            SHOULD_RUN=true
+            REASON=artifact_changed
+          fi
+          {
+            echo "should_run=${SHOULD_RUN}"
+            echo "reason=${REASON}"
+          } >> "${GITHUB_OUTPUT}"
+        env:
+          DISPATCH_REF: ${{ github.event.client_payload.ref }}
+          INPUT_DATAPREP_SCOPE: ${{ inputs.dataprep_scope || 'none' }}
+          ARTIFACT_CHANGED: ${{ needs.changes.outputs.artifact_dataprep_snapshot == 'true' || needs.changes.outputs.artifact_matchid_backend == 'true' }}
+      - name: Resolve dataprep year execution context
+        id: year_context
+        run: |
+          set -euo pipefail
+          SHOULD_RUN=true
+          REASON=push_or_repository_dispatch
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            if [ "${INPUT_DATAPREP_SCOPE}" = "all" ] || [ "${INPUT_DATAPREP_SCOPE}" = "year" ]; then
+              REASON=explicit_year_dispatch
+            elif [ "${INPUT_DEPLOY_TARGET}" = "dev" ]; then
+              SHOULD_RUN=false
+              REASON=deploy_target_dev_k8s
+            fi
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${ARTIFACT_CHANGED}" != "true" ]; then
+            SHOULD_RUN=false
+            REASON=unchanged
+          elif [ "${GITHUB_EVENT_NAME}" != "push" ] && [ "${GITHUB_EVENT_NAME}" != "repository_dispatch" ]; then
+            SHOULD_RUN=false
+            REASON=not_requested
+          fi
+          {
+            echo "should_run=${SHOULD_RUN}"
+            echo "reason=${REASON}"
+          } >> "${GITHUB_OUTPUT}"
+        env:
+          INPUT_DATAPREP_SCOPE: ${{ inputs.dataprep_scope || 'none' }}
+          INPUT_DEPLOY_TARGET: ${{ inputs.deploy_target || 'none' }}
+          ARTIFACT_CHANGED: ${{ needs.changes.outputs.artifact_dataprep_snapshot == 'true' || needs.changes.outputs.artifact_matchid_backend == 'true' }}
+
   ensure-dataprep-small-snapshot:
     concurrency:
       group: dev-snapshot-writers
@@ -319,6 +386,8 @@ jobs:
     needs:
       - changes
       - ensure-matchid-backend-image
+      - dataprep-snapshot-plan
+    if: needs.dataprep-snapshot-plan.outputs.small == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -348,26 +417,13 @@ jobs:
       - name: Resolve dataprep small execution
         id: resolve
         run: |
-          SHOULD_RUN=false
-          REASON=unchanged
-          if [ "${GITHUB_EVENT_NAME}" = "repository_dispatch" ] && [ "${DISPATCH_REF}" = "main" ]; then
-            SHOULD_RUN=true
-            REASON=repository_dispatch_main
-          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && { [ "${INPUT_DATAPREP_SCOPE}" = "all" ] || [ "${INPUT_DATAPREP_SCOPE}" = "small" ]; }; then
-            SHOULD_RUN=true
-            REASON=explicit_small_dispatch
-          elif [ "${GITHUB_REF}" = "refs/heads/main" ] && [ "${ARTIFACT_CHANGED}" = "true" ]; then
-            SHOULD_RUN=true
-            REASON=artifact_changed
-          fi
           {
             echo "should_run=${SHOULD_RUN}"
             echo "reason=${REASON}"
           } >> "${GITHUB_OUTPUT}"
         env:
-          DISPATCH_REF: ${{ github.event.client_payload.ref }}
-          INPUT_DATAPREP_SCOPE: ${{ inputs.dataprep_scope || 'none' }}
-          ARTIFACT_CHANGED: ${{ needs.changes.outputs.artifact_dataprep_snapshot == 'true' || needs.changes.outputs.artifact_matchid_backend == 'true' }}
+          SHOULD_RUN: ${{ needs.dataprep-snapshot-plan.outputs.small }}
+          REASON: ${{ needs.dataprep-snapshot-plan.outputs.small_reason }}
       - name: Produce dataprep small snapshot
         if: steps.resolve.outputs.should_run == 'true'
         run: make artifact-produce-dataprep-snapshot GIT_BRANCH=dev FILES_TO_PROCESS="${FILES_TO_PROCESS}" REPOSITORY_BUCKET="${REPOSITORY_BUCKET}" CHUNK_SIZE="${CHUNK_SIZE}" ES_THREADS="${ES_THREADS}" RECIPE_THREADS="${RECIPE_THREADS}" ES_MEM="${ES_MEM}"
@@ -414,6 +470,8 @@ jobs:
     needs:
       - changes
       - ensure-matchid-backend-image
+      - dataprep-snapshot-plan
+    if: needs.dataprep-snapshot-plan.outputs.year == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     permissions:
@@ -434,33 +492,13 @@ jobs:
       - name: Resolve dataprep year execution context
         id: year_context
         run: |
-          set -euo pipefail
-          SHOULD_RUN=true
-          REASON=push_or_repository_dispatch
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            if [ "${INPUT_DATAPREP_SCOPE}" = "all" ] || [ "${INPUT_DATAPREP_SCOPE}" = "year" ]; then
-              REASON=explicit_year_dispatch
-            elif [ "${INPUT_DEPLOY_TARGET}" = "dev" ]; then
-              SHOULD_RUN=false
-              REASON=deploy_target_dev_k8s
-            fi
-          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${ARTIFACT_CHANGED}" != "true" ]; then
-            SHOULD_RUN=false
-            REASON=unchanged
-          elif [ "${GITHUB_EVENT_NAME}" != "push" ] && [ "${GITHUB_EVENT_NAME}" != "repository_dispatch" ]; then
-            SHOULD_RUN=false
-            REASON=not_requested
-          fi
           {
             echo "should_run=${SHOULD_RUN}"
             echo "reason=${REASON}"
           } >> "${GITHUB_OUTPUT}"
         env:
-          INPUT_DATAPREP_SCOPE: ${{ inputs.dataprep_scope || 'none' }}
-          INPUT_DEPLOY_TARGET: ${{ inputs.deploy_target || 'none' }}
-          ARTIFACT_CHANGED: ${{ needs.changes.outputs.artifact_dataprep_snapshot == 'true' || needs.changes.outputs.artifact_matchid_backend == 'true' }}
-          STORAGE_ACCESS_KEY: ${{ secrets.STORAGE_ACCESS_KEY }}
-          STORAGE_SECRET_KEY: ${{ secrets.STORAGE_SECRET_KEY }}
+          SHOULD_RUN: ${{ needs.dataprep-snapshot-plan.outputs.year }}
+          REASON: ${{ needs.dataprep-snapshot-plan.outputs.year_reason }}
       - name: Install dataprep deploy SSH key
         if: steps.year_context.outputs.should_run == 'true'
         run: |
