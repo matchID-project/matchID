@@ -213,7 +213,7 @@ async function copySegment(args, file, segment, kubectlEnv) {
         if (Buffer.byteLength(line) >= maxRecordBytes) throw new Error('Record too large');
         const entry = JSON.parse(line);
         if (entry?.v !== 2) throw new Error('Invalid record');
-        if (entry.type === 'capture' && typeof entry.body === 'string') {
+        if ((entry.type === 'capture' || entry.type === 'search') && typeof entry.body === 'string') {
           captures++;
         } else if (entry.type !== 'stats' && entry.type !== 'jobEnd') {
           throw new Error('Invalid record');

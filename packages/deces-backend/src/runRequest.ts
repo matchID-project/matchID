@@ -5,6 +5,7 @@ import { getClient } from './elasticsearch';
 import loggerStream from './logger';
 import { BodyResponse, ScrolledResponse } from './models/body';
 import { hitCount, recordEngineTime, SearchAccessLog } from './searchAccessLog';
+import { searchOptions } from './searchCapture';
 
 const log = (json:any) => {
   loggerStream.write(JSON.stringify({
@@ -21,6 +22,7 @@ const isBodyResponse = (body: BodyResponse|ScrolledResponse): body is BodyRespon
 
 export const runRequest = async (body: BodyResponse|ScrolledResponse, scroll: string, accessLog?: SearchAccessLog): Promise<any> => {
   const client = getClient();
+  const options = searchOptions(accessLog?.route);
   let operation = 'unknown';
   const startedAt = accessLog && performance.now();
   let response: estypes.SearchResponse | estypes.ScrollResponse;
@@ -30,20 +32,20 @@ export const runRequest = async (body: BodyResponse|ScrolledResponse, scroll: st
       response = await client.scroll({
         scroll_id: body.scroll_id,
         scroll
-      });
+      }, ...options);
     } else if (scroll && isBodyResponse(body)) {
       operation = 'search_with_scroll';
       response = await client.search({
         index: 'deces',
         scroll,
         body: body as any
-      });
+      }, ...options);
     } else if (isBodyResponse(body)) {
       operation = 'search';
       response = await client.search({
         index: 'deces',
         body: body as any
-      });
+      }, ...options);
     } else {
       operation = 'invalid_body_type';
       throw new Error('Invalid request body type');
@@ -106,7 +108,7 @@ export const runBulkRequest = async (
   }
   let response: estypes.MsearchResponse;
   try {
-    response = await client.msearch(bulkRequest);
+    response = await client.msearch(bulkRequest, ...searchOptions(csv ? undefined : accessLog?.route));
   } catch {
     recordEngineTime(accessLog, startedAt);
     const message = 'Elasticsearch bulk request failed';

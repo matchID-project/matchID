@@ -2,10 +2,62 @@ import { createHash } from 'node:crypto';
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
+const minute = 60_000;
+const hour = 60 * minute;
+const losses = ['busySkips', 'oversizeDrops', 'engineFailures', 'representationFailures', 'writeErrors'];
+const count = value => {
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error();
+  return value;
+};
+const time = value => count(Date.parse(value));
+
+function checkHour(job, stats, searches) {
+  const ticks = stats.filter(s => s.series === job.series).sort((a, b) => a.at - b.at);
+  if (!ticks.length) {
+    console.log('snapshots=0 hourComplete=0');
+    return false;
+  }
+  const since = time(ticks[0].search.since);
+  // Center on engine activity, shifting forward if the job began near startup.
+  const start = Math.max(since, Math.floor((job.start + job.last - hour) / 2));
+  const end = start + hour;
+  const before = ticks.filter(s => s.at < start).at(-1);
+  const after = ticks.find(s => s.at >= end);
+  const latest = after ?? ticks.at(-1);
+  const minutes = Array(60).fill(0);
+  const low = before ? count(before.search.eligible) : 0;
+  const high = count(latest.search.eligible);
+  let observed = 0;
+  for (const [seq, at] of searches.get(job.series) ?? []) {
+    if (seq > low && seq <= high) observed++;
+    if (at >= start && at < end) minutes[Math.floor((at - start) / minute)]++;
+  }
+  const missing = count(high - low - observed);
+  const total = minutes.reduce((a, b) => a + b, 0);
+  console.log(`interactive=${total} perMinute=${minutes.join(',')} missing=${missing}`);
+  let clean = true;
+  for (const stream of ['bulk', 'search']) {
+    const from = stream === 'bulk' ? before : before?.search;
+    const to = stream === 'bulk' ? latest : latest.search;
+    const report = losses.map(key => {
+      const delta = count(count(to[key]) - (from ? count(from[key]) : 0));
+      // Failed interactive attempts still have their own replayable records.
+      if (delta && !(stream === 'search' && key === 'engineFailures')) clean = false;
+      return `${key}=${delta}`;
+    });
+    console.log(`${stream} ${report.join(' ')}`);
+  }
+  const complete = Boolean(after && total && !missing && clean);
+  console.log(`hourComplete=${Number(complete)}`);
+  return complete;
+}
+
 // File order is arbitrary. A successful pipeline supplies the exact row count,
 // including jobs ending in a full batch. Never infer completion from silence.
 async function check(directory) {
   const jobs = new Map();
+  const stats = [];
+  const searches = new Map();
   for (const name of await readdir(directory)) {
     if (!/^[a-f0-9]{64}\.ndjson$/.test(name)) continue;
     const path = join(directory, name);
@@ -16,15 +68,30 @@ async function check(directory) {
     for (const line of data.toString().trimEnd().split('\n')) {
       const entry = JSON.parse(line);
       if (entry.v !== 2) throw new Error();
-      if (entry.type === 'stats' || !entry.jobId) continue;
+      if (entry.type === 'stats' && entry.search) {
+        stats.push({...entry, at: time(entry.at)});
+      }
+      if (entry.type === 'search') {
+        const series = searches.get(entry.series) ?? new Map();
+        if (!count(entry.seq) || series.has(entry.seq) || typeof entry.body !== 'string') throw new Error();
+        series.set(entry.seq, time(entry.at));
+        searches.set(entry.series, series);
+      }
+      if (!entry.jobId) continue;
       const {jobId, batch, items, rows} = entry;
       if (!/^[a-f0-9]{64}$/.test(jobId)) throw new Error();
-      const job = jobs.get(jobId) ?? {batches: new Map(), invalid: false};
+      const job = jobs.get(jobId) ?? {batches: new Map(), invalid: false, start: Infinity, last: 0};
       jobs.set(jobId, job);
       if (entry.type === 'jobEnd') {
         if (job.rows !== undefined || !Number.isSafeInteger(rows) || rows < 1) job.invalid = true;
         job.rows = rows;
+        job.end = time(entry.at);
       } else if (entry.type === 'capture') {
+        if (job.batches.size && job.series !== entry.series) job.invalid = true;
+        job.series = entry.series;
+        if (!Number.isFinite(entry.engineMs) || entry.engineMs < 0) throw new Error();
+        job.start = Math.min(job.start, time(entry.at) - entry.engineMs);
+        job.last = Math.max(job.last, time(entry.at));
         if (job.batches.has(batch) || !Number.isSafeInteger(batch) || batch < 0 ||
             !Number.isSafeInteger(items) || items < 1 || items > 50 ||
             entry.body.trimEnd().split('\n').length !== items * 2) job.invalid = true;
@@ -34,14 +101,18 @@ async function check(directory) {
   }
 
   let complete = 0;
+  let first;
   for (const [sha256, {batches, rows, invalid}] of jobs) {
     if (invalid || !rows || batches.size !== Math.ceil(rows / 50)) continue;
     if ([...batches].some(([batch, items]) => items !== Math.min(50, rows - 50 * batch))) continue;
     console.log(`rows=${rows} captures=${batches.size} sha256=${sha256}`);
+    const job = jobs.get(sha256);
+    if (!first || job.end < first.end) first = {...job, sha256};
     complete++;
   }
   console.log(`jobs=${jobs.size} complete=${complete}`);
-  if (!complete) process.exitCode = 2;
+  if (first) console.log(`firstSha256=${first.sha256}`);
+  if (!first || !checkHour(first, stats, searches)) process.exitCode = 2;
 }
 
 check(process.argv[2]).catch(() => { process.exitCode = 1; });

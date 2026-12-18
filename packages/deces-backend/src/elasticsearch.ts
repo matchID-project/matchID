@@ -1,6 +1,7 @@
 import { Client, ClientOptions, estypes } from '@elastic/elasticsearch';
 import { performance } from 'node:perf_hooks';
 import loggerStream from './logger';
+import { observeSearch } from './searchCapture';
 import { recordEngineTime, SearchAccessLog } from './searchAccessLog';
 
 const config: ClientOptions = {
@@ -14,7 +15,7 @@ let esClientInstance: Client = null;
 export const getClient = (): Client => {
   if (!esClientInstance) {
     esClientInstance = new Client(config);
-
+    observeSearch(esClientInstance);
   }
   return esClientInstance;
 };

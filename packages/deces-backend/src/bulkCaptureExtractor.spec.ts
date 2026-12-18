@@ -18,6 +18,15 @@ const marker = 'synthetic-fragment';
 const secret = 'synthetic-extractor-environment-secret';
 const capture = JSON.stringify({v: 2, type: 'capture', body: `{}\n{"query":"${marker}"}\n`}) + '\n';
 const stats = JSON.stringify({v: 2, type: 'stats', eligible: 3}) + '\n';
+const at = (minute: number) => new Date(1800000000000 + minute * 60000).toISOString();
+const counters = {busySkips: 0, oversizeDrops: 0, engineFailures: 0, representationFailures: 0, writeErrors: 0};
+const heartbeat = (minute: number, eligible: number, busySkips = 0) => JSON.stringify({
+  v: 2, type: 'stats', series: 'one', at: at(minute), ...counters,
+  search: {...counters, since: at(0), eligible, busySkips},
+}) + '\n';
+const interactive = (minute: number, seq: number) => JSON.stringify({
+  v: 2, type: 'search', series: 'one', seq, at: at(minute), body: marker,
+}) + '\n';
 const diagnostics = 'Bulk capture export requires Node child process, stream and inspector diagnostics to be disabled.\n';
 const exportFailure = 'Bulk capture export failed or its verification did not pass.\n';
 const deleteFailure = 'Bulk capture deletion could not be confirmed. The verified export was retained.\n';
@@ -162,12 +171,13 @@ it('exports each verified segment once and checks full batches across polls with
   await mkdir(output, {mode: 0o700});
   const jobId = 'b'.repeat(64);
   const batch = (index: number) => JSON.stringify({
-    v: 2, type: 'capture', jobId, batch: index, items: 50, body: JSON.parse(capture).body.repeat(50),
+    v: 2, type: 'capture', jobId, series: 'one', at: at(2), engineMs: 32,
+    batch: index, items: 50, body: JSON.parse(capture).body.repeat(50),
   }) + '\n';
-  const end = JSON.stringify({v: 2, type: 'jobEnd', jobId, rows: 100}) + '\n';
+  const end = JSON.stringify({v: 2, type: 'jobEnd', jobId, at: at(3), rows: 100}) + '\n';
   const check = () => exec(process.execPath, [join(process.cwd(), 'scripts', 'check-bulk-window.mjs'), output]);
   await writeFile(join(root, 'backend-a', name), batch(1) + end);
-  await writeFile(join(root, 'backend-b', name), stats);
+  await writeFile(join(root, 'backend-b', name), interactive(0, 1) + heartbeat(1, 1));
   const first = await run({incremental: true});
   expect(first.code).toBe(0);
   expect(first.stderr).toBe('');
@@ -177,7 +187,16 @@ it('exports each verified segment once and checks full batches across polls with
   expect((await run({incremental: true})).code).toBe(0);
   expect(await run({incremental: true})).toEqual({code: 0, stdout: 'expiredSegments=0\n', stderr: ''});
   expect((await readFile(log, 'utf8')).match(/ read/g)).toHaveLength(3);
-  expect(await check()).toMatchObject({stdout: `rows=100 captures=2 sha256=${jobId}\njobs=1 complete=1\n`, stderr: ''});
+  await expect(check()).rejects.toMatchObject({code: 2, stdout: expect.stringContaining('hourComplete=0'), stderr: ''});
+  await writeFile(join(root, 'backend-b', newerName.replace('1800000000001', '1800000000002')),
+    interactive(59, 2) + interactive(60, 3) + heartbeat(61, 3), {mode: 0o600});
+  expect((await run({incremental: true})).code).toBe(0);
+  const {stdout, stderr} = await check();
+  expect(stderr).toBe('');
+  expect(stdout.includes(marker)).toBe(false);
+  expect(stdout).toContain(`rows=100 captures=2 sha256=${jobId}\njobs=1 complete=1\nfirstSha256=${jobId}`);
+  expect(stdout).toContain(`interactive=2 perMinute=1,${'0,'.repeat(58)}1 missing=0`);
+  expect(stdout).toContain('hourComplete=1');
   for (const file of await readdir(output)) {
     // eslint-disable-next-line no-bitwise
     expect((await stat(join(output, file))).mode & 0o777).toBe(0o600);
@@ -189,6 +208,21 @@ it('exports each verified segment once and checks full batches across polls with
   await expect(check()).rejects.toMatchObject({code: 1, stdout: '', stderr: ''});
   expect((await run({incremental: true, remove: true})).code).toBe(1);
   expect(await readFile(log, 'utf8')).not.toContain('delete');
+});
+
+it('orders jobs by completion and rejects missing sequences and counter increases around the first job', async () => {
+  await mkdir(output, {mode: 0o700});
+  const job = (minute: number, jobId: string) => JSON.stringify({
+    ...JSON.parse(capture), series: 'one', jobId, batch: 0, items: 1, at: at(minute), engineMs: 0,
+  }) + '\n' + JSON.stringify({v: 2, type: 'jobEnd', jobId, rows: 1, at: at(minute)}) + '\n';
+  const data = job(150, 'a'.repeat(64)) + job(40, 'b'.repeat(64)) + heartbeat(9, 5, 1) +
+    interactive(10, 6) + interactive(69, 8) + heartbeat(70, 8, 2);
+  await writeFile(join(root, 'backend-a', name), data);
+  expect((await run({incremental: true})).code).toBe(0);
+  const check = exec(process.execPath, [join(process.cwd(), 'scripts', 'check-bulk-window.mjs'), output]);
+  await expect(check).rejects.toMatchObject({code: 2, stderr: '',
+    stdout: expect.stringMatching(/firstSha256=b{64}\ninteractive=2 .* missing=1\nbulk busySkips=0 .*\nsearch busySkips=1 .*\nhourComplete=0/),
+  });
 });
 
 it('deletes only verified sealed segments with --delete and preserves the durable export', async () => {

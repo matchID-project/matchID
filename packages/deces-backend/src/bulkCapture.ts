@@ -94,6 +94,8 @@ const boundedInteger = (value: string | undefined, fallback: number, max: number
 const directory = process.env.BACKEND_BULK_CAPTURE_DIR;
 const ratio = Number(process.env.BACKEND_BULK_CAPTURE_RATIO);
 export const bulkCaptureEnabled = Boolean(directory && isAbsolute(directory) && ratio > 0 && ratio <= 1);
+const searchRatio = Number(process.env.BACKEND_SEARCH_CAPTURE_RATIO);
+export const searchCaptureEnabled = Boolean(directory && isAbsolute(directory) && searchRatio > 0 && searchRatio <= 1);
 const maxBytes = Math.min(maxCaptureBytes,
   boundedInteger(process.env.BACKEND_BULK_CAPTURE_MAX_BYTES, maxCaptureBytes, Number.MAX_SAFE_INTEGER, 512));
 const segmentBytes = Math.min(maxBytes,
@@ -101,13 +103,16 @@ const segmentBytes = Math.min(maxBytes,
 const envelopeBytes = Math.min(segmentBytes,
   boundedInteger(process.env.BACKEND_BULK_CAPTURE_ENVELOPE_BYTES, 128 * 1024, 256 * 1024));
 const ttlSeconds = boundedInteger(process.env.BACKEND_BULK_CAPTURE_TTL_S, 7 * 24 * 60 * 60, 2_147_483_647);
-const storage = bulkCaptureEnabled ? new BulkCaptureStorage(directory, maxBytes, segmentBytes, ttlSeconds * 1000) : undefined;
+const storage = bulkCaptureEnabled || searchCaptureEnabled
+  ? new BulkCaptureStorage(directory, maxBytes, segmentBytes, ttlSeconds * 1000) : undefined;
 const statsIntervalMs = 30_000;
 const series = storage && randomUUID();
 const counters = {
   eligible: 0, sampled: 0, busySkips: 0, oversizeDrops: 0, engineFailures: 0, representationFailures: 0,
   writesOk: 0, writeErrors: 0,
 };
+const search = {...counters, since: new Date().toISOString()};
+let searchPending = 0;
 // At full sampling allow the three production chunk workers to overlap I/O.
 // Bound retained responses even if the filesystem stalls.
 const pendingLimit = ratio === 1 ? 6 : 1;
@@ -119,7 +124,7 @@ let statsDue = false;
 export const selectBulkCapture = (): boolean => ratio === 1 || Math.random() < ratio;
 
 export const sampleBulkCapture = (selected?: boolean): boolean => {
-  if (!storage) return false;
+  if (!bulkCaptureEnabled) return false;
   counters.eligible++;
   statsDirty = true;
   if (!(selected ?? selectBulkCapture())) return false;
@@ -133,7 +138,7 @@ export const sampleBulkCapture = (selected?: boolean): boolean => {
 };
 
 export const recordBulkEngineFailure = (sampled: boolean): void => {
-  if (!storage) return;
+  if (!bulkCaptureEnabled) return;
   counters.engineFailures++;
   statsDirty = true;
   if (sampled) releaseCapture();
@@ -144,21 +149,26 @@ const releaseCapture = (): void => {
   if (!pending && statsDue) writeStats();
 };
 
-const enqueue = (write: () => Promise<void>) => {
+const enqueue = (write: () => Promise<void>, counts = counters, release = releaseCapture) => {
   writes = writes.then(write).catch(() => {
-    counters.writeErrors++;
+    counts.writeErrors++;
     statsDirty = true;
-  }).finally(releaseCapture);
+  }).finally(release);
 };
 
+let maintaining = false;
 const writeStats = (): void => {
+  if (maintaining) return;
   statsDue = true;
-  if (pending) return;
+  if (pending && !searchCaptureEnabled) return;
   statsDue = false;
-  pending++;
+  maintaining = true;
+  if (!searchCaptureEnabled) pending++;
   enqueue(async () => {
-    if (statsDirty) {
-      const line = JSON.stringify({v: 2, type: 'stats', at: new Date().toISOString(), series, ...counters}) + '\n';
+    // A heartbeat brackets even quiet minutes and cannot starve behind busy workers.
+    if (statsDirty || searchCaptureEnabled) {
+      const line = JSON.stringify({v: 2, type: 'stats', at: new Date().toISOString(), series, ...counters,
+        search: searchCaptureEnabled ? search : undefined}) + '\n';
       statsDirty = false;
       try {
         await storage.append(line, Buffer.byteLength(line));
@@ -168,13 +178,16 @@ const writeStats = (): void => {
       }
     }
     await storage.seal();
+  }, counters, () => {
+    maintaining = false;
+    if (!searchCaptureEnabled) releaseCapture();
   });
 };
 
 if (storage) setInterval(writeStats, statsIntervalMs).unref();
 
 export const recordBulkCompletion = (jobId: string, rows: number): void => {
-  if (!storage || ratio !== 1 || !/^[a-f0-9]{64}$/.test(jobId) || !rows) return;
+  if (!bulkCaptureEnabled || ratio !== 1 || !/^[a-f0-9]{64}$/.test(jobId) || !rows) return;
   if (pending >= pendingLimit) {
     counters.busySkips++;
     statsDirty = true;
@@ -215,6 +228,52 @@ const encodedBodyBytes = (body: string): number => {
   return bytes;
 };
 
+interface SearchRecord {
+  route: string;
+  method: string;
+  endpoint: string;
+  body: string;
+  status: number;
+  hits?: number;
+  engineMs: number;
+}
+
+// Admit completed requests only. A slow engine consumes no writer slots.
+export const recordSearch = (read: () => SearchRecord): void => {
+  if (!searchCaptureEnabled) return;
+  const seq = ++search.eligible;
+  if (searchRatio !== 1 && Math.random() >= searchRatio) return;
+  search.sampled++;
+  if (searchPending >= 64) {
+    search.busySkips++;
+    return;
+  }
+  try {
+    const at = Date.now();
+    const {route, method, endpoint, body, status, hits, engineMs} = read();
+    if (!status || status >= 400) search.engineFailures++;
+    if (body.length + endpoint.length > envelopeBytes) {
+      search.oversizeDrops++;
+      return;
+    }
+    searchPending++;
+    enqueue(async () => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const line = JSON.stringify({v: 2, type: 'search', series, seq, at: new Date(at).toISOString(),
+        engine: engineLabel, engineMs, route, method, endpoint, status, hits: countOption(hits), body}) + '\n';
+      const bytes = Buffer.byteLength(line);
+      if (bytes > envelopeBytes) {
+        search.oversizeDrops++;
+        return;
+      }
+      await storage.append(line, bytes);
+      search.writesOk++;
+    }, search, () => { searchPending--; });
+  } catch {
+    search.representationFailures++;
+  }
+};
+
 export const queueBulkCapture = (
   body: string | undefined,
   response: estypes.MsearchResponse,
@@ -245,7 +304,7 @@ export const queueBulkCapture = (
       const requested = metadata?.();
       const chunk = ratio === 1 && /^([a-f0-9]{64})-(\d{1,10})$/.exec(requested?.job.chunkId);
       const fields = JSON.stringify({
-        v: 2, type: 'capture', at: new Date(at).toISOString(), items, engine: engineLabel, engineMs,
+        v: 2, type: 'capture', series: searchCaptureEnabled ? series : undefined, at: new Date(at).toISOString(), items, engine: engineLabel, engineMs,
         ...(chunk && {jobId: chunk[1], batch: Number(chunk[2])}),
         results: Array.from({length: items}, (_, index) => {
           const item = response.responses[index];
