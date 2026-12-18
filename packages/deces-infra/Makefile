@@ -132,7 +132,9 @@ elasticsearch-repository-backup: elasticsearch-repository-config elasticsearch-f
 				fi; \
 			fi; \
 			if [ "$$NEED_WAIT" != "true" ]; then\
-				echo "snapshot ${ES_BACKUP_NAME} creation failed (HTTP $$PUT_STATUS): $$PUT_BODY"; \
+				[[ "$$PUT_STATUS" =~ ^[0-9]{3}$$ ]] || PUT_STATUS=unknown; \
+				echo "snapshot ${ES_BACKUP_NAME} creation failed (HTTP $$PUT_STATUS)"; \
+				jq -r '${es_error_type}' <<< "$$PUT_BODY" >&2 2>/dev/null || true; \
 				exit 1; \
 			fi; \
 		fi; \
@@ -188,15 +190,23 @@ elasticsearch-repository-list: elasticsearch-repository-config
 		curl -fsS -XGET "localhost:9200/_snapshot/${APP_GROUP}/_all" \
 	| jq -r '(.snapshots // [])[] | select(.state == "SUCCESS") | .snapshot'
 
-# Keep only bounded, single-line diagnostics. Discard nested errors, stack
-# traces and reasons containing credentials, URLs or email addresses.
-restore_error = .error | objects | { \
-	type: (.type | if type == "string" and test("^[a-z0-9_]{1,80}$$") then . else null end), \
-	reason: (.reason | if type != "string" then null \
-		elif test("@|://|authorization|bearer|password|secret|token|access.key|signature"; "i") then "[redacted]" \
-		else gsub("[[:cntrl:]]"; " ") | .[:256] end) }
+# Treat every free-form response field as sensitive, including nested causes.
+es_error_type = .error.type | strings | select(test("^[a-z][a-z0-9_]{0,79}\\z"))
+restore_complete = .snapshot | (.indices | arrays | index($$index) != null) and \
+	(.shards | (.total | type == "number" and . > 0 and floor == .) and \
+	.successful == .total and .failed == 0)
 
-elasticsearch-restore elasticsearch-restore-async: elasticsearch-repository-config
+restore_valid = length == 1 and (.[0] | (has("error") | not) and \
+	(if has("snapshot") then (${restore_complete}) \
+	else $$mode == "elasticsearch-restore-async" and .accepted == true end))
+
+.PHONY: elasticsearch-restore elasticsearch-restore-async clear-restore-marker
+elasticsearch-restore: restore_marker = elasticsearch-restore
+elasticsearch-restore-async: restore_marker = elasticsearch-repository-restore
+clear-restore-marker:
+	@rm -f "${restore_marker}"
+
+elasticsearch-restore elasticsearch-restore-async: clear-restore-marker elasticsearch-repository-config
 	@set -euo pipefail; \
 	if [ -z "$${ES_BACKUP_NAME:-}" ]; then \
 		${MAKE} -C ${MONOREPO_ROOT} ${DATAPREP_VERSION_FILE} ${DATA_VERSION_FILE}; \
@@ -207,22 +217,20 @@ elasticsearch-restore elasticsearch-restore-async: elasticsearch-repository-conf
 	echo "restoring snapshot $$ES_BACKUP_NAME from elasticsearch repository"; \
 	if ! response=$$(docker exec -i ${USE_TTY} deces-elasticsearch \
 		curl -s -w '\n%{http_code}' -XPOST "$$url" -H 'Content-Type: application/json' \
-		-d '{"indices": "${ES_INDEX}","ignore_unavailable": true,"include_global_state": false}' 2>/dev/null | tr -d '\r'); then \
+		-d '{"indices": "${ES_INDEX}","ignore_unavailable": false,"include_global_state": false}' 2>/dev/null | tr -d '\r'); then \
 		echo "snapshot $$ES_BACKUP_NAME restore transport failed" >&2; exit 1; \
 	fi; \
 	status=$${response##*$$'\n'}; \
 	body=$${response%$$'\n'*}; \
-	if [[ ! "$$status" =~ ^2[0-9]{2}$$ ]]; then \
+	if [[ ! "$$status" =~ ^2[0-9]{2}$$ ]] || ! jq -es --arg index "${ES_INDEX}" \
+		--arg mode "$@" '${restore_valid}' \
+		<<< "$$body" >/dev/null 2>&1; then \
 		[[ "$$status" =~ ^[0-9]{3}$$ ]] || status=unknown; \
 		echo "snapshot $$ES_BACKUP_NAME restore failed (HTTP $$status)" >&2; \
-		jq -c '${restore_error}' <<< "$$body" >&2 2>/dev/null || true; \
+		jq -r '${es_error_type}' <<< "$$body" >&2 2>/dev/null || true; \
 		exit 1; \
 	fi; \
-	if [ "$@" = elasticsearch-restore ]; then \
-		echo "snapshot $$ES_BACKUP_NAME restored from elasticsearch repository"; touch elasticsearch-restore; \
-	else \
-		echo "snapshot $$ES_BACKUP_NAME restore initiated from elasticsearch repository"; touch elasticsearch-repository-restore; \
-	fi
+	touch "${restore_marker}"
 
 elasticsearch-clean: elasticsearch-stop
 	@rm -rf elasticsearch-repository-* ${ES_DATA} > /dev/null 2>&1 || true
