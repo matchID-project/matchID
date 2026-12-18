@@ -91,7 +91,7 @@ it('captures only the matched template and serialized engine fields, including s
     const {body: saved, ...fields} = entries[i];
     expect(saved === body).toBe(true);
     expect(fields).toEqual({
-      v: 2, type: 'search', seq: i + 1, series: entries[entries.length - 1].series, byteMatch: true,
+      v: 2, type: 'search', recordSeq: i + 1, seq: i + 1, series: entries[entries.length - 1].series, byteMatch: true,
       at: expect.stringMatching(/Z$/), engineMs: expect.any(Number), engine: expect.any(String),
       method, endpoint: endpoint + (querystring ? '?' + querystring : ''),
       route: path.replace(' /', ' ' + base + '/'), status: 200, hits: i === 5 ? 14 : 7,
@@ -142,6 +142,43 @@ it('samples independently and counts representation, size and disk errors withou
     oversizeDrops: 1, writeErrors: 1, engineFailures: 1, writesOk: 1});
   expect(entries[0].status).toBe(400);
   expect(JSON.stringify([entries, log.mock.calls]).includes(marker)).toBe(false);
+});
+
+it.runIf(global.gc)('releases interactive response objects behind a stalled writer', async () => {
+  let resume: () => void;
+  append.mockImplementationOnce(() => new Promise<void>(resolve => { resume = resolve; }));
+  const {recordSearch} = await import('./bulkCapture');
+  const submit = () => {
+    const result = {hits: [{_source: Buffer.alloc(1024 * 1024)}]};
+    recordSearch(() => ({
+      route: 'GET /deces/api/v1/search', method: 'POST', endpoint: '/_search', body: '{}',
+      status: 200, hits: result.hits.length, engineMs: 1,
+    }));
+    return new WeakRef(result);
+  };
+  const refs = [submit(), submit()];
+  await vi.waitFor(() => expect(append).toHaveBeenCalledOnce());
+  global.gc();
+  expect(refs.every(ref => !ref.deref())).toBe(true);
+  resume();
+  expect(await snapshot()).toMatchObject({eligible: 2, writesOk: 2});
+});
+
+it('limits queued bytes and preserves interactive sequence gaps under pressure', async () => {
+  let resume: () => void;
+  append.mockImplementationOnce(() => new Promise<void>(resolve => { resume = resolve; }));
+  const {recordSearch} = await import('./bulkCapture');
+  const submit = (body: string) => recordSearch(() => ({
+    route: 'GET /deces/api/v1/search', method: 'POST', endpoint: '/_search', body, status: 200, engineMs: 1,
+  }));
+  submit('é'.repeat(70_000));
+  for (let i = 0; i < 18; i++) submit('x'.repeat(130_000));
+  await vi.waitFor(() => expect(append).toHaveBeenCalledOnce());
+  resume();
+  expect(await snapshot()).toMatchObject({eligible: 19, oversizeDrops: 1, busySkips: 2, writesOk: 16});
+  submit('{}');
+  await vi.waitFor(() => expect(entries[entries.length - 1]?.seq).toBe(20));
+  expect(entries[entries.length - 1]?.recordSeq).toBe(18);
 });
 
 it('bounds a stalled writer independently of CSV capacity without awaiting disk', async () => {

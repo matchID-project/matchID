@@ -19,13 +19,15 @@ const secret = 'synthetic-extractor-environment-secret';
 const capture = JSON.stringify({v: 2, type: 'capture', body: `{}\n{"query":"${marker}"}\n`}) + '\n';
 const stats = JSON.stringify({v: 2, type: 'stats', eligible: 3}) + '\n';
 const at = (minute: number) => new Date(1800000000000 + minute * 60000).toISOString();
+const windowId = 'window-0123456789ab';
+const jobHash = 'b'.repeat(64);
 const counters = {busySkips: 0, oversizeDrops: 0, engineFailures: 0, representationFailures: 0, writeErrors: 0};
-const heartbeat = (minute: number, eligible: number, busySkips = 0) => JSON.stringify({
-  v: 2, type: 'stats', series: 'one', at: at(minute), ...counters,
+const heartbeat = (minute: number, eligible: number, recordSeq: number, busySkips = 0) => JSON.stringify({
+  v: 2, type: 'stats', series: 'one', recordSeq, lostMarkers: 0, at: at(minute), ...counters,
   search: {...counters, since: at(0), eligible, busySkips},
 }) + '\n';
-const interactive = (minute: number, seq: number) => JSON.stringify({
-  v: 2, type: 'search', series: 'one', seq, at: at(minute), body: marker,
+const interactive = (minute: number, seq: number, recordSeq: number) => JSON.stringify({
+  v: 2, type: 'search', series: 'one', recordSeq, seq, at: at(minute), body: marker,
 }) + '\n';
 const diagnostics = 'Bulk capture export requires Node child process, stream and inspector diagnostics to be disabled.\n';
 const exportFailure = 'Bulk capture export failed or its verification did not pass.\n';
@@ -33,10 +35,12 @@ const deleteFailure = 'Bulk capture deletion could not be confirmed. The verifie
 let root: string;
 let output: string;
 let log: string;
+const check = (target = jobHash) => exec(process.execPath,
+  [join(process.cwd(), 'scripts', 'check-bulk-window.mjs'), output, windowId, target]);
 
 beforeEach(async () => {
   root = await mkdtemp(join(process.cwd(), 'node_modules', '.capture-extractor-'));
-  output = join(root, 'out.ndjson');
+  output = join(root, windowId);
   log = join(root, 'kubectl.log');
   for (const pod of ['backend-a', 'backend-b']) await mkdir(join(root, pod));
   await writeFile(join(root, 'backend-a', name), capture + stats, {mode: 0o600});
@@ -58,6 +62,10 @@ if (process.env.SYNTHETIC_PROFILE !== (wantsCredentials ? 'test-profile' : undef
 if (args.slice(0, 4).join() !== '--context,production-test,--namespace,matchid-prod') process.exit(2);
 if (args[4] === 'get' && args.slice(5, 8).join() === 'pods,-l,app.kubernetes.io/name=deces-backend') {
   fs.appendFileSync(join(root, 'kubectl.log'), 'get\\n');
+  while (fail === 'stall' && !fs.existsSync(join(root, 'resume'))) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+  }
+  if (fail === 'hang') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
   process.stdout.write('backend-a\\nbackend-b\\n');
 } else if (args[4] === 'exec' && args.slice(6, 11).join() === '-c,deces-backend,--,node,-e') {
   const pod = args[5];
@@ -170,38 +178,38 @@ it('exports sealed files from every selected pod and prints only the verified to
 it('exports each verified segment once and checks full batches across polls without printing data', async () => {
   await mkdir(output, {mode: 0o700});
   const jobId = 'b'.repeat(64);
-  const batch = (index: number) => JSON.stringify({
+  const batch = (index: number, recordSeq = index + 1) => JSON.stringify({
+    recordSeq, attempt: 1, transportRetries: 0,
     v: 2, type: 'capture', jobId, series: 'one', at: at(2), engineMs: 32,
     batch: index, items: 50, body: JSON.parse(capture).body.repeat(50),
   }) + '\n';
-  const end = JSON.stringify({v: 2, type: 'jobEnd', jobId, at: at(3), rows: 100}) + '\n';
-  const check = () => exec(process.execPath, [join(process.cwd(), 'scripts', 'check-bulk-window.mjs'), output]);
+  const end = JSON.stringify({v: 2, type: 'jobEnd', jobId, series: 'one', singleAttempt: true, recordSeq: 3, at: at(3), rows: 100}) + '\n';
   await writeFile(join(root, 'backend-a', name), batch(1) + end);
-  await writeFile(join(root, 'backend-b', name), interactive(0, 1) + heartbeat(1, 1));
+  await writeFile(join(root, 'backend-b', name), interactive(0, 1, 4) + heartbeat(1, 1, 5));
   const first = await run({incremental: true});
   expect(first.code).toBe(0);
   expect(first.stderr).toBe('');
   expect(first.stdout).toMatch(/^(records=\d+ captures=\d+ bytes=\d+ sha256=[a-f0-9]{64}\n){2}expiredSegments=0\n$/);
-  await expect(check()).rejects.toMatchObject({code: 2, stdout: 'jobs=1 complete=0\n', stderr: ''});
+  await expect(check()).rejects.toMatchObject({code: 2, stdout: 'missingRecords=1\njobs=1 complete=0\n', stderr: ''});
   await writeFile(join(root, 'backend-b', newerName), batch(0), {mode: 0o600});
   expect((await run({incremental: true})).code).toBe(0);
   expect(await run({incremental: true})).toEqual({code: 0, stdout: 'expiredSegments=0\n', stderr: ''});
   expect((await readFile(log, 'utf8')).match(/ read/g)).toHaveLength(3);
   await expect(check()).rejects.toMatchObject({code: 2, stdout: expect.stringContaining('hourComplete=0'), stderr: ''});
   await writeFile(join(root, 'backend-b', newerName.replace('1800000000001', '1800000000002')),
-    interactive(59, 2) + interactive(60, 3) + heartbeat(61, 3), {mode: 0o600});
+    interactive(59, 2, 6) + interactive(60, 3, 7) + heartbeat(61, 3, 8), {mode: 0o600});
   expect((await run({incremental: true})).code).toBe(0);
   const {stdout, stderr} = await check();
   expect(stderr).toBe('');
   expect(stdout.includes(marker)).toBe(false);
-  expect(stdout).toContain(`rows=100 captures=2 sha256=${jobId}\njobs=1 complete=1\nfirstSha256=${jobId}`);
+  expect(stdout).toContain(`rows=100 captures=2 sha256=${jobId}\njobs=1 complete=1\nselectedSha256=${jobId}`);
   expect(stdout).toContain(`interactive=2 perMinute=1,${'0,'.repeat(58)}1 missing=0`);
   expect(stdout).toContain('hourComplete=1');
   for (const file of await readdir(output)) {
     // eslint-disable-next-line no-bitwise
     expect((await stat(join(output, file))).mode & 0o777).toBe(0o600);
   }
-  await writeFile(join(root, 'backend-a', newerName), batch(1), {mode: 0o600});
+  await writeFile(join(root, 'backend-a', newerName), batch(1, 9), {mode: 0o600});
   expect((await run({incremental: true})).code).toBe(0);
   await expect(check()).rejects.toMatchObject({code: 2});
   await writeFile(join(output, (await readdir(output))[0]), marker);
@@ -210,20 +218,116 @@ it('exports each verified segment once and checks full batches across polls with
   expect(await readFile(log, 'utf8')).not.toContain('delete');
 });
 
-it('orders jobs by completion and rejects missing sequences and counter increases around the first job', async () => {
+it('checks the requested job and rejects missing sequences and counter increases around the first job', async () => {
   await mkdir(output, {mode: 0o700});
-  const job = (minute: number, jobId: string) => JSON.stringify({
-    ...JSON.parse(capture), series: 'one', jobId, batch: 0, items: 1, at: at(minute), engineMs: 0,
-  }) + '\n' + JSON.stringify({v: 2, type: 'jobEnd', jobId, rows: 1, at: at(minute)}) + '\n';
-  const data = job(150, 'a'.repeat(64)) + job(40, 'b'.repeat(64)) + heartbeat(9, 5, 1) +
-    interactive(10, 6) + interactive(69, 8) + heartbeat(70, 8, 2);
+  const job = (minute: number, jobId: string, recordSeq: number) => JSON.stringify({
+    ...JSON.parse(capture), series: 'one', recordSeq, attempt: 1, transportRetries: 0, jobId, batch: 0, items: 1, at: at(minute), engineMs: 0,
+  }) + '\n' + JSON.stringify({v: 2, type: 'jobEnd', series: 'one', recordSeq: recordSeq + 1, singleAttempt: true, jobId, rows: 1, at: at(minute)}) + '\n';
+  const data = job(150, 'a'.repeat(64), 1) + job(40, jobHash, 3) + heartbeat(9, 5, 5, 1) +
+    interactive(10, 6, 6) + interactive(69, 8, 7) + heartbeat(70, 8, 8, 2);
   await writeFile(join(root, 'backend-a', name), data);
+  await writeFile(join(root, 'backend-b', name), data);
   expect((await run({incremental: true})).code).toBe(0);
-  const check = exec(process.execPath, [join(process.cwd(), 'scripts', 'check-bulk-window.mjs'), output]);
-  await expect(check).rejects.toMatchObject({code: 2, stderr: '',
-    stdout: expect.stringMatching(/firstSha256=b{64}\ninteractive=2 .* missing=1\nbulk busySkips=0 .*\nsearch busySkips=1 .*\nhourComplete=0/),
+  await expect(check()).rejects.toMatchObject({code: 2, stderr: '',
+    stdout: expect.stringMatching(/selectedSha256=b{64}\ninteractive=2 .* missing=1\nbulk busySkips=0 .*\nsearch busySkips=1 .*\nhourComplete=0/),
   });
 });
+
+const writeWindow = async (options: {
+  body?: string; attempt?: number; transportRetries?: number; singleAttempt?: boolean; gap?: number; lostMarkers?: number;
+} = {}) => {
+  await mkdir(output, {mode: 0o700});
+  const batch = {
+    ...JSON.parse(capture), series: 'one', jobId: jobHash, batch: 0, items: 1, at: at(2), engineMs: 1,
+    body: options.body ?? JSON.parse(capture).body, attempt: options.attempt ?? 1,
+    transportRetries: options.transportRetries ?? 0, recordSeq: 1 + (options.gap ?? 0),
+  };
+  const end = {v: 2, type: 'jobEnd', series: 'one', jobId: jobHash, rows: 1, at: at(3),
+    recordSeq: batch.recordSeq + 1, singleAttempt: options.singleAttempt ?? true};
+  const tick = {...JSON.parse(heartbeat(61, 1, batch.recordSeq + 3)), lostMarkers: options.lostMarkers ?? 0};
+  const data = JSON.stringify(batch) + '\n' + JSON.stringify(end) + '\n' +
+    interactive(1, 1, batch.recordSeq + 2) + JSON.stringify(tick) + '\n';
+  const hash = createHash('sha256').update(data).digest('hex');
+  await writeFile(join(output, hash + '.ndjson'), data, {mode: 0o600});
+};
+
+it.each([{attempt: 2}, {singleAttempt: false}, {transportRetries: 1}])(
+  'rejects a lone capture when a retry could hide a missing request %o', async options => {
+    await writeWindow(options);
+    await expect(check()).rejects.toMatchObject({code: 2, stderr: '', stdout: expect.stringContaining('complete=0')});
+  });
+
+it.each(['missing newline', 'truncated query', 'invalid header', 'array query'])(
+  'rejects a digest-valid body with %s without printing content', async kind => {
+    const body = JSON.parse(capture).body;
+    const invalid = {
+      'missing newline': body.slice(0, -1), 'truncated query': body.slice(0, -2) + '\n',
+      'invalid header': 'null' + body.slice(2), 'array query': '{}\n[]\n',
+    };
+    await writeWindow({body: invalid[kind]});
+    await expect(check()).rejects.toMatchObject({code: 2, stderr: '', stdout: 'missingRecords=0\njobs=1 complete=0\n'});
+  });
+
+it('detects an entire segment evicted before the first list', async () => {
+  await writeWindow({gap: 3});
+  await expect(check()).rejects.toMatchObject({code: 2, stdout: expect.stringMatching(/missingRecords=3[\s\S]*hourComplete=0/)});
+});
+
+it('rejects a lost completion marker during the hour', async () => {
+  await writeWindow({lostMarkers: 1});
+  await expect(check()).rejects.toMatchObject({code: 2, stdout: expect.stringMatching(/lostMarkers=1[\s\S]*hourComplete=0/)});
+});
+
+const wrapper = async () => {
+  const path = join(root, 'export-bulk-window.sh');
+  const source = await readFile(join(process.cwd(), 'scripts', 'export-bulk-window.sh'), 'utf8');
+  await writeFile(path, source.replace(/^base=.*$/m, 'base="$PWD"')
+    .replace(/^scripts=.*$/m, 'scripts="' + join(process.cwd(), 'scripts') + '"'));
+  return (...args: string[]) => exec('bash', [path, ...args], {
+    cwd: root, env: {...process.env, NODE_DEBUG: '', NODE_OPTIONS: '', PATH: root + delimiter + process.env.PATH},
+  });
+};
+
+it('isolates a fresh window and refuses a stale directory or a different job as the gate', async () => {
+  await writeWindow();
+  const runWindow = await wrapper();
+  const fresh = (await runWindow('--init')).stdout.trim();
+  expect(fresh).not.toBe(windowId);
+  expect((await runWindow('--check', windowId, jobHash)).stdout).toContain('hourComplete=1');
+  await expect(runWindow('--check', fresh, jobHash)).rejects.toMatchObject({code: 2});
+  await expect(runWindow('--check', windowId, 'a'.repeat(64))).rejects.toMatchObject({code: 2});
+  await expect(runWindow('--check', windowId)).rejects.toMatchObject({code: 2});
+  await expect(exec(process.execPath, [join(process.cwd(), 'scripts', 'check-bulk-window.mjs'), output, fresh, jobHash]))
+    .rejects.toMatchObject({code: 1, stdout: '', stderr: ''});
+});
+
+it('locks the entire poll across windows and alerts on delayed successful exports', async () => {
+  const runWindow = await wrapper();
+  const first = (await runWindow('--init')).stdout.trim();
+  const second = (await runWindow('--init')).stdout.trim();
+  await writeFile(join(root, 'failure-mode'), 'stall');
+  // Test the lock independently of host speed. Advance the apparent interval below.
+  await writeFile(join(root, 'date'), '#!/bin/sh\necho 1800000000000\n', {mode: 0o700});
+  const poll = runWindow('production-test', first);
+  try {
+    await vi.waitFor(() => stat(log), {timeout: 4000});
+    await expect(runWindow('production-test', second)).rejects.toMatchObject({code: 3, stderr: 'pollBusy=1\n'});
+  } finally {
+    await writeFile(join(root, 'resume'), '');
+  }
+  expect((await poll).stderr).toBe('');
+  expect((await readFile(log, 'utf8')).match(/get/g)).toHaveLength(1);
+  await writeFile(join(root, 'failure-mode'), '');
+  await writeFile(join(root, first, '.last-success'), '1\n');
+  await expect(runWindow('production-test', first)).rejects.toMatchObject({code: 3, stderr: 'pollDelayed=1\n'});
+});
+
+it('terminates hung kubectl discovery within the poll deadline', async () => {
+  const runWindow = await wrapper();
+  const id = (await runWindow('--init')).stdout.trim();
+  await writeFile(join(root, 'failure-mode'), 'hang');
+  await expect(runWindow('production-test', id)).rejects.toMatchObject({code: 1, stderr: 'pollFailed=1\n'});
+}, 11_000);
 
 it('deletes only verified sealed segments with --delete and preserves the durable export', async () => {
   expect(await run({remove: true})).toEqual({code: 0, stdout: summary + 'deletedSegments=2\n', stderr: ''});
@@ -315,9 +419,11 @@ it.runIf(process.platform === 'linux')('bounds allocated blocks while a stalled 
     expect(Math.max(...linked.map(file => file.size))).toBe(maxSegmentBytes);
     const blocks = linked.reduce((total, file) => total + file.blocks, pinned.blocks);
     expect(blocks * 512 + 1024 * 1024).toBeLessThanOrEqual(48 * 1024 * 1024);
+    // A disconnected or stalled workstation must not pin the reader forever.
+    const [code] = await closed;
+    expect(code).toBe(1);
   } finally {
-    reader.kill('SIGKILL');
-    await closed;
+    if (reader.exitCode === null) reader.kill('SIGKILL');
   }
   expect(await readFile(lock, 'utf8')).toBe(`${reader.pid}\n`);
   expect((await runRemote(...readArgs)).stdout).toBe('0');

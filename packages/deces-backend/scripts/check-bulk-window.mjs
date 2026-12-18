@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstat, readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 const minute = 60_000;
 const hour = 60 * minute;
@@ -11,7 +11,7 @@ const count = value => {
 };
 const time = value => count(Date.parse(value));
 
-function checkHour(job, stats, searches) {
+function checkHour(job, stats, searches, missingRecords) {
   const ticks = stats.filter(s => s.series === job.series).sort((a, b) => a.at - b.at);
   if (!ticks.length) {
     console.log('snapshots=0 hourComplete=0');
@@ -39,7 +39,7 @@ function checkHour(job, stats, searches) {
   for (const stream of ['bulk', 'search']) {
     const from = stream === 'bulk' ? before : before?.search;
     const to = stream === 'bulk' ? latest : latest.search;
-    const report = losses.map(key => {
+    const report = (stream === 'bulk' ? [...losses, 'lostMarkers'] : losses).map(key => {
       const delta = count(count(to[key]) - (from ? count(from[key]) : 0));
       // Failed interactive attempts still have their own replayable records.
       if (delta && !(stream === 'search' && key === 'engineFailures')) clean = false;
@@ -47,14 +47,38 @@ function checkHour(job, stats, searches) {
     });
     console.log(`${stream} ${report.join(' ')}`);
   }
-  const complete = Boolean(after && total && !missing && clean);
+  const complete = Boolean(after && total && !missing && !missingRecords && clean);
   console.log(`hourComplete=${Number(complete)}`);
   return complete;
 }
 
+function replayable(body, items) {
+  if (typeof body !== 'string' || !body.endsWith('\n')) return false;
+  const parts = body.slice(0, -1).split('\n');
+  if (parts.length !== items * 2) return false;
+  try {
+    return parts.every(part => {
+      const value = JSON.parse(part);
+      return value !== null && typeof value === 'object' && !Array.isArray(value);
+    });
+  } catch {
+    // JSON parser diagnostics can contain request text.
+    return false;
+  }
+}
+
 // File order is arbitrary. A successful pipeline supplies the exact row count,
 // including jobs ending in a full batch. Never infer completion from silence.
-async function check(directory) {
+async function check(directory, windowId, target) {
+  if (!/^window-[a-zA-Z0-9]{12}$/.test(windowId) || basename(directory) !== windowId ||
+      (target !== undefined && !/^[a-f0-9]{64}$/.test(target))) throw new Error();
+  const dir = await lstat(directory);
+  if (!dir.isDirectory() || dir.uid !== process.getuid() || (dir.mode & 0o777) !== 0o700) throw new Error();
+  // The production window has one backend process. Count from startup, so
+  // even a whole segment evicted before the first list leaves a visible gap.
+  let seriesId;
+  const sequences = new Set();
+  let highest = 0;
   const jobs = new Map();
   const stats = [];
   const searches = new Map();
@@ -67,7 +91,11 @@ async function check(directory) {
     if (createHash('sha256').update(data).digest('hex') + '.ndjson' !== name) throw new Error();
     for (const line of data.toString().trimEnd().split('\n')) {
       const entry = JSON.parse(line);
-      if (entry.v !== 2) throw new Error();
+      if (entry.v !== 2 || !entry.series || !count(entry.recordSeq) || sequences.has(entry.recordSeq)) throw new Error();
+      seriesId ??= entry.series;
+      if (entry.series !== seriesId) throw new Error();
+      sequences.add(entry.recordSeq);
+      highest = Math.max(highest, entry.recordSeq);
       if (entry.type === 'stats' && entry.search) {
         stats.push({...entry, at: time(entry.at)});
       }
@@ -83,36 +111,37 @@ async function check(directory) {
       const job = jobs.get(jobId) ?? {batches: new Map(), invalid: false, start: Infinity, last: 0};
       jobs.set(jobId, job);
       if (entry.type === 'jobEnd') {
-        if (job.rows !== undefined || !Number.isSafeInteger(rows) || rows < 1) job.invalid = true;
+        if (entry.singleAttempt !== true || job.rows !== undefined || !Number.isSafeInteger(rows) || rows < 1) job.invalid = true;
         job.rows = rows;
         job.end = time(entry.at);
       } else if (entry.type === 'capture') {
-        if (job.batches.size && job.series !== entry.series) job.invalid = true;
         job.series = entry.series;
         if (!Number.isFinite(entry.engineMs) || entry.engineMs < 0) throw new Error();
         job.start = Math.min(job.start, time(entry.at) - entry.engineMs);
         job.last = Math.max(job.last, time(entry.at));
-        if (job.batches.has(batch) || !Number.isSafeInteger(batch) || batch < 0 ||
+        if (entry.attempt !== 1 || entry.transportRetries !== 0 || job.batches.has(batch) || !Number.isSafeInteger(batch) || batch < 0 ||
             !Number.isSafeInteger(items) || items < 1 || items > 50 ||
-            entry.body.trimEnd().split('\n').length !== items * 2) job.invalid = true;
+            !replayable(entry.body, items)) job.invalid = true;
         job.batches.set(batch, items);
       } else throw new Error();
     }
   }
 
+  const missingRecords = highest - sequences.size;
+  console.log(`missingRecords=${missingRecords}`);
   let complete = 0;
-  let first;
+  let selected;
   for (const [sha256, {batches, rows, invalid}] of jobs) {
     if (invalid || !rows || batches.size !== Math.ceil(rows / 50)) continue;
     if ([...batches].some(([batch, items]) => items !== Math.min(50, rows - 50 * batch))) continue;
     console.log(`rows=${rows} captures=${batches.size} sha256=${sha256}`);
     const job = jobs.get(sha256);
-    if (!first || job.end < first.end) first = {...job, sha256};
+    if (target ? sha256 === target : (!selected || job.end < selected.end)) selected = {...job, sha256};
     complete++;
   }
   console.log(`jobs=${jobs.size} complete=${complete}`);
-  if (first) console.log(`firstSha256=${first.sha256}`);
-  if (!first || !checkHour(first, stats, searches)) process.exitCode = 2;
+  if (selected) console.log(`selectedSha256=${selected.sha256}`);
+  if (!selected || !checkHour(selected, stats, searches, missingRecords) || !target) process.exitCode = 2;
 }
 
-check(process.argv[2]).catch(() => { process.exitCode = 1; });
+check(...process.argv.slice(2)).catch(() => { process.exitCode = 1; });

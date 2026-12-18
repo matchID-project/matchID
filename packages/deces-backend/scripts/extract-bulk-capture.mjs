@@ -6,6 +6,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { debuglog, parseArgs, promisify } from 'node:util';
 
 const exec = promisify(execFile);
+const deadline = {timeout: 7000, killSignal: 'SIGKILL'};
 const usage = 'Usage: node scripts/extract-bulk-capture.mjs --context CONTEXT [--pass-env NAME[,NAME]] ([--delete] OUTPUT.ndjson | --incremental DIRECTORY)';
 const diagnosticMessage = 'Bulk capture export requires Node child process, stream and inspector diagnostics to be disabled.';
 const exportFailure = 'Bulk capture export failed or its verification did not pass.';
@@ -34,6 +35,8 @@ async function remoteMain(diagnosticsEnabled, maxBytes) {
   const { pipeline } = require('node:stream/promises');
   const { debuglog } = require('node:util');
 
+  // Bound the pod-side process even when the workstation disconnects.
+  setTimeout(() => process.exit(1), 6000).unref();
   if (diagnosticsEnabled(debuglog)) throw new Error('Diagnostics enabled');
   const [operation, name, expectedSize, expectedHash] = process.argv.slice(1);
   const directory = process.env.BACKEND_BULK_CAPTURE_DIR;
@@ -179,7 +182,7 @@ const remoteScript = `(${remoteMain})(${diagnosticsEnabled}, ${maxSegmentBytes})
 
 async function copySegment(args, file, segment, kubectlEnv) {
   const child = spawn('kubectl', [...args, 'read', segment.name, String(segment.bytes)], {
-    env: kubectlEnv, stdio: ['ignore', 'pipe', 'ignore'],
+    ...deadline, env: kubectlEnv, stdio: ['ignore', 'pipe', 'ignore'],
   });
   const exited = new Promise(resolve => {
     child.once('error', () => resolve(false));
@@ -347,12 +350,12 @@ async function main() {
   let exported;
   try {
     const {stdout} = await exec('kubectl', [...base, 'get', 'pods', '-l', 'app.kubernetes.io/name=deces-backend',
-      '-o', 'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}'], {env: kubectlEnv});
+      '-o', 'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}'], {...deadline, env: kubectlEnv});
     const pods = stdout.trim().split('\n');
     if (pods.some(pod => !podName.test(pod))) throw new Error('Invalid backend pod list');
     for (const pod of pods) {
       const args = [...base, 'exec', pod, '-c', 'deces-backend', '--', 'node', '-e', remoteScript, '--'];
-      const {stdout} = await exec('kubectl', [...args, 'list'], {env: kubectlEnv});
+      const {stdout} = await exec('kubectl', [...args, 'list'], {...deadline, env: kubectlEnv});
       const {segments, expired} = JSON.parse(stdout);
       if (!Array.isArray(segments) || !Number.isSafeInteger(expired) || expired < 0 ||
         segments.length + expired > 4096 || segments.some(segment =>
@@ -384,7 +387,7 @@ async function main() {
   for (const {args, segments} of exported) {
     for (const {name, bytes, sha256} of segments) {
       try {
-        const {stdout} = await exec('kubectl', [...args, 'delete', name, String(bytes), sha256], {env: kubectlEnv});
+        const {stdout} = await exec('kubectl', [...args, 'delete', name, String(bytes), sha256], {...deadline, env: kubectlEnv});
         if (stdout !== '1') throw new Error('Deletion not confirmed');
         deleted++;
       } catch {

@@ -65,7 +65,7 @@ beforeEach(async () => {
   vi.stubEnv('SEARCH_ENGINE_LABEL', 'surch');
   backendResponse.mockReturnValue(response);
   activeClient = client;
-  msearch.mockImplementation(params => activeClient.msearch(params));
+  msearch.mockImplementation((params, options) => activeClient.msearch(params, options));
   vi.spyOn(BaseConnection.prototype, 'request').mockImplementation((params): Promise<any> => {
     wireRequest(params.body);
     return Promise.resolve({
@@ -159,7 +159,7 @@ describe('bulk search capture', () => {
     const chunkWorker = registerWorker.mock.calls.find(([name]) => name === 'chunks')[1];
     const jobId = 'a'.repeat(64);
     addChunk.mockImplementation((id, data) => ({
-      waitUntilFinished: () => chunkWorker({id, data: JSON.parse(JSON.stringify(data))}),
+      waitUntilFinished: () => chunkWorker({id, attemptsStarted: 1, data: JSON.parse(JSON.stringify(data))}),
       remove: vi.fn(),
     }));
     const mapField = {
@@ -200,7 +200,7 @@ describe('bulk search capture', () => {
     expect(JSON.stringify(queries[3])).toContain('synthetic-city');
     expect(queries[1].size).toBe('1987');
     expect(entry).toMatchObject({
-      v: 2, type: 'capture', jobId, batch: 0, items: 2, engine: 'surch', engineMs: expect.any(Number),
+      v: 2, type: 'capture', jobId, batch: 0, attempt: 1, transportRetries: 0, items: 2, engine: 'surch', engineMs: expect.any(Number),
       results: [
         {
           queryShape: 'name_date.fuzzy', effective: {fuzzy: true, place: false},
@@ -242,7 +242,7 @@ describe('bulk search capture', () => {
     await vi.waitFor(async () => expect(await records()).toHaveLength(1));
     const [entry] = await records();
     expect(Buffer.from(entry.body)).toEqual(Buffer.from(body));
-    expect(msearch.mock.calls[0]).toEqual([{body}]);
+    expect(msearch.mock.calls[0]).toEqual([{body}, {meta: true}]);
     expect(wireRequest.mock.calls[0][0]).toBe(body);
     expect(entry.items).toBe(2);
     expect(entry.requestedOptions).toEqual({
@@ -341,6 +341,90 @@ describe('bulk search capture', () => {
     expect(entry.requestedOptions).toEqual({chunkSize: 50, estimatedLineBreaks: 42, candidateNumber: 1, dateFormatA: 'dd/MM/yyyy'});
   });
 
+  it('projects large hits and CSV rows before a stalled write and reserves markers at capacity', async () => {
+    const {BulkCaptureStorage} = await import('./bulkCaptureStorage');
+    let resume: () => void;
+    const append = vi.spyOn(BulkCaptureStorage.prototype, 'append').mockResolvedValue();
+    const seal = vi.spyOn(BulkCaptureStorage.prototype, 'seal').mockResolvedValue();
+    append.mockImplementationOnce(() => new Promise<void>(resolve => { resume = resolve; }));
+    const {queueBulkCapture, sampleBulkCapture, recordBulkCompletion} = await import('./bulkCapture');
+    const body = serializer.ndserialize(request.searches);
+    const refs: WeakRef<object>[] = [];
+    const submit = () => {
+      const hit = {_source: {payload: Buffer.alloc(1024 * 1024)}};
+      const row = {size: 1, metadata: {source: Buffer.alloc(1024 * 1024)}};
+      refs.push(new WeakRef(hit), new WeakRef(row));
+      const hits = [hit];
+      expect(sampleBulkCapture()).toBe(true);
+      queueBulkCapture(body, {responses: [{hits: {hits}}]} as any,
+        () => ({job: {}, rows: [row]}), Date.now(), 1);
+      hits.push(hit);
+      row.size = 1000;
+    };
+    expect(sampleBulkCapture()).toBe(true);
+    const oversizedMetadata = vi.fn();
+    queueBulkCapture('é'.repeat(70_000), response as any, oversizedMetadata, Date.now(), 1);
+    expect(oversizedMetadata).not.toHaveBeenCalled();
+    for (let i = 0; i < 6; i++) submit();
+    await vi.waitFor(() => expect(append).toHaveBeenCalledOnce());
+    if (global.gc) {
+      global.gc();
+      expect(refs.filter(ref => ref.deref())).toHaveLength(0);
+    }
+    expect(sampleBulkCapture()).toBe(false);
+    for (let i = 0; i < 7; i++) recordBulkCompletion(String(i).repeat(64), 1, true);
+    await vi.advanceTimersByTimeAsync(30_000);
+    resume();
+    await vi.waitFor(() => expect(seal).toHaveBeenCalledOnce());
+    const entries = append.mock.calls.map(([line]) => JSON.parse(line));
+    expect(entries).toHaveLength(13);
+    expect(entries.slice(0, 6).every(entry => entry.results[0].hits.returned === 1 &&
+      entry.results[0].requestedOptions.size === '1-20')).toBe(true);
+    expect(entries.filter(entry => entry.type === 'jobEnd')).toHaveLength(6);
+    expect(entries[12]).toMatchObject({type: 'stats', lostMarkers: 1, busySkips: 1, oversizeDrops: 1, recordSeq: 13});
+  });
+
+  it('reports a retried chunk even when its successful capture is skipped', async () => {
+    const {ProcessStream} = await import('./processStream');
+    const {sampleBulkCapture, recordBulkEngineFailure} = await import('./bulkCapture');
+    const worker = registerWorker.mock.calls.find(([name]) => name === 'chunks')[1];
+    const jobId = 'a'.repeat(64);
+    addChunk.mockImplementation((id, data) => ({
+      waitUntilFinished: async () => {
+        const task = {id, data, opts: {attempts: 2}, attemptsMade: 0, attemptsStarted: 1};
+        backendResponse.mockReturnValueOnce({responses: [failure]});
+        await expect(worker(task)).rejects.toThrow();
+        for (let i = 0; i < 5; i++) expect(sampleBulkCapture()).toBe(true);
+        backendResponse.mockReturnValueOnce({responses: [success]});
+        const result = await worker({...task, attemptsMade: 1, attemptsStarted: 2});
+        for (let i = 0; i < 5; i++) recordBulkEngineFailure(true);
+        return result;
+      },
+      remove: vi.fn(),
+    }));
+    const stream = new ProcessStream({
+      id: jobId, data: {totalRows: 1, candidateNumber: 1}, opts: {}, updateProgress: vi.fn(),
+    } as any, {name: 'lastName'});
+    stream.resume();
+    stream.end({name: marker});
+    await finished(stream);
+    expect(stream.singleAttempt).toBe(false);
+    await vi.waitFor(async () => expect(await records()).toHaveLength(1));
+    expect((await records())[0].attempt).toBe(1);
+  });
+
+  it('records Elasticsearch transport retries on a successful CSV call', async () => {
+    const {runBulkRequest} = await import('./runRequest');
+    vi.spyOn(BaseConnection.prototype, 'request').mockResolvedValueOnce({
+      statusCode: 503, body: '{}', headers: {'content-type': 'application/json', 'x-elastic-product': 'Elasticsearch'},
+    } as any);
+    await runBulkRequest(request, undefined, () => ({
+      job: {chunkId: 'c'.repeat(64) + '-0', attempt: 1}, rows: [],
+    }));
+    await vi.waitFor(async () => expect(await records()).toHaveLength(1));
+    expect((await records())[0].transportRetries).toBe(1);
+  });
+
   it('serializes overlapping full-rate captures and seals exact job totals after their batches', async () => {
     const {runBulkRequest} = await import('./runRequest');
     const {recordBulkCompletion} = await import('./bulkCapture');
@@ -348,9 +432,10 @@ describe('bulk search capture', () => {
     await Promise.all([0, 1, 2].map(batch => runBulkRequest(request, undefined, () => ({
       job: {chunkId: `${jobId}-${batch}`}, rows: [],
     }))));
-    recordBulkCompletion('omitted-job', 3);
-    recordBulkCompletion(jobId, 3);
-    await vi.waitFor(async () => expect(await records(true)).toHaveLength(4));
+    recordBulkCompletion('omitted-job', 3, true);
+    recordBulkCompletion(jobId, 3, true);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.waitFor(async () => expect(await records(true)).toHaveLength(5));
     const entries = await records(true);
     expect(entries.slice(0, 3).map(entry => entry.batch)).toEqual([0, 1, 2]);
     expect(entries[3]).toMatchObject({type: 'jobEnd', jobId, rows: 3});
@@ -406,7 +491,7 @@ describe('bulk search capture', () => {
     expect(JSON.stringify(stats)).not.toContain(marker);
   });
 
-  it('writes due stats after a busy interval without overlapping the capture write', async () => {
+  it('seals on schedule even while a bulk engine call remains outstanding', async () => {
     const {BulkCaptureStorage} = await import('./bulkCaptureStorage');
     const append = vi.spyOn(BulkCaptureStorage.prototype, 'append');
     const {runBulkRequest} = await import('./runRequest');
@@ -416,13 +501,14 @@ describe('bulk search capture', () => {
     }));
     const matching = runBulkRequest(request, undefined, true);
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(append).not.toHaveBeenCalled();
+    await vi.waitFor(async () => expect(await records(true)).toHaveLength(1));
+    expect(append).toHaveBeenCalledOnce();
+    expect((await records(true))[0]).toMatchObject({type: 'stats', eligible: 1, writesOk: 0});
     finishEngine();
     await matching;
-    await vi.waitFor(async () => expect(await records(true)).toHaveLength(2));
-    const [captured, stats] = await records(true);
-    expect(captured.type).toBe('capture');
-    expect(stats).toMatchObject({type: 'stats', eligible: 1, sampled: 1, writesOk: 1});
+    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.waitFor(async () => expect(await records(true)).toHaveLength(3));
+    expect((await records(true)).some(entry => entry.writesOk === 1)).toBe(true);
   });
 
   it('reports event-loop delay for large admitted and oversized envelopes', async () => {
@@ -435,9 +521,9 @@ describe('bulk search capture', () => {
     const delay = monitorEventLoopDelay({resolution: 1});
     const lag = async (ndjson: string) => {
       msearch.mockResolvedValueOnce(response);
-      await runBulkRequest({body: ndjson}, undefined, true);
       const start = performance.now();
-      await drain(); // Runs after the capture's synchronous work on the same turn.
+      await runBulkRequest({body: ndjson}, undefined, true);
+      await drain();
       return performance.now() - start;
     };
     delay.enable();

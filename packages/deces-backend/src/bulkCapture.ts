@@ -8,6 +8,7 @@ import { classifySearchBody, engineLabel } from './searchAccessLog';
 
 export interface BulkCaptureOptions {
   chunkId?: string;
+  attempt?: number;
   estimatedLineBreaks?: number;
   mappedFields?: string[];
   unmappedColumns?: number;
@@ -94,6 +95,7 @@ const boundedInteger = (value: string | undefined, fallback: number, max: number
 const directory = process.env.BACKEND_BULK_CAPTURE_DIR;
 const ratio = Number(process.env.BACKEND_BULK_CAPTURE_RATIO);
 export const bulkCaptureEnabled = Boolean(directory && isAbsolute(directory) && ratio > 0 && ratio <= 1);
+export const fullBulkCapture = bulkCaptureEnabled && ratio === 1;
 const searchRatio = Number(process.env.BACKEND_SEARCH_CAPTURE_RATIO);
 export const searchCaptureEnabled = Boolean(directory && isAbsolute(directory) && searchRatio > 0 && searchRatio <= 1);
 const maxBytes = Math.min(maxCaptureBytes,
@@ -107,19 +109,23 @@ const storage = bulkCaptureEnabled || searchCaptureEnabled
   ? new BulkCaptureStorage(directory, maxBytes, segmentBytes, ttlSeconds * 1000) : undefined;
 const statsIntervalMs = 30_000;
 const series = storage && randomUUID();
-const counters = {
+const baseCounters = {
   eligible: 0, sampled: 0, busySkips: 0, oversizeDrops: 0, engineFailures: 0, representationFailures: 0,
   writesOk: 0, writeErrors: 0,
 };
-const search = {...counters, since: new Date().toISOString()};
+const counters = {...baseCounters, lostMarkers: 0};
+const search = {...baseCounters, since: new Date().toISOString()};
 let searchPending = 0;
 // At full sampling allow the three production chunk workers to overlap I/O.
-// Bound retained responses even if the filesystem stalls.
+// Data slots share a UTF-8 budget. Six small markers and one heartbeat have reserved slots.
 const pendingLimit = ratio === 1 ? 6 : 1;
 let pending = 0;
 let writes = Promise.resolve();
 let statsDirty = false;
-let statsDue = false;
+const maxQueuedBytes = 2 * 1024 * 1024;
+let queuedBytes = 0;
+let markersPending = 0;
+let recordSeq = 0;
 
 export const selectBulkCapture = (): boolean => ratio === 1 || Math.random() < ratio;
 
@@ -141,33 +147,58 @@ export const recordBulkEngineFailure = (sampled: boolean): void => {
   if (!bulkCaptureEnabled) return;
   counters.engineFailures++;
   statsDirty = true;
-  if (sampled) releaseCapture();
+  if (sampled) pending--;
 };
 
-const releaseCapture = (): void => {
-  pending--;
-  if (!pending && statsDue) writeStats();
-};
-
-const enqueue = (write: () => Promise<void>, counts = counters, release = releaseCapture) => {
-  writes = writes.then(write).catch(() => {
+// Only an encoded line crosses the asynchronous boundary. Never close over a
+// response, a metadata callback, or a request object in the writer chain.
+const enqueueLine = (line: string, kind: 'search' | 'capture' | 'jobEnd'): void => {
+  const bytes = Buffer.byteLength(line);
+  const counts = kind === 'search' ? search : counters;
+  if (kind === 'jobEnd') {
+    if (markersPending >= 6) {
+      counters.lostMarkers++;
+      return;
+    }
+    markersPending++;
+  } else {
+    if (bytes > envelopeBytes || queuedBytes + bytes > maxQueuedBytes) {
+      if (bytes > envelopeBytes) counts.oversizeDrops++;
+      else counts.busySkips++;
+      if (kind === 'capture') pending--;
+      return;
+    }
+    queuedBytes += bytes;
+    if (kind === 'search') searchPending++;
+  }
+  recordSeq++;
+  writes = writes.then(async () => {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await storage.append(line, bytes);
+    if (kind !== 'jobEnd') counts.writesOk++;
+  }).catch(() => {
     counts.writeErrors++;
+    if (kind === 'jobEnd') counters.lostMarkers++;
+  }).finally(() => {
+    if (kind === 'jobEnd') markersPending--;
+    else {
+      queuedBytes -= bytes;
+      if (kind === 'search') searchPending--;
+      else pending--;
+    }
     statsDirty = true;
-  }).finally(release);
+  });
 };
 
 let maintaining = false;
 const writeStats = (): void => {
   if (maintaining) return;
-  statsDue = true;
-  if (pending && !searchCaptureEnabled) return;
-  statsDue = false;
   maintaining = true;
-  if (!searchCaptureEnabled) pending++;
-  enqueue(async () => {
-    // A heartbeat brackets even quiet minutes and cannot starve behind busy workers.
-    if (statsDirty || searchCaptureEnabled) {
-      const line = JSON.stringify({v: 2, type: 'stats', at: new Date().toISOString(), series, ...counters,
+  // Join the FIFO even with active engine calls. Later writes cannot delay this seal.
+  const seq = statsDirty || searchCaptureEnabled ? ++recordSeq : undefined;
+  writes = writes.then(async () => {
+    if (seq) {
+      const line = JSON.stringify({v: 2, type: 'stats', at: new Date().toISOString(), series, recordSeq: seq, ...counters,
         search: searchCaptureEnabled ? search : undefined}) + '\n';
       statsDirty = false;
       try {
@@ -178,27 +209,19 @@ const writeStats = (): void => {
       }
     }
     await storage.seal();
-  }, counters, () => {
-    maintaining = false;
-    if (!searchCaptureEnabled) releaseCapture();
-  });
+  }).catch(() => {
+    counters.writeErrors++;
+    statsDirty = true;
+  }).finally(() => { maintaining = false; });
 };
 
 if (storage) setInterval(writeStats, statsIntervalMs).unref();
 
-export const recordBulkCompletion = (jobId: string, rows: number): void => {
-  if (!bulkCaptureEnabled || ratio !== 1 || !/^[a-f0-9]{64}$/.test(jobId) || !rows) return;
-  if (pending >= pendingLimit) {
-    counters.busySkips++;
-    statsDirty = true;
-    return;
-  }
-  pending++;
-  const line = JSON.stringify({v: 2, type: 'jobEnd', at: new Date().toISOString(), jobId, rows}) + '\n';
-  enqueue(async () => {
-    await storage.append(line, Buffer.byteLength(line));
-    await storage.seal();
-  });
+export const recordBulkCompletion = (jobId: string, rows: number, singleAttempt: boolean): void => {
+  if (!fullBulkCapture || !/^[a-f0-9]{64}$/.test(jobId) || !rows) return;
+  statsDirty = true;
+  enqueueLine(JSON.stringify({v: 2, type: 'jobEnd', at: new Date().toISOString(), series, recordSeq: recordSeq + 1,
+    jobId, rows, singleAttempt}) + '\n', 'jobEnd');
 };
 
 const parseQuery = (part: string): unknown => {
@@ -256,19 +279,9 @@ export const recordSearch = (read: () => SearchRecord): void => {
       search.oversizeDrops++;
       return;
     }
-    searchPending++;
-    enqueue(async () => {
-      await new Promise<void>(resolve => setImmediate(resolve));
-      const line = JSON.stringify({v: 2, type: 'search', series, seq, at: new Date(at).toISOString(),
-        engine: engineLabel, engineMs, route, method, endpoint, status, hits: countOption(hits), body}) + '\n';
-      const bytes = Buffer.byteLength(line);
-      if (bytes > envelopeBytes) {
-        search.oversizeDrops++;
-        return;
-      }
-      await storage.append(line, bytes);
-      search.writesOk++;
-    }, search, () => { searchPending--; });
+    const line = JSON.stringify({v: 2, type: 'search', series, recordSeq: recordSeq + 1, seq, at: new Date(at).toISOString(),
+      engine: engineLabel, engineMs, route, method, endpoint, status, hits: countOption(hits), body}) + '\n';
+    enqueueLine(line, 'search');
   } catch {
     search.representationFailures++;
   }
@@ -280,70 +293,66 @@ export const queueBulkCapture = (
   metadata: (() => BulkCaptureMetadata) | undefined,
   at: number,
   engineMs: number,
+  transportRetries?: number,
 ): void => {
-  if (body === undefined) {
-    counters.representationFailures++;
-    statsDirty = true;
-    releaseCapture();
-    return;
-  }
-  enqueue(async () => {
-    await new Promise<void>(resolve => setImmediate(resolve).unref());
-    try {
-      const bodyBytes = encodedBodyBytes(body);
-      if (bodyBytes >= envelopeBytes) {
-        counters.oversizeDrops++;
-        return;
-      }
-      const parts = body.trimEnd().split('\n');
-      const items = Math.floor(parts.length / 2);
-      if (items > 256) {
-        counters.oversizeDrops++;
-        return;
-      }
-      const requested = metadata?.();
-      const chunk = ratio === 1 && /^([a-f0-9]{64})-(\d{1,10})$/.exec(requested?.job.chunkId);
-      const fields = JSON.stringify({
-        v: 2, type: 'capture', series: searchCaptureEnabled ? series : undefined, at: new Date(at).toISOString(), items, engine: engineLabel, engineMs,
-        ...(chunk && {jobId: chunk[1], batch: Number(chunk[2])}),
-        results: Array.from({length: items}, (_, index) => {
-          const item = response.responses[index];
-          const hits = item && 'hits' in item ? item.hits : undefined;
-          const total = hits?.total;
-          const relation = typeof total === 'object' ? total?.relation : undefined;
-          const row = requested?.rows[index];
-          return {
-            ...classifySearchBody(parseQuery(parts[2 * index + 1])),
-            requestedOptions: row && {
-              fuzzy: row.fuzzy === undefined ? true : Boolean(fuzzyTransform(row.fuzzy)),
-              size: captureSize(row.size ?? 20),
-              block: captureBlock(row.block),
-            },
-            took: item && 'took' in item ? finiteNumber(item.took) ?? null : null,
-            hits: {
-              total: {
-                value: countOption(typeof total === 'number' ? total : total?.value) ?? null,
-                relation: relation === 'eq' || relation === 'gte' ? relation : null,
-              },
-              returned: Array.isArray(hits?.hits) ? hits.hits.length : null,
-            },
-            timed_out: item && 'timed_out' in item && typeof item.timed_out === 'boolean' ? item.timed_out : null,
-            _shards: {failed: item && '_shards' in item ? countOption(item._shards?.failed) ?? null : null},
-            status: finiteNumber(item?.status) ?? null,
-          };
-        }),
-        requestedOptions: requested && captureOptions(requested.job),
-      });
-      const bytes = Buffer.byteLength(fields) + bodyBytes + 9; // ,"body": and final newline
-      if (bytes > envelopeBytes) {
-        counters.oversizeDrops++;
-        return;
-      }
-      const line = fields.slice(0, -1) + ',"body":' + JSON.stringify(body) + '}\n';
-      await storage.append(line, bytes);
-      counters.writesOk++;
-    } finally {
-      statsDirty = true;
+  statsDirty = true;
+  try {
+    if (body === undefined) {
+      counters.representationFailures++;
+      pending--;
+      return;
     }
-  });
+    const bodyBytes = encodedBodyBytes(body);
+    if (bodyBytes >= envelopeBytes) {
+      counters.oversizeDrops++;
+      pending--;
+      return;
+    }
+    const parts = body.trimEnd().split('\n');
+    const items = Math.floor(parts.length / 2);
+    if (items > 256) {
+      counters.oversizeDrops++;
+      pending--;
+      return;
+    }
+    const requested = metadata?.();
+    const chunk = fullBulkCapture && /^([a-f0-9]{64})-(\d{1,10})$/.exec(requested?.job.chunkId);
+    const line = JSON.stringify({
+      v: 2, type: 'capture', series, recordSeq: recordSeq + 1, at: new Date(at).toISOString(),
+      items, engine: engineLabel, engineMs,
+      ...(chunk && {jobId: chunk[1], batch: Number(chunk[2]), attempt: countOption(requested.job.attempt), transportRetries}),
+      results: Array.from({length: items}, (_, index) => {
+        const item = response.responses[index];
+        const hits = item && 'hits' in item ? item.hits : undefined;
+        const total = hits?.total;
+        const relation = typeof total === 'object' ? total?.relation : undefined;
+        const row = requested?.rows[index];
+        return {
+          ...classifySearchBody(parseQuery(parts[2 * index + 1])),
+          requestedOptions: row && {
+            fuzzy: row.fuzzy === undefined ? true : Boolean(fuzzyTransform(row.fuzzy)),
+            size: captureSize(row.size ?? 20),
+            block: captureBlock(row.block),
+          },
+          took: item && 'took' in item ? finiteNumber(item.took) ?? null : null,
+          hits: {
+            total: {
+              value: countOption(typeof total === 'number' ? total : total?.value) ?? null,
+              relation: relation === 'eq' || relation === 'gte' ? relation : null,
+            },
+            returned: Array.isArray(hits?.hits) ? hits.hits.length : null,
+          },
+          timed_out: item && 'timed_out' in item && typeof item.timed_out === 'boolean' ? item.timed_out : null,
+          _shards: {failed: item && '_shards' in item ? countOption(item._shards?.failed) ?? null : null},
+          status: finiteNumber(item?.status) ?? null,
+        };
+      }),
+      requestedOptions: requested && captureOptions(requested.job),
+      body,
+    }) + '\n';
+    enqueueLine(line, 'capture');
+  } catch {
+    counters.representationFailures++;
+    pending--;
+  }
 };

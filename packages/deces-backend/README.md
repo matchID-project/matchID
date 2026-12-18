@@ -66,15 +66,22 @@ discards the previous process's unfinished segment. Use a directory owned by
 one backend process.
 
 The CSV producer selects envelopes before collecting capture metadata. At
-ratio 1 the process allows six pending operations and serializes disk writes.
-Lower ratios allow one. A full queue skips the selected envelope.
+ratio 1 the process allows six pending bulk operations. Lower ratios allow one.
+The writer queues only encoded lines, with 2 MiB of shared UTF-8 request bytes,
+six reserved completion markers and one maintenance operation. It projects
+counters and allowlisted fields before enqueueing, without retaining response
+hits or CSV rows. Saturation skips the selected request. Every 30 seconds the
+writer queues a seal behind previously admitted writes even when engines are
+busy. Short jobs share segments until rotation or the next seal.
 For a selected array, the worker uses the Elasticsearch client's serializer
 once and supplies the resulting NDJSON to both the client and capture. Supplied
 NDJSON strings stay byte-exact. The worker checks the encoded size before
 assembling the record. Write failures and oversized samples leave the matching
 response unaffected.
 
-Version 2 NDJSON has four record types.
+Version 2 NDJSON has four record types. Every record in this window carries
+the process `series` and a consecutive `recordSeq` starting at one. This makes
+a segment lost before discovery visible once a later record exports.
 
 - `search` stores the engine method, endpoint including query string, exact
   serialized body (empty for bodyless requests), HTTP method and route template
@@ -96,14 +103,21 @@ Version 2 NDJSON has four record types.
   includes header and quoted-field line breaks and counts CR and LF separately.
   It is unsuitable for exact job-size comparisons. Older queued chunks may lack
   some options. At ratio 1, current CSV chunks include the hashed BullMQ
-  parent `jobId` and zero-based `batch` on the capture record.
+  parent `jobId`, zero-based `batch`, one-based BullMQ `attempt` and
+  Elasticsearch client `transportRetries` on the capture record.
 - `jobEnd` records that hash and the exact number of input `rows` after a
-  nonempty CSV pipeline succeeds at ratio 1. A missing marker or a gap in
-  the batches prevents verification, including for multiples of 50.
+  nonempty CSV pipeline succeeds at ratio 1. The parent sets `singleAttempt`
+  only when it and every successful chunk ran on their first BullMQ start.
+  Workers return the attempt number even when their capture was skipped.
+  The checker certifies exactly one engine send per batch. It excludes
+  parent, chunk and transport retries, missing attempt metadata, missing
+  markers, gaps and duplicates. It checks the exact final batch size even
+  for multiples of 50, a final newline and a JSON object for every header
+  and query.
 - `stats` holds cumulative, content-free counts per process series. It records
   eligible envelopes, probability-selected samples, busy skips, oversize drops,
   engine failures, representation failures, successful capture writes and
-  write errors.
+  write errors. `lostMarkers` counts rejected or failed completion writes.
   Bulk engine failures cover all eligible calls, including calls outside the sample.
   Representation failures count successful sampled calls without replayable NDJSON.
   Write errors include stats and maintenance errors. When disk access recovers,
@@ -111,8 +125,8 @@ Version 2 NDJSON has four record types.
   With interactive capture enabled, snapshots include separate `search`
   counters and process start time every 30 seconds, even in quiet periods.
 
-For the temporary window, use `scripts/export-bulk-window.sh --check` on the
-workstation. The checker selects the earliest complete job by completion marker.
+For the temporary window, the workstation checker verifies the requested job
+and rejects mixed process series and gaps in exported records since startup.
 It centers 60 one-minute buckets on the interval from the first batch start
 to the last batch completion, shifting the start forward to process startup
 if necessary. It counts interactive completions in the half-open hour and
@@ -160,14 +174,27 @@ environment, pass their names explicitly with `--pass-env NAME[,NAME]`.
 For example, `--pass-env AWS_PROFILE` forwards the current `AWS_PROFILE` to
 kubectl and its credential plugin during discovery and export. Use names only.
 
-For the temporary production window, run `bash scripts/export-bulk-window.sh "$KUBE_CONTEXT"`
-every 10 seconds on the designated workstation. It uses `--incremental` to
-publish verified mode-0600 segments by SHA-256 in the private directory.
-Repeated reads skip matching files. There is no remote deletion. Run
-`bash scripts/export-bulk-window.sh --check` locally to verify digests,
-batch continuity, row totals and the interactive hour. Exit 0 confirms both
-streams, 2 means incomplete coverage and 1 indicates an error. Only counts, bytes and hashes
-are printed. Keep the workstation awake and monitor export failures.
+On the designated workstation use the same script and window ID throughout.
+
+```bash
+window=$(bash scripts/export-bulk-window.sh --init)
+bash scripts/export-bulk-window.sh "$KUBE_CONTEXT" "$window"
+bash scripts/export-bulk-window.sh --check "$window" "$job_sha256"
+```
+
+Initialize once to create a new private 0700 subdirectory. Schedule the second
+command every 10 seconds. A nonblocking workstation flock covers the whole
+poll. The remote helper has a 6 s watchdog, kubectl has a 7 s deadline and
+the poll times out at 9 s with a 1 s kill grace period. Exit 3 flags overlap,
+a successful poll taking over 5 s or more than 15 s between successes.
+Exit 1 indicates failure. Keep the workstation awake and monitor all alerts.
+Incremental exports publish verified mode-0600 files by SHA-256, skip matching
+files and never delete pod data.
+
+The third command checks the intended client job digest. Omit the digest for
+candidate discovery only (earliest complete job, exit 2). A targeted check
+returns 0 for both streams verified, 2 for incomplete coverage and 1 on error.
+Require zero missing records and no unexplained export errors before closure.
 
 Capture bodies and exports contain personal data. Restrict access to backend
 pod execution and workstation exports. Production manifests forward application
