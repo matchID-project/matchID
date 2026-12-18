@@ -88,7 +88,7 @@ spec:
               mountPath: /data
       containers:
         - name: deces-backend
-          image: matchid/deces-backend:1.0.0-8fdd10
+          image: matchid/deces-backend:1.0.0-e8928c
           env:
             - name: APP_DNS
               value: deces.matchid.io
@@ -103,6 +103,8 @@ spec:
             - name: BACKEND_BULK_CAPTURE_DIR
               value: /var/run/matchid/bulk-capture
             - name: BACKEND_BULK_CAPTURE_RATIO
+              value: "1"
+            - name: BACKEND_SEARCH_CAPTURE_RATIO
               value: "1"
             - name: BACKEND_BULK_CAPTURE_ENVELOPE_BYTES
               value: "262144"

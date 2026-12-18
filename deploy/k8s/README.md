@@ -395,17 +395,29 @@ Aligned with the poc-k8s intake (`requests/matchid.md`) :
 Totals : **425m / 2300m CPU, 864Mi / 1856Mi RAM**. Quota tuning per
 overlay is part of M1 (see `K8S_READINESS_AUDIT.md`).
 
-## Bulk-match replay capture
+## Bulk-match and interactive replay capture
 
 The base backend Deployment mounts a dedicated `emptyDir` at
 `/var/run/matchid/bulk-capture` with a `64Mi` size limit. The mount is present
 only in the backend container. During the authorized production window the
-overlay sets `BACKEND_BULK_CAPTURE_DIR` to that mount, `BACKEND_BULK_CAPTURE_RATIO=1`
-and `BACKEND_BULK_CAPTURE_ENVELOPE_BYTES=262144`. Export sealed segments every
-10 seconds from the workstation and verify the first complete client job
-before any backend replacement.
+overlay sets `BACKEND_BULK_CAPTURE_DIR` to that mount, `BACKEND_BULK_CAPTURE_RATIO=1`,
+`BACKEND_SEARCH_CAPTURE_RATIO=1` and `BACKEND_BULK_CAPTURE_ENVELOPE_BYTES=262144`.
+Both streams contain personal data. Use the workstation's
+`packages/deces-backend/scripts/export-bulk-window.sh <context>` every 10 seconds
+from the start of the deployment. Keep the files at mode 0600 in the wrapper's
+fixed 0700 directory. Never display the bodies.
 
-**End the window** — Run `git revert --no-edit <window-commit>` on a branch from main, merge and release via `app_and_data` to restore ratio `0` and unset `BACKEND_BULK_CAPTURE_DIR`.
+Keep exporting until `export-bulk-window.sh --check` verifies the first complete
+real client job and reports `hourComplete=1`. Review the 60 minute counts, both
+sets of counters, export errors and pod restarts before accepting the hour.
+Exit 2 means coverage is incomplete. Exit 1 signals a verification error.
+
+**End the window** — Squash both capture changes into one window commit on main.
+After final verification, stop the timer and let the last export finish. Run
+`git revert --no-edit <window-commit>` on a branch from main, merge and release
+via `app_and_data`. Verify the bulk ratio is back to `0` and the search ratio,
+directory and envelope overrides are absent. Both captures are then disabled.
+Stopping the timer alone leaves both streams enabled.
 
 The default and maximum application byte budget is 29 MiB per pod. The writer
 reserves 16 MiB for 4 KiB block rounding across up to 4,096 files, 1 MiB for

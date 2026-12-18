@@ -34,17 +34,18 @@ make up
 Before starting a database has to be charged in elasticsearch. Please refer to
 [dataprep repository](https://github.com/matchID-project/deces-dataprep).
 
-## Bulk-match replay capture
+## Bulk-match and interactive replay capture
 
-CSV bulk matching can sample successful `_msearch` envelopes for engine
-benchmarks. Capture is off by default. Both an absolute capture directory and a
-ratio greater than zero are required. Use the same configuration on all backend
-replicas.
+The backend can sample successful CSV `_msearch` envelopes and interactive
+engine requests for benchmarks. Both streams default to off. Each requires
+an absolute capture directory and a positive sampling ratio. Use the same
+configuration on all backend replicas.
 
 | Environment variable | Default | Behavior |
 | --- | --- | --- |
 | `BACKEND_BULK_CAPTURE_DIR` | Unset | Dedicated pod-local directory. The Kubernetes mount is `/var/run/matchid/bulk-capture`. |
 | `BACKEND_BULK_CAPTURE_RATIO` | `0` | Probability per CSV envelope, between 0 and 1. |
+| `BACKEND_SEARCH_CAPTURE_RATIO` | `0` | Independent probability per interactive engine attempt, between 0 and 1. Uses the same directory and limits. |
 | `BACKEND_BULK_CAPTURE_MAX_BYTES` | `30408704` (29 MiB) | Total NDJSON bytes per pod. Larger values are clamped to 29 MiB at startup. The oldest segments are evicted. |
 | `BACKEND_BULK_CAPTURE_SEGMENT_BYTES` | `1048576` (1 MiB) | Rotation size. This setting can lower the 1 MiB cap and is limited by the total-byte cap. |
 | `BACKEND_BULK_CAPTURE_ENVELOPE_BYTES` | `131072` | Maximum size of one fully encoded record, limited by the segment size and capped at 256 KiB. |
@@ -73,7 +74,16 @@ NDJSON strings stay byte-exact. The worker checks the encoded size before
 assembling the record. Write failures and oversized samples leave the matching
 response unaffected.
 
-Version 2 NDJSON has three record types.
+Version 2 NDJSON has four record types.
+
+- `search` stores the engine method, endpoint including query string, exact
+  serialized body (empty for bodyless requests), HTTP method and route template
+  in `route`, UTC completion `at`, `engineMs`, engine HTTP status (0 if unavailable)
+  and numeric `hits` when available. Multi-search totals are summed. The
+  process `series` and completion sequence `seq` identify gaps. The client sends
+  uncompressed requests for search, scroll, ID lookup, aggregation, updated IDs
+  and version queries. Each transport attempt has its own record. The shared
+  writer accepts up to 64 pending interactive records independently of CSV slots.
 
 - `capture` stores the exact NDJSON request in `body`, the UTC completion time,
   engine label, engine call wall time, item count, and per-item took and status.
@@ -94,13 +104,26 @@ Version 2 NDJSON has three record types.
   eligible envelopes, probability-selected samples, busy skips, oversize drops,
   engine failures, representation failures, successful capture writes and
   write errors.
-  Engine failures cover all eligible calls, including calls outside the sample.
+  Bulk engine failures cover all eligible calls, including calls outside the sample.
   Representation failures count successful sampled calls without replayable NDJSON.
   Write errors include stats and maintenance errors. When disk access recovers,
   the next stats record includes counters accrued during the outage.
+  With interactive capture enabled, snapshots include separate `search`
+  counters and process start time every 30 seconds, even in quiet periods.
 
-Replay only `capture` records. Send each `body` as-is to Elasticsearch and surch
-with identical envelope boundaries. Compare the paired benchmark results and
+For the temporary window, use `scripts/export-bulk-window.sh --check` on the
+workstation. The checker selects the earliest complete job by completion marker.
+It centers 60 one-minute buckets on the interval from the first batch start
+to the last batch completion, shifting the start forward to process startup
+if necessary. It counts interactive completions in the half-open hour and
+checks sequence continuity and counter changes across the bracketing snapshots.
+Failed interactive attempts are counted and retained. A missing sequence,
+capture loss or missing closing snapshot prevents confirmation.
+
+Replay `capture` and `search` records using `at` minus `engineMs` for approximate
+start times. Send each `body` as-is to Elasticsearch and surch with identical
+envelope boundaries. Scroll IDs are engine-specific and must be mapped to
+the corresponding replay cursors. Compare the paired benchmark results and
 compare bench Elasticsearch with the captured production Elasticsearch metrics
 to check representativeness.
 
@@ -142,8 +165,8 @@ every 10 seconds on the designated workstation. It uses `--incremental` to
 publish verified mode-0600 segments by SHA-256 in the private directory.
 Repeated reads skip matching files. There is no remote deletion. Run
 `bash scripts/export-bulk-window.sh --check` locally to verify digests,
-batch continuity and row totals. Exit 0 indicates at least one complete job,
-2 means none yet and 1 indicates an error. Only counts, bytes and hashes
+batch continuity, row totals and the interactive hour. Exit 0 confirms both
+streams, 2 means incomplete coverage and 1 indicates an error. Only counts, bytes and hashes
 are printed. Keep the workstation awake and monitor export failures.
 
 Capture bodies and exports contain personal data. Restrict access to backend
@@ -152,8 +175,9 @@ stdout and stderr through Fluent Bit. They specify neither Elasticsearch
 `DEBUG` logging nor a Node OpenTelemetry provider or exporter. The Elasticsearch
 transport supports both and an injected runtime configuration can activate
 them. Confirm the effective environment of the target pods before collecting
-data. Capture registers no diagnostic subscriber, creates no span, and writes
-no body or engine error to the log stream. [Kubernetes deployment notes](../../deploy/k8s/README.md)
+data. Interactive capture uses in-process Elasticsearch request and response
+events. It creates no span and writes no body or engine error to the log stream.
+[Kubernetes deployment notes](../../deploy/k8s/README.md)
 
 ## Project resources
 

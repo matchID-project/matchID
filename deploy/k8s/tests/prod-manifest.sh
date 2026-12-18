@@ -20,10 +20,11 @@ awk '
   /^  name: deces-backend$/ { backend=1 }
   backend && $3 == "BACKEND_BULK_CAPTURE_DIR" { getline; dir+=($2 == "/var/run/matchid/bulk-capture") }
   backend && $3 == "BACKEND_BULK_CAPTURE_RATIO" { getline; ratio+=($2 == "\"1\"") }
+  backend && $3 == "BACKEND_SEARCH_CAPTURE_RATIO" { getline; search+=($2 == "\"1\"") }
   backend && $3 == "BACKEND_BULK_CAPTURE_ENVELOPE_BYTES" { getline; envelope+=($2 == "\"262144\"") }
   backend && $2 == "mountPath:" && $3 == "/var/run/matchid/bulk-capture" { getline; mount+=($2 == "bulk-capture") }
   backend && $1 == "sizeLimit:" && $2 == "64Mi" { getline; volume+=($2 == "bulk-capture") }
-  END { exit !(dir == 1 && ratio == 1 && envelope == 1 && mount == 1 && volume == 1) }
+  END { exit !(dir == 1 && ratio == 1 && search == 1 && envelope == 1 && mount == 1 && volume == 1) }
 ' "$rendered" || { echo "Invalid production bulk capture window" >&2; exit 1; }
 grep -Fq 'k8s.scaleway.com/pool-name: matchid' "$rendered"
 grep -Fq 'name: matchid-log-forwarder' "$rendered"
