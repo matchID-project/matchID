@@ -14,13 +14,26 @@ const yaml = require('yaml')
 const read = name => yaml.parse(fs.readFileSync(process.argv[2] + '/.github/workflows/' + name + '.yml', 'utf8'))
 const ci = read('ci'), cd = read('cd'), monthly = read('dataprep-monthly')
 assert.match(ci.concurrency.group, /github\.ref/)
-const writer = ci.jobs['deces-dataprep-locally']
+const writer = ci.jobs['deces-dataprep-writer']
 assert.equal(writer.concurrency.queue, 'max')
+// Lookup, plan and resolution never enter the writer queue.
+assert.equal(ci.jobs['deces-dataprep-lookup'].concurrency, undefined)
+assert.equal(ci.jobs['deces-dataprep-locally'].concurrency, undefined)
+assert.equal(cd.jobs['dataprep-snapshot-plan'].concurrency, undefined)
+assert.match(writer.if, /needs\.deces-dataprep-lookup\.outputs\.need_writer == 'true'/)
+assert(writer.needs.includes('deces-dataprep-lookup'))
+assert.equal(ci.jobs['deces-dataprep-locally'].name, 'deces-dataprep locally')
+fs.writeFileSync('lookup', ci.jobs['deces-dataprep-lookup'].steps.find(s => s.id === 'lookup').run)
+fs.writeFileSync('resolve', ci.jobs['deces-dataprep-locally'].steps.find(s => s.id === 'resolve').run)
+const recheck = writer.steps.find(s => s.id === 'snapshot').run
+assert.match(recheck, /elasticsearch-repository-list[\s\S]*if ! grep -Fxq[\s\S]*make -C packages\/deces-dataprep all/)
 assert.equal(writer.concurrency['cancel-in-progress'], false)
 assert.doesNotMatch(writer.concurrency.group, /\$/)
 for (const size of ['small', 'year']) {
   const job = cd.jobs['ensure-dataprep-' + size + '-snapshot']
   assert.deepEqual(job.concurrency, writer.concurrency)
+  assert(job.needs.includes('dataprep-snapshot-plan'))
+  assert.equal(job.if, "needs.dataprep-snapshot-plan.outputs." + size + " == 'true'")
   if (size === 'small') assert.equal(job.strategy.matrix.dataset.length, 2)
 }
 for (const key of ['deces-backend-tests', 'deces-backend-artillery', 'deces-ui-pull-request-test']) {
@@ -41,6 +54,40 @@ fs.writeFileSync('context', monthly.jobs.production.steps.find(s => s.id === 'co
 fs.writeFileSync('dispatch', monthly.jobs['dispatch-release-prod'].steps[0].run)
 JS
 echo 'All dev writers share the maximum queue and CI restores use the read-only pin'
+
+# M-C: the CI lookup is read-only and only a miss or a refresh needs the writer.
+mkdir lookup-bin
+cat > lookup-bin/make <<'EOF2'
+#!/usr/bin/env bash
+case "$*" in
+  '-C packages/deces-dataprep config') ;;
+  '-s artifact-version-dataprep-snapshot') echo esdata_12345678_aaaaaaaa ;;
+  '-s -C packages/deces-infra elasticsearch-repository-list')
+    [[ $ES_REPOSITORY_READONLY == true ]] || exit 1
+    printf '%s\n' esdata_12345678_aaaaaaa $PUBLISHED ;;
+  *) echo "unexpected make $*" >&2; exit 1 ;;
+esac
+EOF2
+chmod +x lookup-bin/make
+lookup() { : > lookup.out; PATH="$work/lookup-bin:$PATH" GITHUB_OUTPUT=lookup.out ES_REPOSITORY_READONLY=true bash lookup; }
+REFRESH_INPUTS=false PUBLISHED=esdata_12345678_aaaaaaaa lookup
+[[ $(cat lookup.out) == $'need_writer=false\nsnapshot_name=esdata_12345678_aaaaaaaa' ]]
+REFRESH_INPUTS=false PUBLISHED=esdata_12345678_bbbbbbbb lookup
+[[ $(cat lookup.out) == need_writer=true ]]
+REFRESH_INPUTS=true PUBLISHED=esdata_12345678_aaaaaaaa lookup
+[[ $(cat lookup.out) == need_writer=true ]]
+resolve() { : > resolve.out; GITHUB_OUTPUT=resolve.out bash resolve; }
+LOOKUP_RESULT=success NEED_WRITER=false LOOKUP_SNAPSHOT=esdata_12345678_aaaaaaaa WRITER_RESULT=skipped WRITER_SNAPSHOT= resolve
+grep -Fxq snapshot_name=esdata_12345678_aaaaaaaa resolve.out
+LOOKUP_RESULT=success NEED_WRITER=true LOOKUP_SNAPSHOT= WRITER_RESULT=success WRITER_SNAPSHOT=esdata_12345678_bbbbbbbb resolve
+grep -Fxq snapshot_name=esdata_12345678_bbbbbbbb resolve.out
+for bad in 'success true  failure esdata_12345678_bbbbbbbb' 'success true  skipped -' 'failure false esdata_12345678_aaaaaaaa skipped -' 'skipped - - skipped -'; do
+  read -r lr nw ls wr ws <<< "$bad"
+  if LOOKUP_RESULT=$lr NEED_WRITER=$nw LOOKUP_SNAPSHOT=${ls#-} WRITER_RESULT=$wr WRITER_SNAPSHOT=${ws#-} resolve 2>/dev/null; then
+    echo "resolver accepted $bad" >&2; exit 1
+  fi
+done
+echo 'CI hits resolve outside the writer queue; misses, refreshes and failures go through the writer or fail'
 
 # No network. Only the production metadata endpoint is accepted.
 cat > gh <<'EOF2'
