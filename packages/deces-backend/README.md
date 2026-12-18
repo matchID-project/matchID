@@ -56,6 +56,10 @@ The backend closes admission permanently on the first observed UTC expiry
 or once the initial remaining duration elapses on the monotonic clock.
 Queued records drain and seal. New requests omit capture context and new
 CSV chunks omit capture flags. Queued chunks retain their result format.
+An Elasticsearch client created during capture keeps its response listener
+and advertises `hc` in `x-elastic-client-meta` after expiry. Timing and
+projection stop. A client created after expiry uses stock Undici (`un`).
+Expiry leaves the live pool and retry settings unchanged.
 
 Limits accept positive integers, with a 512-byte minimum for the total and
 segment limits. Invalid values use the defaults. The 29 MiB cap leaves room for
@@ -146,9 +150,13 @@ and rejects mixed process series and gaps in exported records since startup.
 It centers 60 one-minute buckets on the interval from the first batch start
 to the last batch completion, shifting the start forward to process startup
 if necessary. It counts interactive completions in the half-open hour and
-checks sequence continuity and counter changes across the bracketing snapshots.
-Failed interactive attempts are counted and retained. A missing sequence,
-capture loss or missing closing snapshot prevents confirmation. The checker
+reports counter changes across the bracketing snapshots. Certification
+requires every interactive attempt from process startup through the closing
+snapshot. Any admission loss or search sequence gap in that interval makes
+the series incomplete, even if only fresh searches open after the gap.
+This conservative rule protects setup pages before the measured hour.
+Failed attempts with records still count. A missing closing snapshot also
+prevents confirmation. The checker
 allows 1 ms for timestamp rounding in writer order. It rejects snapshot gaps
 over 90 seconds from startup onward and clock drift over 2 seconds plus 1%
 of monotonic elapsed time, both between snapshots and since startup.
@@ -159,8 +167,13 @@ cursor substitution. On each engine, map each successful opening search's
 `cursorOut` to its replay cursor. For each successful continuation, consume
 the matching `cursorIn`, substitute that engine's cursor and register the new
 `cursorOut`, including rotations. Retain and replay any earlier setup from the
-same series before measuring. Missing, overlapping or ambiguous chains fail
-certification with `invalidInteractive=1` in the direct checker. Compare the paired benchmark results and
+same series before measuring. A continuation with status 0 has no complete
+response. The engine may have advanced even if the connection failed while
+reading an HTTP 200 response. Any later use of that cursor, including a
+successful retry with an unchanged ID, makes the history incomplete.
+Both this dependency and interactive loss produce `incompleteInteractive=1`
+and exit 2 on a targeted check. Missing, overlapping or ambiguous chains fail
+with `invalidInteractive=1` in the direct checker. Compare the paired benchmark results and
 compare bench Elasticsearch with the captured production Elasticsearch metrics
 to check representativeness.
 
