@@ -1,6 +1,6 @@
 import { estypes } from '@elastic/elasticsearch';
 import { performance } from 'node:perf_hooks';
-import { queueBulkCapture, recordBulkEngineFailure, sampleBulkCapture, type BulkCaptureMetadata } from './bulkCapture';
+import { fullBulkCapture, queueBulkCapture, recordBulkEngineFailure, sampleBulkCapture, type BulkCaptureMetadata } from './bulkCapture';
 import { getClient } from './elasticsearch';
 import loggerStream from './logger';
 import { BodyResponse, ScrolledResponse } from './models/body';
@@ -107,8 +107,15 @@ export const runBulkRequest = async (
     }
   }
   let response: estypes.MsearchResponse;
+  let transportRetries: number | undefined;
   try {
-    response = await client.msearch(bulkRequest, ...searchOptions(csv ? undefined : accessLog?.route));
+    if (fullBulkCapture && sampled && serialized !== undefined && typeof csv === 'function') {
+      const result = await client.msearch(bulkRequest, {meta: true});
+      response = result.body;
+      transportRetries = result.meta.attempts;
+    } else {
+      response = await client.msearch(bulkRequest, ...searchOptions(csv ? undefined : accessLog?.route));
+    }
   } catch {
     recordEngineTime(accessLog, startedAt);
     const message = 'Elasticsearch bulk request failed';
@@ -120,7 +127,7 @@ export const runBulkRequest = async (
   }
   const engineMs = recordEngineTime(accessLog, startedAt);
   if (sampled) {
-    queueBulkCapture(serialized, response, typeof csv === 'function' ? csv : undefined, Date.now(), engineMs);
+    queueBulkCapture(serialized, response, typeof csv === 'function' ? csv : undefined, Date.now(), engineMs, transportRetries);
   }
   if (accessLog && response?.responses?.length > 0) {
     let hits = 0;

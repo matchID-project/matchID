@@ -28,7 +28,7 @@ import { createCsvParser, isBlockJson, readCsvHeaders, resolveCsvDateFormat, res
 
 import timer from './timer';
 import { buildRedisConnectionOptions, getRedisClient } from './redisClient';
-import { bulkCaptureEnabled, captureBlock, recordBulkCompletion, selectBulkCapture, type BulkCaptureOptions } from './bulkCapture';
+import { bulkCaptureEnabled, captureBlock, fullBulkCapture, recordBulkCompletion, selectBulkCapture, type BulkCaptureOptions } from './bulkCapture';
 
 const timerRunBulkRequest = timer(runBulkRequest, 'runBulkRequest', 1);
 const BULK_CHUNK_SIZE = 50;
@@ -244,7 +244,7 @@ export const processCsv =  async (job: Job<any>, jobFile: JobInput): Promise<any
       stream.once('error', () => { errorSource ??= stream; });
     }
     await pipeline(streams, {signal: controller.signal});
-    recordBulkCompletion(job.id, matchingStream.processedRows);
+    recordBulkCompletion(job.id, matchingStream.processedRows, job.attemptsStarted === 1 && matchingStream.singleAttempt);
   } catch (error) {
     failure = error;
   } finally {
@@ -394,7 +394,7 @@ const takeChunkFailure = async (id: string): Promise<CsvFailure | undefined> => 
 const workerChunks = new Worker('chunks', (chunkJob: Job) => runCsvWorker(async () => {
   const {data} = chunkJob;
   try {
-    return await processChunk(data.chunk, data.candidateNumber, {
+    const records = await processChunk(data.chunk, data.candidateNumber, {
       dateFormatA: resolveCsvDateFormat(data),
       pruneScore: data.pruneScore,
       candidateNumber: data.candidateNumber,
@@ -409,9 +409,12 @@ const workerChunks = new Worker('chunks', (chunkJob: Job) => runCsvWorker(async 
         requestedChunkSize: data.requestedChunkSize,
         ...data.captureJob,
         chunkId: chunkJob.id,
+        attempt: chunkJob.attemptsStarted,
         estimatedLineBreaks: data.captureJob?.estimatedLineBreaks ?? data.captureJob?.totalRows,
       }),
     } : undefined);
+    // Return the successful attempt independently of sampling and writer admission.
+    return data.reportAttempt ? {records, attempt: chunkJob.attemptsStarted} : records;
   } catch (error) {
     const failure = error instanceof CsvFailure ? error : new CsvFailure('CHUNK_PROCESSING_FAILED');
     if (chunkJob.attemptsMade + 1 >= (chunkJob.opts.attempts || 1)) {
@@ -467,6 +470,7 @@ export class ProcessStream extends Transform {
   private pendingProgress: {rows: number; percentage: number};
   private writingProgress = false;
   private captureJob?: BulkCaptureOptions;
+  singleAttempt = true;
 
   get processedRows(): number {
     return this.sourceLineNumber - 1;
@@ -549,11 +553,14 @@ export class ProcessStream extends Transform {
       esIndex: this.esIndex,
       ...(captureSelected !== undefined && {captureSelected}),
       ...(captureSelected && {captureJob: this.captureJob}),
+      ...(fullBulkCapture && {reportAttempt: true}),
     }, {attempts: 2, jobId, priority: this.job.opts.priority});
 
     let records: Record[][];
     try {
-      records = await job.waitUntilFinished(chunkEvents);
+      const result = await job.waitUntilFinished(chunkEvents);
+      if (result.attempt !== 1) this.singleAttempt = false;
+      records = Array.isArray(result) ? result : result.records;
     } catch (error) {
       throw await takeChunkFailure(jobId) ?? readCsvFailure(error instanceof Error ? error.message : undefined, 'CHUNK_PROCESSING_FAILED');
     } finally {

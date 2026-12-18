@@ -402,17 +402,21 @@ The base backend Deployment mounts a dedicated `emptyDir` at
 only in the backend container. During the authorized production window the
 overlay sets `BACKEND_BULK_CAPTURE_DIR` to that mount, `BACKEND_BULK_CAPTURE_RATIO=1`,
 `BACKEND_SEARCH_CAPTURE_RATIO=1` and `BACKEND_BULK_CAPTURE_ENVELOPE_BYTES=262144`.
-Both streams contain personal data. Use the workstation's
-`packages/deces-backend/scripts/export-bulk-window.sh <context>` every 10 seconds
-from the start of the deployment. Keep the files at mode 0600 in the wrapper's
-fixed 0700 directory. Never display the bodies.
+Both streams contain personal data. Never display the bodies. On the
+workstation, use `packages/deces-backend/scripts/export-bulk-window.sh --init`
+once to create a fresh 0700 directory. Save the returned window ID. Schedule
+`export-bulk-window.sh <context> <window-id>` every 10 seconds from deployment.
+Keep files at mode 0600. Monitor exit 1 for failures and exit 3 for overlapping
+or delayed polls. The workstation lock covers both streams.
 
-Keep exporting until `export-bulk-window.sh --check` verifies the first complete
-real client job and reports `hourComplete=1`. Review the 60 minute counts, both
-sets of counters, export errors and pod restarts before accepting the hour.
-Exit 2 means coverage is incomplete. Exit 1 signals a verification error.
+Use `export-bulk-window.sh --check <window-id>` for discovery only. Keep
+exporting until `export-bulk-window.sh --check <window-id> <job-sha256>`
+verifies the intended real client job with exit 0, `missingRecords=0` and
+`hourComplete=1`. Retries of a CSV parent, chunk or engine request disqualify
+that job. Review the minute counts, counters, export errors and pod restarts.
+Check exit 2 means incomplete coverage or discovery. Exit 1 signals an error.
 
-**End the window** — Squash both capture changes into one window commit on main.
+**End the window** — Squash all capture changes into one window commit on main.
 After final verification, stop the timer and let the last export finish. Run
 `git revert --no-edit <window-commit>` on a branch from main, merge and release
 via `app_and_data`. Verify the bulk ratio is back to `0` and the search ratio,
