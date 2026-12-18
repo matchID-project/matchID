@@ -23,16 +23,46 @@ validate_opposition_file() {
     printf 'Unreadable or corrupt gzip opposition register: %s\n' "$filepath" >&2
     exit 1
   fi
-  # Read the entire stream. Reject a header alone and incomplete CSV records.
-  if ! gzip -dc "$filepath" | awk -F';' '
-    NR == 1 {
-      if (!index($0, "Code du lieu de décès") || !index($0, "Date de décès") ||
-          !index($0, "Numéro d\047acte de décès")) invalid=1
-      columns=NF
-      next
+  # Read the entire stream as ';'-separated CSV, the way the recipe reads it
+  # (pandas, sep ';', double-quote quoting, blank lines skipped):
+  # - CRLF endings and blank or whitespace-only lines (including trailing
+  #   ones) are ignored.
+  # - A double-quoted field may contain ';', doubled quotes and line breaks.
+  #   An unterminated quote at end of file means a truncated record.
+  # - The header may grow new columns as long as the three required ones are
+  #   present. Every record must have exactly the header's field count: a
+  #   wider record is a column shift that the recipe cannot read, and a
+  #   narrower one is a truncated row. Both are rejected rather than guessed.
+  # - A header alone, without any record, is rejected.
+  if ! gzip -dc "$filepath" | awk '
+    function fields(s,    i, c, n) {
+      n = 1
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\"") inq = !inq
+        else if (c == ";" && !inq) n++
+      }
+      return n
     }
-    NF != columns || !/[[:alnum:]]/ { invalid=1 }
-    END { exit (invalid || NR < 2) }
+    {
+      sub(/\r$/, "")
+      if (pending == "" && $0 ~ /^[[:space:]]*$/) next
+      record = (pending == "") ? $0 : pending "\n" $0
+      inq = 0
+      n = fields(record)
+      if (inq) { pending = record; next }
+      pending = ""
+      if (!header_seen) {
+        header_seen = 1
+        if (!index(record, "Code du lieu de décès") || !index(record, "Date de décès") ||
+            !index(record, "Numéro d\047acte de décès")) invalid = 1
+        columns = n
+        next
+      }
+      records++
+      if (n != columns || record !~ /[[:alnum:]]/) invalid = 1
+    }
+    END { exit (invalid || pending != "" || records < 1) }
   '; then
     printf 'Invalid opposition register CSV in %s\n' "$filepath" >&2
     exit 1

@@ -72,8 +72,14 @@ reject header
 echo 'A;B' >> input
 reject row
 cp valid input
+resources "$file" '' null
+sync_files >log 2>&1
+grep -Fq "::warning::No advertised size or checksum for $file" log
+printf 'old' > "data/$file.gz"
+: > copies
 resources "$file" "$(sha256sum valid | cut -d' ' -f1)" "$(wc -c < valid)"
-sync_files
+sync_files >log 2>&1
+if grep -Fq '::warning::No advertised' log; then exit 1; fi
 gzip -nc valid | cmp - "data/$file.gz"
 [[ $(cat copies) == "$file.gz" ]]
 jq '.resources += [(.resources[0] | .url |= sub("a.csv";"b.csv"))]' resources > extra

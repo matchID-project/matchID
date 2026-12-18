@@ -10,6 +10,12 @@ trap 'rm -rf "$stage"' EXIT
 verify_download() {
   local source=$1 checksum=$2 size=$3 algorithm digest actual
   [[ -s $source ]]
+  # Accepted risk (L-1): without an advertised size or checksum, a response cut
+  # at a line boundary still passes the format checks. data.gouv advertised both
+  # for the opposition register when this was written; make the gap visible.
+  if [[ $size == - && ( $checksum == - || $checksum == no-more-checksum ) ]]; then
+    echo "::warning::No advertised size or checksum for $file; only format validation applies" >&2
+  fi
   if [[ $size != - ]]; then
     [[ $size == "$(wc -c < "$source")" ]] || { echo "Resource size mismatch" >&2; exit 1; }
   fi
