@@ -156,9 +156,7 @@ H_EXTRA_BODIES_FILE=${H_EXTRA_BODIES_FILE:-}
 RUN_MAX_H=${RUN_MAX_H:-12000}
 RUN_MAX_I=${RUN_MAX_I:-9000}
 RUN_MAX_J=${RUN_MAX_J:-9600}
-# Run K reuses the Run J harness unchanged on a newer surch image.
-# RUN_J_VARIANT=j keeps Run J byte-identical in effect; k selects the 77f8027
-# pin, the campaign-v1-k prefix and the bench-engine-2026-12-k collector.
+# Runs K and L reuse the Run J harness with their own image, prefix and collector.
 RUN_J_VARIANT=${RUN_J_VARIANT:-j}
 # VM D : échantillon de requêtes réelles (données personnelles : préfixe privé du
 # bucket seulement, jamais dans le dépôt).
@@ -205,7 +203,7 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
   *,j,*)
     [ "$REQUIRE,$USER_DATA_ROLES,$NEW_SURCH,$UPLOAD,$SKIP_CORPUS" = j,j,1,0,0 ] && [ "$S3_BASE_PREFIX" = campaign-v1 ] \
       || die "Run J requires --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload and the corpus"
-    case "$RUN_J_VARIANT" in j|k) ;; *) die "RUN_J_VARIANT must be j or k (got $RUN_J_VARIANT)" ;; esac
+    case "$RUN_J_VARIANT" in j|k|l) ;; *) die "RUN_J_VARIANT must be j, k or l (got $RUN_J_VARIANT)" ;; esac
     BUILD_J=1
     if [ "$RUN_J_VARIANT" = k ]; then
       [ "${S3_PREFIX_GIVEN:-campaign-v1-k}" = campaign-v1-k ] || die "Unexpected Run K prefix"
@@ -213,6 +211,12 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
       SURCH_IMAGE_COMMIT=77f802709d89fd545f2337d7ede675fd15b5c50c
       SURCH_DIGEST=sha256:5466dfc4937ca1c113dd6fecc8e27de2075f07456a441805808cd6e73746c5bf
       H_SURCH_CONFIG=sha256:7d4c08a0f13aa5febf00e29d73f75c15e65e217d0c2d7f875ed34f2dba5b6d35
+    elif [ "$RUN_J_VARIANT" = l ]; then
+      [ "${S3_PREFIX_GIVEN:-campaign-v1-l}" = campaign-v1-l ] || die "Unexpected Run L prefix"
+      S3_PREFIX=campaign-v1-l
+      SURCH_IMAGE_COMMIT=6f21b856f8303b0fe43ea3657022e32629977cb7
+      SURCH_DIGEST=sha256:b5aacb78363de4e66c949b3e6f1591d7b91b16e9751134f16f3f5715b5bb14d9
+      H_SURCH_CONFIG=sha256:5c3b6dd37e3cba187fd2c6a72d45213244dea1e9176655d0fc3228ece1bd11de
     else
       [ "${S3_PREFIX_GIVEN:-campaign-v1-j}" = campaign-v1-j ] || die "Unexpected Run J prefix"
       S3_PREFIX=campaign-v1-j
@@ -1523,6 +1527,12 @@ if [ "$BUILD_J" = 1 ]; then
       host:"bench-engine-2026-12-k", zone:"fr-par-1", interval_s:120, run_max_s:$budget,
       no_marker_before_t0_s:($budget+1500)
     }' > "$BUNDLE/collector-k.json"
+  elif [ "$RUN_J_VARIANT" = l ]; then
+    jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_J" '{
+      role:"j", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-l",
+      host:"bench-engine-2026-12-l", zone:"fr-par-1", interval_s:120, run_max_s:$budget,
+      no_marker_before_t0_s:($budget+1500)
+    }' > "$BUNDLE/collector-l.json"
   else
     jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_J" '{
       role:"j", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-j",
