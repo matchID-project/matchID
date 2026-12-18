@@ -1,6 +1,7 @@
 import type { estypes } from '@elastic/elasticsearch';
 import { randomUUID } from 'node:crypto';
-import { isAbsolute } from 'node:path';
+import { rename, writeFile } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
 import { BulkCaptureStorage, maxCaptureBytes, maxSegmentBytes } from './bulkCaptureStorage';
 import { fuzzyTransform } from './masks';
 import { bulkSearchFields } from './models/requestInput';
@@ -93,11 +94,15 @@ const boundedInteger = (value: string | undefined, fallback: number, max: number
 };
 
 const directory = process.env.BACKEND_BULK_CAPTURE_DIR;
+const until = process.env.BACKEND_CAPTURE_UNTIL;
+const cutoff = Date.parse(until);
+const configured = directory && isAbsolute(directory) && Number.isFinite(cutoff) &&
+  new Date(cutoff).toISOString() === until.replace(/(:\d\d)Z$/, '$1.000Z') && Date.now() < cutoff;
 const ratio = Number(process.env.BACKEND_BULK_CAPTURE_RATIO);
-export const bulkCaptureEnabled = Boolean(directory && isAbsolute(directory) && ratio > 0 && ratio <= 1);
+export const bulkCaptureEnabled = Boolean(configured && ratio > 0 && ratio <= 1);
 export const fullBulkCapture = bulkCaptureEnabled && ratio === 1;
 const searchRatio = Number(process.env.BACKEND_SEARCH_CAPTURE_RATIO);
-export const searchCaptureEnabled = Boolean(directory && isAbsolute(directory) && searchRatio > 0 && searchRatio <= 1);
+export const searchCaptureEnabled = Boolean(configured && searchRatio > 0 && searchRatio <= 1);
 const maxBytes = Math.min(maxCaptureBytes,
   boundedInteger(process.env.BACKEND_BULK_CAPTURE_MAX_BYTES, maxCaptureBytes, Number.MAX_SAFE_INTEGER, 512));
 const segmentBytes = Math.min(maxBytes,
@@ -114,23 +119,33 @@ const baseCounters = {
   writesOk: 0, writeErrors: 0,
 };
 const counters = {...baseCounters, lostMarkers: 0};
-const search = {...baseCounters, since: new Date().toISOString()};
+const search = {...baseCounters, since: new Date(Date.now()).toISOString()};
+
+// A pod restart can leave sealed files on the same volume. Publish identity
+// atomically at startup and only renew it after a successful maintenance tick.
+const heartbeat = async (): Promise<void> => {
+  if (!fullBulkCapture || !searchCaptureEnabled || searchRatio !== 1 || Date.now() >= cutoff) return;
+  const path = join(directory, '.heartbeat');
+  const data = {series, since: search.since, until, at: new Date(Date.now()).toISOString(), pid: process.pid};
+  await writeFile(path + '.new', JSON.stringify(data), {mode: 0o600});
+  await rename(path + '.new', path);
+};
 let searchPending = 0;
 // At full sampling allow the three production chunk workers to overlap I/O.
 // Data slots share a UTF-8 budget. Six small markers and one heartbeat have reserved slots.
 const pendingLimit = ratio === 1 ? 6 : 1;
 let pending = 0;
-let writes = Promise.resolve();
+let writes = heartbeat().catch(() => { counters.writeErrors++; });
 let statsDirty = false;
 const maxQueuedBytes = 2 * 1024 * 1024;
 let queuedBytes = 0;
 let markersPending = 0;
 let recordSeq = 0;
 
-export const selectBulkCapture = (): boolean => ratio === 1 || Math.random() < ratio;
+export const selectBulkCapture = (): boolean => Date.now() < cutoff && (ratio === 1 || Math.random() < ratio);
 
 export const sampleBulkCapture = (selected?: boolean): boolean => {
-  if (!bulkCaptureEnabled) return false;
+  if (!bulkCaptureEnabled || Date.now() >= cutoff) return false;
   counters.eligible++;
   statsDirty = true;
   if (!(selected ?? selectBulkCapture())) return false;
@@ -195,11 +210,21 @@ const writeStats = (): void => {
   if (maintaining) return;
   maintaining = true;
   // Join the FIFO even with active engine calls. Later writes cannot delay this seal.
-  const seq = statsDirty || searchCaptureEnabled ? ++recordSeq : undefined;
+  // Freeze admissions and completion time at the queue boundary. The FIFO
+  // settles earlier disk writes before we read their success/error counts.
+  const now = Date.now();
+  const seq = now < cutoff && (statsDirty || searchCaptureEnabled) ? ++recordSeq : undefined;
+  const snapshot = {...counters};
+  const interactive = {...search};
   writes = writes.then(async () => {
     if (seq) {
-      const line = JSON.stringify({v: 2, type: 'stats', at: new Date().toISOString(), series, recordSeq: seq, ...counters,
-        search: searchCaptureEnabled ? search : undefined}) + '\n';
+      for (const key of ['writesOk', 'writeErrors'] as const) {
+        snapshot[key] = counters[key];
+        interactive[key] = search[key];
+      }
+      snapshot.lostMarkers = counters.lostMarkers;
+      const line = JSON.stringify({v: 2, type: 'stats', at: new Date(now).toISOString(), series, recordSeq: seq, ...snapshot,
+        search: searchCaptureEnabled ? interactive : undefined}) + '\n';
       statsDirty = false;
       try {
         await storage.append(line, Buffer.byteLength(line));
@@ -209,6 +234,7 @@ const writeStats = (): void => {
       }
     }
     await storage.seal();
+    if (seq) await heartbeat();
   }).catch(() => {
     counters.writeErrors++;
     statsDirty = true;
@@ -218,9 +244,9 @@ const writeStats = (): void => {
 if (storage) setInterval(writeStats, statsIntervalMs).unref();
 
 export const recordBulkCompletion = (jobId: string, rows: number, singleAttempt: boolean): void => {
-  if (!fullBulkCapture || !/^[a-f0-9]{64}$/.test(jobId) || !rows) return;
+  if (!fullBulkCapture || Date.now() >= cutoff || !/^[a-f0-9]{64}$/.test(jobId) || !rows) return;
   statsDirty = true;
-  enqueueLine(JSON.stringify({v: 2, type: 'jobEnd', at: new Date().toISOString(), series, recordSeq: recordSeq + 1,
+  enqueueLine(JSON.stringify({v: 2, type: 'jobEnd', at: new Date(Date.now()).toISOString(), series, recordSeq: recordSeq + 1,
     jobId, rows, singleAttempt}) + '\n', 'jobEnd');
 };
 
@@ -263,7 +289,8 @@ interface SearchRecord {
 
 // Admit completed requests only. A slow engine consumes no writer slots.
 export const recordSearch = (read: () => SearchRecord): void => {
-  if (!searchCaptureEnabled) return;
+  const at = Date.now();
+  if (!searchCaptureEnabled || at >= cutoff) return;
   const seq = ++search.eligible;
   if (searchRatio !== 1 && Math.random() >= searchRatio) return;
   search.sampled++;
@@ -272,7 +299,6 @@ export const recordSearch = (read: () => SearchRecord): void => {
     return;
   }
   try {
-    const at = Date.now();
     const {route, method, endpoint, body, status, hits, engineMs} = read();
     if (!status || status >= 400) search.engineFailures++;
     if (body.length + endpoint.length > envelopeBytes) {
@@ -295,6 +321,11 @@ export const queueBulkCapture = (
   engineMs: number,
   transportRetries?: number,
 ): void => {
+  if (!bulkCaptureEnabled) return;
+  if (Date.now() >= cutoff) {
+    pending--;
+    return;
+  }
   statsDirty = true;
   try {
     if (body === undefined) {

@@ -15,6 +15,13 @@ grep -Fq 'value: https://deces.matchid.io' "$rendered"
 grep -Fq 'name: deces-backend-secrets' "$rendered"
 grep -Fq 'secretName: deces-backend-userdb' "$rendered"
 grep -Fq 'mountPath: /run/secrets/deces-backend/userDB.json' "$rendered"
+grep -Fq 'bash "$script" --init' "$repo_root/deploy/k8s/README.md"
+if grep -Eq '`(packages/deces-backend/scripts/)?export-bulk-window\.sh ' "$repo_root/deploy/k8s/README.md"; then
+  echo "Invoke the capture wrapper with bash" >&2
+  exit 1
+fi
+cutoff=$(awk '$3 == "BACKEND_CAPTURE_UNTIL" { getline; gsub(/"/, "", $2); print $2 }' "$rendered")
+[[ -n $cutoff && $(date -u -d "$cutoff" +%FT%TZ) == "$cutoff" ]] || { echo "Invalid capture cutoff" >&2; exit 1; }
 awk '
   /^---$/ { backend=0 }
   /^  name: deces-backend$/ { backend=1 }

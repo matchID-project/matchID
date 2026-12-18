@@ -1,4 +1,4 @@
-import { UndiciConnection } from '@elastic/transport';
+import { errors, UndiciConnection } from '@elastic/transport';
 import type { Response } from 'express';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { BodyResponse } from './models/body';
@@ -26,6 +26,7 @@ let append: ReturnType<typeof vi.spyOn>;
 beforeEach(async () => {
   vi.resetModules();
   vi.useFakeTimers({toFake: ['setInterval', 'clearInterval']});
+  vi.stubEnv('BACKEND_CAPTURE_UNTIL', '2099-01-01T00:00:00Z');
   vi.stubEnv('BACKEND_BULK_CAPTURE_DIR', process.cwd() + '/node_modules/.mock-search-storage');
   vi.stubEnv('BACKEND_BULK_CAPTURE_RATIO', '0');
   vi.stubEnv('BACKEND_SEARCH_CAPTURE_RATIO', '1');
@@ -111,6 +112,51 @@ it('includes bodyless count and index metadata calls for version', async () => {
   expect(entries[0]).toMatchObject({endpoint: '/deces/_count', body: '', method: 'GET', hits: 45});
   expect(entries[1].endpoint).toBe('/deces/_search');
   expect(entries[2].endpoint).toContain('/_cat/indices/deces?');
+});
+
+it('settles mixed retries before backoff across a minute boundary', async () => {
+  const {getClient} = await import('./elasticsearch');
+  const {searchOptions} = await import('./searchCapture');
+  let now = Date.parse('2026-12-01T00:00:59.900Z');
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  send.mockImplementationOnce(() => reply({hits: {total: 42}}, 503))
+    .mockRejectedValueOnce(new errors.ConnectionError('synthetic'));
+  const [options] = searchOptions('GET /deces/api/v1/search');
+  await getClient().search({index: 'deces', body: request as any}, {
+    ...options, retryBackoff: () => { now += 250; return 0.25; },
+  });
+  expect(await snapshot()).toMatchObject({eligible: 3, engineFailures: 2, writesOk: 3});
+  expect(entries.slice(0, 3).map(e => e.status)).toEqual([503, 0, 200]);
+  expect(entries[1].hits).toBeUndefined();
+  expect(entries[1].engineMs).toBeLessThan(200);
+  expect(entries.slice(0, 3).map(e => e.at.slice(14, 16))).toEqual(['00', '00', '01']);
+});
+
+it.each([undefined, 'invalid', '2099-02-30T00:00:00Z', '2099-01-01T00:00:00', '2000-01-01T00:00:00Z'])(
+  'disables both streams for missing, invalid or expired cutoff %s', async until => {
+    vi.stubEnv('BACKEND_CAPTURE_UNTIL', until);
+    vi.stubEnv('BACKEND_BULK_CAPTURE_RATIO', '1');
+    const {sampleBulkCapture, recordSearch} = await import('./bulkCapture');
+    const project = vi.fn();
+    recordSearch(project);
+    expect(project).not.toHaveBeenCalled();
+    expect(sampleBulkCapture()).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+it('stops both streams and late bulk completions at the cutoff', async () => {
+  vi.stubEnv('BACKEND_BULK_CAPTURE_RATIO', '1');
+  const capture = await import('./bulkCapture');
+  expect(capture.sampleBulkCapture()).toBe(true);
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse(process.env.BACKEND_CAPTURE_UNTIL));
+  const project = vi.fn();
+  capture.recordSearch(project);
+  capture.queueBulkCapture('{}\n{}\n', {responses: []} as any, project, Date.now(), 1);
+  capture.recordBulkCompletion('a'.repeat(64), 1, true);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(project).not.toHaveBeenCalled();
+  expect(capture.sampleBulkCapture()).toBe(false);
+  expect(append).not.toHaveBeenCalled();
 });
 
 it('keeps each transport attempt when a search is retried', async () => {
