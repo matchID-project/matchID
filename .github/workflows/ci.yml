@@ -222,6 +222,7 @@ jobs:
       - name: Make deploy dependencies
         run: make -C packages/deces-backend NPM_AUDIT_DRY_RUN=true deploy-dependencies GIT_BRANCH=${GIT_BRANCH}
         env:
+          ES_REPOSITORY_READONLY: "true"
           ES_BACKUP_NAME: ${{ needs.deces-dataprep-locally.outputs.snapshot_name }}
           REPOSITORY_BUCKET: fichier-des-personnes-decedees-elasticsearch-dev
           ES_MEM: 1024m
@@ -267,6 +268,7 @@ jobs:
       - name: Make deploy dependencies
         run: make -C packages/deces-backend NPM_AUDIT_DRY_RUN=true deploy-dependencies GIT_BRANCH=${GIT_BRANCH}
         env:
+          ES_REPOSITORY_READONLY: "true"
           ES_BACKUP_NAME: ${{ needs.deces-dataprep-locally.outputs.snapshot_name }}
           REPOSITORY_BUCKET: fichier-des-personnes-decedees-elasticsearch-dev
           ES_MEM: 1024m
@@ -329,6 +331,7 @@ jobs:
         run: make deploy-local backend-test frontend-test GIT_BRANCH=${GIT_BRANCH}
         env:
           GIT_BRANCH: ${{ github.head_ref || github.ref_name }}
+          ES_REPOSITORY_READONLY: "true"
           ES_BACKUP_NAME: ${{ needs.deces-dataprep-locally.outputs.snapshot_name }}
           REPOSITORY_BUCKET: fichier-des-personnes-decedees-elasticsearch-dev
           API_SEARCH_LIMIT_RATE: 10r/s
@@ -373,7 +376,8 @@ jobs:
         )
       }}
     concurrency:
-      group: ci-dev-snapshot-2020-m01
+      group: dev-snapshot-writers
+      queue: max
       cancel-in-progress: false
     outputs:
       snapshot_name: ${{ steps.snapshot.outputs.snapshot_name }}
@@ -413,6 +417,8 @@ jobs:
             make -C packages/deces-dataprep all GIT_BRANCH="$GIT_BRANCH" FILES_TO_PROCESS="$FILES_TO_PROCESS" \
               REPOSITORY_BUCKET="$REPOSITORY_BUCKET" EXPECTED_DATAPREP_VERSION="$prep" EXPECTED_DATA_VERSION="$data" \
               CHUNK_SIZE="$CHUNK_SIZE" ES_THREADS="$ES_THREADS" RECIPE_THREADS="$RECIPE_THREADS" ES_MEM="$ES_MEM"
+            published=$(make -s -C packages/deces-infra elasticsearch-repository-list)
+            grep -Fxq "$snapshot" <<< "$published"
           fi
           echo "snapshot_name=$snapshot" >> "$GITHUB_OUTPUT"
         env:
