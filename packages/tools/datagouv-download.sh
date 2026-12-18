@@ -11,18 +11,27 @@ verify_download() {
   local source=$1 checksum=$2 size=$3 algorithm digest actual
   [[ -s $source ]]
   if [[ $size != - ]]; then
-    [[ $size == "$(wc -c < "$source")" ]]
+    [[ $size == "$(wc -c < "$source")" ]] || { echo "Resource size mismatch" >&2; exit 1; }
   fi
   case "$checksum" in
     -|no-more-checksum) return 0 ;;
     *:*) algorithm=${checksum%%:*}; digest=${checksum#*:} ;;
-    *) algorithm=sha1; digest=$checksum ;;
+    *)
+      digest=$checksum
+      case ${#digest} in
+        32) algorithm=md5 ;;
+        40) algorithm=sha1 ;;
+        64) algorithm=sha256 ;;
+        128) algorithm=sha512 ;;
+        *) echo "Invalid resource checksum" >&2; exit 1 ;;
+      esac
+      ;;
   esac
   case "${algorithm,,}" in
     md5|sha1|sha256|sha512) actual=$("${algorithm,,}sum" < "$source") ;;
     *) echo "Unsupported resource checksum" >&2; exit 1 ;;
   esac
-  [[ ${actual%% *} == "${digest,,}" ]]
+  [[ ${actual%% *} == "${digest,,}" ]] || { echo "Resource checksum mismatch" >&2; exit 1; }
 }
 
 # Both initial and forced downloads pass through the same validation. Never
