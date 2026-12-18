@@ -202,10 +202,8 @@ jobs:
     if: >-
       ${{
         !cancelled() &&
-        (
-          needs.deces-dataprep-locally.result == 'success' ||
-          needs.deces-dataprep-locally.result == 'skipped'
-        ) && (
+        needs.deces-dataprep-locally.result == 'success' &&
+        needs.deces-dataprep-locally.outputs.snapshot_name != '' && (
           needs.changes.outputs.artifact_deces_backend == 'true' ||
           needs.changes.outputs.artifact_dataprep_snapshot == 'true' ||
           needs.changes.outputs.artifact_matchid_backend == 'true' ||
@@ -224,7 +222,7 @@ jobs:
       - name: Make deploy dependencies
         run: make -C packages/deces-backend NPM_AUDIT_DRY_RUN=true deploy-dependencies GIT_BRANCH=${GIT_BRANCH}
         env:
-          FILES_TO_PROCESS: deces-2020-m01.txt.gz
+          ES_BACKUP_NAME: ${{ needs.deces-dataprep-locally.outputs.snapshot_name }}
           REPOSITORY_BUCKET: fichier-des-personnes-decedees-elasticsearch-dev
           ES_MEM: 1024m
           STORAGE_ACCESS_KEY: ${{ secrets.STORAGE_ACCESS_KEY }}
@@ -244,10 +242,8 @@ jobs:
     if: >-
       ${{
         !cancelled() &&
-        (
-          needs.deces-dataprep-locally.result == 'success' ||
-          needs.deces-dataprep-locally.result == 'skipped'
-        ) &&
+        needs.deces-dataprep-locally.result == 'success' &&
+        needs.deces-dataprep-locally.outputs.snapshot_name != '' &&
         (
           needs.deces-backend-tests.result == 'success' ||
           needs.deces-backend-tests.result == 'skipped'
@@ -271,7 +267,7 @@ jobs:
       - name: Make deploy dependencies
         run: make -C packages/deces-backend NPM_AUDIT_DRY_RUN=true deploy-dependencies GIT_BRANCH=${GIT_BRANCH}
         env:
-          FILES_TO_PROCESS: deces-2020-m01.txt.gz
+          ES_BACKUP_NAME: ${{ needs.deces-dataprep-locally.outputs.snapshot_name }}
           REPOSITORY_BUCKET: fichier-des-personnes-decedees-elasticsearch-dev
           ES_MEM: 1024m
           STORAGE_ACCESS_KEY: ${{ secrets.STORAGE_ACCESS_KEY }}
@@ -295,10 +291,8 @@ jobs:
     if: >-
       ${{
         !cancelled() &&
-        (
-          needs.deces-dataprep-locally.result == 'success' ||
-          needs.deces-dataprep-locally.result == 'skipped'
-        ) &&
+        needs.deces-dataprep-locally.result == 'success' &&
+        needs.deces-dataprep-locally.outputs.snapshot_name != '' &&
         (
           needs.deces-backend-tests.result == 'success' ||
           needs.deces-backend-tests.result == 'skipped'
@@ -335,7 +329,7 @@ jobs:
         run: make deploy-local backend-test frontend-test GIT_BRANCH=${GIT_BRANCH}
         env:
           GIT_BRANCH: ${{ github.head_ref || github.ref_name }}
-          FILES_TO_PROCESS: deces-2020-m01.txt.gz
+          ES_BACKUP_NAME: ${{ needs.deces-dataprep-locally.outputs.snapshot_name }}
           REPOSITORY_BUCKET: fichier-des-personnes-decedees-elasticsearch-dev
           API_SEARCH_LIMIT_RATE: 10r/s
           GOOGLE_ANALYTICS_ID: ${{ secrets.GOOGLE_ANALYTICS_ID }}
@@ -371,11 +365,18 @@ jobs:
           needs.dataprep-backend-test.result == 'success' ||
           needs.dataprep-backend-test.result == 'skipped'
         ) && (
-        needs.changes.outputs.artifact_dataprep_snapshot == 'true' ||
-        needs.changes.outputs.artifact_matchid_backend == 'true' ||
-        needs.changes.outputs.integration_stack == 'true'
+          needs.changes.outputs.artifact_deces_backend == 'true' ||
+          needs.changes.outputs.artifact_deces_ui == 'true' ||
+          needs.changes.outputs.artifact_dataprep_snapshot == 'true' ||
+          needs.changes.outputs.artifact_matchid_backend == 'true' ||
+          needs.changes.outputs.integration_stack == 'true'
         )
       }}
+    concurrency:
+      group: ci-dev-snapshot-2020-m01
+      cancel-in-progress: false
+    outputs:
+      snapshot_name: ${{ steps.snapshot.outputs.snapshot_name }}
     runs-on: ubuntu-latest
     env:
       GIT_BRANCH: ${{ github.head_ref || github.ref_name }}
@@ -394,12 +395,28 @@ jobs:
       - name: Load matchid-backend image artifact
         if: needs.dataprep-backend-test.result == 'success'
         run: docker load -i /tmp/matchid-backend-image.tar.gz
-      - name: Run small dataset
+      - name: Ensure the January test snapshot exists
+        id: snapshot
         run: |
-          make -C packages/deces-dataprep all GIT_BRANCH=${GIT_BRANCH} FILES_TO_PROCESS=${FILES_TO_PROCESS} \
-            REPOSITORY_BUCKET=${REPOSITORY_BUCKET} \
-            CHUNK_SIZE=${CHUNK_SIZE} ES_THREADS=${ES_THREADS} RECIPE_THREADS=${RECIPE_THREADS} ES_MEM=${ES_MEM}
+          set -euo pipefail
+          # Keep backend/UI-only runs on the existing catalog.
+          if [ "$REFRESH_INPUTS" = true ]; then
+            make -C packages/deces-dataprep datagouv-to-s3 GIT_BRANCH="$GIT_BRANCH"
+          fi
+          snapshot=$(make -s artifact-version-dataprep-snapshot)
+          [[ "$snapshot" =~ ^esdata_([0-9a-f]{8})_([0-9a-f]{8})$ ]]
+          prep=${BASH_REMATCH[1]}
+          data=${BASH_REMATCH[2]}
+          published=$(make -s -C packages/deces-infra elasticsearch-repository-list)
+          if ! grep -Fxq "$snapshot" <<< "$published"; then
+            # Stage and verify the exact inputs checked above before publication.
+            make -C packages/deces-dataprep all GIT_BRANCH="$GIT_BRANCH" FILES_TO_PROCESS="$FILES_TO_PROCESS" \
+              REPOSITORY_BUCKET="$REPOSITORY_BUCKET" EXPECTED_DATAPREP_VERSION="$prep" EXPECTED_DATA_VERSION="$data" \
+              CHUNK_SIZE="$CHUNK_SIZE" ES_THREADS="$ES_THREADS" RECIPE_THREADS="$RECIPE_THREADS" ES_MEM="$ES_MEM"
+          fi
+          echo "snapshot_name=$snapshot" >> "$GITHUB_OUTPUT"
         env:
+          REFRESH_INPUTS: ${{ needs.changes.outputs.artifact_dataprep_snapshot == 'true' || needs.changes.outputs.artifact_matchid_backend == 'true' || needs.changes.outputs.integration_stack == 'true' }}
           FILES_TO_PROCESS: deces-2020-m01.txt.gz
           REPOSITORY_BUCKET: fichier-des-personnes-decedees-elasticsearch-dev
           CHUNK_SIZE: 5000

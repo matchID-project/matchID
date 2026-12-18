@@ -77,7 +77,8 @@ compute_hash_from_arrays() {
   while IFS= read -r opp_file; do
     [ -n "$opp_file" ] || continue
     validate_opposition_file "$opp_dir/$opp_file"
-    file_sha1=$(sha1sum "$opp_dir/$opp_file" | awk '{print $1}')
+    # Ignore gzip metadata while retaining changes to any byte of the register.
+    file_sha1=$(gzip -dc "$opp_dir/$opp_file" | sha1sum | awk '{print $1}')
     if [[ ! "$file_sha1" =~ ^[0-9a-f]{40}$ ]]; then
       printf 'Failed to hash opposition register: %s\n' "$opp_dir/$opp_file" >&2
       exit 1

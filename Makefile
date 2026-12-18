@@ -366,21 +366,23 @@ ${DATA_VERSION_FILE}: FORCE
 		--opp-pattern '${OPPOSITION_FILES_PATTERN}' > "$$tmp"; \
 	mv "$$tmp" "${DATA_VERSION_FILE}"
 else
+# Recursive make inherits command-line overrides via MAKEFLAGS. Expanding
+# MAKEOVERRIDES in the recipe would parse the production regex as shell code.
 ${DATA_VERSION_FILE}: FORCE
 	@set -euo pipefail; \
 	mkdir -p "${DATA_DIR}"; \
 	stage=$$(mktemp -d "${DATA_DIR}/data-version.XXXXXX"); \
 	trap 'rm -rf "$$stage"' EXIT; \
-	${MAKE} -C ${TOOLS_PATH} get-catalog ${MAKEOVERRIDES} \
+	${MAKE} -C ${TOOLS_PATH} get-catalog \
 		CATALOG="$$stage/death.catalog" \
 		DATAGOUV_DATASET=${DATASET} STORAGE_BUCKET=${STORAGE_BUCKET} \
 		STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY} \
-		FILES_PATTERN='${FILES_TO_PROCESS}' >&2; \
-	${MAKE} -C ${TOOLS_PATH} get-catalog ${MAKEOVERRIDES} \
+		FILES_PATTERN="$$FILES_TO_PROCESS" >&2; \
+	${MAKE} -C ${TOOLS_PATH} get-catalog \
 		CATALOG="$$stage/opposition.catalog" \
 		DATAGOUV_DATASET=${DATASET} STORAGE_BUCKET=${STORAGE_BUCKET} \
 		STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY} \
-		FILES_PATTERN='${OPPOSITION_FILES_PATTERN}' >&2; \
+		FILES_PATTERN="$$OPPOSITION_FILES_PATTERN" >&2; \
 	if [ ! -s "$$stage/death.catalog" ]; then \
 		echo "No death files matched ${FILES_TO_PROCESS} in ${STORAGE_BUCKET}" >&2; exit 1; \
 	fi; \
@@ -389,7 +391,7 @@ ${DATA_VERSION_FILE}: FORCE
 	fi; \
 	mkdir -p "$$stage/oppositions"; \
 	while IFS= read -r file; do \
-		${MAKE} -C ${TOOLS_PATH} storage-pull ${MAKEOVERRIDES} \
+		${MAKE} -C ${TOOLS_PATH} storage-pull \
 			STORAGE_BUCKET=${STORAGE_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY} \
 			FILE="$$file" DATA_DIR="$$stage/oppositions" >&2; \
 	done < "$$stage/opposition.catalog"; \

@@ -323,7 +323,8 @@ jobs:
         id: snapshot
         run: |
           set -euo pipefail
-          SNAPSHOT_NAME=$(make artifact-version-dataprep-snapshot FILES_TO_PROCESS="${DATAPREP_FILES_TO_PROCESS_PROD}" REPOSITORY_BUCKET="${PROD_REPOSITORY_BUCKET}" | tail -1)
+          # Older prod tags interpolate command-line overrides into shell recipes.
+          SNAPSHOT_NAME=$(FILES_TO_PROCESS="${DATAPREP_FILES_TO_PROCESS_PROD}" make artifact-version-dataprep-snapshot REPOSITORY_BUCKET="${PROD_REPOSITORY_BUCKET}" | tail -1)
           DATAPREP_VERSION=$(echo "${SNAPSHOT_NAME}" | sed -E 's/^esdata_([^_]+)_.*/\1/')
           DATA_VERSION=$(echo "${SNAPSHOT_NAME}" | sed -E 's/^esdata_[^_]+_([^_]+)$/\1/')
           FORCE_RESTORE=false
