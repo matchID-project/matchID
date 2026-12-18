@@ -87,10 +87,11 @@ afterEach(async () => {
 });
 
 const run = async (options: {
-  remove?: boolean; env?: NodeJS.ProcessEnv; failure?: string; failSync?: boolean; passEnv?: string;
+  remove?: boolean; incremental?: boolean; env?: NodeJS.ProcessEnv; failure?: string; failSync?: boolean; passEnv?: string;
 } = {}) => {
   await writeFile(join(root, 'failure-mode'), options.failure ?? '');
   const argv = ['--context', 'production-test', ...(options.remove ? ['--delete'] : []),
+    ...(options.incremental ? ['--incremental'] : []),
     ...(options.passEnv === undefined ? [] : ['--pass-env', options.passEnv]), output];
   const args = options.failSync ? ['--input-type=module', '-e', `
     import fs from 'node:fs/promises';
@@ -157,6 +158,39 @@ it('exports sealed files from every selected pod and prints only the verified to
   expect(await readdir(join(root, 'backend-a'))).toEqual([name, name + '.open']);
 });
 
+it('exports each verified segment once and checks full batches across polls without printing data', async () => {
+  await mkdir(output, {mode: 0o700});
+  const jobId = 'b'.repeat(64);
+  const batch = (index: number) => JSON.stringify({
+    v: 2, type: 'capture', jobId, batch: index, items: 50, body: JSON.parse(capture).body.repeat(50),
+  }) + '\n';
+  const end = JSON.stringify({v: 2, type: 'jobEnd', jobId, rows: 100}) + '\n';
+  const check = () => exec(process.execPath, [join(process.cwd(), 'scripts', 'check-bulk-window.mjs'), output]);
+  await writeFile(join(root, 'backend-a', name), batch(1) + end);
+  await writeFile(join(root, 'backend-b', name), stats);
+  const first = await run({incremental: true});
+  expect(first.code).toBe(0);
+  expect(first.stderr).toBe('');
+  expect(first.stdout).toMatch(/^(records=\d+ captures=\d+ bytes=\d+ sha256=[a-f0-9]{64}\n){2}expiredSegments=0\n$/);
+  await expect(check()).rejects.toMatchObject({code: 2, stdout: 'jobs=1 complete=0\n', stderr: ''});
+  await writeFile(join(root, 'backend-b', newerName), batch(0), {mode: 0o600});
+  expect((await run({incremental: true})).code).toBe(0);
+  expect(await run({incremental: true})).toEqual({code: 0, stdout: 'expiredSegments=0\n', stderr: ''});
+  expect((await readFile(log, 'utf8')).match(/ read/g)).toHaveLength(3);
+  expect(await check()).toMatchObject({stdout: `rows=100 captures=2 sha256=${jobId}\njobs=1 complete=1\n`, stderr: ''});
+  for (const file of await readdir(output)) {
+    // eslint-disable-next-line no-bitwise
+    expect((await stat(join(output, file))).mode & 0o777).toBe(0o600);
+  }
+  await writeFile(join(root, 'backend-a', newerName), batch(1), {mode: 0o600});
+  expect((await run({incremental: true})).code).toBe(0);
+  await expect(check()).rejects.toMatchObject({code: 2});
+  await writeFile(join(output, (await readdir(output))[0]), marker);
+  await expect(check()).rejects.toMatchObject({code: 1, stdout: '', stderr: ''});
+  expect((await run({incremental: true, remove: true})).code).toBe(1);
+  expect(await readFile(log, 'utf8')).not.toContain('delete');
+});
+
 it('deletes only verified sealed segments with --delete and preserves the durable export', async () => {
   expect(await run({remove: true})).toEqual({code: 0, stdout: summary + 'deletedSegments=2\n', stderr: ''});
   expect(await readdir(join(root, 'backend-a'))).toEqual([name + '.open']);
@@ -173,7 +207,7 @@ it('passes only explicitly named credentials through discovery, reads and delete
 it.each(['', 'SYNTHETIC_PROFILE=test-profile', 'SYNTHETIC_PROFILE,', 'SYNTHETIC-PROFILE'])('rejects an invalid --pass-env list %j', async passEnv => {
   expect(await run({passEnv})).toEqual({
     code: 1, stdout: '',
-    stderr: 'Usage: node scripts/extract-bulk-capture.mjs --context CONTEXT [--pass-env NAME[,NAME]] [--delete] OUTPUT.ndjson\n',
+    stderr: 'Usage: node scripts/extract-bulk-capture.mjs --context CONTEXT [--pass-env NAME[,NAME]] ([--delete] OUTPUT.ndjson | --incremental DIRECTORY)\n',
   });
   await expect(stat(log)).rejects.toMatchObject({code: 'ENOENT'});
   await expect(stat(output)).rejects.toMatchObject({code: 'ENOENT'});

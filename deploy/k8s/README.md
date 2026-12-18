@@ -399,10 +399,14 @@ overlay is part of M1 (see `K8S_READINESS_AUDIT.md`).
 
 The base backend Deployment mounts a dedicated `emptyDir` at
 `/var/run/matchid/bulk-capture` with a `64Mi` size limit. The mount is present
-only in the backend container. The production overlay sets
-`BACKEND_BULK_CAPTURE_RATIO=0` and leaves `BACKEND_BULK_CAPTURE_DIR` unset.
-To collect an authorized sample, configure the mount path as
-`BACKEND_BULK_CAPTURE_DIR` and set a nonzero ratio in the target Deployment.
+only in the backend container. During the authorized production window the
+overlay sets `BACKEND_BULK_CAPTURE_DIR` to that mount, `BACKEND_BULK_CAPTURE_RATIO=1`
+and `BACKEND_BULK_CAPTURE_ENVELOPE_BYTES=262144`. Export sealed segments every
+10 seconds from the workstation and verify the first complete client job
+before any backend replacement.
+
+**End the window** — Run `git revert --no-edit <window-commit>` on a branch from main, merge and release via `app_and_data` to restore ratio `0` and unset `BACKEND_BULK_CAPTURE_DIR`.
+
 The default and maximum application byte budget is 29 MiB per pod. The writer
 reserves 16 MiB for 4 KiB block rounding across up to 4,096 files, 1 MiB for
 directory overhead, and 2 MiB for reader headroom. Segments are at most 1 MiB

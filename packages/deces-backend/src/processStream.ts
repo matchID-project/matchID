@@ -28,7 +28,7 @@ import { createCsvParser, isBlockJson, readCsvHeaders, resolveCsvDateFormat, res
 
 import timer from './timer';
 import { buildRedisConnectionOptions, getRedisClient } from './redisClient';
-import { bulkCaptureEnabled, captureBlock, selectBulkCapture, type BulkCaptureOptions } from './bulkCapture';
+import { bulkCaptureEnabled, captureBlock, recordBulkCompletion, selectBulkCapture, type BulkCaptureOptions } from './bulkCapture';
 
 const timerRunBulkRequest = timer(runBulkRequest, 'runBulkRequest', 1);
 const BULK_CHUNK_SIZE = 50;
@@ -244,6 +244,7 @@ export const processCsv =  async (job: Job<any>, jobFile: JobInput): Promise<any
       stream.once('error', () => { errorSource ??= stream; });
     }
     await pipeline(streams, {signal: controller.signal});
+    recordBulkCompletion(job.id, matchingStream.processedRows);
   } catch (error) {
     failure = error;
   } finally {
@@ -407,6 +408,7 @@ const workerChunks = new Worker('chunks', (chunkJob: Job) => runCsvWorker(async 
         chunkSize: data.chunkSize ?? BULK_CHUNK_SIZE,
         requestedChunkSize: data.requestedChunkSize,
         ...data.captureJob,
+        chunkId: chunkJob.id,
         estimatedLineBreaks: data.captureJob?.estimatedLineBreaks ?? data.captureJob?.totalRows,
       }),
     } : undefined);
@@ -465,6 +467,10 @@ export class ProcessStream extends Transform {
   private pendingProgress: {rows: number; percentage: number};
   private writingProgress = false;
   private captureJob?: BulkCaptureOptions;
+
+  get processedRows(): number {
+    return this.sourceLineNumber - 1;
+  }
 
   constructor(private readonly job: Job, private readonly mapField: MapField, options: any = {}) {
     super({...options, objectMode: true});

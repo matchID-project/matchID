@@ -157,8 +157,9 @@ describe('bulk search capture', () => {
   it('captures transport bytes, effective clauses and safe metrics from the CSV worker', async () => {
     const {ProcessStream} = await import('./processStream');
     const chunkWorker = registerWorker.mock.calls.find(([name]) => name === 'chunks')[1];
-    addChunk.mockImplementation((_jobId, data) => ({
-      waitUntilFinished: () => chunkWorker({data: JSON.parse(JSON.stringify(data))}),
+    const jobId = 'a'.repeat(64);
+    addChunk.mockImplementation((id, data) => ({
+      waitUntilFinished: () => chunkWorker({id, data: JSON.parse(JSON.stringify(data))}),
       remove: vi.fn(),
     }));
     const mapField = {
@@ -166,7 +167,7 @@ describe('bulk search capture', () => {
       'omitted-city-header': 'birthCity', 'omitted-fuzzy-header': 'fuzzy', 'omitted-size-header': 'size', block: 'block',
     };
     const stream = new ProcessStream({
-      id: 'omitted-job',
+      id: jobId,
       data: {
         totalRows: 122, chunkSize: '30', candidateNumber: '2', pruneScore: 0.1, dateFormat: 'yyyy-MM-dd',
         csvLifecycleVersion: 1, csvMappingsVerified: true, mapField,
@@ -199,7 +200,7 @@ describe('bulk search capture', () => {
     expect(JSON.stringify(queries[3])).toContain('synthetic-city');
     expect(queries[1].size).toBe('1987');
     expect(entry).toMatchObject({
-      v: 2, type: 'capture', items: 2, engine: 'surch', engineMs: expect.any(Number),
+      v: 2, type: 'capture', jobId, batch: 0, items: 2, engine: 'surch', engineMs: expect.any(Number),
       results: [
         {
           queryShape: 'name_date.fuzzy', effective: {fuzzy: true, place: false},
@@ -340,7 +341,24 @@ describe('bulk search capture', () => {
     expect(entry.requestedOptions).toEqual({chunkSize: 50, estimatedLineBreaks: 42, candidateNumber: 1, dateFormatA: 'dd/MM/yyyy'});
   });
 
+  it('serializes overlapping full-rate captures and seals exact job totals after their batches', async () => {
+    const {runBulkRequest} = await import('./runRequest');
+    const {recordBulkCompletion} = await import('./bulkCapture');
+    const jobId = 'b'.repeat(64);
+    await Promise.all([0, 1, 2].map(batch => runBulkRequest(request, undefined, () => ({
+      job: {chunkId: `${jobId}-${batch}`}, rows: [],
+    }))));
+    recordBulkCompletion('omitted-job', 3);
+    recordBulkCompletion(jobId, 3);
+    await vi.waitFor(async () => expect(await records(true)).toHaveLength(4));
+    const entries = await records(true);
+    expect(entries.slice(0, 3).map(entry => entry.batch)).toEqual([0, 1, 2]);
+    expect(entries[3]).toMatchObject({type: 'jobEnd', jobId, rows: 3});
+  });
+
   it('counts busy skips, oversize drops, engine failures and disk errors without exposing content', async () => {
+    vi.stubEnv('BACKEND_BULK_CAPTURE_RATIO', '0.5');
+    vi.spyOn(Math, 'random').mockReturnValue(0);
     const {BulkCaptureStorage} = await import('./bulkCaptureStorage');
     const append = vi.spyOn(BulkCaptureStorage.prototype, 'append');
     let failWrite: (error: Error) => void;
