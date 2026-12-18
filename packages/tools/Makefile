@@ -129,7 +129,7 @@ SSHOPTS=-o StrictHostKeyChecking=no -o ConnectTimeout=${SSH_CONNECT_TIMEOUT} -o 
 # Nginx publication must connect directly to the bastion/nginx host, even when
 # the runner injects a global ~/.ssh/config ProxyJump for SCW instances.
 NGINX_SSHOPTS=-F /dev/null -o ProxyJump=none -o StrictHostKeyChecking=no -i ${SSHKEY_PRIVATE}
-REMOTE_ACTION_MAKEOVERRIDES := $(filter-out CLOUD_SSHOPTS=% SSHKEY_PRIVATE=% SSHKEY=% SSHKEYNAME=% SSHID=% ${HOME}/.ssh/config ${HOME}/.ssh/% %/.ssh/%,$(MAKEOVERRIDES))
+REMOTE_ACTION_MAKEOVERRIDES := $(filter-out FILES_TO_PROCESS=% CLOUD_SSHOPTS=% SSHKEY_PRIVATE=% SSHKEY=% SSHKEYNAME=% SSHID=% ${HOME}/.ssh/config ${HOME}/.ssh/% %/.ssh/%,$(MAKEOVERRIDES))
 
 tag                 := $(shell [ -f "/usr/bin/git" ] && ((git describe --tags 2>/dev/null || git rev-parse --short HEAD 2>/dev/null) | sed 's/-.*//' | sed 's#[^A-Za-z0-9_.-]#-#g'))
 VERSION 		:= $(shell cat tagfiles.${CLOUD_CLI}.version | xargs -I '{}' find {} -type f -not -name '*.tar.gz'  | sort | xargs cat | sha1sum - | sed 's/\(......\).*/\1/')
@@ -963,10 +963,9 @@ rclone-get-catalog: ${CONFIG_RCLONE_FILE} ${DATA_DIR}
 		{ grep -E '^${FILES_PATTERN}$$' || [ $$? -eq 1 ]; } | sort > "${CATALOG}"
 
 datagouv-to-rclone: rclone-get-catalog datagouv-get-files
-	@for file in $$(ls ${DATA_DIR} | egrep '^${FILES_PATTERN}$$' | grep -v tmp.list);do\
-		echo copy ${DATA_DIR}/$$file to ${RCLONE_PROVIDER}:${STORAGE_BUCKET};\
-		(${RCLONE} -q copy ${DATA_DIR}/$$file ${RCLONE_PROVIDER}:${STORAGE_BUCKET} || (echo failed && exit 1));\
-	done
+	@set -eu; while IFS= read -r file; do \
+		${RCLONE} -q copy "${DATA_DIR}/$$file" "${RCLONE_PROVIDER}:${STORAGE_BUCKET}"; \
+	done < "${DATA_DIR}/downloads.list"
 
 rclone-push:
 	@${RCLONE} ${RCLONE_OPTS} -q --progress ${STORAGE_OPTIONS} --s3-chunk-size ${STORAGE_CHUNK_SIZE} copy ${FILE} ${RCLONE_PROVIDER}:${STORAGE_BUCKET}
@@ -1128,89 +1127,29 @@ aws-pull:
 	@${AWS} s3 cp s3://${STORAGE_BUCKET}/${FILE} ${DATA_DIR}/${FILE}
 
 datagouv-to-aws: aws-get-catalog datagouv-get-files
-	@for file in $$(ls ${DATA_DIR} | egrep '^${FILES_PATTERN}$$' | grep -v tmp.list);do\
-		${AWS} s3 cp ${DATA_DIR}/$$file s3://${STORAGE_BUCKET}/$$file;\
-		${AWS} s3api put-object-acl --acl public-read --STORAGE_BUCKET ${STORAGE_BUCKET} --key $$file && echo $$file acl set to public;\
-	done
+	@set -eu; while IFS= read -r file; do \
+		${AWS} s3 cp "${DATA_DIR}/$$file" "s3://${STORAGE_BUCKET}/$$file"; \
+		${AWS} s3api put-object-acl --acl public-read --bucket "${STORAGE_BUCKET}" --key "$$file"; \
+	done < "${DATA_DIR}/downloads.list"
 
-#DATAGOUV section
+# Keep the raw resource digest and byte size for verification before decoding.
+datagouv_resources = .resources[] | [(.url | split("?")[0] | split("/")[-1]), \
+	(if (.checksum.value // "") != "" then (.checksum.type + ":" + .checksum.value) \
+	else (.extras["analysis:checksum"] // "-") end), \
+	.url, (.filesize // .extras["analysis:content-length"] // "-")] | @tsv
+
 ${DATAGOUV_CATALOG}: config ${DATA_DIR}
-	@echo getting ${DATAGOUV_DATASET} catalog from data.gouv API ${DATAGOUV_API}
-	@curl -s --fail ${DATAGOUV_API}/${DATAGOUV_DATASET}/ | \
-		jq  -cr '.resources[] | (.url | sub(".*/";"")) + " no-more-checksum " + .url' | sort > ${DATAGOUV_CATALOG}
+	@set -euo pipefail; \
+	tmp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
+	curl -fsSL "${DATAGOUV_API}/${DATAGOUV_DATASET}/" | \
+		jq -er '${datagouv_resources}' | sort > "$$tmp"; \
+	mv "$$tmp" "$@"
 
 datagouv-get-catalog: ${DATAGOUV_CATALOG}
 
 datagouv-get-files: ${DATAGOUV_CATALOG}
-	@if [ -s "${CATALOG}" ]; then\
-		(echo egrep -v $$(cat ${CATALOG} | tr '\n' '|' | sed 's/.gz//g;s/^/"(/;s/|$$/)"/') ${DATAGOUV_CATALOG} | sh > ${DATA_DIR}/tmp.list) || true;\
-		(echo egrep -v $$(cat ${CATALOG} | egrep -v '^${FILES_PATTERN_FORCE}$$' | tr '\n' '|' | sed 's/.gz//g;s/^/"(/;s/|$$/)"/') ${DATAGOUV_CATALOG} | sh > ${DATA_DIR}/tmp.force.list) || true;\
-	else\
-		echo "patterns: ${FILES_PATTERN} ${FILES_PATTERN_FORCE}";\
-		cat ${DATAGOUV_CATALOG} | egrep '/${FILES_PATTERN}$$' > ${DATA_DIR}/tmp.list;\
-		cat ${DATAGOUV_CATALOG} | egrep '/${FILES_PATTERN_FORCE}$$' > ${DATA_DIR}/tmp.force.list;\
-	fi
-
-	@if [ -s "${DATA_DIR}/tmp.list" -o -s "${DATA_DIR}/tmp.force.list" ]; then\
-		if [ ! -f "/usr/bin/recode" ] ; then\
-			if [ "${OS_TYPE}" = "DEB" ]; then\
-				sudo apt-get install -yqq recode; true;\
-			fi;\
-			if [ "${OS_TYPE}" = "RPM" ]; then\
-				sudo yum install -y recode; true;\
-			fi;\
-		fi;\
-		i=0;\
-		for file in $$(awk '{print $$1}' ${DATA_DIR}/tmp.list); do\
-			if [ ! -f ${DATA_DIR}/$$file.gz.sha1 ]; then\
-				echo getting $$file ;\
-				url=$$(grep $$file ${DATA_DIR}/tmp.list | awk '{print $$3}'); \
-				if [ -z "$$url" ]; then echo "error: missing datagouv URL for $$file"; exit 1; fi; \
-				curl -fsSL "$$url" > ${DATA_DIR}/$$file; \
-				if [ ! -s ${DATA_DIR}/$$file ]; then echo "error: empty datagouv download for $$file"; exit 1; fi; \
-				grep $$file ${DATA_DIR}/tmp.list | awk '{print $$2}' > ${DATA_DIR}/$$file.sha1.src; \
-				sha1sum < ${DATA_DIR}/$$file | awk '{print $$1}' > ${DATA_DIR}/$$file.sha1.dst; \
-				((diff ${DATA_DIR}/$$file.sha1.src ${DATA_DIR}/$$file.sha1.dst > /dev/null) || echo warning: checksum mismatch for $$file); \
-				if [[ "$$file" == "deces"* ]]; then\
-					if [ "$$file" \> "deces-2010" ];then\
-						recode utf8..latin1 ${DATA_DIR}/$$file;\
-					fi;\
-				fi;\
-				gzip ${DATA_DIR}/$$file; \
-				sha1sum ${DATA_DIR}/$$file.gz > ${DATA_DIR}/$$file.gz.sha1; \
-				((i++));\
-			fi;\
-		done;\
-		if [ "$$i" == "0" ]; then\
-			echo no new file downloaded from datagouv;\
-		else\
-			echo "$$i file(s) downloaded from datagouv";\
-			make slack-notification SLACK_TITLE="Dataprep - deces.matchid.io" SLACK_MSG="$$i new file(s) from datagouv";\
-		fi;\
-		i=0;\
-		for file in $$(awk '{print $$1}' ${DATA_DIR}/tmp.force.list); do\
-			if [ ! -f ${DATA_DIR}/$$file.gz.sha1 ]; then\
-				echo force-getting $$file ;\
-				url=$$(grep $$file ${DATA_DIR}/tmp.force.list | awk '{print $$3}'); \
-				if [ -z "$$url" ]; then echo "error: missing datagouv URL for $$file"; exit 1; fi; \
-				curl -fsSL "$$url" > ${DATA_DIR}/$$file; \
-				if [ ! -s ${DATA_DIR}/$$file ]; then echo "error: empty datagouv download for $$file"; exit 1; fi; \
-				grep $$file ${DATA_DIR}/tmp.force.list | awk '{print $$2}' > ${DATA_DIR}/$$file.sha1.src; \
-				sha1sum < ${DATA_DIR}/$$file | awk '{print $$1}' > ${DATA_DIR}/$$file.sha1.dst; \
-				((diff ${DATA_DIR}/$$file.sha1.src ${DATA_DIR}/$$file.sha1.dst > /dev/null) || echo warning: checksum mismatch for $$file); \
-				gzip ${DATA_DIR}/$$file; \
-				sha1sum ${DATA_DIR}/$$file.gz > ${DATA_DIR}/$$file.gz.sha1; \
-				((i++));\
-			fi;\
-		done;\
-		if [ "$$i" == "0" ]; then\
-			echo -n;\
-		else\
-			echo "$$i file(s) refreshed from datagouv";\
-		fi;\
-	else\
-		echo no new file downloaded from datagouv;\
-	fi
+	@bash ./datagouv-download.sh "${DATAGOUV_CATALOG}" "${CATALOG}" "${DATA_DIR}" \
+		'${FILES_PATTERN}' '${FILES_PATTERN_FORCE}'
 
 remote-config-proxy: $(if ${REMOTE_GIT_COMMIT},remote-checkouts-preflight) ${CONFIG_DIR} ${CLOUD_FIRST_USER_FILE}
 	@if [ ! -f "${CONFIG_REMOTE_PROXY_FILE}" ]; then\
@@ -1348,7 +1287,7 @@ remote-actions: $(if ${REMOTE_GIT_COMMIT},remote-checkouts-verify,remote-deploy)
 			else\
 				MAKE_APP_PATH=${REMOTE_TOOLS_MAKE_PATH};\
 			fi;\
-			REMOTE_CMD=$$(printf '%q ' make -C "$$MAKE_APP_PATH" ${ACTIONS} STORAGE_ACCESS_KEY="${STORAGE_ACCESS_KEY}" STORAGE_SECRET_KEY="${STORAGE_SECRET_KEY}" ${REMOTE_ACTION_MAKEOVERRIDES}); timeout --kill-after=30s ${REMOTE_ACTION_TIMEOUT}s ssh ${SSHOPTS} $$U@$$H "$$REMOTE_CMD";\
+			REMOTE_CMD=$$(printf '%q ' make -C "$$MAKE_APP_PATH" ${ACTIONS} STORAGE_ACCESS_KEY="${STORAGE_ACCESS_KEY}" STORAGE_SECRET_KEY="${STORAGE_SECRET_KEY}" $(if ${FILES_TO_PROCESS},FILES_TO_PROCESS='${FILES_TO_PROCESS}') ${REMOTE_ACTION_MAKEOVERRIDES}); timeout --kill-after=30s ${REMOTE_ACTION_TIMEOUT}s ssh ${SSHOPTS} $$U@$$H "$$REMOTE_CMD";\
 		fi
 
 remote-test-api-in-vpc: ${CLOUD}-instance-get-tagged-hosts

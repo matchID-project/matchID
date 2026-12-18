@@ -124,8 +124,8 @@ export FILES_TO_PROCESS?=deces-((19[7-9][0-9]|20(0[0-9]|1[0-9]|2[0-4]))|202[56]-
 export OPPOSITION_FILES_PATTERN?=fichier-opposition-deces-.*\.csv\.gz
 export FILES_TO_PROCESS_TEST=deces-2020-m01.txt.gz
 export FILES_TO_PROCESS_DEV=deces-2020-m[0-1][0-9].txt.gz
-export ARTIFACT_RECIPE_RUN_MARKER ?= /tmp/matchid-artifact.recipe-run
-export ARTIFACT_S3_PULL_MARKER ?= /tmp/matchid-artifact.s3-pull
+export ARTIFACT_RECIPE_RUN_MARKER ?= ${DATAPREP_PATH}/data/matchid-artifact.recipe-run
+export ARTIFACT_S3_PULL_MARKER ?= ${DATAPREP_PATH}/data/matchid-artifact.s3-pull
 export PLAYWRIGHT_VERSION ?= 1.60.0
 export REPOSITORY_BUCKET?=fichier-des-personnes-decedees-elasticsearch
 export REPOSITORY_BUCKET_DEV=fichier-des-personnes-decedees-elasticsearch-dev
@@ -366,21 +366,23 @@ ${DATA_VERSION_FILE}: FORCE
 		--opp-pattern '${OPPOSITION_FILES_PATTERN}' > "$$tmp"; \
 	mv "$$tmp" "${DATA_VERSION_FILE}"
 else
+# Recursive make inherits command-line overrides via MAKEFLAGS. Expanding
+# MAKEOVERRIDES in the recipe would parse the production regex as shell code.
 ${DATA_VERSION_FILE}: FORCE
 	@set -euo pipefail; \
 	mkdir -p "${DATA_DIR}"; \
 	stage=$$(mktemp -d "${DATA_DIR}/data-version.XXXXXX"); \
 	trap 'rm -rf "$$stage"' EXIT; \
-	${MAKE} -C ${TOOLS_PATH} get-catalog ${MAKEOVERRIDES} \
+	${MAKE} -C ${TOOLS_PATH} get-catalog \
 		CATALOG="$$stage/death.catalog" \
 		DATAGOUV_DATASET=${DATASET} STORAGE_BUCKET=${STORAGE_BUCKET} \
 		STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY} \
-		FILES_PATTERN='${FILES_TO_PROCESS}' >&2; \
-	${MAKE} -C ${TOOLS_PATH} get-catalog ${MAKEOVERRIDES} \
+		FILES_PATTERN="$$FILES_TO_PROCESS" >&2; \
+	${MAKE} -C ${TOOLS_PATH} get-catalog \
 		CATALOG="$$stage/opposition.catalog" \
 		DATAGOUV_DATASET=${DATASET} STORAGE_BUCKET=${STORAGE_BUCKET} \
 		STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY} \
-		FILES_PATTERN='${OPPOSITION_FILES_PATTERN}' >&2; \
+		FILES_PATTERN="$$OPPOSITION_FILES_PATTERN" >&2; \
 	if [ ! -s "$$stage/death.catalog" ]; then \
 		echo "No death files matched ${FILES_TO_PROCESS} in ${STORAGE_BUCKET}" >&2; exit 1; \
 	fi; \
@@ -389,7 +391,7 @@ ${DATA_VERSION_FILE}: FORCE
 	fi; \
 	mkdir -p "$$stage/oppositions"; \
 	while IFS= read -r file; do \
-		${MAKE} -C ${TOOLS_PATH} storage-pull ${MAKEOVERRIDES} \
+		${MAKE} -C ${TOOLS_PATH} storage-pull \
 			STORAGE_BUCKET=${STORAGE_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY} \
 			FILE="$$file" DATA_DIR="$$stage/oppositions" >&2; \
 	done < "$$stage/opposition.catalog"; \
@@ -454,19 +456,26 @@ package-version-dataprep-backend:
 package-versions:
 	@python3 ${PACKAGE_VERSIONS_SCRIPT} --root ${APP_PATH} list
 
+# Pin the small CD build to verified inputs, including across separate invocations.
+PROCESSED_SNAPSHOT = ${DATAPREP_PATH}/data/processed-snapshot
 artifact-produce-dataprep-snapshot:
-	@rm -f ${ARTIFACT_RECIPE_RUN_MARKER} ${ARTIFACT_S3_PULL_MARKER}
-	@${MAKE} -C ${DATAPREP_PATH} config ${MAKEOVERRIDES}
-	@${MAKE} -C ${APP_PATH}/packages/dataprep-backend backend-build ${MAKEOVERRIDES}
-	@${MAKE} dataprep-run \
-		RECIPE_RUN_MARKER=${ARTIFACT_RECIPE_RUN_MARKER} \
-		S3_PULL_MARKER=${ARTIFACT_S3_PULL_MARKER} \
-		${MAKEOVERRIDES}
+	@rm -f ${ARTIFACT_RECIPE_RUN_MARKER} ${ARTIFACT_S3_PULL_MARKER} ${PROCESSED_SNAPSHOT} ${DATAPREP_PATH}/repository-push
+	@${MAKE} -C ${DATAPREP_PATH} config
+	@${MAKE} -C ${APP_PATH}/packages/dataprep-backend backend-build
+	@set -euo pipefail; \
+	snapshot=$$(${MAKE} artifact-version-dataprep-snapshot); \
+	[[ $$snapshot =~ ^esdata_([0-9a-f]{8})_([0-9a-f]{8})$$ ]]; \
+	${MAKE} -C ${DATAPREP_PATH} snapshot-stage backend-clean-logs recipe-run watch-run \
+		EXPECTED_DATAPREP_VERSION="$${BASH_REMATCH[1]}" EXPECTED_DATA_VERSION="$${BASH_REMATCH[2]}" \
+		RECIPE_RUN_MARKER=${ARTIFACT_RECIPE_RUN_MARKER} S3_PULL_MARKER=${ARTIFACT_S3_PULL_MARKER}; \
+	printf '%s\n' "$$snapshot" > "${PROCESSED_SNAPSHOT}"
 
 artifact-publish-dataprep-snapshot:
-	@ES_BACKUP_NAME=$$(${MAKE} artifact-version-dataprep-snapshot ${MAKEOVERRIDES} | tail -1); \
-	${MAKE} -C ${INFRA_PATH} elasticsearch-repository-backup \
-		ES_INDEX=deces ES_BACKUP_NAME=$${ES_BACKUP_NAME} ${MAKEOVERRIDES}
+	@set -euo pipefail; \
+	snapshot=$$(cat "${PROCESSED_SNAPSHOT}"); \
+	[[ $$snapshot =~ ^esdata_([0-9a-f]{8})_([0-9a-f]{8})$$ ]]; \
+	${MAKE} -C ${DATAPREP_PATH} repository-push \
+		EXPECTED_DATAPREP_VERSION="$${BASH_REMATCH[1]}" EXPECTED_DATA_VERSION="$${BASH_REMATCH[2]}"
 
 artifact-restore-dataprep-snapshot:
 	@${MAKE} elasticsearch-restore ${MAKEOVERRIDES}

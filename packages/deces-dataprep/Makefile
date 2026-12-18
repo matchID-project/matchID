@@ -57,7 +57,10 @@ export DATAPREP_PROJECT_SOURCE_PATH ?= ${DATAPREP_PROJECTS_PATH}/${DATAPREP_PROJ
 export FILES_TO_SYNC=fichier-opposition-deces-.*.csv(.gz)?|deces-.*.txt(.gz)?
 export FILES_TO_SYNC_FORCE=fichier-opposition-deces-.*.csv(.gz)?
 # files to process:
-export FILES_TO_PROCESS=deces-((19[7-9][0-9]|20(0[0-9]|1[0-9]|2[0-4]))|202[56]-m(0[1-9]|1[0-2]))\.txt\.gz
+# Keep selectors out of unquoted recursive commands. Local submakes inherit
+# the exported value and tools explicitly quotes it across SSH.
+override MAKEOVERRIDES := $(filter-out FILES_TO_PROCESS=%,$(MAKEOVERRIDES))
+export FILES_TO_PROCESS ?= deces-((19[7-9][0-9]|20(0[0-9]|1[0-9]|2[0-4]))|202[56]-m(0[1-9]|1[0-2]))\.txt\.gz
 export OPPOSITION_FILES_PATTERN ?= fichier-opposition-deces-.*\.csv\.gz
 export SSHID=matchid@matchid.project.gmail.com
 export SSHKEY_PRIVATE = ${HOME}/.ssh/id_rsa_${APP}
@@ -499,7 +502,7 @@ all-step0: config
 
 # first step should be 1h30 to 10 hours if not already runned (can't be travis-ed)
 ifneq (${EXPECTED_DATA_VERSION},)
-# Release Prod has already synced the source bucket. Download only the verified catalog.
+# The producer already checked the source bucket. Download only the verified catalog.
 .PHONY: snapshot-stage
 snapshot-stage: config
 	@set -euo pipefail; \

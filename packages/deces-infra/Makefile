@@ -32,6 +32,7 @@ export ES_GID ?= 0
 export ES_JAVA_OPTS=$(strip -Xms${ES_MEM} -Xmx${ES_MEM} $(if $(filter true,$(ES_MMAP_DISABLED)),-Dnode.store.allow_mmap=false))
 export ES_VERSION = 8.6.1
 export ES_BACKUP_BASENAME := esdata
+export ES_REPOSITORY_READONLY ?= false
 export ES_MEM_KUBE?=$(shell echo -n ${ES_MEM} | sed 's/\s*m/Mi/')
 export REDIS_DATA ?= ${DATA_DIR}/redisdata
 export REDIS_TIMEOUT ?= 30
@@ -69,7 +70,7 @@ elasticsearch-repository-config: elasticsearch-repository-creds
 	until [ "$$timeout" -le 0 -o "$$ret" -eq "0"  ] ; do \
 		docker exec -i ${USE_TTY} deces-elasticsearch \
 			curl -s -XPUT "localhost:9200/_snapshot/${APP_GROUP}" -H 'Content-Type: application/json' \
-			-d '{"type": "s3","settings": {"bucket": "${REPOSITORY_BUCKET}","client": "default","region": "${SCW_REGION}","endpoint": "${SCW_ENDPOINT}","path_style_access": true,"protocol": "https"}}' \
+			-d '{"type": "s3","settings": {"readonly": ${ES_REPOSITORY_READONLY},"bucket": "${REPOSITORY_BUCKET}","client": "default","region": "${SCW_REGION}","endpoint": "${SCW_ENDPOINT}","path_style_access": true,"protocol": "https"}}' \
 			| grep -q '"acknowledged":true'; \
 		ret=$$? ; \
 		if [ "$$ret" -ne "0" ] ; then echo -en "\rwaiting for elasticsearch repository config $$timeout" ; fi ; \
@@ -132,7 +133,9 @@ elasticsearch-repository-backup: elasticsearch-repository-config elasticsearch-f
 				fi; \
 			fi; \
 			if [ "$$NEED_WAIT" != "true" ]; then\
-				echo "snapshot ${ES_BACKUP_NAME} creation failed (HTTP $$PUT_STATUS): $$PUT_BODY"; \
+				[[ "$$PUT_STATUS" =~ ^[0-9]{3}$$ ]] || PUT_STATUS=unknown; \
+				echo "snapshot ${ES_BACKUP_NAME} creation failed (HTTP $$PUT_STATUS)"; \
+				jq -r '${es_error_type}' <<< "$$PUT_BODY" >&2 2>/dev/null || true; \
 				exit 1; \
 			fi; \
 		fi; \
@@ -188,40 +191,47 @@ elasticsearch-repository-list: elasticsearch-repository-config
 		curl -fsS -XGET "localhost:9200/_snapshot/${APP_GROUP}/_all" \
 	| jq -r '(.snapshots // [])[] | select(.state == "SUCCESS") | .snapshot'
 
-elasticsearch-restore: elasticsearch-repository-config
-	@\
-	if [ -z "${ES_BACKUP_NAME}" ]; then\
-		${MAKE} -C ${MONOREPO_ROOT} ${DATAPREP_VERSION_FILE} ${DATA_VERSION_FILE} ${MAKEOVERRIDES};\
-		DATAPREP_VERSION=$$(cat ${DATAPREP_VERSION_FILE});\
-		DATA_VERSION=$$(cat ${DATA_VERSION_FILE});\
-		ES_BACKUP_NAME=${ES_BACKUP_BASENAME}_$${DATAPREP_VERSION}_$${DATA_VERSION};\
-	else\
-		ES_BACKUP_NAME=${ES_BACKUP_NAME};\
-	fi;\
-	echo restoring snapshot $${ES_BACKUP_NAME} from elasticsearch repository;\
-	(\
-		docker exec -i ${USE_TTY} deces-elasticsearch \
-			curl -s -XPOST localhost:9200/_snapshot/${APP_GROUP}/$${ES_BACKUP_NAME}/_restore?wait_for_completion=true -H 'Content-Type: application/json'\
-			-d '{"indices": "${ES_INDEX}","ignore_unavailable": true,"include_global_state": false}' \
-		> /dev/null 2>&1\
-	) && echo "snapshot $${ES_BACKUP_NAME} restored from elasticsearch repository" && touch elasticsearch-restore
+# Treat every free-form response field as sensitive, including nested causes.
+es_error_type = .error.type | strings | select(test("^[a-z][a-z0-9_]{0,79}\\z"))
+restore_complete = .snapshot | (.indices | arrays | index($$index) != null) and \
+	(.shards | (.total | type == "number" and . > 0 and floor == .) and \
+	.successful == .total and .failed == 0)
 
-elasticsearch-restore-async: elasticsearch-repository-config
-	@\
-	if [ -z "${ES_BACKUP_NAME}" ]; then\
-		${MAKE} -C ${MONOREPO_ROOT} ${DATAPREP_VERSION_FILE} ${DATA_VERSION_FILE} ${MAKEOVERRIDES};\
-		DATAPREP_VERSION=$$(cat ${DATAPREP_VERSION_FILE});\
-		DATA_VERSION=$$(cat ${DATA_VERSION_FILE});\
-		ES_BACKUP_NAME=${ES_BACKUP_BASENAME}_$${DATAPREP_VERSION}_$${DATA_VERSION};\
-	else\
-		ES_BACKUP_NAME=${ES_BACKUP_NAME};\
-	fi;\
-	echo restoring snapshot $${ES_BACKUP_NAME} from elasticsearch repository;\
-	STATUS=$$(\
-		docker exec -i ${USE_TTY} deces-elasticsearch \
-			curl -s --fail -w '%{http_code}' -XPOST localhost:9200/_snapshot/${APP_GROUP}/$${ES_BACKUP_NAME}/_restore -H 'Content-Type: application/json'\
-			-d '{"indices": "${ES_INDEX}","ignore_unavailable": true,"include_global_state": false}' \
-	) && (echo "snapshot $${ES_BACKUP_NAME} restore initiated from elasticsearch repository" && touch elasticsearch-repository-restore) || (echo "snapshot $${ES_BACKUP_NAME} restore from elasticsearch repository failed with error $$STATUS" && echo  && exit 1)
+restore_valid = length == 1 and (.[0] | (has("error") | not) and \
+	(if has("snapshot") then (${restore_complete}) \
+	else $$mode == "elasticsearch-restore-async" and .accepted == true end))
+
+.PHONY: elasticsearch-restore elasticsearch-restore-async clear-restore-marker
+elasticsearch-restore: restore_marker = elasticsearch-restore
+elasticsearch-restore-async: restore_marker = elasticsearch-repository-restore
+clear-restore-marker:
+	@rm -f "${restore_marker}"
+
+elasticsearch-restore elasticsearch-restore-async: clear-restore-marker elasticsearch-repository-config
+	@set -euo pipefail; \
+	if [ -z "$${ES_BACKUP_NAME:-}" ]; then \
+		${MAKE} -C ${MONOREPO_ROOT} ${DATAPREP_VERSION_FILE} ${DATA_VERSION_FILE}; \
+		ES_BACKUP_NAME=${ES_BACKUP_BASENAME}_$$(cat ${DATAPREP_VERSION_FILE})_$$(cat ${DATA_VERSION_FILE}); \
+	fi; \
+	url="localhost:9200/_snapshot/${APP_GROUP}/$$ES_BACKUP_NAME/_restore"; \
+	if [ "$@" = elasticsearch-restore ]; then url+="?wait_for_completion=true"; fi; \
+	echo "restoring snapshot $$ES_BACKUP_NAME from elasticsearch repository"; \
+	if ! response=$$(docker exec -i ${USE_TTY} deces-elasticsearch \
+		curl -s -w '\n%{http_code}' -XPOST "$$url" -H 'Content-Type: application/json' \
+		-d '{"indices": "${ES_INDEX}","ignore_unavailable": false,"include_global_state": false}' 2>/dev/null | tr -d '\r'); then \
+		echo "snapshot $$ES_BACKUP_NAME restore transport failed" >&2; exit 1; \
+	fi; \
+	status=$${response##*$$'\n'}; \
+	body=$${response%$$'\n'*}; \
+	if [[ ! "$$status" =~ ^2[0-9]{2}$$ ]] || ! jq -es --arg index "${ES_INDEX}" \
+		--arg mode "$@" '${restore_valid}' \
+		<<< "$$body" >/dev/null 2>&1; then \
+		[[ "$$status" =~ ^[0-9]{3}$$ ]] || status=unknown; \
+		echo "snapshot $$ES_BACKUP_NAME restore failed (HTTP $$status)" >&2; \
+		jq -r '${es_error_type}' <<< "$$body" >&2 2>/dev/null || true; \
+		exit 1; \
+	fi; \
+	touch "${restore_marker}"
 
 elasticsearch-clean: elasticsearch-stop
 	@rm -rf elasticsearch-repository-* ${ES_DATA} > /dev/null 2>&1 || true

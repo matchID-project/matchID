@@ -109,6 +109,11 @@ jobs:
 
           SHOULD_RUN_FULL=false
           if [ "$RELEASE_KIND" = "app_and_data" ] && [ -z "$SNAPSHOT_NAME" ]; then
+            # A legacy tag must never refresh the shared register with unchecked downloads.
+            test -f packages/tools/datagouv-download.sh && test -f packages/deces-dataprep/checked-snapshot.sh || {
+              echo "Full production requires a producer with verified register downloads" >&2
+              exit 1
+            }
             SHOULD_RUN_FULL=true
             FORCE_RESTORE=true
           fi
@@ -276,7 +281,7 @@ jobs:
 
       - name: Check dataprep full snapshot
         if: needs.release-context.outputs.should_run_full == 'true'
-        run: make -C packages/deces-dataprep clean full-check GIT_BRANCH=master REPOSITORY_BUCKET="${PROD_REPOSITORY_BUCKET}"
+        run: make -C packages/deces-dataprep clean full-check GIT_BRANCH=master ES_REPOSITORY_READONLY=true REPOSITORY_BUCKET="${PROD_REPOSITORY_BUCKET}"
         env:
           STORAGE_ACCESS_KEY: ${{ secrets.STORAGE_ACCESS_KEY }}
           STORAGE_SECRET_KEY: ${{ secrets.STORAGE_SECRET_KEY }}
@@ -286,18 +291,7 @@ jobs:
         if: needs.release-context.outputs.should_run_full == 'true'
         run: |
           set -euo pipefail
-          DATA_VERSION=$(cat .data.sha1)
-          test -n "$DATA_VERSION"
-          SNAPSHOT_NAME=$(make artifact-version-dataprep-snapshot DATA_VERSION_OVERRIDE="$DATA_VERSION")
-          if [[ ! "$SNAPSHOT_NAME" =~ ^esdata_([0-9a-f]{8})_([0-9a-f]{8})$ ]]; then
-            echo "Invalid prod snapshot name: $SNAPSHOT_NAME" >&2
-            exit 1
-          fi
-          {
-            echo "snapshot_name=${SNAPSHOT_NAME}"
-            echo "dataprep_version=${BASH_REMATCH[1]}"
-            echo "data_version=${BASH_REMATCH[2]}"
-          } >> "$GITHUB_OUTPUT"
+          bash packages/deces-dataprep/checked-snapshot.sh >> "$GITHUB_OUTPUT"
 
       - name: Run dataprep full remote-all
         if: needs.release-context.outputs.should_run_full == 'true'

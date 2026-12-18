@@ -3,6 +3,13 @@ name: Dataprep Monthly
 on:
   # Polls data.gouv every 4 hours. A run with no new data only checks the
   # snapshot catalog: remote-all is skipped and no release is dispatched.
+  # Holds (each run then ends green with a warning or error annotation and a
+  # job summary entry, see deploy/k8s/README.md):
+  # - repository variable DATAPREP_MONTHLY_HOLD set to any non-empty value;
+  # - latest successful Release Prod is a rollback (release_kind=rollback in
+  #   its metadata), until a later data_only or app_and_data release, or a
+  #   manual run with resume_after_rollback=true;
+  # - production tag older than the verified register producer.
   schedule:
     - cron: '3 */4 * * *'
   workflow_dispatch:
@@ -11,13 +18,107 @@ on:
         description: Optional prod tag to refresh
         required: false
         type: string
+      resume_after_rollback:
+        description: Process once even though the latest Release Prod is a rollback
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: dataprep-monthly
   cancel-in-progress: false
 
 jobs:
+  production:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      supported: ${{ steps.context.outputs.supported }}
+      prod_tag: ${{ steps.context.outputs.prod_tag }}
+      tag_sha: ${{ steps.context.outputs.tag_sha }}
+      source_release_run_id: ${{ steps.context.outputs.source_release_run_id }}
+      source_attempt: ${{ steps.context.outputs.source_attempt }}
+      previous_snapshot_name: ${{ steps.context.outputs.previous_snapshot_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+      - name: Resolve prod release context
+        id: context
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_PROD_TAG: ${{ inputs.prod_tag }}
+          INPUT_RESUME_AFTER_ROLLBACK: ${{ inputs.resume_after_rollback }}
+          MONTHLY_HOLD: ${{ vars.DATAPREP_MONTHLY_HOLD }}
+        run: |
+          set -euo pipefail
+          # A pause is not a failure: annotate it and write it to the job
+          # summary so that it stays visible without alerting every 4 hours.
+          pause() {
+            echo "::$1::$2"
+            printf '### Dataprep Monthly paused\n\n%s\n' "$2" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            exit 0
+          }
+          if [[ -n ${MONTHLY_HOLD:-} ]]; then
+            pause warning "Repository variable DATAPREP_MONTHLY_HOLD is set: no data refresh and no release dispatch. Clear the variable to resume."
+          fi
+          # Only a successful release describes what production serves.
+          release=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release-prod.yml/runs?status=success&per_page=50" |
+            jq -er '.workflow_runs | max_by(.updated_at) | select(.id and .run_attempt) | "\(.id) \(.run_attempt)"')
+          read -r run attempt <<< "$release"
+          metadata=.release/release-prod-metadata.txt
+          if ! gh run download "$run" -n release-prod-metadata -D .release; then
+            # Artifacts expire. The final prod tag annotation carries the same
+            # metadata, including the run that created it.
+            echo "::warning::Release metadata artifact of run $run is unavailable; reading the prod tag annotation"
+            found=
+            while IFS= read -r candidate; do
+              if git tag -l --format='%(contents)' "$candidate" | grep -Fxq "workflow_run_id=$run"; then
+                found=$candidate
+                break
+              fi
+            done < <(git tag -l 'v[0-9]*' --sort=-creatordate | head -n 100)
+            if [[ -z $found ]]; then
+              pause error "No metadata for the latest successful Release Prod run $run: its artifact is unavailable and no prod tag annotation records it. Prod receives no new data until a Release Prod publishes metadata."
+            fi
+            mkdir -p .release
+            git tag -l --format='%(contents)' "$found" > "$metadata"
+            [[ $(sed -n 's/^prod_tag=//p' "$metadata") == "$found" ]]
+          fi
+          tag=$(sed -n 's/^prod_tag=//p' "$metadata")
+          previous=$(sed -n 's/^snapshot_name=//p' "$metadata")
+          kind=$(sed -n 's/^release_kind=//p' "$metadata")
+          [[ $tag =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+$ ]]
+          [[ $previous =~ ^esdata_[0-9a-f]{8}_[0-9a-f]{8}$ ]]
+          # A rollback is a deliberate choice of older data. Do not undo it.
+          if [[ $kind == rollback && ${INPUT_RESUME_AFTER_ROLLBACK:-false} != true ]]; then
+            pause warning "Production was rolled back to $previous by Release Prod run $run. Monthly holds until a data_only or app_and_data Release Prod, or a manual Monthly run with resume_after_rollback=true."
+          fi
+          selected=${INPUT_PROD_TAG:-$tag}
+          [[ $selected =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+$ ]]
+          sha=$(git rev-parse "refs/tags/$selected^{commit}")
+          git merge-base --is-ancestor "$sha" origin/main
+          # Old releases can both upload partial data and hash gzip timestamps.
+          # Resume polling after an app_and_data release with the safe producer.
+          if ! git cat-file -e "$sha:packages/deces-dataprep/checked-snapshot.sh" 2>/dev/null ||
+             ! git cat-file -e "$sha:packages/tools/datagouv-download.sh" 2>/dev/null; then
+            pause error "Production tag $selected predates the verified register producer. Prod receives no new death files and no new RGPD opposition updates until an app_and_data Release Prod from a commit that contains packages/deces-dataprep/checked-snapshot.sh and packages/tools/datagouv-download.sh."
+          fi
+          {
+            echo "supported=true"
+            echo "prod_tag=$selected"
+            echo "tag_sha=$sha"
+            echo "source_release_run_id=$run"
+            echo "source_attempt=$attempt"
+            echo "previous_snapshot_name=$previous"
+          } >> "$GITHUB_OUTPUT"
+
   dataprep-monthly:
+    needs: production
+    if: needs.production.outputs.supported == 'true'
     name: Dataprep monthly
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -25,7 +126,7 @@ jobs:
       actions: read
       contents: read
     outputs:
-      prod_tag: ${{ steps.context.outputs.prod_tag }}
+      prod_tag: ${{ needs.production.outputs.prod_tag }}
       snapshot_name: ${{ steps.snapshot.outputs.snapshot_name }}
       dataprep_version: ${{ steps.snapshot.outputs.dataprep_version }}
       data_version: ${{ steps.snapshot.outputs.data_version }}
@@ -53,103 +154,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: main
-
-      - name: Resolve prod release context
-        id: context
-        env:
-          GH_TOKEN: ${{ github.token }}
-          INPUT_PROD_TAG: ${{ inputs.prod_tag }}
-        run: |
-          set -euo pipefail
-          PROD_TAG="${INPUT_PROD_TAG:-}"
-          SOURCE_RELEASE_RUN_ID=
-          PREVIOUS_SNAPSHOT_NAME=
-          if [ -z "${PROD_TAG}" ]; then
-            gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/release-prod.yml/runs?status=completed&per_page=50" > /tmp/release-prod-runs.json
-            SOURCE_RELEASE_RUN_ID=$(
-              jq -r '
-                .workflow_runs[]
-                | select(.conclusion == "success")
-                | .id
-              ' /tmp/release-prod-runs.json | head -n 1
-            )
-            if [ -z "${SOURCE_RELEASE_RUN_ID}" ]; then
-              echo "no successful release-prod workflow found"
-              exit 1
-            fi
-            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${SOURCE_RELEASE_RUN_ID}/artifacts" > /tmp/release-prod-artifacts.json
-            ARTIFACT_URL=$(
-              jq -r '
-                .artifacts[]
-                | select(.name == "release-prod-metadata")
-                | .archive_download_url
-              ' /tmp/release-prod-artifacts.json | head -n 1
-            )
-            if [ -z "${ARTIFACT_URL}" ]; then
-              echo "missing release-prod-metadata artifact for run ${SOURCE_RELEASE_RUN_ID}"
-              exit 1
-            fi
-            curl -fsSL \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H "Accept: application/vnd.github+json" \
-              "${ARTIFACT_URL}" \
-              -o /tmp/release-prod-metadata.zip
-            unzip -p /tmp/release-prod-metadata.zip release-prod-metadata.txt > /tmp/release-prod-metadata.txt
-            PROD_TAG=$(sed -n 's/^prod_tag=//p' /tmp/release-prod-metadata.txt)
-            PREVIOUS_SNAPSHOT_NAME=$(sed -n 's/^snapshot_name=//p' /tmp/release-prod-metadata.txt)
-          fi
-          case "${PROD_TAG}" in
-            v*) ;;
-            *)
-              echo "prod tag must match v*"
-              exit 1
-              ;;
-          esac
-          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/dataprep-monthly.yml/runs?status=completed&per_page=20" > /tmp/dataprep-monthly-runs.json
-          PREVIOUS_MONTHLY_RUN_ID=$(
-            jq -r --argjson current "${GITHUB_RUN_ID}" '
-              .workflow_runs[]
-              | select(.id != $current and .conclusion == "success")
-              | .id
-            ' /tmp/dataprep-monthly-runs.json | head -n 1
-          )
-          if [ -n "${PREVIOUS_MONTHLY_RUN_ID}" ]; then
-            gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${PREVIOUS_MONTHLY_RUN_ID}/artifacts" > /tmp/dataprep-monthly-artifacts.json
-            MONTHLY_ARTIFACT_URL=$(
-              jq -r '
-                .artifacts[]
-                | select(.name == "dataprep-monthly-metadata")
-                | .archive_download_url
-              ' /tmp/dataprep-monthly-artifacts.json | head -n 1
-            )
-            if [ -n "${MONTHLY_ARTIFACT_URL}" ]; then
-              curl -fsSL \
-                -H "Authorization: Bearer ${GH_TOKEN}" \
-                -H "Accept: application/vnd.github+json" \
-                "${MONTHLY_ARTIFACT_URL}" \
-                -o /tmp/dataprep-monthly-metadata.zip
-              unzip -p /tmp/dataprep-monthly-metadata.zip dataprep-monthly-metadata.txt > /tmp/dataprep-monthly-metadata.txt
-              MONTHLY_SNAPSHOT_NAME=$(sed -n 's/^snapshot_name=//p' /tmp/dataprep-monthly-metadata.txt)
-              if [ -n "${MONTHLY_SNAPSHOT_NAME}" ]; then
-                PREVIOUS_SNAPSHOT_NAME="${MONTHLY_SNAPSHOT_NAME}"
-              fi
-            fi
-          fi
-          git fetch --force --tags origin main
-          TAG_SHA=$(git rev-list -n 1 "${PROD_TAG}")
-          git merge-base --is-ancestor "${TAG_SHA}" origin/main
-          {
-            echo "prod_tag=${PROD_TAG}"
-            echo "tag_sha=${TAG_SHA}"
-            echo "source_release_run_id=${SOURCE_RELEASE_RUN_ID}"
-            echo "previous_snapshot_name=${PREVIOUS_SNAPSHOT_NAME}"
-          } >> "${GITHUB_OUTPUT}"
-
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: ${{ steps.context.outputs.prod_tag }}
+          ref: ${{ needs.production.outputs.tag_sha }}
 
       - name: Resolve published image versions
         id: images
@@ -169,7 +174,7 @@ jobs:
           chmod 600 "${HOME}/.ssh/id_rsa_matchID"
           ssh-keygen -y -f "${HOME}/.ssh/id_rsa_matchID" > "${HOME}/.ssh/id_rsa_matchID.pub"
           chmod 644 "${HOME}/.ssh/id_rsa_matchID.pub"
-          export SSH_AUTH_SOCK=/tmp/ssh_agent.sock
+          export SSH_AUTH_SOCK=${{ runner.temp }}/ssh_agent.sock
           ssh-agent -a "${SSH_AUTH_SOCK}" > /dev/null
           ssh-add "${HOME}/.ssh/id_rsa_matchID"
           sanitize_host() {
@@ -218,13 +223,20 @@ jobs:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
 
       - name: Check dataprep full snapshot
-        run: make -C packages/deces-dataprep clean full-check GIT_BRANCH=master REPOSITORY_BUCKET="${PROD_REPOSITORY_BUCKET}"
+        id: checked
+        run: |
+          set -euo pipefail
+          make -C packages/deces-dataprep clean full-check GIT_BRANCH=master ES_REPOSITORY_READONLY=true \
+            FILES_TO_PROCESS="$DATAPREP_FILES_TO_PROCESS_PROD" REPOSITORY_BUCKET="$PROD_REPOSITORY_BUCKET"
+          bash packages/deces-dataprep/checked-snapshot.sh >> "$GITHUB_OUTPUT"
+          if [[ -f packages/deces-dataprep/no-remote ]]; then echo 'reuse=true' >> "$GITHUB_OUTPUT"; fi
         env:
           STORAGE_ACCESS_KEY: ${{ secrets.STORAGE_ACCESS_KEY }}
           STORAGE_SECRET_KEY: ${{ secrets.STORAGE_SECRET_KEY }}
 
       - name: Prepare Scaleway dataprep zone
         id: scw_zone
+        if: steps.checked.outputs.reuse != 'true'
         env:
           SCW_PROJECT_ID: ${{ secrets.SCW_PROJECT_ID }}
           SCW_SECRET_TOKEN: ${{ secrets.SCW_SECRET_TOKEN }}
@@ -292,6 +304,7 @@ jobs:
           echo "Scaleway dataprep target: ${DATAPREP_SCW_ZONE_PROD} / ${DATAPREP_SCW_FLAVOR_PROD} / ${SECURITY_GROUP_ID}"
 
       - name: Run dataprep full remote-all
+        if: steps.checked.outputs.reuse != 'true'
         run: |
           make -C packages/deces-dataprep remote-all \
             GIT_BRANCH=master \
@@ -300,14 +313,18 @@ jobs:
             SCW_FLAVOR="${DATAPREP_SCW_FLAVOR_PROD}" SCW_VOLUME_SIZE="${DATAPREP_SCW_VOLUME_SIZE_PROD}" SCW_VOLUME_TYPE="${DATAPREP_SCW_VOLUME_TYPE_PROD}" \
             CHUNK_SIZE="${DATAPREP_CHUNK_SIZE_PROD}" ES_THREADS="${DATAPREP_ES_THREADS_PROD}" RECIPE_THREADS="${DATAPREP_RECIPE_THREADS_PROD}" ES_MEM="${DATAPREP_ES_MEM_PROD}" RECIPE_QUEUE="${DATAPREP_RECIPE_QUEUE_PROD}" \
             SLACK_TITLE="deces-dataprep - monthly" SLACK_WEBHOOK="${SLACK_WEBHOOK}" \
-            REMOTE_TOOLS_REPOSITORY=matchID REMOTE_TOOLS_BRANCH="${PROD_TAG}" REMOTE_TOOLS_PATH=matchID/matchID REMOTE_TOOLS_MAKE_PATH=matchID/matchID/packages/tools \
-            REMOTE_APP_REPOSITORY=matchID REMOTE_APP_BRANCH="${PROD_TAG}" REMOTE_APP_PATH=matchID/matchID REMOTE_APP_MAKE_PATH=matchID/matchID/packages/deces-dataprep \
+            REMOTE_GIT_COMMIT="$TAG_SHA" FILES_TO_PROCESS="$DATAPREP_FILES_TO_PROCESS_PROD" \
+            EXPECTED_DATAPREP_VERSION="$EXPECTED_DATAPREP_VERSION" EXPECTED_DATA_VERSION="$EXPECTED_DATA_VERSION" \
+            REMOTE_TOOLS_REPOSITORY=matchID REMOTE_TOOLS_PATH=matchID/matchID REMOTE_TOOLS_MAKE_PATH=matchID/matchID/packages/tools \
+            REMOTE_APP_REPOSITORY=matchID REMOTE_APP_PATH=matchID/matchID REMOTE_APP_MAKE_PATH=matchID/matchID/packages/deces-dataprep \
             DATAPREP_BACKEND_MAKEOVERRIDES="APP_VERSION=${DATAPREP_BACKEND_IMAGE_VERSION}" \
             SSHKEY_PRIVATE="${HOME}/.ssh/id_rsa_matchID" \
             CLOUD_SSHOPTS="-o ProxyJump=none"
         env:
           DATAPREP_BACKEND_IMAGE_VERSION: ${{ steps.images.outputs.dataprep_backend_image_version }}
-          PROD_TAG: ${{ steps.context.outputs.prod_tag }}
+          TAG_SHA: ${{ needs.production.outputs.tag_sha }}
+          EXPECTED_DATAPREP_VERSION: ${{ steps.checked.outputs.dataprep_version }}
+          EXPECTED_DATA_VERSION: ${{ steps.checked.outputs.data_version }}
           remote_http_proxy: ${{ secrets.remote_http_proxy }}
           remote_https_proxy: ${{ secrets.remote_https_proxy }}
           remote_no_proxy: localhost
@@ -317,17 +334,19 @@ jobs:
           STORAGE_ACCESS_KEY: ${{ secrets.STORAGE_ACCESS_KEY }}
           STORAGE_SECRET_KEY: ${{ secrets.STORAGE_SECRET_KEY }}
           SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
-          SSH_AUTH_SOCK: /tmp/ssh_agent.sock
+          SSH_AUTH_SOCK: ${{ runner.temp }}/ssh_agent.sock
 
       - name: Capture prod snapshot metadata
         id: snapshot
         run: |
           set -euo pipefail
-          SNAPSHOT_NAME=$(make artifact-version-dataprep-snapshot FILES_TO_PROCESS="${DATAPREP_FILES_TO_PROCESS_PROD}" REPOSITORY_BUCKET="${PROD_REPOSITORY_BUCKET}" | tail -1)
-          DATAPREP_VERSION=$(echo "${SNAPSHOT_NAME}" | sed -E 's/^esdata_([^_]+)_.*/\1/')
-          DATA_VERSION=$(echo "${SNAPSHOT_NAME}" | sed -E 's/^esdata_[^_]+_([^_]+)$/\1/')
+          [[ $SNAPSHOT_NAME == "esdata_${DATAPREP_VERSION}_${DATA_VERSION}" ]]
+          published=$(make -s -C packages/deces-infra elasticsearch-repository-list \
+            REPOSITORY_BUCKET="$PROD_REPOSITORY_BUCKET" ES_REPOSITORY_READONLY=true)
+          grep -Fxq -- "$SNAPSHOT_NAME" <<< "$published"
           FORCE_RESTORE=false
-          if [ -z "${PREVIOUS_SNAPSHOT_NAME}" ] || [ "${SNAPSHOT_NAME}" != "${PREVIOUS_SNAPSHOT_NAME}" ]; then
+          if [[ $PREVIOUS_SNAPSHOT_NAME =~ ^esdata_[0-9a-f]{8}_([0-9a-f]{8})$ &&
+                ${BASH_REMATCH[1]} != "$DATA_VERSION" ]]; then
             FORCE_RESTORE=true
           fi
           {
@@ -343,17 +362,20 @@ jobs:
             echo "force_restore=${FORCE_RESTORE}"
           } >> "${GITHUB_OUTPUT}"
         env:
-          PREVIOUS_SNAPSHOT_NAME: ${{ steps.context.outputs.previous_snapshot_name }}
+          SNAPSHOT_NAME: ${{ steps.checked.outputs.snapshot_name }}
+          DATAPREP_VERSION: ${{ steps.checked.outputs.dataprep_version }}
+          DATA_VERSION: ${{ steps.checked.outputs.data_version }}
+          PREVIOUS_SNAPSHOT_NAME: ${{ needs.production.outputs.previous_snapshot_name }}
           STORAGE_ACCESS_KEY: ${{ secrets.STORAGE_ACCESS_KEY }}
           STORAGE_SECRET_KEY: ${{ secrets.STORAGE_SECRET_KEY }}
 
       - name: Write dataprep monthly metadata artifact
         run: |
-          cat <<EOF > /tmp/dataprep-monthly-metadata.txt
-          prod_tag=${{ steps.context.outputs.prod_tag }}
-          commit_sha=${{ steps.context.outputs.tag_sha }}
-          source_release_run_id=${{ steps.context.outputs.source_release_run_id }}
-          previous_snapshot_name=${{ steps.context.outputs.previous_snapshot_name }}
+          cat <<EOF > dataprep-monthly-metadata.txt
+          prod_tag=${{ needs.production.outputs.prod_tag }}
+          commit_sha=${{ needs.production.outputs.tag_sha }}
+          source_release_run_id=${{ needs.production.outputs.source_release_run_id }}
+          previous_snapshot_name=${{ needs.production.outputs.previous_snapshot_name }}
           snapshot_name=${SNAPSHOT_NAME}
           dataprep_version=${DATAPREP_VERSION}
           data_version=${DATA_VERSION}
@@ -364,13 +386,12 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: dataprep-monthly-metadata
-          path: /tmp/dataprep-monthly-metadata.txt
+          path: dataprep-monthly-metadata.txt
 
   dispatch-release-prod:
     name: Dispatch release-prod data_only
-    needs: dataprep-monthly
-    # Publish only a snapshot prod has not served yet; otherwise every scheduled
-    # poll would cut a new prod tag and redeploy the same data.
+    needs: [production, dataprep-monthly]
+    # Only a change to the data suffix can trigger an automatic release.
     if: needs.dataprep-monthly.outputs.force_restore == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -384,11 +405,27 @@ jobs:
           DATAPREP_VERSION: ${{ needs.dataprep-monthly.outputs.dataprep_version }}
           FORCE_RESTORE: ${{ needs.dataprep-monthly.outputs.force_restore }}
           GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ needs.production.outputs.source_release_run_id }}
+          SOURCE_ATTEMPT: ${{ needs.production.outputs.source_attempt }}
+          PREVIOUS_SNAPSHOT_NAME: ${{ needs.production.outputs.previous_snapshot_name }}
           GH_REPO: ${{ github.repository }}
+          MONTHLY_HOLD: ${{ vars.DATAPREP_MONTHLY_HOLD }}
           PROD_TAG: ${{ needs.dataprep-monthly.outputs.prod_tag }}
           SNAPSHOT_NAME: ${{ needs.dataprep-monthly.outputs.snapshot_name }}
         run: |
           set -euo pipefail
+          [[ $PREVIOUS_SNAPSHOT_NAME =~ ^esdata_[0-9a-f]{8}_([0-9a-f]{8})$ &&
+             ${BASH_REMATCH[1]} != "$DATA_VERSION" && $SNAPSHOT_NAME == "esdata_${DATAPREP_VERSION}_${DATA_VERSION}" ]]
+          if [[ -n ${MONTHLY_HOLD:-} ]]; then
+            echo "::warning::DATAPREP_MONTHLY_HOLD was set during dataprep. Release not dispatched."
+            exit 0
+          fi
+          latest=$(gh api "repos/$GH_REPO/actions/workflows/release-prod.yml/runs?status=success&per_page=50" |
+            jq -er '.workflow_runs | max_by(.updated_at) | select(.id and .run_attempt) | "\(.id) \(.run_attempt)"')
+          if [[ $latest != "$SOURCE_RUN $SOURCE_ATTEMPT" ]]; then
+            echo "Production changed during dataprep. Defer to the next poll."
+            exit 0
+          fi
           dispatch_started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           gh workflow run release-prod.yml \
             --ref main \
@@ -431,9 +468,10 @@ jobs:
   notify-failure:
     name: Dataprep monthly failure alert
     needs:
+      - production
       - dataprep-monthly
       - dispatch-release-prod
-    if: ${{ always() && (needs.dataprep-monthly.result == 'failure' || needs.dispatch-release-prod.result == 'failure') }}
+    if: ${{ always() && (needs.production.result == 'failure' || needs.dataprep-monthly.result == 'failure' || needs.dispatch-release-prod.result == 'failure') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

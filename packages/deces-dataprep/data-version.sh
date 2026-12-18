@@ -6,6 +6,7 @@ export LC_ALL=C
 usage() {
   cat >&2 <<'EOF'
 Usage:
+  data-version.sh validate FILE.gz
   data-version.sh local [--strict-dir] --input-dir DIR --files-pattern REGEX --opp-pattern REGEX
   data-version.sh catalog --death-catalog FILE --opp-catalog FILE --opp-dir DIR
 EOF
@@ -22,13 +23,48 @@ validate_opposition_file() {
     printf 'Unreadable or corrupt gzip opposition register: %s\n' "$filepath" >&2
     exit 1
   fi
-  local header
-  header=$(gzip -dc "$filepath" | awk 'NR == 1 { gsub(/\r/, ""); print }')
-  if [ -z "$header" ] ||
-    [[ "$header" != *"Code du lieu de décès"* ]] ||
-    [[ "$header" != *"Date de décès"* ]] ||
-    [[ "$header" != *"Numéro d'acte de décès"* ]]; then
-    printf 'Invalid opposition register CSV header in %s\n' "$filepath" >&2
+  # Read the entire stream as ';'-separated CSV, the way the recipe reads it
+  # (pandas, sep ';', double-quote quoting, blank lines skipped):
+  # - CRLF endings and blank or whitespace-only lines (including trailing
+  #   ones) are ignored.
+  # - A double-quoted field may contain ';', doubled quotes and line breaks.
+  #   An unterminated quote at end of file means a truncated record.
+  # - The header may grow new columns as long as the three required ones are
+  #   present. Every record must have exactly the header's field count: a
+  #   wider record is a column shift that the recipe cannot read, and a
+  #   narrower one is a truncated row. Both are rejected rather than guessed.
+  # - A header alone, without any record, is rejected.
+  if ! gzip -dc "$filepath" | awk '
+    function fields(s,    i, c, n) {
+      n = 1
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\"") inq = !inq
+        else if (c == ";" && !inq) n++
+      }
+      return n
+    }
+    {
+      sub(/\r$/, "")
+      if (pending == "" && $0 ~ /^[[:space:]]*$/) next
+      record = (pending == "") ? $0 : pending "\n" $0
+      inq = 0
+      n = fields(record)
+      if (inq) { pending = record; next }
+      pending = ""
+      if (!header_seen) {
+        header_seen = 1
+        if (!index(record, "Code du lieu de décès") || !index(record, "Date de décès") ||
+            !index(record, "Numéro d\047acte de décès")) invalid = 1
+        columns = n
+        next
+      }
+      records++
+      if (n != columns || record !~ /[[:alnum:]]/) invalid = 1
+    }
+    END { exit (invalid || pending != "" || records < 1) }
+  '; then
+    printf 'Invalid opposition register CSV in %s\n' "$filepath" >&2
     exit 1
   fi
 }
@@ -77,7 +113,8 @@ compute_hash_from_arrays() {
   while IFS= read -r opp_file; do
     [ -n "$opp_file" ] || continue
     validate_opposition_file "$opp_dir/$opp_file"
-    file_sha1=$(sha1sum "$opp_dir/$opp_file" | awk '{print $1}')
+    # Ignore gzip metadata while retaining changes to any byte of the register.
+    file_sha1=$(gzip -dc "$opp_dir/$opp_file" | sha1sum | awk '{print $1}')
     if [[ ! "$file_sha1" =~ ^[0-9a-f]{40}$ ]]; then
       printf 'Failed to hash opposition register: %s\n' "$opp_dir/$opp_file" >&2
       exit 1
@@ -104,6 +141,10 @@ mode="${1:-}"
 shift
 
 case "$mode" in
+  validate)
+    [[ $# == 1 ]] || usage
+    validate_opposition_file "$1"
+    ;;
   local)
     strict_dir=false
     input_dir=""
