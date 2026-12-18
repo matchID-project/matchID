@@ -71,6 +71,15 @@ spec:
                 sed -n 's/.*"count"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p'
               }
 
+              # The curl image has no jq. Request only the shard counters and
+              # check all three, including on retries that find a nonempty index.
+              complete_shards() {
+                total=$(printf '%s\n' "$1" | sed -n 's/.*"total":\([0-9][0-9]*\)[,}].*/\1/p')
+                successful=$(printf '%s\n' "$1" | sed -n 's/.*"successful":\([0-9][0-9]*\)[,}].*/\1/p')
+                [ -n "$total" ] && [ "$total" -gt 0 ] && [ "$successful" = "$total" ] &&
+                  printf '%s\n' "$1" | grep -Eq '"failed":0[,}]'
+              }
+
               snapshot_from_json() {
                 sed -n 's/.*"snapshot_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
               }
@@ -199,14 +208,27 @@ spec:
                 fi
 
                 echo "restoring snapshot $SNAPSHOT_NAME into $TARGET_INDEX"
-                curl -fsS -XPOST "$ES_URL/_snapshot/$REPOSITORY_NAME/$SNAPSHOT_NAME/_restore?wait_for_completion=true" \
+                response=$(curl -sS -w '\n%{http_code}' -XPOST \
+                  "$ES_URL/_snapshot/$REPOSITORY_NAME/$SNAPSHOT_NAME/_restore?wait_for_completion=true&filter_path=snapshot.indices,snapshot.shards,error.type" \
                   -H 'Content-Type: application/json' \
-                  -d "{\"indices\":\"$ES_INDEX\",\"ignore_unavailable\":true,\"include_global_state\":false,\"rename_pattern\":\"^$ES_INDEX$\",\"rename_replacement\":\"$TARGET_INDEX\",\"index_settings\":{\"index.number_of_replicas\":0}}"
+                  -d "{\"indices\":\"$ES_INDEX\",\"ignore_unavailable\":false,\"include_global_state\":false,\"rename_pattern\":\"^$ES_INDEX$\",\"rename_replacement\":\"$TARGET_INDEX\",\"index_settings\":{\"index.number_of_replicas\":0}}")
+                status=$(printf '%s\n' "$response" | tail -n 1)
+                body=$(printf '%s\n' "$response" | sed '$d' | tr -d '[:space:]')
+                case "$status" in [0-9][0-9][0-9]) ;; *) status=unknown ;; esac
+                if [ "$status" != 200 ] || ! complete_shards "$body" ||
+                   ! printf '%s\n' "$body" | grep -Fq -e "\"indices\":[\"$TARGET_INDEX\"]" -e "\"indices\":[\"$ES_INDEX\"]"; then
+                  error_type=$(printf '%s\n' "$body" | sed -n 's/.*"type":"\([a-z][a-z0-9_]\{0,79\}\)".*/\1/p')
+                  echo "restore failed (HTTP $status) ${error_type:-unknown}" >&2
+                  exit 1
+                fi
               fi
 
-              restored_count="$(
-                curl -fsS "$ES_URL/$TARGET_INDEX/_count" | count_from_json
-              )"
+              counts=$(curl -fsS "$ES_URL/$TARGET_INDEX/_count?filter_path=count,_shards.total,_shards.successful,_shards.failed")
+              if ! complete_shards "$(printf '%s\n' "$counts" | tr -d '[:space:]')"; then
+                echo "target index has incomplete shards" >&2
+                exit 1
+              fi
+              restored_count=$(printf '%s\n' "$counts" | count_from_json)
               if [ -z "$restored_count" ] || [ "$restored_count" -le 0 ]; then
                 echo "restore completed but $TARGET_INDEX count is empty"
                 exit 1
