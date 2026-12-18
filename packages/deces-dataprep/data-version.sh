@@ -6,6 +6,7 @@ export LC_ALL=C
 usage() {
   cat >&2 <<'EOF'
 Usage:
+  data-version.sh validate FILE.gz
   data-version.sh local [--strict-dir] --input-dir DIR --files-pattern REGEX --opp-pattern REGEX
   data-version.sh catalog --death-catalog FILE --opp-catalog FILE --opp-dir DIR
 EOF
@@ -22,13 +23,18 @@ validate_opposition_file() {
     printf 'Unreadable or corrupt gzip opposition register: %s\n' "$filepath" >&2
     exit 1
   fi
-  local header
-  header=$(gzip -dc "$filepath" | awk 'NR == 1 { gsub(/\r/, ""); print }')
-  if [ -z "$header" ] ||
-    [[ "$header" != *"Code du lieu de décès"* ]] ||
-    [[ "$header" != *"Date de décès"* ]] ||
-    [[ "$header" != *"Numéro d'acte de décès"* ]]; then
-    printf 'Invalid opposition register CSV header in %s\n' "$filepath" >&2
+  # Read the entire stream. Reject a header alone and incomplete CSV records.
+  if ! gzip -dc "$filepath" | awk -F';' '
+    NR == 1 {
+      if (!index($0, "Code du lieu de décès") || !index($0, "Date de décès") ||
+          !index($0, "Numéro d\047acte de décès")) invalid=1
+      columns=NF
+      next
+    }
+    NF != columns || !/[[:alnum:]]/ { invalid=1 }
+    END { exit (invalid || NR < 2) }
+  '; then
+    printf 'Invalid opposition register CSV in %s\n' "$filepath" >&2
     exit 1
   fi
 }
@@ -105,6 +111,10 @@ mode="${1:-}"
 shift
 
 case "$mode" in
+  validate)
+    [[ $# == 1 ]] || usage
+    validate_opposition_file "$1"
+    ;;
   local)
     strict_dir=false
     input_dir=""
