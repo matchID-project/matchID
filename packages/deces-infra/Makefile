@@ -32,6 +32,7 @@ export ES_GID ?= 0
 export ES_JAVA_OPTS=$(strip -Xms${ES_MEM} -Xmx${ES_MEM} $(if $(filter true,$(ES_MMAP_DISABLED)),-Dnode.store.allow_mmap=false))
 export ES_VERSION = 8.6.1
 export ES_BACKUP_BASENAME := esdata
+export ES_REPOSITORY_READONLY ?= false
 export ES_MEM_KUBE?=$(shell echo -n ${ES_MEM} | sed 's/\s*m/Mi/')
 export REDIS_DATA ?= ${DATA_DIR}/redisdata
 export REDIS_TIMEOUT ?= 30
@@ -69,7 +70,7 @@ elasticsearch-repository-config: elasticsearch-repository-creds
 	until [ "$$timeout" -le 0 -o "$$ret" -eq "0"  ] ; do \
 		docker exec -i ${USE_TTY} deces-elasticsearch \
 			curl -s -XPUT "localhost:9200/_snapshot/${APP_GROUP}" -H 'Content-Type: application/json' \
-			-d '{"type": "s3","settings": {"bucket": "${REPOSITORY_BUCKET}","client": "default","region": "${SCW_REGION}","endpoint": "${SCW_ENDPOINT}","path_style_access": true,"protocol": "https"}}' \
+			-d '{"type": "s3","settings": {"readonly": ${ES_REPOSITORY_READONLY},"bucket": "${REPOSITORY_BUCKET}","client": "default","region": "${SCW_REGION}","endpoint": "${SCW_ENDPOINT}","path_style_access": true,"protocol": "https"}}' \
 			| grep -q '"acknowledged":true'; \
 		ret=$$? ; \
 		if [ "$$ret" -ne "0" ] ; then echo -en "\rwaiting for elasticsearch repository config $$timeout" ; fi ; \

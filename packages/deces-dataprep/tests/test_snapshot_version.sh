@@ -33,13 +33,10 @@ export FIXTURE_BUCKET="$work/bucket"
 export DATAPREP_FILES_TO_PROCESS_PROD
 DATAPREP_FILES_TO_PROCESS_PROD=$(sed -n "s/^ *DATAPREP_FILES_TO_PROCESS_PROD: '\(.*\)'$/\1/p" "$workflow")
 [[ $DATAPREP_FILES_TO_PROCESS_PROD == *'('*'|'* ]]
-export PROD_REPOSITORY_BUCKET=fixture PREVIOUS_SNAPSHOT_NAME='' GITHUB_ENV="$work/env" GITHUB_OUTPUT="$work/output"
-awk '
-  /^      - name: Capture prod snapshot metadata$/ { step=1 }
-  step && /^        run: / { body=1; next }
-  body && /^        env:/ { exit }
-  body { print substr($0, 11) }
-' "$workflow" > capture.sh
+capture() {
+  make -s data-version FILES_TO_PROCESS="$DATAPREP_FILES_TO_PROCESS_PROD" >/dev/null
+  bash packages/deces-dataprep/checked-snapshot.sh > output
+}
 
 selected=(deces-{1970,1999,2000,2024,2025-m01,2026-m12}.txt.gz)
 touch "${selected[@]/#/bucket/}" bucket/deces-{1969,2025,2024-m12,2026-m00,2026-m13,2027-m01}.txt.gz \
@@ -49,7 +46,7 @@ printf "Code du lieu de décès;Date de décès;Numéro d'acte de décès\nA;B;C
 touch -t 202001010000 input.csv
 gzip -c input.csv > "bucket/$register"
 cp "bucket/$register" original.gz
-bash capture.sh
+capture
 first=$(sed -n 's/^snapshot_name=//p' output)
 [[ $first =~ ^esdata_[a-f0-9]{8}_[a-f0-9]{8}$ ]]
 printf '%s\n' "${selected[@]}" > expected.catalog
@@ -76,6 +73,6 @@ local_version=$(make -s data-version DATA_VERSION_SOURCE=local DATA_VERSION_INPU
 echo "Changed mtime preserved $second and one corrected line produced $third"
 
 printf 'invalid' > "bucket/$register"
-if bash capture.sh >/dev/null 2>&1; then exit 1; fi
+if make -s data-version FILES_TO_PROCESS="$DATAPREP_FILES_TO_PROCESS_PROD" >/dev/null 2>&1; then exit 1; fi
 [[ $(cat .data.sha1) == "$local_version" ]]
 echo "Corrupt register rejected without overwriting the last version"
