@@ -188,40 +188,41 @@ elasticsearch-repository-list: elasticsearch-repository-config
 		curl -fsS -XGET "localhost:9200/_snapshot/${APP_GROUP}/_all" \
 	| jq -r '(.snapshots // [])[] | select(.state == "SUCCESS") | .snapshot'
 
-elasticsearch-restore: elasticsearch-repository-config
-	@\
-	if [ -z "${ES_BACKUP_NAME}" ]; then\
-		${MAKE} -C ${MONOREPO_ROOT} ${DATAPREP_VERSION_FILE} ${DATA_VERSION_FILE} ${MAKEOVERRIDES};\
-		DATAPREP_VERSION=$$(cat ${DATAPREP_VERSION_FILE});\
-		DATA_VERSION=$$(cat ${DATA_VERSION_FILE});\
-		ES_BACKUP_NAME=${ES_BACKUP_BASENAME}_$${DATAPREP_VERSION}_$${DATA_VERSION};\
-	else\
-		ES_BACKUP_NAME=${ES_BACKUP_NAME};\
-	fi;\
-	echo restoring snapshot $${ES_BACKUP_NAME} from elasticsearch repository;\
-	(\
-		docker exec -i ${USE_TTY} deces-elasticsearch \
-			curl -s -XPOST localhost:9200/_snapshot/${APP_GROUP}/$${ES_BACKUP_NAME}/_restore?wait_for_completion=true -H 'Content-Type: application/json'\
-			-d '{"indices": "${ES_INDEX}","ignore_unavailable": true,"include_global_state": false}' \
-		> /dev/null 2>&1\
-	) && echo "snapshot $${ES_BACKUP_NAME} restored from elasticsearch repository" && touch elasticsearch-restore
+# Keep only bounded, single-line diagnostics. Discard nested errors, stack
+# traces and reasons containing credentials, URLs or email addresses.
+restore_error = .error | objects | { \
+	type: (.type | if type == "string" and test("^[a-z0-9_]{1,80}$$") then . else null end), \
+	reason: (.reason | if type != "string" then null \
+		elif test("@|://|authorization|bearer|password|secret|token|access.key|signature"; "i") then "[redacted]" \
+		else gsub("[[:cntrl:]]"; " ") | .[:256] end) }
 
-elasticsearch-restore-async: elasticsearch-repository-config
-	@\
-	if [ -z "${ES_BACKUP_NAME}" ]; then\
-		${MAKE} -C ${MONOREPO_ROOT} ${DATAPREP_VERSION_FILE} ${DATA_VERSION_FILE} ${MAKEOVERRIDES};\
-		DATAPREP_VERSION=$$(cat ${DATAPREP_VERSION_FILE});\
-		DATA_VERSION=$$(cat ${DATA_VERSION_FILE});\
-		ES_BACKUP_NAME=${ES_BACKUP_BASENAME}_$${DATAPREP_VERSION}_$${DATA_VERSION};\
-	else\
-		ES_BACKUP_NAME=${ES_BACKUP_NAME};\
-	fi;\
-	echo restoring snapshot $${ES_BACKUP_NAME} from elasticsearch repository;\
-	STATUS=$$(\
-		docker exec -i ${USE_TTY} deces-elasticsearch \
-			curl -s --fail -w '%{http_code}' -XPOST localhost:9200/_snapshot/${APP_GROUP}/$${ES_BACKUP_NAME}/_restore -H 'Content-Type: application/json'\
-			-d '{"indices": "${ES_INDEX}","ignore_unavailable": true,"include_global_state": false}' \
-	) && (echo "snapshot $${ES_BACKUP_NAME} restore initiated from elasticsearch repository" && touch elasticsearch-repository-restore) || (echo "snapshot $${ES_BACKUP_NAME} restore from elasticsearch repository failed with error $$STATUS" && echo  && exit 1)
+elasticsearch-restore elasticsearch-restore-async: elasticsearch-repository-config
+	@set -euo pipefail; \
+	if [ -z "$${ES_BACKUP_NAME:-}" ]; then \
+		${MAKE} -C ${MONOREPO_ROOT} ${DATAPREP_VERSION_FILE} ${DATA_VERSION_FILE}; \
+		ES_BACKUP_NAME=${ES_BACKUP_BASENAME}_$$(cat ${DATAPREP_VERSION_FILE})_$$(cat ${DATA_VERSION_FILE}); \
+	fi; \
+	url="localhost:9200/_snapshot/${APP_GROUP}/$$ES_BACKUP_NAME/_restore"; \
+	if [ "$@" = elasticsearch-restore ]; then url+="?wait_for_completion=true"; fi; \
+	echo "restoring snapshot $$ES_BACKUP_NAME from elasticsearch repository"; \
+	if ! response=$$(docker exec -i ${USE_TTY} deces-elasticsearch \
+		curl -s -w '\n%{http_code}' -XPOST "$$url" -H 'Content-Type: application/json' \
+		-d '{"indices": "${ES_INDEX}","ignore_unavailable": true,"include_global_state": false}' 2>/dev/null | tr -d '\r'); then \
+		echo "snapshot $$ES_BACKUP_NAME restore transport failed" >&2; exit 1; \
+	fi; \
+	status=$${response##*$$'\n'}; \
+	body=$${response%$$'\n'*}; \
+	if [[ ! "$$status" =~ ^2[0-9]{2}$$ ]]; then \
+		[[ "$$status" =~ ^[0-9]{3}$$ ]] || status=unknown; \
+		echo "snapshot $$ES_BACKUP_NAME restore failed (HTTP $$status)" >&2; \
+		jq -c '${restore_error}' <<< "$$body" >&2 2>/dev/null || true; \
+		exit 1; \
+	fi; \
+	if [ "$@" = elasticsearch-restore ]; then \
+		echo "snapshot $$ES_BACKUP_NAME restored from elasticsearch repository"; touch elasticsearch-restore; \
+	else \
+		echo "snapshot $$ES_BACKUP_NAME restore initiated from elasticsearch repository"; touch elasticsearch-repository-restore; \
+	fi
 
 elasticsearch-clean: elasticsearch-stop
 	@rm -rf elasticsearch-repository-* ${ES_DATA} > /dev/null 2>&1 || true
