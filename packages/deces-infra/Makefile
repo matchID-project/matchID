@@ -88,90 +88,43 @@ elasticsearch-repository-backup: elasticsearch-repository-config elasticsearch-f
 		echo "ES_BACKUP_NAME is required";\
 		exit 1;\
 	fi
-	@set -euo pipefail; \
-	check_snapshot() { \
-		docker exec -i ${USE_TTY} deces-elasticsearch curl -s -w '\n%{http_code}' -XGET "localhost:9200/_snapshot/${APP_GROUP}/${ES_BACKUP_NAME}"; \
-	}; \
-	RESP=$$(check_snapshot); \
-	STATUS=$$(printf '%s\n' "$$RESP" | tail -n 1 | tr -d '\r'); \
-	BODY=$$(printf '%s\n' "$$RESP" | sed '$$d' | tr -d '\r'); \
-	NEED_WAIT=false; \
+	@STATUS=$$(docker exec -i ${USE_TTY} deces-elasticsearch curl -s -o /dev/null -w '%{http_code}' -XDELETE "localhost:9200/_snapshot/${APP_GROUP}/${ES_BACKUP_NAME}");\
 	if [ "$$STATUS" = "200" ]; then\
-		STATE=$$(printf '%s\n' "$$BODY" | jq -r '.snapshots[0].state // empty'); \
-		if [ "$$STATE" = "SUCCESS" ]; then\
-			echo "snapshot ${ES_BACKUP_NAME} already exists with state SUCCESS in elasticsearch repository; preserving existing snapshot"; \
-			exit 0; \
-		elif [ "$$STATE" = "IN_PROGRESS" ]; then\
-			echo "snapshot ${ES_BACKUP_NAME} already in progress in elasticsearch repository; waiting for completion"; \
-			NEED_WAIT=true; \
-		else\
-			echo "snapshot ${ES_BACKUP_NAME} already exists with state $${STATE:-unknown}; refusing to overwrite or delete"; \
-			exit 1; \
-		fi; \
-	elif [ "$$STATUS" = "404" ]; then\
-		PUT_RESP=$$(docker exec -i ${USE_TTY} deces-elasticsearch \
-			curl -s -w '\n%{http_code}' -XPUT "localhost:9200/_snapshot/${APP_GROUP}/${ES_BACKUP_NAME}" -H 'Content-Type: application/json' \
-				-d '{"indices": "${ES_INDEX}", "ignore_unavailable": true, "include_global_state": false}'); \
-		PUT_STATUS=$$(printf '%s\n' "$$PUT_RESP" | tail -n 1 | tr -d '\r'); \
-		PUT_BODY=$$(printf '%s\n' "$$PUT_RESP" | sed '$$d' | tr -d '\r'); \
-		if [ "$$PUT_STATUS" = "200" ] && printf '%s\n' "$$PUT_BODY" | jq -e '.accepted == true' > /dev/null 2>&1; then\
-			echo -n "creating snapshot ${ES_BACKUP_NAME} in elasticsearch repository"; \
-			NEED_WAIT=true; \
-		else\
-			RECHECK_RESP=$$(check_snapshot); \
-			RECHECK_STATUS=$$(printf '%s\n' "$$RECHECK_RESP" | tail -n 1 | tr -d '\r'); \
-			RECHECK_BODY=$$(printf '%s\n' "$$RECHECK_RESP" | sed '$$d' | tr -d '\r'); \
-			if [ "$$RECHECK_STATUS" = "200" ]; then\
-				RECHECK_STATE=$$(printf '%s\n' "$$RECHECK_BODY" | jq -r '.snapshots[0].state // empty'); \
-				if [ "$$RECHECK_STATE" = "SUCCESS" ]; then\
-					echo "snapshot ${ES_BACKUP_NAME} completed by another producer; preserving existing snapshot"; \
-					exit 0; \
-				elif [ "$$RECHECK_STATE" = "IN_PROGRESS" ]; then\
-					echo -n "snapshot ${ES_BACKUP_NAME} started by another producer; waiting for completion"; \
-					NEED_WAIT=true; \
-				fi; \
-			fi; \
-			if [ "$$NEED_WAIT" != "true" ]; then\
-				echo "snapshot ${ES_BACKUP_NAME} creation failed (HTTP $$PUT_STATUS): $$PUT_BODY"; \
-				exit 1; \
-			fi; \
-		fi; \
-	else\
-		echo "snapshot ${ES_BACKUP_NAME} check failed with HTTP $$STATUS"; \
-		exit 1; \
-	fi; \
-	if [ "$$NEED_WAIT" = "true" ]; then\
-		timeout=${BACKUP_TIMEOUT} ; ret=1 ; dot_count=0 ; \
-		until [ "$$timeout" -le 0 ] || [ "$$ret" -eq 0 ] ; do \
-			POLL_RESP=$$(check_snapshot); \
-			POLL_STATUS=$$(printf '%s\n' "$$POLL_RESP" | tail -n 1 | tr -d '\r'); \
-			POLL_BODY=$$(printf '%s\n' "$$POLL_RESP" | sed '$$d' | tr -d '\r'); \
-			POLL_STATE=""; \
-			if [ "$$POLL_STATUS" = "200" ]; then\
-				POLL_STATE=$$(printf '%s\n' "$$POLL_BODY" | jq -r '.snapshots[0].state // empty'); \
-			fi; \
-			if [ "$$POLL_STATE" = "SUCCESS" ]; then\
-				ret=0; \
-				break; \
-			elif [ "$$POLL_STATE" = "FAILED" ] || [ "$$POLL_STATE" = "PARTIAL" ] || [ "$$POLL_STATE" = "INCOMPATIBLE" ]; then\
-				echo; \
-				echo "snapshot ${ES_BACKUP_NAME} ended in state $$POLL_STATE"; \
-				exit 1; \
-			fi; \
-			echo -en "." ; \
-			dot_count=$$((dot_count + 1)); \
-			if [ "$$dot_count" -gt 10 ]; then\
-				echo -en "\rwaiting for snapshot ${ES_BACKUP_NAME} to complete $$timeout" ; \
-				dot_count=0; \
-			fi; \
-			timeout=$$((timeout - 2)); sleep 2; \
-		done ; echo ; \
-		if [ "$$ret" -ne 0 ]; then\
-			echo "snapshot ${ES_BACKUP_NAME} creation failed"; \
-			exit $$ret; \
-		fi; \
-		echo "snapshot ${ES_BACKUP_NAME} created in elasticsearch repository"; \
+		echo "snapshot ${ES_BACKUP_NAME} deleted from elasticsearch repository";\
+	elif [ "$$STATUS" != "404" ]; then\
+		echo "snapshot ${ES_BACKUP_NAME} delete failed with HTTP $$STATUS";\
+		exit 1;\
 	fi
+	@docker exec -i ${USE_TTY} deces-elasticsearch \
+		curl -s -XPUT "localhost:9200/_snapshot/${APP_GROUP}/${ES_BACKUP_NAME}" -H 'Content-Type: application/json'\
+			-d '{"indices": "${ES_INDEX}", "ignore_unavailable": true, "include_global_state": false}' \
+	| grep -q '{"accepted":true}';\
+	if [ "$$?" -ne "0" ]; then\
+		echo "snapshot ${ES_BACKUP_NAME} creation failed";\
+		exit 1;\
+	fi;\
+	echo -n "creating snapshot ${ES_BACKUP_NAME} in elasticsearch repository";\
+	timeout=${BACKUP_TIMEOUT} ; ret=1 ; dot_count=0 ;\
+	until [ "$$timeout" -le 0 -o "$$ret" -eq "0" ] ; do\
+		docker exec -i ${USE_TTY} deces-elasticsearch \
+			curl -s -XGET "localhost:9200/_snapshot/${APP_GROUP}/${ES_BACKUP_NAME}"\
+		| grep -q '"state":"SUCCESS"';\
+		ret=$$? ;\
+		if [ "$$ret" -ne "0" ]; then\
+			echo -en "." ;\
+			((dot_count++));\
+			if [ "$$dot_count" -gt "10" ]; then\
+				echo -en "\rwaiting for snapshot ${ES_BACKUP_NAME} to complete $$timeout" ;\
+				dot_count=0;\
+			fi;\
+		fi;\
+		((timeout--)); ((timeout--)); sleep 2;\
+	done ; echo ;\
+	if [ "$$ret" -ne "0" ]; then\
+		echo "snapshot ${ES_BACKUP_NAME} creation failed";\
+		exit $$ret;\
+	fi;\
+	echo "snapshot ${ES_BACKUP_NAME} created in elasticsearch repository"
 
 elasticsearch-repository-delete: elasticsearch-repository-config
 	@STATUS=$$(docker exec -i ${USE_TTY} deces-elasticsearch curl -s -o /dev/null -w '%{http_code}' -XDELETE "localhost:9200/_snapshot/${APP_GROUP}/${ES_BACKUP_NAME}");\
@@ -183,10 +136,9 @@ elasticsearch-repository-delete: elasticsearch-repository-config
 	fi
 
 elasticsearch-repository-list: elasticsearch-repository-config
-	@set -o pipefail; \
-	docker exec -i ${USE_TTY} deces-elasticsearch \
-		curl -fsS -XGET "localhost:9200/_snapshot/${APP_GROUP}/_all" \
-	| jq -r '(.snapshots // [])[] | select(.state == "SUCCESS") | .snapshot'
+	@docker exec -i ${USE_TTY} deces-elasticsearch \
+		curl -s -XGET "localhost:9200/_snapshot/${APP_GROUP}/_all" \
+	| jq -r '.snapshots[].snapshot'
 
 elasticsearch-restore: elasticsearch-repository-config
 	@\

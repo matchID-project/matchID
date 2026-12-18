@@ -4,7 +4,6 @@ services:
   backend:
     environment:
       - FILES_TO_PROCESS
-      - OPPOSITION_FILES_PATTERN=${OPPOSITION_FILES_PATTERN:-fichier-opposition-deces-.*\.csv\.gz}
       - DATAGOUV_CONNECTOR
       - ES_PRELOAD
       - CHUNK_SIZE

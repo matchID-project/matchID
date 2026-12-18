@@ -4,7 +4,7 @@ datasets:
     # fixed with format with no header
     connector: !ENV ${DATAGOUV_CONNECTOR}
     table:
-      regex: !ENV ${OPPOSITION_FILES_PATTERN}
+      regex: fichier-opposition-deces-.*.csv.gz
     type: csv
     encoding: utf8
     sep: ";"

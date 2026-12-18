@@ -160,8 +160,8 @@ On `main` pushes touching `deploy/k8s` or the K8s workflow itself,
 `cd-k8s.yml` deploys `overlays/dev/` with image tags resolved from the repo
 artifact versions. Manual dispatch targets `dev`.
 
-`.github/workflows/release-prod.yml` owns prod. It keeps prod tag resolution
-and snapshot production, then deploys `overlays/prod/` with
+`.github/workflows/release-prod.yml` owns prod. It resolves the prod tag and
+selects an existing snapshot, then deploys `overlays/prod/` with
 `KUBE_CONFIG_DATA_PROD`, applies backend/mail/logging/seed/Elasticsearch S3
 and proofs storage secrets, restores the selected snapshot, smokes
 `/healthcheck` through Traefik, cuts the Cloudflare `deces.matchid.io` A record
@@ -218,16 +218,13 @@ step below. Use the full release workflow for the correction attachment cutover.
    `rclone check /data/proofs "$target" --one-way --download` with the backup's
    root-marker exclusions. Confirm that every referenced PDF and its correction
    JSON match the backup.
-6. After verifying the off-pod backup, confirm both content-version manifests
-   have been published and dispatch **Release Prod** with `release_kind`
-   `app_and_data` and the reviewed application SHA as `app_ref`. Leave
-   `snapshot_name` empty to build a snapshot on a worker checked out at that
-   exact commit. To reuse an existing snapshot, first verify it independently
-   against the production repository in the Scaleway bucket
-   `fichier-des-personnes-decedees-elasticsearch` from an authorized
+6. Get the exact snapshot name and the expected data version from the approved
+   dataprep run's release metadata. Verify the snapshot independently against
+   the production repository in the Scaleway bucket
+   `fichier-des-personnes-decedees-elasticsearch`. From an authorized
    Elasticsearch endpoint (`ES_URL`) where `matchID` is registered against that
-   bucket (with `SNAPSHOT_NAME` set to the candidate and `EXPECTED_DATA_VERSION`
-   set to the approved run's `data_version`):
+   bucket, set `SNAPSHOT_NAME` to the candidate and `EXPECTED_DATA_VERSION` to
+   the approved run's `data_version`. Query the repository before dispatch.
 
    ```bash
    snapshot_metadata=$(curl -fsS "$ES_URL/_snapshot/matchID/$SNAPSHOT_NAME") &&
@@ -240,15 +237,17 @@ step below. Use the full release workflow for the correction attachment cutover.
      ' <<< "$snapshot_metadata"
    ```
 
-   Proceed only if the check returns `true`, record the verified name and data
-   version with the cutover evidence, and enter that verified name as
-   `snapshot_name` while keeping the reviewed SHA as `app_ref`. The workflow
-   checks both images in the registry after selecting the snapshot and before
-   accessing the cluster. Keep writes blocked throughout the rollout. To pause
-   writes in the replacement as well, set the Actions variable
-   `CORRECTION_WRITES_PAUSED` to `true` before dispatch and confirm both a user
-   submission and an admin review return HTTP 503 there.
-7. From the new pod or its port-forward, fetch
+   Proceed only if the check returns `true`. Record the verified name and data
+   version with the cutover evidence.
+7. After verifying the snapshot and off-pod backup, confirm both content-version
+   manifests have been published. Dispatch **Release Prod** with `release_kind`
+   `app_and_data`, the reviewed application SHA as `app_ref`, and the verified
+   name as `snapshot_name`. The workflow requires `snapshot_name` and checks both
+   images in the registry before accessing the cluster. Keep writes blocked
+   throughout the rollout. To pause writes in the replacement as well, set the
+   Actions variable `CORRECTION_WRITES_PAUSED` to `true` before dispatch and
+   confirm both a user submission and an admin review return HTTP 503 there.
+8. From the new pod or its port-forward, fetch
    `/deces/api/v1/updates/proof/{personId}-{updateId}`
    for each inventory entry. Require HTTP 200 and compare the downloaded SHA-256
    to the recorded value. After those checks pass, restore correction and review
@@ -291,9 +290,9 @@ snapshot, and refuses to replace a different indexed snapshot unless
 `FORCE_RESTORE=true`. When a restore is forced, it restores the snapshot into a
 versioned index (`deces-<snapshot>`), waits for that index to become `green`,
 then atomically switches the `deces` alias. It does not delete the live `deces`
-index before the replacement is restored. Full prod releases set
-`FORCE_RESTORE=true`; `data_only` releases require an explicit snapshot and
-restore only when that snapshot differs or `FORCE_RESTORE=true`.
+index before the replacement is restored. Set `force_restore=true` on
+`app_and_data` or `data_only` when replacing an already indexed snapshot with a
+different verified snapshot. The `rollback` mode sets it automatically.
 
 `.github/workflows/dataprep-monthly.yml` owns the monthly INSEE refresh. It runs
 the existing remote dataprep producer, captures the new snapshot metadata, then
