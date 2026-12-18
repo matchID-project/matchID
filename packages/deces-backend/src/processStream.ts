@@ -201,6 +201,9 @@ interface MapField {
   [Key: string]: string;
 }
 
+// BullMQ emits the same Job instance after committing the terminal state.
+const completedPipelines = new WeakMap<Job, {rows: number; singleAttempt: boolean}>();
+
 export const processCsv =  async (job: Job<any>, jobFile: JobInput): Promise<any> => {
   const mapField: MapField = Object.create(null);
   if (job.data.csvLifecycleVersion && job.data.mapField) {
@@ -244,7 +247,9 @@ export const processCsv =  async (job: Job<any>, jobFile: JobInput): Promise<any
       stream.once('error', () => { errorSource ??= stream; });
     }
     await pipeline(streams, {signal: controller.signal});
-    recordBulkCompletion(job.id, matchingStream.processedRows, job.attemptsStarted === 1 && matchingStream.singleAttempt);
+    completedPipelines.set(job, {
+      rows: matchingStream.processedRows, singleAttempt: job.attemptsStarted === 1 && matchingStream.singleAttempt,
+    });
   } catch (error) {
     failure = error;
   } finally {
@@ -723,6 +728,8 @@ const finishJob = async (job: Job, status: TerminalState) => {
         await confirmJobCleanup(job, status).catch(() => log({code: 'CSV_CLEANUP_STATUS_UPDATE_FAILED'}));
       }
     } else {
+      const pipelineResult = completedPipelines.get(job);
+      if (pipelineResult) recordBulkCompletion(job.id, pipelineResult.rows, pipelineResult.singleAttempt);
       const expiresIn = jobExpiry(job, data) - Date.now();
       // Longer retentions are handled by the periodic reconciler.
       if (expiresIn <= 2_147_483_647) {

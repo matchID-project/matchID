@@ -402,26 +402,44 @@ The base backend Deployment mounts a dedicated `emptyDir` at
 only in the backend container. During the authorized production window the
 overlay sets `BACKEND_BULK_CAPTURE_DIR` to that mount, `BACKEND_BULK_CAPTURE_RATIO=1`,
 `BACKEND_SEARCH_CAPTURE_RATIO=1` and `BACKEND_BULK_CAPTURE_ENVELOPE_BYTES=262144`.
-Both streams contain personal data. Never display the bodies. On the
-workstation, use `packages/deces-backend/scripts/export-bulk-window.sh --init`
-once to create a fresh 0700 directory. Save the returned window ID. Schedule
-`export-bulk-window.sh <context> <window-id>` every 10 seconds from deployment.
-Keep files at mode 0600. Monitor exit 1 for failures and exit 3 for overlapping
-or delayed polls. The workstation lock covers both streams.
+Both streams contain personal data. Never display the bodies. At merge replace
+the expired `BACKEND_CAPTURE_UNTIL` placeholder in
+`overlays/prod/deces-backend.prod.yaml` with the UTC merge time plus 26 hours
+(`YYYY-MM-DDTHH:MM:SSZ`). Missing, invalid or expired values disable admission.
+Squash the window into one commit. Record `start=$(date -u +%FT%TZ)` immediately
+before rollout. Once the sole new backend is running, verify its image and
+supply its name and UID from that rollout. Use the designated workstation.
 
-Use `export-bulk-window.sh --check <window-id>` for discovery only. Keep
-exporting until `export-bulk-window.sh --check <window-id> <job-sha256>`
-verifies the intended real client job with exit 0, `missingRecords=0` and
-`hourComplete=1`. Retries of a CSV parent, chunk or engine request disqualify
-that job. Review the minute counts, counters, export errors and pod restarts.
-Check exit 2 means incomplete coverage or discovery. Exit 1 signals an error.
+```bash
+script=packages/deces-backend/scripts/export-bulk-window.sh
+context=poc-979c11ad-9f84-4847-a334-c42a5e797976
+window=$(bash "$script" --init "$context" "$pod" "$uid" "$start")
+bash "$script" "$context" "$window"
+bash "$script" --check "$window"
+bash "$script" --check "$window" "$job_sha256"
+```
 
-**End the window** — Squash all capture changes into one window commit on main.
-After final verification, stop the timer and let the last export finish. Run
-`git revert --no-edit <window-commit>` on a branch from main, merge and release
-via `app_and_data`. Verify the bulk ratio is back to `0` and the search ratio,
-directory and envelope overrides are absent. Both captures are then disabled.
-Stopping the timer alone leaves both streams enabled.
+Initialize once and poll every 10 seconds. Initialization binds the private
+0700 directory to the context, pod UID, start, cutoff and process series.
+Polls require both ratios at 1 and a live heartbeat at most 90 seconds old.
+The poll lock covers both streams and cleanup of abandoned private exporter
+partials. Keep files at 0600. Check exit 2 means discovery or incomplete
+coverage. Independently confirm the successful client download and its job
+SHA-256. Require targeted exit 0, `missingRecords=0`, `missing=0` and
+`hourComplete=1`. CSV retries disqualify the job. Review the 60 minute
+counts, loss counters, poll results and pod restarts.
+
+**Stop and revert** immediately on poll exit 4 (60 GiB free-space floor or
+20 GiB window budget), a permanent gap, rollout mismatch, stale heartbeat,
+disabled capture or the deadline. Investigate poll exit 1 (failure) or 3
+(overlap or delay) immediately. Abort if continuity cannot be established.
+Never extend the cutoff to compensate. On success or abort, stop the timer,
+wait for the service to finish and recheck any successful target. Revert the
+squashed window commit on a branch from main, merge and release through
+`app_and_data` with the verified served snapshot. Verify bulk ratio 0 and
+absent search ratio, directory, cutoff and envelope overrides. Stopping the
+timer alone leaves capture active until the cutoff. Preserve verified files
+only under the authorized private retention policy.
 
 The default and maximum application byte budget is 29 MiB per pod. The writer
 reserves 16 MiB for 4 KiB block rounding across up to 4,096 files, 1 MiB for

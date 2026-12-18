@@ -9,10 +9,9 @@ private_dir() {
   [[ -d $1 && ! -L $1 && -O $1 && $(stat -c %a "$1") == 700 ]]
 }
 private_dir "$base"
-if [[ $# == 1 && $1 == --init ]]; then
+if [[ $# == 5 && $1 == --init ]]; then
   dir=$(mktemp -d "$base/window-XXXXXXXXXXXX")
-  basename "$dir"
-  exit 0
+  exec node "$scripts/extract-bulk-capture.mjs" --context "$2" --init --pod "$3" --uid "$4" --start "$5" --incremental "$dir"
 fi
 [[ $# -ge 2 && $2 =~ ^window-[a-zA-Z0-9]{12}$ ]]
 dir="$base/$2"
@@ -26,10 +25,14 @@ fi
 exec 9<"$base"
 flock -n 9 || { echo 'pollBusy=1' >&2; exit 3; }
 started=$(date +%s%3N)
-if ! timeout --kill-after=1s 9s node "$scripts/extract-bulk-capture.mjs" --context "$1" --incremental "$dir" 2>/dev/null; then
+timeout --kill-after=1s 9s node "$scripts/extract-bulk-capture.mjs" --context "$1" --incremental "$dir" 2>/dev/null || {
+  if [[ $? == 4 ]]; then
+    echo 'stopAndRevert=1' >&2
+    exit 4
+  fi
   echo 'pollFailed=1' >&2
   exit 1
-fi
+}
 finished=$(date +%s%3N)
 previous=$finished
 if [[ -f $dir/.last-success ]]; then

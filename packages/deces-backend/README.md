@@ -38,11 +38,12 @@ Before starting a database has to be charged in elasticsearch. Please refer to
 
 The backend can sample successful CSV `_msearch` envelopes and interactive
 engine requests for benchmarks. Both streams default to off. Each requires
-an absolute capture directory and a positive sampling ratio. Use the same
+an absolute capture directory, a positive sampling ratio and a future UTC cutoff. Use the same
 configuration on all backend replicas.
 
 | Environment variable | Default | Behavior |
 | --- | --- | --- |
+| `BACKEND_CAPTURE_UNTIL` | Unset | UTC cutoff in `YYYY-MM-DDTHH:MM:SSZ`. Both streams stop admitting records at this instant. Missing or invalid values disable capture. |
 | `BACKEND_BULK_CAPTURE_DIR` | Unset | Dedicated pod-local directory. The Kubernetes mount is `/var/run/matchid/bulk-capture`. |
 | `BACKEND_BULK_CAPTURE_RATIO` | `0` | Probability per CSV envelope, between 0 and 1. |
 | `BACKEND_SEARCH_CAPTURE_RATIO` | `0` | Independent probability per interactive engine attempt, between 0 and 1. Uses the same directory and limits. |
@@ -105,8 +106,8 @@ a segment lost before discovery visible once a later record exports.
   some options. At ratio 1, current CSV chunks include the hashed BullMQ
   parent `jobId`, zero-based `batch`, one-based BullMQ `attempt` and
   Elasticsearch client `transportRetries` on the capture record.
-- `jobEnd` records that hash and the exact number of input `rows` after a
-  nonempty CSV pipeline succeeds at ratio 1. The parent sets `singleAttempt`
+- `jobEnd` records that hash and the exact number of input `rows` after the
+  successful terminal claim for a nonempty CSV job at ratio 1. The parent sets `singleAttempt`
   only when it and every successful chunk ran on their first BullMQ start.
   Workers return the attempt number even when their capture was skipped.
   The checker certifies exactly one engine send per batch. It excludes
@@ -144,10 +145,12 @@ to check representativeness.
 ### Export from Kubernetes
 
 On an authorized workstation, pass the Kubernetes context and a new file in
-private storage.
+the designated private base. The extractor requires real owner-only 0700
+directories in both modes. Single files go directly in the base.
 
 ```bash
-node scripts/extract-bulk-capture.mjs --context "$KUBE_CONTEXT" /private/path/bulk-capture.ndjson
+base=/home/antoinefa/src/matchID/matchID/tmp/bench-cache/bulk-capture-private
+node scripts/extract-bulk-capture.mjs --context "$KUBE_CONTEXT" "$base/bulk-capture.ndjson"
 ```
 
 The exporter finds backend pods in `matchid-prod` and runs a fixed Node script
@@ -174,22 +177,31 @@ environment, pass their names explicitly with `--pass-env NAME[,NAME]`.
 For example, `--pass-env AWS_PROFILE` forwards the current `AWS_PROFILE` to
 kubectl and its credential plugin during discovery and export. Use names only.
 
-On the designated workstation use the same script and window ID throughout.
+For the production window set the cutoff at merge to UTC merge time plus
+26 hours. Record `start=$(date -u +%FT%TZ)` immediately before rollout.
+Identify the sole new backend pod and UID and initialize once it is running.
+Use the same context, script and window ID throughout.
 
 ```bash
-window=$(bash scripts/export-bulk-window.sh --init)
+window=$(bash scripts/export-bulk-window.sh --init "$KUBE_CONTEXT" "$pod" "$uid" "$start")
 bash scripts/export-bulk-window.sh "$KUBE_CONTEXT" "$window"
 bash scripts/export-bulk-window.sh --check "$window" "$job_sha256"
 ```
 
-Initialize once to create a new private 0700 subdirectory. Schedule the second
+Initialization binds the private subdirectory to the rollout and process
+series. It rejects a process that predates the start. Schedule the second
 command every 10 seconds. A nonblocking workstation flock covers the whole
 poll. The remote helper has a 6 s watchdog, kubectl has a 7 s deadline and
 the poll times out at 9 s with a 1 s kill grace period. Exit 3 flags overlap,
 a successful poll taking over 5 s or more than 15 s between successes.
 Exit 1 indicates failure. Keep the workstation awake and monitor all alerts.
 Incremental exports publish verified mode-0600 files by SHA-256, skip matching
-files and never delete pod data.
+files and never delete pod data. A poll rejects an unexpected pod or series,
+disabled capture or a heartbeat older than 90 seconds. The poll lock protects
+cleanup of owned 0600 exporter partials. Exit 4 means stop and revert for
+the 60 GiB free-space floor or 20 GiB window budget. Abort and revert on
+permanent gaps, source changes, unresolved poll failures or the deadline.
+Follow the deployment notes for the same revert after success.
 
 The third command checks the intended client job digest. Omit the digest for
 candidate discovery only (earliest complete job, exit 2). A targeted check
@@ -202,8 +214,8 @@ stdout and stderr through Fluent Bit. They specify neither Elasticsearch
 `DEBUG` logging nor a Node OpenTelemetry provider or exporter. The Elasticsearch
 transport supports both and an injected runtime configuration can activate
 them. Confirm the effective environment of the target pods before collecting
-data. Interactive capture uses in-process Elasticsearch request and response
-events. It creates no span and writes no body or engine error to the log stream.
+data. Interactive capture uses the Elasticsearch connection to time each attempt
+through settlement, excluding retry backoff. It creates no span and writes no body or engine error to the log stream.
 [Kubernetes deployment notes](../../deploy/k8s/README.md)
 
 ## Project resources

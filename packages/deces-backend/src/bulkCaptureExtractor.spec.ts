@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, symlink, truncate, utimes, writeFile } from 'node:fs/promises';
 import { basename, delimiter, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -11,23 +11,32 @@ import { BulkCaptureStorage, maxCaptureBytes, maxSegmentBytes } from './bulkCapt
 vi.setConfig({testTimeout: 15_000});
 
 const exec = promisify(execFile);
-const script = join(process.cwd(), 'scripts', 'extract-bulk-capture.mjs');
-const name = 'capture-1800000000000-00000000-0000-0000-0000-000000000000.ndjson';
-const newerName = name.replace('1800000000000', '1800000000001');
+let script: string;
+const scripts = join(process.cwd(), 'scripts');
+const epoch = Date.now() - 65 * 60_000;
+const name = 'capture-' + epoch + '-00000000-0000-0000-0000-000000000000.ndjson';
+const newerName = name.replace(String(epoch), String(epoch + 1));
 const marker = 'synthetic-fragment';
 const secret = 'synthetic-extractor-environment-secret';
 const capture = JSON.stringify({v: 2, type: 'capture', body: `{}\n{"query":"${marker}"}\n`}) + '\n';
 const stats = JSON.stringify({v: 2, type: 'stats', eligible: 3}) + '\n';
-const at = (minute: number) => new Date(1800000000000 + minute * 60000).toISOString();
+const at = (minute: number) => new Date(epoch + minute * 60000).toISOString();
 const windowId = 'window-0123456789ab';
 const jobHash = 'b'.repeat(64);
-const counters = {busySkips: 0, oversizeDrops: 0, engineFailures: 0, representationFailures: 0, writeErrors: 0};
+const binding = {windowId, context: 'production-test', pod: 'backend-a', uid: 'uid-a', series: 'one',
+  start: at(-1), since: at(0), until: at(1600)};
+const bind = async (settings = binding) => {
+  await mkdir(output, {mode: 0o700});
+  await writeFile(join(output, '.window.json'), JSON.stringify(settings), {mode: 0o600});
+};
+const counters = {eligible: 1, sampled: 1, writesOk: 1, busySkips: 0, oversizeDrops: 0, engineFailures: 0, representationFailures: 0, writeErrors: 0};
 const heartbeat = (minute: number, eligible: number, recordSeq: number, busySkips = 0) => JSON.stringify({
   v: 2, type: 'stats', series: 'one', recordSeq, lostMarkers: 0, at: at(minute), ...counters,
-  search: {...counters, since: at(0), eligible, busySkips},
+  search: {...counters, since: at(0), eligible, sampled: eligible, writesOk: eligible - busySkips, busySkips},
 }) + '\n';
 const interactive = (minute: number, seq: number, recordSeq: number) => JSON.stringify({
-  v: 2, type: 'search', series: 'one', recordSeq, seq, at: at(minute), body: marker,
+  v: 2, type: 'search', series: 'one', recordSeq, seq, at: at(minute), body: JSON.stringify({query: marker}),
+  route: 'GET /deces/api/v1/search', method: 'POST', endpoint: '/deces/_search', engineMs: 1, status: 200,
 }) + '\n';
 const diagnostics = 'Bulk capture export requires Node child process, stream and inspector diagnostics to be disabled.\n';
 const exportFailure = 'Bulk capture export failed or its verification did not pass.\n';
@@ -39,7 +48,15 @@ const check = (target = jobHash) => exec(process.execPath,
   [join(process.cwd(), 'scripts', 'check-bulk-window.mjs'), output, windowId, target]);
 
 beforeEach(async () => {
-  root = await mkdtemp(join(process.cwd(), 'node_modules', '.capture-extractor-'));
+  root = await realpath(await mkdtemp(join(process.cwd(), 'node_modules', '.capture-extractor-')));
+  // Redirect the compiled-in private base only in disposable copies, never by CLI or environment.
+  script = join(root, 'extract-bulk-capture.mjs');
+  for (const file of ['capture-window.mjs', 'check-bulk-window.mjs', 'extract-bulk-capture.mjs', 'export-bulk-window.sh']) {
+    const source = await readFile(join(scripts, file), 'utf8');
+    await writeFile(join(root, file), source
+      .replaceAll('/home/antoinefa/src/matchID/matchID/tmp/bench-cache/bulk-capture-private', root)
+      .replace('bavail * bsize', '100 * 1024 ** 3'));
+  }
   output = join(root, windowId);
   log = join(root, 'kubectl.log');
   for (const pod of ['backend-a', 'backend-b']) await mkdir(join(root, pod));
@@ -66,7 +83,10 @@ if (args[4] === 'get' && args.slice(5, 8).join() === 'pods,-l,app.kubernetes.io/
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
   }
   if (fail === 'hang') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
-  process.stdout.write('backend-a\\nbackend-b\\n');
+  if (args.at(-1).includes('.metadata.uid')) {
+    process.stdout.write('backend-a ' + (fail === 'replaced' ? 'uid-b' : 'uid-a') + '\\n');
+    if (fail === 'extra') process.stdout.write('backend-b uid-b\\n');
+  } else process.stdout.write('backend-a\\nbackend-b\\n');
 } else if (args[4] === 'exec' && args.slice(6, 11).join() === '-c,deces-backend,--,node,-e') {
   const pod = args[5];
   const operation = args[13];
@@ -74,15 +94,24 @@ if (args[4] === 'get' && args.slice(5, 8).join() === 'pods,-l,app.kubernetes.io/
   fs.appendFileSync(join(root, 'kubectl.log'), pod + ' ' + operation + '\\n');
   if (pod === 'backend-a' && operation === fail) process.exit(42);
   if (operation === 'list' && fail === 'save-script') fs.writeFileSync(join(root, 'remote-script'), args[11]);
-  if (pod === 'backend-a' && operation === 'read' && fail === 'turnover' && args[14].includes('1800000000001')) {
+  if (pod === 'backend-a' && operation === 'read' && fail === 'turnover' && args[14].includes('${epoch + 1}')) {
     fs.unlinkSync(file);
   }
   if (pod === 'backend-a' && (fail === 'changed-' + operation)) {
     fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(marker, 'synthetic-replaced'));
   }
+  const until = '${binding.until}';
+  if (operation === 'list' && args[14] === 'window') {
+    fs.writeFileSync(join(root, pod, '.heartbeat'), JSON.stringify({
+      series: fail === 'restart' ? 'two' : 'one', since: '${binding.since}', until,
+      at: new Date(Date.now() - (fail === 'stale' ? 120000 : 0)).toISOString(), pid: process.pid,
+    }), {mode: 0o600});
+  }
   const result = spawnSync(process.execPath, args.slice(10), {
     encoding: 'utf8',
-    env: {...process.env, BACKEND_BULK_CAPTURE_DIR: join(root, pod)},
+    env: {...process.env, BACKEND_BULK_CAPTURE_DIR: fail === 'unset' ? '' : join(root, pod),
+      BACKEND_BULK_CAPTURE_RATIO: '1', BACKEND_SEARCH_CAPTURE_RATIO: fail === 'disabled' ? '0' : '1',
+      BACKEND_CAPTURE_UNTIL: until},
   });
   if (fail === 'count' && pod === 'backend-a' && operation === 'list') {
     const manifest = JSON.parse(result.stdout);
@@ -135,6 +164,31 @@ const run = async (options: {
   }
 };
 
+it.each([true, false])('refuses unsafe destinations before discovery with incremental=%s', async incremental => {
+  const shared = join(root, 'window-aaaaaaaaaaaa');
+  const link = join(root, 'window-bbbbbbbbbbbb');
+  const outside = join(root, 'backend-a', windowId);
+  await mkdir(outside, {mode: 0o700});
+  await mkdir(shared, {mode: 0o700});
+  await symlink(shared, link);
+  for (const destination of [link, shared, outside]) {
+    if (destination === shared) await chmod(shared, 0o755);
+    output = incremental ? destination : join(destination, 'export.ndjson');
+    expect((await run({incremental})).code).toBe(1);
+    await expect(stat(log)).rejects.toMatchObject({code: 'ENOENT'});
+  }
+});
+
+it.each([true, false])('checks private base mode and ownership with incremental=%s', async incremental => {
+  if (incremental) await bind();
+  await chmod(root, 0o755);
+  expect((await run({incremental})).code).toBe(1);
+  await chmod(root, 0o700);
+  await writeFile(script, (await readFile(script, 'utf8')).replace('info.uid !== process.getuid()', 'info.uid !== -1'));
+  expect((await run({incremental})).code).toBe(1);
+  await expect(stat(log)).rejects.toMatchObject({code: 'ENOENT'});
+});
+
 const summary = `records=3 captures=2 bytes=${Buffer.byteLength(capture + stats + capture)} expiredSegments=0\n`;
 
 it.each([
@@ -176,7 +230,7 @@ it('exports sealed files from every selected pod and prints only the verified to
 });
 
 it('exports each verified segment once and checks full batches across polls without printing data', async () => {
-  await mkdir(output, {mode: 0o700});
+  await bind();
   const jobId = 'b'.repeat(64);
   const batch = (index: number, recordSeq = index + 1) => JSON.stringify({
     recordSeq, attempt: 1, transportRetries: 0,
@@ -185,48 +239,51 @@ it('exports each verified segment once and checks full batches across polls with
   }) + '\n';
   const end = JSON.stringify({v: 2, type: 'jobEnd', jobId, series: 'one', singleAttempt: true, recordSeq: 3, at: at(3), rows: 100}) + '\n';
   await writeFile(join(root, 'backend-a', name), batch(1) + end);
-  await writeFile(join(root, 'backend-b', name), interactive(0, 1, 4) + heartbeat(1, 1, 5));
+  const tick = (minute: number, eligible: number, seq: number) => JSON.stringify({
+    ...JSON.parse(heartbeat(minute, eligible, seq)), eligible: 2, sampled: 2, writesOk: 2,
+  }) + '\n';
+  await writeFile(join(root, 'backend-a', newerName), interactive(4, 1, 4) + tick(5, 1, 5), {mode: 0o600});
   const first = await run({incremental: true});
   expect(first.code).toBe(0);
   expect(first.stderr).toBe('');
   expect(first.stdout).toMatch(/^(records=\d+ captures=\d+ bytes=\d+ sha256=[a-f0-9]{64}\n){2}expiredSegments=0\n$/);
   await expect(check()).rejects.toMatchObject({code: 2, stdout: 'missingRecords=1\njobs=1 complete=0\n', stderr: ''});
-  await writeFile(join(root, 'backend-b', newerName), batch(0), {mode: 0o600});
+  await writeFile(join(root, 'backend-a', name.replace(String(epoch), String(epoch + 2))), batch(0), {mode: 0o600});
   expect((await run({incremental: true})).code).toBe(0);
   expect(await run({incremental: true})).toEqual({code: 0, stdout: 'expiredSegments=0\n', stderr: ''});
   expect((await readFile(log, 'utf8')).match(/ read/g)).toHaveLength(3);
   await expect(check()).rejects.toMatchObject({code: 2, stdout: expect.stringContaining('hourComplete=0'), stderr: ''});
-  await writeFile(join(root, 'backend-b', newerName.replace('1800000000001', '1800000000002')),
-    interactive(59, 2, 6) + interactive(60, 3, 7) + heartbeat(61, 3, 8), {mode: 0o600});
+  await writeFile(join(root, 'backend-a', name.replace(String(epoch), String(epoch + 3))),
+    interactive(59, 2, 6) + interactive(60, 3, 7) + tick(61, 3, 8), {mode: 0o600});
   expect((await run({incremental: true})).code).toBe(0);
   const {stdout, stderr} = await check();
   expect(stderr).toBe('');
   expect(stdout.includes(marker)).toBe(false);
   expect(stdout).toContain(`rows=100 captures=2 sha256=${jobId}\njobs=1 complete=1\nselectedSha256=${jobId}`);
-  expect(stdout).toContain(`interactive=2 perMinute=1,${'0,'.repeat(58)}1 missing=0`);
+  expect(stdout).toContain(`interactive=2 perMinute=0,0,0,0,1,${'0,'.repeat(54)}1 missing=0`);
   expect(stdout).toContain('hourComplete=1');
   for (const file of await readdir(output)) {
     // eslint-disable-next-line no-bitwise
     expect((await stat(join(output, file))).mode & 0o777).toBe(0o600);
   }
-  await writeFile(join(root, 'backend-a', newerName), batch(1, 9), {mode: 0o600});
+  await writeFile(join(root, 'backend-a', name.replace(String(epoch), String(epoch + 4))), batch(1, 9), {mode: 0o600});
   expect((await run({incremental: true})).code).toBe(0);
   await expect(check()).rejects.toMatchObject({code: 2});
-  await writeFile(join(output, (await readdir(output))[0]), marker);
+  await writeFile(join(output, (await readdir(output)).find(file => file.endsWith('.ndjson'))), marker);
   await expect(check()).rejects.toMatchObject({code: 1, stdout: '', stderr: ''});
   expect((await run({incremental: true, remove: true})).code).toBe(1);
   expect(await readFile(log, 'utf8')).not.toContain('delete');
 });
 
 it('checks the requested job and rejects missing sequences and counter increases around the first job', async () => {
-  await mkdir(output, {mode: 0o700});
+  await bind();
   const job = (minute: number, jobId: string, recordSeq: number) => JSON.stringify({
     ...JSON.parse(capture), series: 'one', recordSeq, attempt: 1, transportRetries: 0, jobId, batch: 0, items: 1, at: at(minute), engineMs: 0,
   }) + '\n' + JSON.stringify({v: 2, type: 'jobEnd', series: 'one', recordSeq: recordSeq + 1, singleAttempt: true, jobId, rows: 1, at: at(minute)}) + '\n';
-  const data = job(150, 'a'.repeat(64), 1) + job(40, jobHash, 3) + heartbeat(9, 5, 5, 1) +
-    interactive(10, 6, 6) + interactive(69, 8, 7) + heartbeat(70, 8, 8, 2);
+  const data = job(5, 'a'.repeat(64), 1) + heartbeat(9, 1, 3, 1) +
+    interactive(10, 2, 4) + job(40, jobHash, 5) + interactive(69, 4, 7) +
+    JSON.stringify({...JSON.parse(heartbeat(70, 4, 8, 2)), eligible: 2, sampled: 2, writesOk: 2}) + '\n';
   await writeFile(join(root, 'backend-a', name), data);
-  await writeFile(join(root, 'backend-b', name), data);
   expect((await run({incremental: true})).code).toBe(0);
   await expect(check()).rejects.toMatchObject({code: 2, stderr: '',
     stdout: expect.stringMatching(/selectedSha256=b{64}\ninteractive=2 .* missing=1\nbulk busySkips=0 .*\nsearch busySkips=1 .*\nhourComplete=0/),
@@ -234,9 +291,10 @@ it('checks the requested job and rejects missing sequences and counter increases
 });
 
 const writeWindow = async (options: {
+  search?: Record<string, unknown>; earlyMarker?: boolean; lateSearch?: boolean; stale?: boolean; regress?: boolean;
   body?: string; attempt?: number; transportRetries?: number; singleAttempt?: boolean; gap?: number; lostMarkers?: number;
 } = {}) => {
-  await mkdir(output, {mode: 0o700});
+  await bind(options.stale ? {...binding, start: at(10)} : binding);
   const batch = {
     ...JSON.parse(capture), series: 'one', jobId: jobHash, batch: 0, items: 1, at: at(2), engineMs: 1,
     body: options.body ?? JSON.parse(capture).body, attempt: options.attempt ?? 1,
@@ -245,11 +303,52 @@ const writeWindow = async (options: {
   const end = {v: 2, type: 'jobEnd', series: 'one', jobId: jobHash, rows: 1, at: at(3),
     recordSeq: batch.recordSeq + 1, singleAttempt: options.singleAttempt ?? true};
   const tick = {...JSON.parse(heartbeat(61, 1, batch.recordSeq + 3)), lostMarkers: options.lostMarkers ?? 0};
-  const data = JSON.stringify(batch) + '\n' + JSON.stringify(end) + '\n' +
-    interactive(1, 1, batch.recordSeq + 2) + JSON.stringify(tick) + '\n';
+  const search = {...JSON.parse(interactive(4, 1, batch.recordSeq + 2)), ...options.search};
+  if (options.earlyMarker) [batch.recordSeq, end.recordSeq] = [end.recordSeq, batch.recordSeq];
+  if (options.lateSearch) {
+    Object.assign(tick.search, {eligible: 0, sampled: 0, writesOk: 0});
+    search.recordSeq++;
+    tick.recordSeq--;
+  }
+  const entries = [batch, end, search, tick];
+  if (options.regress) entries.push(JSON.parse(heartbeat(62, 0, tick.recordSeq + 1)));
+  const data = entries.map(entry => JSON.stringify(entry)).join('\n') + '\n';
   const hash = createHash('sha256').update(data).digest('hex');
   await writeFile(join(output, hash + '.ndjson'), data, {mode: 0o600});
 };
+
+it.each([
+  ['missing method', {method: undefined}], ['wrong method', {method: 'GET'}],
+  ['missing endpoint', {endpoint: undefined}], ['unknown endpoint', {endpoint: '/other'}],
+  ['missing route', {route: undefined}], ['unmatched route', {route: 'GET /other'}],
+  ['negative duration', {engineMs: -1}], ['invalid duration', {engineMs: null}],
+  ['truncated JSON', {body: '{"query":"synthetic-fragment'}], ['empty POST', {body: ''}],
+  ['array search', {body: '[]'}], ['null scroll', {endpoint: '/_search/scroll', body: 'null'}],
+  ['header only', {endpoint: '/_msearch', body: '{}\n'}],
+  ['missing newline', {endpoint: '/_msearch', body: '{}\n{}'}],
+  ['bad header', {endpoint: '/_msearch', body: '[]\n{}\n'}],
+  ['bad query', {endpoint: '/_msearch', body: '{}\n{\n'}],
+  ['unexpected body', {method: 'GET', endpoint: '/deces/_count'}],
+] as const)('rejects digest-valid interactive records with %s', async (_kind, search) => {
+  await writeWindow({search});
+  await expect(check()).rejects.toMatchObject({code: 1, stdout: '', stderr: 'invalidInteractive=1\n'});
+});
+
+it.each([
+  {endpoint: '/_msearch', body: '{}\n{}\n{}\n{}\n'},
+  {endpoint: '/_search/scroll'}, {endpoint: '/deces/_search?scroll=1m'},
+  {endpoint: '/deces/_count', method: 'GET', body: ''},
+  {endpoint: '/_cat/indices/deces?format=json', method: 'GET', body: ''},
+])('accepts a valid interactive $endpoint', async search => {
+  await writeWindow({search});
+  expect((await check()).stdout).toContain('hourComplete=1');
+});
+
+it.each([{stale: true}, {earlyMarker: true}, {lateSearch: true}, {regress: true}])(
+  'rejects historical imports or inconsistent chronology %o', async options => {
+    await writeWindow(options);
+    await expect(check()).rejects.toMatchObject({code: expect.any(Number), stderr: ''});
+  });
 
 it.each([{attempt: 2}, {singleAttempt: false}, {transportRetries: 1}])(
   'rejects a lone capture when a retry could hide a missing request %o', async options => {
@@ -278,11 +377,10 @@ it('rejects a lost completion marker during the hour', async () => {
   await expect(check()).rejects.toMatchObject({code: 2, stdout: expect.stringMatching(/lostMarkers=1[\s\S]*hourComplete=0/)});
 });
 
+const init = ['--init', binding.context, binding.pod, binding.uid, binding.start];
 const wrapper = async () => {
   const path = join(root, 'export-bulk-window.sh');
-  const source = await readFile(join(process.cwd(), 'scripts', 'export-bulk-window.sh'), 'utf8');
-  await writeFile(path, source.replace(/^base=.*$/m, 'base="$PWD"')
-    .replace(/^scripts=.*$/m, 'scripts="' + join(process.cwd(), 'scripts') + '"'));
+  await writeFile(join(root, 'failure-mode'), '');
   return (...args: string[]) => exec('bash', [path, ...args], {
     cwd: root, env: {...process.env, NODE_DEBUG: '', NODE_OPTIONS: '', PATH: root + delimiter + process.env.PATH},
   });
@@ -291,26 +389,82 @@ const wrapper = async () => {
 it('isolates a fresh window and refuses a stale directory or a different job as the gate', async () => {
   await writeWindow();
   const runWindow = await wrapper();
-  const fresh = (await runWindow('--init')).stdout.trim();
+  const fresh = (await runWindow(...init)).stdout.trim();
   expect(fresh).not.toBe(windowId);
   expect((await runWindow('--check', windowId, jobHash)).stdout).toContain('hourComplete=1');
   await expect(runWindow('--check', fresh, jobHash)).rejects.toMatchObject({code: 2});
+  const historical = (await readdir(output)).find(file => file.endsWith('.ndjson'));
+  const manifest = join(root, fresh, '.window.json');
+  await writeFile(manifest, JSON.stringify({...binding, windowId: fresh, start: at(62), since: at(63), series: 'two'}));
+  await writeFile(join(root, fresh, historical), await readFile(join(output, historical)), {mode: 0o600});
+  await expect(runWindow('--check', fresh, jobHash)).rejects.toMatchObject({code: 1, stdout: '', stderr: ''});
   await expect(runWindow('--check', windowId, 'a'.repeat(64))).rejects.toMatchObject({code: 2});
   await expect(runWindow('--check', windowId)).rejects.toMatchObject({code: 2});
   await expect(exec(process.execPath, [join(process.cwd(), 'scripts', 'check-bulk-window.mjs'), output, fresh, jobHash]))
     .rejects.toMatchObject({code: 1, stdout: '', stderr: ''});
 });
 
+it.each(['extra', 'replaced', 'disabled', 'unset', 'stale', 'restart'])(
+  'refuses an unexpected rollout or heartbeat before reading segments: %s', async failure => {
+    await bind();
+    expect((await run({incremental: true, failure})).code).toBe(1);
+    expect(await readFile(log, 'utf8')).not.toContain(' read');
+  });
+
+it('pins the rollout at init and excludes older process segments', async () => {
+  const runWindow = await wrapper();
+  await expect(runWindow(...init.slice(0, -1), at(5))).rejects.toMatchObject({code: 1});
+  const id = (await runWindow(...init)).stdout.trim();
+  expect(JSON.parse(await readFile(join(root, id, '.window.json'), 'utf8'))).toMatchObject({...binding, windowId: id});
+  await writeFile(join(root, 'backend-a', name.replace(String(epoch), String(epoch - 100))), capture, {mode: 0o600});
+  await writeFile(join(root, 'backend-a', name), interactive(1, 1, 1));
+  await runWindow(binding.context, id);
+  expect((await readdir(join(root, id))).filter(file => file.endsWith('.ndjson'))).toHaveLength(1);
+});
+
+it.each(['floor', 'budget'])('stops before discovery at the disk %s', async limit => {
+  await bind();
+  if (limit === 'budget') {
+    const path = join(output, jobHash + '.ndjson');
+    await writeFile(path, '', {mode: 0o600});
+    await truncate(path, 20 * 1024 ** 3);
+  } else {
+    await writeFile(script, (await readFile(script, 'utf8')).replace('100 * 1024 ** 3', '59 * 1024 ** 3'));
+  }
+  const runWindow = await wrapper();
+  await expect(runWindow(binding.context, windowId)).rejects.toMatchObject({code: 4, stderr: 'stopAndRevert=1\n'});
+  await expect(stat(log)).rejects.toMatchObject({code: 'ENOENT'});
+});
+
+it('removes only abandoned private exporter partials under the poll lock', async () => {
+  await bind();
+  const partial = join(output, '00000000-0000-4000-8000-000000000000.partial');
+  await writeFile(partial, '', {mode: 0o600});
+  await writeFile(join(root, 'backend-a', name), interactive(1, 1, 1));
+  const runWindow = await wrapper();
+  const unrelated = join(output, 'unrelated.partial');
+  await writeFile(unrelated, '', {mode: 0o600});
+  await runWindow(binding.context, windowId);
+  expect((await stat(unrelated)).isFile()).toBe(true);
+  await expect(stat(partial)).rejects.toMatchObject({code: 'ENOENT'});
+  await writeFile(partial, '', {mode: 0o644});
+  await chmod(partial, 0o644);
+  await expect(runWindow(binding.context, windowId)).rejects.toMatchObject({code: 1});
+  expect((await stat(partial)).isFile()).toBe(true);
+});
+
 it('locks the entire poll across windows and alerts on delayed successful exports', async () => {
   const runWindow = await wrapper();
-  const first = (await runWindow('--init')).stdout.trim();
-  const second = (await runWindow('--init')).stdout.trim();
+  const first = (await runWindow(...init)).stdout.trim();
+  const second = (await runWindow(...init)).stdout.trim();
+  await writeFile(join(root, 'backend-a', name), interactive(1, 1, 1));
+  await writeFile(log, '');
   await writeFile(join(root, 'failure-mode'), 'stall');
   // Test the lock independently of host speed. Advance the apparent interval below.
   await writeFile(join(root, 'date'), '#!/bin/sh\necho 1800000000000\n', {mode: 0o700});
   const poll = runWindow('production-test', first);
   try {
-    await vi.waitFor(() => stat(log), {timeout: 4000});
+    await vi.waitFor(async () => expect((await stat(log)).size).toBeGreaterThan(0), {timeout: 4000});
     await expect(runWindow('production-test', second)).rejects.toMatchObject({code: 3, stderr: 'pollBusy=1\n'});
   } finally {
     await writeFile(join(root, 'resume'), '');
@@ -324,7 +478,7 @@ it('locks the entire poll across windows and alerts on delayed successful export
 
 it('terminates hung kubectl discovery within the poll deadline', async () => {
   const runWindow = await wrapper();
-  const id = (await runWindow('--init')).stdout.trim();
+  const id = (await runWindow(...init)).stdout.trim();
   await writeFile(join(root, 'failure-mode'), 'hang');
   await expect(runWindow('production-test', id)).rejects.toMatchObject({code: 1, stderr: 'pollFailed=1\n'});
 }, 11_000);

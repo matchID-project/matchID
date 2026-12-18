@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
+import { privateFile, readWindow, replayable, validateSearch } from './capture-window.mjs';
+
 const minute = 60_000;
 const hour = 60 * minute;
 const losses = ['busySkips', 'oversizeDrops', 'engineFailures', 'representationFailures', 'writeErrors'];
@@ -11,8 +13,7 @@ const count = value => {
 };
 const time = value => count(Date.parse(value));
 
-function checkHour(job, stats, searches, missingRecords) {
-  const ticks = stats.filter(s => s.series === job.series).sort((a, b) => a.at - b.at);
+function checkHour(job, ticks, searches, missingRecords) {
   if (!ticks.length) {
     console.log('snapshots=0 hourComplete=0');
     return false;
@@ -28,9 +29,16 @@ function checkHour(job, stats, searches, missingRecords) {
   const low = before ? count(before.search.eligible) : 0;
   const high = count(latest.search.eligible);
   let observed = 0;
-  for (const [seq, at] of searches.get(job.series) ?? []) {
+  let verified = true;
+  for (const [seq, {at}] of searches) {
     if (seq > low && seq <= high) observed++;
-    if (at >= start && at < end) minutes[Math.floor((at - start) / minute)]++;
+    if (at >= start && at < end) {
+      if (seq <= low || seq > high) {
+        verified = false;
+        continue;
+      }
+      minutes[Math.floor((at - start) / minute)]++;
+    }
   }
   const missing = count(high - low - observed);
   const total = minutes.reduce((a, b) => a + b, 0);
@@ -47,23 +55,52 @@ function checkHour(job, stats, searches, missingRecords) {
     });
     console.log(`${stream} ${report.join(' ')}`);
   }
-  const complete = Boolean(after && total && !missing && !missingRecords && clean);
+  const complete = Boolean(verified && after && total && !missing && !missingRecords && clean);
   console.log(`hourComplete=${Number(complete)}`);
   return complete;
 }
 
-function replayable(body, items) {
-  if (typeof body !== 'string' || !body.endsWith('\n')) return false;
-  const parts = body.slice(0, -1).split('\n');
-  if (parts.length !== items * 2) return false;
-  try {
-    return parts.every(part => {
-      const value = JSON.parse(part);
-      return value !== null && typeof value === 'object' && !Array.isArray(value);
-    });
-  } catch {
-    // JSON parser diagnostics can contain request text.
-    return false;
+// Compare each snapshot with the records ahead of it in the writer FIFO.
+// The bulk stream can have calls in flight. Interactive admission is at settlement.
+function verifyCounters(stats, searches, batches, missingRecords) {
+  const ordered = [...searches].sort((a, b) => a[1].recordSeq - b[1].recordSeq);
+  batches.sort((a, b) => a - b);
+  stats.sort((a, b) => a.recordSeq - b.recordSeq);
+  let previous;
+  let lastSeq = 0;
+  let lastTime = 0;
+  let written = 0;
+  let bulk = 0;
+  for (const tick of stats) {
+    if (previous && tick.at < previous.at) throw new Error();
+    for (const stream of ['bulk', 'search']) {
+      const current = stream === 'bulk' ? tick : tick.search;
+      const prior = stream === 'bulk' ? previous : previous?.search;
+      for (const key of ['eligible', 'sampled', 'writesOk', ...losses, ...(stream === 'bulk' ? ['lostMarkers'] : [])]) {
+        if (count(current[key]) < (prior?.[key] ?? 0)) throw new Error();
+      }
+      if (current.sampled !== current.eligible || current.writesOk > current.sampled ||
+          current.engineFailures > current.eligible) throw new Error();
+    }
+    const s = tick.search;
+    if (s.writesOk + s.busySkips + s.oversizeDrops + s.representationFailures + s.writeErrors !== s.eligible) throw new Error();
+    while (written < ordered.length && ordered[written][1].recordSeq < tick.recordSeq) {
+      const [seq, {at}] = ordered[written++];
+      if (seq <= lastSeq || seq > s.eligible || at < lastTime || at > tick.at) throw new Error();
+      lastSeq = seq;
+      lastTime = at;
+    }
+    while (bulk < batches.length && batches[bulk] < tick.recordSeq) bulk++;
+    if (!missingRecords && (written !== s.writesOk || bulk !== tick.writesOk)) throw new Error();
+    lastSeq = s.eligible;
+    lastTime = tick.at;
+    previous = tick;
+  }
+  for (; written < ordered.length; written++) {
+    const [seq, {at}] = ordered[written];
+    if (seq <= lastSeq || at < lastTime) throw new Error();
+    lastSeq = seq;
+    lastTime = at;
   }
 }
 
@@ -76,7 +113,8 @@ async function check(directory, windowId, target) {
   if (!dir.isDirectory() || dir.uid !== process.getuid() || (dir.mode & 0o777) !== 0o700) throw new Error();
   // The production window has one backend process. Count from startup, so
   // even a whole segment evicted before the first list leaves a visible gap.
-  let seriesId;
+  const binding = await readWindow(directory);
+  const bulk = [];
   const sequences = new Set();
   let highest = 0;
   const jobs = new Map();
@@ -86,25 +124,31 @@ async function check(directory, windowId, target) {
     if (!/^[a-f0-9]{64}\.ndjson$/.test(name)) continue;
     const path = join(directory, name);
     const stat = await lstat(path);
-    if (!stat.isFile() || (stat.mode & 0o777) !== 0o600 || stat.size > 1024 * 1024) throw new Error();
+    if (!privateFile(stat) || stat.size > 1024 * 1024) throw new Error();
     const data = await readFile(path);
     if (createHash('sha256').update(data).digest('hex') + '.ndjson' !== name) throw new Error();
     for (const line of data.toString().trimEnd().split('\n')) {
       const entry = JSON.parse(line);
       if (entry.v !== 2 || !entry.series || !count(entry.recordSeq) || sequences.has(entry.recordSeq)) throw new Error();
-      seriesId ??= entry.series;
-      if (entry.series !== seriesId) throw new Error();
+      if (entry.series !== binding.series || time(entry.at) < time(binding.since) ||
+          time(entry.at) >= time(binding.until)) throw new Error();
       sequences.add(entry.recordSeq);
       highest = Math.max(highest, entry.recordSeq);
-      if (entry.type === 'stats' && entry.search) {
+      if (entry.type === 'stats') {
+        if (entry.search.since !== binding.since) throw new Error();
         stats.push({...entry, at: time(entry.at)});
       }
       if (entry.type === 'search') {
-        const series = searches.get(entry.series) ?? new Map();
-        if (!count(entry.seq) || series.has(entry.seq) || typeof entry.body !== 'string') throw new Error();
-        series.set(entry.seq, time(entry.at));
-        searches.set(entry.series, series);
-      }
+        try {
+          validateSearch(entry);
+        } catch {
+          console.error('invalidInteractive=1');
+          throw new Error();
+        }
+        if (!count(entry.seq) || searches.has(entry.seq)) throw new Error();
+        searches.set(entry.seq, {at: time(entry.at), recordSeq: entry.recordSeq});
+      } else if (entry.type === 'capture') bulk.push(entry.recordSeq);
+      else if (entry.type !== 'stats' && entry.type !== 'jobEnd') throw new Error();
       if (!entry.jobId) continue;
       const {jobId, batch, items, rows} = entry;
       if (!/^[a-f0-9]{64}$/.test(jobId)) throw new Error();
@@ -114,8 +158,9 @@ async function check(directory, windowId, target) {
         if (entry.singleAttempt !== true || job.rows !== undefined || !Number.isSafeInteger(rows) || rows < 1) job.invalid = true;
         job.rows = rows;
         job.end = time(entry.at);
+        job.markerSeq = entry.recordSeq;
       } else if (entry.type === 'capture') {
-        job.series = entry.series;
+        job.lastSeq = Math.max(job.lastSeq ?? 0, entry.recordSeq);
         if (!Number.isFinite(entry.engineMs) || entry.engineMs < 0) throw new Error();
         job.start = Math.min(job.start, time(entry.at) - entry.engineMs);
         job.last = Math.max(job.last, time(entry.at));
@@ -128,14 +173,16 @@ async function check(directory, windowId, target) {
   }
 
   const missingRecords = highest - sequences.size;
+  verifyCounters(stats, searches, bulk, missingRecords);
   console.log(`missingRecords=${missingRecords}`);
   let complete = 0;
   let selected;
-  for (const [sha256, {batches, rows, invalid}] of jobs) {
+  for (const [sha256, job] of jobs) {
+    const {batches, rows, invalid} = job;
+    if (job.lastSeq >= job.markerSeq || job.last > job.end) continue;
     if (invalid || !rows || batches.size !== Math.ceil(rows / 50)) continue;
     if ([...batches].some(([batch, items]) => items !== Math.min(50, rows - 50 * batch))) continue;
     console.log(`rows=${rows} captures=${batches.size} sha256=${sha256}`);
-    const job = jobs.get(sha256);
     if (target ? sha256 === target : (!selected || job.end < selected.end)) selected = {...job, sha256};
     complete++;
   }

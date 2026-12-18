@@ -56,6 +56,8 @@ beforeEach(async () => {
   vi.resetAllMocks();
   vi.useFakeTimers({toFake: ['setInterval', 'clearInterval']});
   directory = await mkdtemp(join(process.cwd(), 'node_modules', '.bulk-capture-'));
+  vi.stubEnv('BACKEND_SEARCH_CAPTURE_RATIO', '0');
+  vi.stubEnv('BACKEND_CAPTURE_UNTIL', '2099-01-01T00:00:00Z');
   vi.stubEnv('BACKEND_BULK_CAPTURE_DIR', directory);
   vi.stubEnv('BACKEND_BULK_CAPTURE_RATIO', '1');
   vi.stubEnv('BACKEND_BULK_CAPTURE_MAX_BYTES', undefined);
@@ -489,6 +491,26 @@ describe('bulk search capture', () => {
       engineFailures: 1, writesOk: 1, writeErrors: 2,
     });
     expect(JSON.stringify(stats)).not.toContain(marker);
+  });
+
+  it('publishes the current series heartbeat and freezes search counters at the seal boundary', async () => {
+    vi.stubEnv('BACKEND_SEARCH_CAPTURE_RATIO', '1');
+    const {recordSearch} = await import('./bulkCapture');
+    const readHeartbeat = async () => JSON.parse(await readFile(join(directory, '.heartbeat'), 'utf8'));
+    await vi.waitFor(async () => expect((await readHeartbeat()).pid).toBe(process.pid));
+    const initial = await readHeartbeat();
+    const submit = () => recordSearch(() => ({
+      route: 'GET /deces/api/v1/search', method: 'POST', endpoint: '/deces/_search', body: '{}', status: 200, engineMs: 1,
+    }));
+    submit();
+    vi.advanceTimersByTime(30_000);
+    submit();
+    await vi.waitFor(async () => expect(await records(true)).toHaveLength(2));
+    const tick = (await records(true))[1];
+    expect(tick).toMatchObject({type: 'stats', recordSeq: 2, series: initial.series,
+      search: {eligible: 1, sampled: 1, writesOk: 1, since: initial.since}});
+    await vi.waitFor(async () => expect((await readHeartbeat()).at).not.toBe(initial.at));
+    await vi.waitFor(async () => expect(await records()).toHaveLength(1));
   });
 
   it('seals on schedule even while a bulk engine call remains outstanding', async () => {
