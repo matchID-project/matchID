@@ -129,7 +129,7 @@ SSHOPTS=-o StrictHostKeyChecking=no -o ConnectTimeout=${SSH_CONNECT_TIMEOUT} -o 
 # Nginx publication must connect directly to the bastion/nginx host, even when
 # the runner injects a global ~/.ssh/config ProxyJump for SCW instances.
 NGINX_SSHOPTS=-F /dev/null -o ProxyJump=none -o StrictHostKeyChecking=no -i ${SSHKEY_PRIVATE}
-REMOTE_ACTION_MAKEOVERRIDES := $(filter-out CLOUD_SSHOPTS=% SSHKEY_PRIVATE=% SSHKEY=% SSHKEYNAME=% SSHID=% ${HOME}/.ssh/config ${HOME}/.ssh/% %/.ssh/%,$(MAKEOVERRIDES))
+REMOTE_ACTION_MAKEOVERRIDES := $(filter-out FILES_TO_PROCESS=% CLOUD_SSHOPTS=% SSHKEY_PRIVATE=% SSHKEY=% SSHKEYNAME=% SSHID=% ${HOME}/.ssh/config ${HOME}/.ssh/% %/.ssh/%,$(MAKEOVERRIDES))
 
 tag                 := $(shell [ -f "/usr/bin/git" ] && ((git describe --tags 2>/dev/null || git rev-parse --short HEAD 2>/dev/null) | sed 's/-.*//' | sed 's#[^A-Za-z0-9_.-]#-#g'))
 VERSION 		:= $(shell cat tagfiles.${CLOUD_CLI}.version | xargs -I '{}' find {} -type f -not -name '*.tar.gz'  | sort | xargs cat | sha1sum - | sed 's/\(......\).*/\1/')
@@ -1132,12 +1132,17 @@ datagouv-to-aws: aws-get-catalog datagouv-get-files
 		${AWS} s3api put-object-acl --acl public-read --bucket "${STORAGE_BUCKET}" --key "$$file"; \
 	done < "${DATA_DIR}/downloads.list"
 
-#DATAGOUV section
+# Keep the raw resource digest and byte size for verification before decoding.
+datagouv_resources = .resources[] | [(.url | split("?")[0] | split("/")[-1]), \
+	(if (.checksum.value // "") != "" then (.checksum.type + ":" + .checksum.value) \
+	else (.extras["analysis:checksum"] // "-") end), \
+	.url, (.filesize // .extras["analysis:content-length"] // "-")] | @tsv
+
 ${DATAGOUV_CATALOG}: config ${DATA_DIR}
 	@set -euo pipefail; \
 	tmp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
 	curl -fsSL "${DATAGOUV_API}/${DATAGOUV_DATASET}/" | \
-		jq -er '.resources[] | [(.url | split("?")[0] | split("/")[-1]), (if (.checksum.value // "") != "" then (.checksum.type + ":" + .checksum.value) else "-" end), .url, (.filesize // .extras["analysis:content-length"] // "-")] | @tsv' | sort > "$$tmp"; \
+		jq -er '${datagouv_resources}' | sort > "$$tmp"; \
 	mv "$$tmp" "$@"
 
 datagouv-get-catalog: ${DATAGOUV_CATALOG}
@@ -1282,7 +1287,7 @@ remote-actions: $(if ${REMOTE_GIT_COMMIT},remote-checkouts-verify,remote-deploy)
 			else\
 				MAKE_APP_PATH=${REMOTE_TOOLS_MAKE_PATH};\
 			fi;\
-			REMOTE_CMD=$$(printf '%q ' make -C "$$MAKE_APP_PATH" ${ACTIONS} STORAGE_ACCESS_KEY="${STORAGE_ACCESS_KEY}" STORAGE_SECRET_KEY="${STORAGE_SECRET_KEY}" ${REMOTE_ACTION_MAKEOVERRIDES}); timeout --kill-after=30s ${REMOTE_ACTION_TIMEOUT}s ssh ${SSHOPTS} $$U@$$H "$$REMOTE_CMD";\
+			REMOTE_CMD=$$(printf '%q ' make -C "$$MAKE_APP_PATH" ${ACTIONS} STORAGE_ACCESS_KEY="${STORAGE_ACCESS_KEY}" STORAGE_SECRET_KEY="${STORAGE_SECRET_KEY}" $(if ${FILES_TO_PROCESS},FILES_TO_PROCESS='${FILES_TO_PROCESS}') ${REMOTE_ACTION_MAKEOVERRIDES}); timeout --kill-after=30s ${REMOTE_ACTION_TIMEOUT}s ssh ${SSHOPTS} $$U@$$H "$$REMOTE_CMD";\
 		fi
 
 remote-test-api-in-vpc: ${CLOUD}-instance-get-tagged-hosts

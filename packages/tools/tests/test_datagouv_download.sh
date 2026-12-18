@@ -58,6 +58,9 @@ resources "$file" '' 999
 reject size
 resources "$file" bad null
 reject checksum
+jq '.resources[0] |= (.checksum=null | .extras={"analysis:checksum":"0000000000000000000000000000000000000000"})' resources > extra
+mv extra resources
+reject analysis-checksum
 resources "$file.gz" '' null
 gzip -c valid | head -c -5 > input
 reject truncated
