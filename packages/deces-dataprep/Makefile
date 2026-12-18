@@ -1,10 +1,6 @@
 SHELL=/bin/bash
 
-dataprep_version := $(shell bash ./version.sh)
-ifeq (${dataprep_version},)
-$(error Unable to compute the dataprep version)
-endif
-export DATAPREP_VERSION := ${dataprep_version}
+export DATAPREP_VERSION := $(shell export LC_COLLATE=C; export LC_ALL=C; cat tagfiles.version | xargs -I '{}' find {} -type f | egrep -v '.tar.gz$$|.pyc$$|.gitignore$$' | sort | xargs cat | sha1sum - | sed 's/\(........\).*/\1/')
 export APP=deces-dataprep
 export APP_GROUP=matchID
 export PWD := $(shell pwd)
@@ -49,7 +45,6 @@ export BACKUP_CHECK=${PWD}/backup-check
 export REPOSITORY_CHECK=${PWD}/repository-check
 export RECIPE_RUN_MARKER ?= ${PWD}/recipe-run
 export S3_PULL_MARKER ?= ${PWD}/s3-pull
-SNAPSHOT_INPUT_DIR = ${DATA_DIR}/snapshot-inputs
 export DATAPREP_PROJECT_NAME ?= deces-dataprep
 export DATAPREP_PROJECTS_PATH ?= ${APP_PATH}/projects
 export DATAPREP_PROJECT_SOURCE_PATH ?= ${DATAPREP_PROJECTS_PATH}/${DATAPREP_PROJECT_NAME}
@@ -58,7 +53,6 @@ export FILES_TO_SYNC=fichier-opposition-deces-.*.csv(.gz)?|deces-.*.txt(.gz)?
 export FILES_TO_SYNC_FORCE=fichier-opposition-deces-.*.csv(.gz)?
 # files to process:
 export FILES_TO_PROCESS=deces-((19[7-9][0-9]|20(0[0-9]|1[0-9]|2[0-4]))|202[56]-m(0[1-9]|1[0-2]))\.txt\.gz
-export OPPOSITION_FILES_PATTERN ?= fichier-opposition-deces-.*\.csv\.gz
 export SSHID=matchid@matchid.project.gmail.com
 export SSHKEY_PRIVATE = ${HOME}/.ssh/id_rsa_${APP}
 export SSHKEY = ${SSHKEY_PRIVATE}.pub
@@ -202,28 +196,12 @@ datagouv-to-upload: FORCE
 FORCE:
 
 ${DATA_TAG}: FORCE config
-ifneq (${EXPECTED_DATA_VERSION},)
-	@set -eo pipefail; \
-	if [ "${DATAPREP_VERSION}" != "${EXPECTED_DATAPREP_VERSION}" ]; then\
-		printf 'Expected worker dataprep version %s, got %s\n' "${EXPECTED_DATAPREP_VERSION}" "${DATAPREP_VERSION}" >&2; exit 1;\
-	fi;\
-	version=$$(bash "${APP_PATH}/data-version.sh" local \
-		--strict-dir \
-		--input-dir "${SNAPSHOT_INPUT_DIR}" \
-		--files-pattern '${FILES_TO_PROCESS}' \
-		--opp-pattern '${OPPOSITION_FILES_PATTERN}'); \
-	if [ "$$version" != "${EXPECTED_DATA_VERSION}" ]; then\
-		printf 'Expected staged data version %s, got %s\n' "${EXPECTED_DATA_VERSION}" "$$version" >&2; exit 1;\
-	fi;\
-	printf '%s\n' "$$version" > "${DATA_TAG}"
-else
 	@if [ -n "${DATA_VERSION_OVERRIDE}" ]; then\
 		printf '%s\n' "${DATA_VERSION_OVERRIDE}" > ${DATA_TAG};\
 	else\
 		env -u MAKEFLAGS -u MFLAGS APP_VERSION=data-version DECES_BACKEND_APP_VERSION=data-version \
 			${MAKE} -C ${MONOREPO_ROOT} data-version ${MAKEOVERRIDES} > /dev/null;\
 	fi
-endif
 
 data-tag: ${DATA_TAG}
 
@@ -258,27 +236,19 @@ repository-config: config
 	fi && touch repository-config
 
 ${REPOSITORY_CHECK}: repository-config data-tag
-	@set -euo pipefail; \
-	ES_BACKUP_NAME=esdata_${DATAPREP_VERSION}_$$(cat ${DATA_TAG});\
+	@ES_BACKUP_NAME=esdata_${DATAPREP_VERSION}_$$(cat ${DATA_TAG});\
 	if [ -d "${INFRA_PATH}" ]; then\
-		list_out=$$(${MAKE} -C ${INFRA_PATH} elasticsearch-repository-list\
+		${MAKE} -C ${INFRA_PATH} elasticsearch-repository-list\
 			REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
-			${MAKEOVERRIDES});\
-		rc=0; grep -Fqx -- "$${ES_BACKUP_NAME}" <<<"$$list_out" || rc=$$?;\
+			${MAKEOVERRIDES} | egrep -qx "$${ES_BACKUP_NAME}";\
 	else\
-		check_out=$$(${MAKE} -C ${DATAPREP_BACKEND_PATH} elasticsearch-repository-check\
+		${MAKE} -C ${DATAPREP_BACKEND_PATH} elasticsearch-repository-check\
 			REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
-			${DATAPREP_BACKEND_MAKEOVERRIDES} APP=backend ES_BACKUP_NAME=$${ES_BACKUP_NAME});\
-		rc=0; grep -Eq "^snapshot found" <<<"$$check_out" || rc=$$?;\
-	fi;\
-	if [ "$$rc" -eq 0 ]; then\
-		echo "snapshot found for or $${ES_BACKUP_NAME} in elasticsearch repository";\
-		printf '%s\n' "$${ES_BACKUP_NAME}" > "${REPOSITORY_CHECK}";\
-	elif [ "$$rc" -eq 1 ]; then\
-		echo "no snapshot found for $${ES_BACKUP_NAME} elasticsearch repository";\
-	else\
-		exit "$$rc";\
-	fi
+			${DATAPREP_BACKEND_MAKEOVERRIDES} APP=backend ES_BACKUP_NAME=$${ES_BACKUP_NAME} \
+			| egrep -q "^snapshot found";\
+	fi\
+		&& echo "snapshot found for or $${ES_BACKUP_NAME} in elasticsearch repository" && (echo "$${ES_BACKUP_NAME}" > "${REPOSITORY_CHECK}") \
+		|| (echo "no snapshot found for $${ES_BACKUP_NAME} elasticsearch repository")
 
 repository-check: ${REPOSITORY_CHECK}
 
@@ -317,9 +287,7 @@ dataprep-backend-recipe-run:
 		CHUNK_SIZE=${CHUNK_SIZE} RECIPE=${RECIPE} RECIPE_THREADS=${RECIPE_THREADS} RECIPE_QUEUE=${RECIPE_QUEUE} \
 		ES_PRELOAD='${ES_PRELOAD}' ES_THREADS=${ES_THREADS} \
 		STORAGE_BUCKET=${STORAGE_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY} \
-		OPPOSITION_FILES_PATTERN='${OPPOSITION_FILES_PATTERN}' \
-		${DATAPREP_BACKEND_MAKEOVERRIDES} APP=backend \
-		$(if ${EXPECTED_DATA_VERSION},DATAGOUV_CONNECTOR=upload UPLOAD="${SNAPSHOT_INPUT_DIR}" FILES_TO_PROCESS='${FILES_TO_PROCESS}')
+		${DATAPREP_BACKEND_MAKEOVERRIDES} APP=backend
 
 dataprep-backend-logs:
 	@(docker logs --tail=200 matchid-backend 2>/dev/null || docker logs --tail=200 matchid-backend-dev)
@@ -352,35 +320,31 @@ backend-clean-logs:
 	rm -f ${DATAPREP_BACKEND_PATH}/log/*${RECIPE}*log
 
 watch-run:
-	@if [ -f watch-run ] && [ -s "${REPOSITORY_CHECK}" ]; then \
-		echo "recipe skipped because snapshot $$(cat "${REPOSITORY_CHECK}") already exists in repository"; \
-	else \
-		timeout=${TIMEOUT} ; LOG_FILE=""; \
-		until [ "$$timeout" -le 0 ] || [ -n "$$LOG_FILE" ]; do \
-			LOG_FILE=$$(find ${DATAPREP_BACKEND_PATH}/log/ -maxdepth 1 -type f -name '*-${RECIPE}.log' | sort | tail -1); \
-			if [ -z "$$LOG_FILE" ]; then \
-				echo -en "\rwaiting for dataprep log $$timeout"; \
-				((timeout--)); sleep 1; \
-			fi; \
-		done; \
-		echo; \
-		if [ -z "$$LOG_FILE" ]; then\
-			echo "no dataprep log found for ${RECIPE} in ${DATAPREP_BACKEND_PATH}/log";\
-			exit 1;\
-		fi;\
-		timeout=${TIMEOUT} ; ret=1 ; \
-			until [ "$$timeout" -le 0 -o "$$ret" -eq "0"  ] ; do \
-				((tail $$LOG_FILE | grep "end of all" > /dev/null) || exit 1) ; \
-				ret=$$? ; \
-				if [ "$$ret" -ne "0" ] ; then \
-					grep inserted $$LOG_FILE |awk 'BEGIN{s=0}{t=$$4;s+=$$14}END{printf("\rwrote %d in %s",s,t)}' ;\
-					grep -i Ooops $$LOG_FILE | wc -l | awk '($$1>${ERR_MAX}){exit 1}' || exit 0;\
-					sleep 10 ;\
-				fi ; ((timeout--)); done ; \
-		LOG_FILE=$$(find ${DATAPREP_BACKEND_PATH}/log/ -maxdepth 1 -type f -name '*-${RECIPE}.log' | sort | tail -1);\
-		((egrep -i 'end : run|Ooops' $$LOG_FILE | tail -5) && exit 1) || \
-		egrep 'end : run.*successfully' $$LOG_FILE; \
-	fi
+	@timeout=${TIMEOUT} ; LOG_FILE=""; \
+	until [ "$$timeout" -le 0 ] || [ -n "$$LOG_FILE" ]; do \
+		LOG_FILE=$$(find ${DATAPREP_BACKEND_PATH}/log/ -iname '*${RECIPE}*' | sort | tail -1); \
+		if [ -z "$$LOG_FILE" ]; then \
+			echo -en "\rwaiting for dataprep log $$timeout"; \
+			((timeout--)); sleep 1; \
+		fi; \
+	done; \
+	echo; \
+	if [ -z "$$LOG_FILE" ]; then\
+		echo "no dataprep log found for ${RECIPE} in ${DATAPREP_BACKEND_PATH}/log";\
+		exit 1;\
+	fi;\
+	timeout=${TIMEOUT} ; ret=1 ; \
+		until [ "$$timeout" -le 0 -o "$$ret" -eq "0"  ] ; do \
+			((tail $$LOG_FILE | grep "end of all" > /dev/null) || exit 1) ; \
+			ret=$$? ; \
+			if [ "$$ret" -ne "0" ] ; then \
+				grep inserted $$LOG_FILE |awk 'BEGIN{s=0}{t=$$4;s+=$$14}END{printf("\rwrote %d in %s",s,t)}' ;\
+				grep -i Ooops $$LOG_FILE | wc -l | awk '($$1>${ERR_MAX}){exit 1}' || exit 0;\
+				sleep 10 ;\
+			fi ; ((timeout--)); done ;
+	@LOG_FILE=$$(find ${DATAPREP_BACKEND_PATH}/log/ -iname '*${RECIPE}*' | sort | tail -1);\
+	((egrep -i 'end : run|Ooops' $$LOG_FILE | tail -5) && exit 1) || \
+	egrep 'end : run.*successfully' $$LOG_FILE
 
 backup-restore: backup-pull
 	@if [ ! -f "elasticsearch-restore" ];then\
@@ -433,26 +397,18 @@ backup-push: data-tag backup
 	fi
 
 repository-push: data-tag
-	@set -euo pipefail; \
-	if [ ! -f repository-push ];then\
+	@if [ ! -f repository-push ];then\
 		ES_BACKUP_NAME=esdata_${DATAPREP_VERSION}_$$(cat ${DATA_TAG});\
-		rm -f "${REPOSITORY_CHECK}";\
-		${MAKE} repository-check ${MAKEOVERRIDES};\
-		if [ -s "${REPOSITORY_CHECK}" ]; then\
-			echo "snapshot $${ES_BACKUP_NAME} already exists in elasticsearch repository; preserving existing snapshot";\
-			touch repository-push;\
+		if [ -d "${INFRA_PATH}" ]; then\
+			${MAKE} -C ${INFRA_PATH} elasticsearch-repository-backup\
+				REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
+				ES_INDEX=${ES_INDEX} ES_BACKUP_NAME=$${ES_BACKUP_NAME} ${MAKEOVERRIDES};\
 		else\
-			if [ -d "${INFRA_PATH}" ]; then\
-				${MAKE} -C ${INFRA_PATH} elasticsearch-repository-backup\
-					REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
-					ES_INDEX=${ES_INDEX} ES_BACKUP_NAME=$${ES_BACKUP_NAME} ${MAKEOVERRIDES};\
-			else\
-				${MAKE} -C ${DATAPREP_BACKEND_PATH} elasticsearch-repository-backup\
-					REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
-					ES_INDEX=${ES_INDEX} ES_BACKUP_NAME=$${ES_BACKUP_NAME} ${DATAPREP_BACKEND_MAKEOVERRIDES} APP=backend;\
-			fi && touch repository-push;\
-		fi;\
-	fi
+			${MAKE} -C ${DATAPREP_BACKEND_PATH} elasticsearch-repository-backup\
+				REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
+				ES_INDEX=${ES_INDEX} ES_BACKUP_NAME=$${ES_BACKUP_NAME} ${DATAPREP_BACKEND_MAKEOVERRIDES} APP=backend;\
+		fi && touch repository-push;\
+		fi
 
 repository-backup-tmp: data-tag
 	@ES_BACKUP_NAME=esdata_tmp_${DATAPREP_VERSION}_$$(cat ${DATA_TAG});\
@@ -498,73 +454,7 @@ clean: down
 all-step0: config
 
 # first step should be 1h30 to 10 hours if not already runned (can't be travis-ed)
-ifneq (${EXPECTED_DATA_VERSION},)
-# Release Prod has already synced the source bucket. Download only the verified catalog.
-.PHONY: snapshot-stage
-snapshot-stage: config
-	@set -euo pipefail; \
-	mkdir -p "${DATA_DIR}"; \
-	stage=$$(mktemp -d "${DATA_DIR}/snapshot-stage.XXXXXX"); \
-	trap 'rm -rf "$$stage"' EXIT; \
-	LC_ALL=C ${MAKE} -C ${MONOREPO_TOOLS_PATH} get-catalog ${MAKEOVERRIDES} \
-		STORAGE_BUCKET=${STORAGE_BUCKET} CATALOG="$$stage/death.catalog" \
-		FILES_PATTERN='${FILES_TO_PROCESS}'; \
-	LC_ALL=C ${MAKE} -C ${MONOREPO_TOOLS_PATH} get-catalog ${MAKEOVERRIDES} \
-		STORAGE_BUCKET=${STORAGE_BUCKET} CATALOG="$$stage/opposition.catalog" \
-		FILES_PATTERN='${OPPOSITION_FILES_PATTERN}'; \
-	if [ ! -s "$$stage/death.catalog" ]; then \
-		printf 'No death files matched %s in %s\n' "${FILES_TO_PROCESS}" "${STORAGE_BUCKET}" >&2; exit 1; \
-	fi; \
-	if [ ! -s "$$stage/opposition.catalog" ]; then \
-		printf 'No opposition register matched %s in %s\n' "${OPPOSITION_FILES_PATTERN}" "${STORAGE_BUCKET}" >&2; exit 1; \
-	fi; \
-	mkdir "$$stage/oppositions"; \
-	while IFS= read -r file; do\
-		${MAKE} -C ${MONOREPO_TOOLS_PATH} storage-pull ${MAKEOVERRIDES} \
-			STORAGE_BUCKET=${STORAGE_BUCKET} FILE="$$file" DATA_DIR="$$stage/oppositions"; \
-	done < "$$stage/opposition.catalog"; \
-	version=$$(bash "${APP_PATH}/data-version.sh" catalog \
-		--death-catalog "$$stage/death.catalog" \
-		--opp-catalog "$$stage/opposition.catalog" \
-		--opp-dir "$$stage/oppositions"); \
-	if [ "$$version" != "${EXPECTED_DATA_VERSION}" ]; then\
-		printf 'Expected source data version %s, got %s\n' "${EXPECTED_DATA_VERSION}" "$$version" >&2; exit 1;\
-	fi; \
-	mkdir "$$stage/inputs"; \
-	while IFS= read -r file; do\
-		mv "$$stage/oppositions/$$file" "$$stage/inputs/$$file"; \
-	done < "$$stage/opposition.catalog"; \
-	while IFS= read -r file; do\
-		${MAKE} -C ${MONOREPO_TOOLS_PATH} storage-pull ${MAKEOVERRIDES} \
-			STORAGE_BUCKET=${STORAGE_BUCKET} FILE="$$file" DATA_DIR="$$stage/inputs"; \
-		if [ ! -s "$$stage/inputs/$$file" ]; then\
-			printf 'Staged death file is missing or empty: %s\n' "$$file" >&2; exit 1;\
-		fi;\
-		if [[ "$$file" == *.gz ]] && ! gzip -t "$$stage/inputs/$$file" 2>/dev/null; then\
-			printf 'Staged death file is corrupt gzip: %s\n' "$$file" >&2; exit 1;\
-		fi;\
-	done < "$$stage/death.catalog"; \
-	rm -rf "${SNAPSHOT_INPUT_DIR}.prev"; \
-	if [ -e "${SNAPSHOT_INPUT_DIR}" ]; then\
-		mv -T "${SNAPSHOT_INPUT_DIR}" "${SNAPSHOT_INPUT_DIR}.prev"; \
-	fi; \
-	mv -T "$$stage/inputs" "${SNAPSHOT_INPUT_DIR}"; \
-	rm -rf "${SNAPSHOT_INPUT_DIR}.prev"
-
-all-step1: snapshot-stage
-	@set -euo pipefail; \
-	rm -f "${REPOSITORY_CHECK}"; \
-	${MAKE} repository-check ${MAKEOVERRIDES}; \
-	if [ -s "${REPOSITORY_CHECK}" ]; then\
-		echo "snapshot $$(cat "${REPOSITORY_CHECK}") already exists in repository; skipping recipe-run and backup";\
-		mkdir -p $$(dirname "${RECIPE_RUN_MARKER}") $$(dirname "${S3_PULL_MARKER}");\
-		touch "${RECIPE_RUN_MARKER}" "${S3_PULL_MARKER}" watch-run "${BACKUP_METHOD}-push";\
-	else\
-		${MAKE} recipe-run ${MAKEOVERRIDES};\
-	fi
-else
 all-step1: full
-endif
 
 # second step is backup
 all-step2: ${BACKUP_METHOD}-push
@@ -574,9 +464,9 @@ all: all-step0 all-step1 watch-run all-step2
 
 # launch remote
 
-remote-config: config $(if ${EXPECTED_DATA_VERSION},,data-tag)
+remote-config: config data-tag
 	@${MAKE} -C ${MONOREPO_TOOLS_PATH} remote-config\
-		APP=${APP} APP_VERSION=${DATAPREP_VERSION} CLOUD_TAG=data:$(if ${EXPECTED_DATA_VERSION},${EXPECTED_DATA_VERSION},$$(cat ${DATA_TAG}))-prep:${DATAPREP_VERSION}\
+		APP=${APP} APP_VERSION=${DATAPREP_VERSION} CLOUD_TAG=data:$$(cat ${DATA_TAG})-prep:${DATAPREP_VERSION}\
 		REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_BUCKET=${STORAGE_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
         SCW_IMAGE_ID=${SCW_IMAGE_ID} SCW_FLAVOR=${SCW_FLAVOR} SCW_VOLUME_SIZE=${SCW_VOLUME_SIZE} SCW_VOLUME_TYPE=${SCW_VOLUME_TYPE} \
 		GIT_BRANCH=${GIT_BRANCH} ${MAKEOVERRIDES}
@@ -587,14 +477,13 @@ remote-deploy:
 		REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_BUCKET=${STORAGE_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
 		${MAKEOVERRIDES}
 
-remote-step1: $(if ${EXPECTED_DATA_VERSION},,data-tag)
+remote-step1: data-tag
 	@${MAKE} -C ${MONOREPO_TOOLS_PATH} remote-actions\
 		APP=${APP} APP_VERSION=${DATAPREP_VERSION} GIT_BRANCH=${GIT_BRANCH} \
 		ACTIONS="all-step1"\
 		REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_BUCKET=${STORAGE_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
 		CHUNK_SIZE=${CHUNK_SIZE} ES_THREADS=${ES_THREADS} RECIPE_THREADS=${RECIPE_THREADS} ES_MEM=${ES_MEM} RECIPE_QUEUE=${RECIPE_QUEUE} \
-		$(if ${EXPECTED_DATA_VERSION},,DATA_VERSION_OVERRIDE=$$(cat ${DATA_TAG})) \
-		DECES_BACKEND_APP_VERSION=data-version BACKUP_METHOD=${BACKUP_METHOD} ${MAKEOVERRIDES}
+		DATA_VERSION_OVERRIDE=$$(cat ${DATA_TAG}) DECES_BACKEND_APP_VERSION=data-version BACKUP_METHOD=${BACKUP_METHOD} ${MAKEOVERRIDES}
 
 remote-watch:
 	@${MAKE} -C ${MONOREPO_TOOLS_PATH} remote-actions\
@@ -602,13 +491,12 @@ remote-watch:
 		ACTIONS="watch-run"\
 		${MAKEOVERRIDES}
 
-remote-step2: $(if ${EXPECTED_DATA_VERSION},,data-tag)
+remote-step2: data-tag
 	@${MAKE} -C ${MONOREPO_TOOLS_PATH} remote-actions\
 		APP=${APP} APP_VERSION=${DATAPREP_VERSION} GIT_BRANCH=${GIT_BRANCH} \
 		ACTIONS="all-step2"\
 		REPOSITORY_BUCKET=${REPOSITORY_BUCKET} STORAGE_BUCKET=${STORAGE_BUCKET} STORAGE_ACCESS_KEY=${STORAGE_ACCESS_KEY} STORAGE_SECRET_KEY=${STORAGE_SECRET_KEY}\
-		$(if ${EXPECTED_DATA_VERSION},,DATA_VERSION_OVERRIDE=$$(cat ${DATA_TAG})) \
-		DECES_BACKEND_APP_VERSION=data-version BACKUP_METHOD=${BACKUP_METHOD} ${MAKEOVERRIDES}
+		DATA_VERSION_OVERRIDE=$$(cat ${DATA_TAG}) DECES_BACKEND_APP_VERSION=data-version BACKUP_METHOD=${BACKUP_METHOD} ${MAKEOVERRIDES}
 
 remote-clean:
 	@${MAKE} -C ${MONOREPO_TOOLS_PATH} remote-clean\
@@ -622,17 +510,13 @@ remote-clean-stale:
 		CLOUD_APP=deces-dataprep SCW_STALE_NAME_PREFIX=matchID-deces-dataprep- \
 		SCW_STALE_MAX_AGE_SECONDS=${SCW_STALE_MAX_AGE_SECONDS} ${MAKEOVERRIDES}
 
-# Allow the worker's validated runtime files after initial configuration.
 remote-all:
 	@if [ ! -f "no-remote" ];then\
 		set -e; \
 		cleanup() { ${MAKE} remote-clean ${MAKEOVERRIDES} || true; }; \
 		${MAKE} remote-clean-stale ${MAKEOVERRIDES}; \
 		trap cleanup EXIT; \
-		${MAKE} remote-config ${MAKEOVERRIDES} REMOTE_GIT_ALLOW_GENERATED_FILES=false; \
-		for step in remote-deploy remote-step1 remote-watch remote-step2; do\
-			${MAKE} "$$step" ${MAKEOVERRIDES} REMOTE_GIT_ALLOW_GENERATED_FILES=true; \
-		done; \
+		${MAKE} remote-config remote-deploy remote-step1 remote-watch remote-step2 ${MAKEOVERRIDES}; \
 		trap - EXIT; \
 		cleanup;\
 	fi
