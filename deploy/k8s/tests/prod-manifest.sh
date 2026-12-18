@@ -15,6 +15,16 @@ grep -Fq 'value: https://deces.matchid.io' "$rendered"
 grep -Fq 'name: deces-backend-secrets' "$rendered"
 grep -Fq 'secretName: deces-backend-userdb' "$rendered"
 grep -Fq 'mountPath: /run/secrets/deces-backend/userDB.json' "$rendered"
+awk '
+  /^---$/ { backend=0 }
+  /^  name: deces-backend$/ { backend=1 }
+  backend && $3 == "BACKEND_BULK_CAPTURE_DIR" { getline; dir+=($2 == "/var/run/matchid/bulk-capture") }
+  backend && $3 == "BACKEND_BULK_CAPTURE_RATIO" { getline; ratio+=($2 == "\"1\"") }
+  backend && $3 == "BACKEND_BULK_CAPTURE_ENVELOPE_BYTES" { getline; envelope+=($2 == "\"262144\"") }
+  backend && $2 == "mountPath:" && $3 == "/var/run/matchid/bulk-capture" { getline; mount+=($2 == "bulk-capture") }
+  backend && $1 == "sizeLimit:" && $2 == "64Mi" { getline; volume+=($2 == "bulk-capture") }
+  END { exit !(dir == 1 && ratio == 1 && envelope == 1 && mount == 1 && volume == 1) }
+' "$rendered" || { echo "Invalid production bulk capture window" >&2; exit 1; }
 grep -Fq 'k8s.scaleway.com/pool-name: matchid' "$rendered"
 grep -Fq 'name: matchid-log-forwarder' "$rendered"
 grep -Fq 'Path              /var/log/containers/*_matchid-prod_*.log' "$rendered"

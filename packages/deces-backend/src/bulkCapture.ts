@@ -7,6 +7,7 @@ import { bulkSearchFields } from './models/requestInput';
 import { classifySearchBody, engineLabel } from './searchAccessLog';
 
 export interface BulkCaptureOptions {
+  chunkId?: string;
   estimatedLineBreaks?: number;
   mappedFields?: string[];
   unmappedColumns?: number;
@@ -107,7 +108,11 @@ const counters = {
   eligible: 0, sampled: 0, busySkips: 0, oversizeDrops: 0, engineFailures: 0, representationFailures: 0,
   writesOk: 0, writeErrors: 0,
 };
-let busy = false;
+// At full sampling allow the three production chunk workers to overlap I/O.
+// Bound retained responses even if the filesystem stalls.
+const pendingLimit = ratio === 1 ? 6 : 1;
+let pending = 0;
+let writes = Promise.resolve();
 let statsDirty = false;
 let statsDue = false;
 
@@ -119,11 +124,11 @@ export const sampleBulkCapture = (selected?: boolean): boolean => {
   statsDirty = true;
   if (!(selected ?? selectBulkCapture())) return false;
   counters.sampled++;
-  if (busy) {
+  if (pending >= pendingLimit) {
     counters.busySkips++;
     return false;
   }
-  busy = true;
+  pending++;
   return true;
 };
 
@@ -135,16 +140,23 @@ export const recordBulkEngineFailure = (sampled: boolean): void => {
 };
 
 const releaseCapture = (): void => {
-  busy = false;
-  if (statsDue) void writeStats();
+  pending--;
+  if (!pending && statsDue) writeStats();
 };
 
-const writeStats = async (): Promise<void> => {
+const enqueue = (write: () => Promise<void>) => {
+  writes = writes.then(write).catch(() => {
+    counters.writeErrors++;
+    statsDirty = true;
+  }).finally(releaseCapture);
+};
+
+const writeStats = (): void => {
   statsDue = true;
-  if (busy) return;
+  if (pending) return;
   statsDue = false;
-  busy = true;
-  try {
+  pending++;
+  enqueue(async () => {
     if (statsDirty) {
       const line = JSON.stringify({v: 2, type: 'stats', at: new Date().toISOString(), series, ...counters}) + '\n';
       statsDirty = false;
@@ -156,15 +168,25 @@ const writeStats = async (): Promise<void> => {
       }
     }
     await storage.seal();
-  } catch {
-    counters.writeErrors++;
-    statsDirty = true;
-  } finally {
-    releaseCapture();
-  }
+  });
 };
 
-if (storage) setInterval(() => { void writeStats(); }, statsIntervalMs).unref();
+if (storage) setInterval(writeStats, statsIntervalMs).unref();
+
+export const recordBulkCompletion = (jobId: string, rows: number): void => {
+  if (!storage || ratio !== 1 || !/^[a-f0-9]{64}$/.test(jobId) || !rows) return;
+  if (pending >= pendingLimit) {
+    counters.busySkips++;
+    statsDirty = true;
+    return;
+  }
+  pending++;
+  const line = JSON.stringify({v: 2, type: 'jobEnd', at: new Date().toISOString(), jobId, rows}) + '\n';
+  enqueue(async () => {
+    await storage.append(line, Buffer.byteLength(line));
+    await storage.seal();
+  });
+};
 
 const parseQuery = (part: string): unknown => {
   try {
@@ -206,7 +228,8 @@ export const queueBulkCapture = (
     releaseCapture();
     return;
   }
-  const write = async () => {
+  enqueue(async () => {
+    await new Promise<void>(resolve => setImmediate(resolve).unref());
     try {
       const bodyBytes = encodedBodyBytes(body);
       if (bodyBytes >= envelopeBytes) {
@@ -220,8 +243,10 @@ export const queueBulkCapture = (
         return;
       }
       const requested = metadata?.();
+      const chunk = ratio === 1 && /^([a-f0-9]{64})-(\d{1,10})$/.exec(requested?.job.chunkId);
       const fields = JSON.stringify({
         v: 2, type: 'capture', at: new Date(at).toISOString(), items, engine: engineLabel, engineMs,
+        ...(chunk && {jobId: chunk[1], batch: Number(chunk[2])}),
         results: Array.from({length: items}, (_, index) => {
           const item = response.responses[index];
           const hits = item && 'hits' in item ? item.hits : undefined;
@@ -258,12 +283,8 @@ export const queueBulkCapture = (
       const line = fields.slice(0, -1) + ',"body":' + JSON.stringify(body) + '}\n';
       await storage.append(line, bytes);
       counters.writesOk++;
-    } catch {
-      counters.writeErrors++;
     } finally {
       statsDirty = true;
-      releaseCapture();
     }
-  };
-  setImmediate(() => { void write(); }).unref();
+  });
 };

@@ -1,12 +1,12 @@
 import { execFile, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { open, unlink } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, open, readFile, rename, unlink } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { debuglog, parseArgs, promisify } from 'node:util';
 
 const exec = promisify(execFile);
-const usage = 'Usage: node scripts/extract-bulk-capture.mjs --context CONTEXT [--pass-env NAME[,NAME]] [--delete] OUTPUT.ndjson';
+const usage = 'Usage: node scripts/extract-bulk-capture.mjs --context CONTEXT [--pass-env NAME[,NAME]] ([--delete] OUTPUT.ndjson | --incremental DIRECTORY)';
 const diagnosticMessage = 'Bulk capture export requires Node child process, stream and inspector diagnostics to be disabled.';
 const exportFailure = 'Bulk capture export failed or its verification did not pass.';
 const deleteFailure = 'Bulk capture deletion could not be confirmed. The verified export was retained.';
@@ -215,7 +215,7 @@ async function copySegment(args, file, segment, kubectlEnv) {
         if (entry?.v !== 2) throw new Error('Invalid record');
         if (entry.type === 'capture' && typeof entry.body === 'string') {
           captures++;
-        } else if (entry.type !== 'stats') {
+        } else if (entry.type !== 'stats' && entry.type !== 'jobEnd') {
           throw new Error('Invalid record');
         }
         records++;
@@ -274,6 +274,45 @@ async function exportSegments(output, snapshots, kubectlEnv) {
   }
 }
 
+// Publish only complete, verified segments. Repeated timer runs never need
+// to delete pod files or download an overlapping snapshot again.
+async function incremental(directory, snapshots, kubectlEnv) {
+  const dir = await open(directory, 'r');
+  let expiredSegments = 0;
+  try {
+    for (const {args, segments, expired} of snapshots) {
+      expiredSegments += expired;
+      for (const segment of segments) {
+        const target = join(directory, segment.sha256 + '.ndjson');
+        const existing = await lstat(target).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        if (existing) {
+          if (!existing.isFile() || (existing.mode & 0o777) !== 0o600 || existing.size !== segment.bytes ||
+              createHash('sha256').update(await readFile(target)).digest('hex') !== segment.sha256) {
+            throw new Error('Invalid local segment');
+          }
+          continue;
+        }
+        const temp = join(directory, randomUUID() + '.partial');
+        const result = await exportSegments(temp, [{args, segments: [segment], expired: 0}], kubectlEnv);
+        if (result.expiredSegments) {
+          expiredSegments++;
+          await unlink(temp);
+          continue;
+        }
+        await rename(temp, target);
+        await dir.sync();
+        console.log(`records=${result.records} captures=${result.captures} bytes=${result.bytes} sha256=${segment.sha256}`);
+      }
+    }
+  } finally {
+    await dir.close();
+  }
+  console.log(`expiredSegments=${expiredSegments}`);
+  if (expiredSegments) process.exitCode = 1;
+}
+
 async function main() {
   if (diagnosticsEnabled(debuglog)) {
     console.error(diagnosticMessage);
@@ -285,11 +324,14 @@ async function main() {
   let passEnv;
   try {
     const parsed = parseArgs({
-      options: {context: {type: 'string'}, delete: {type: 'boolean'}, 'pass-env': {type: 'string', multiple: true}},
+      options: {context: {type: 'string'}, delete: {type: 'boolean'}, incremental: {type: 'boolean'},
+        'pass-env': {type: 'string', multiple: true}},
       allowPositionals: true,
     });
     ({values} = parsed);
-    if (parsed.positionals.length !== 1 || !values.context) throw new Error('Invalid arguments');
+    if (parsed.positionals.length !== 1 || !values.context || (values.incremental && values.delete)) {
+      throw new Error('Invalid arguments');
+    }
     passEnv = values['pass-env']?.flatMap(list => list.split(',')) ?? [];
     if (passEnv.some(name => !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name))) throw new Error('Invalid environment name');
     [output] = parsed.positionals;
@@ -321,6 +363,10 @@ async function main() {
         throw new Error('Invalid segment list');
       }
       snapshots.push({args, segments, expired});
+    }
+    if (values.incremental) {
+      await incremental(output, snapshots, kubectlEnv);
+      return;
     }
     const result = await exportSegments(output, snapshots, kubectlEnv);
     exported = result.exported;

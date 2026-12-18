@@ -64,15 +64,16 @@ removes the `emptyDir`. If the backend process restarts inside the pod, it
 discards the previous process's unfinished segment. Use a directory owned by
 one backend process.
 
-The CSV producer selects envelopes before collecting capture metadata. A busy
-worker skips a selected envelope when another capture or stats write is pending.
+The CSV producer selects envelopes before collecting capture metadata. At
+ratio 1 the process allows six pending operations and serializes disk writes.
+Lower ratios allow one. A full queue skips the selected envelope.
 For a selected array, the worker uses the Elasticsearch client's serializer
 once and supplies the resulting NDJSON to both the client and capture. Supplied
 NDJSON strings stay byte-exact. The worker checks the encoded size before
 assembling the record. Write failures and oversized samples leave the matching
 response unaffected.
 
-Version 2 NDJSON has two record types.
+Version 2 NDJSON has three record types.
 
 - `capture` stores the exact NDJSON request in `body`, the UTC completion time,
   engine label, engine call wall time, item count, and per-item took and status.
@@ -84,7 +85,11 @@ Version 2 NDJSON has two record types.
   or death age uses a `filtered.*` shape. The upload's `estimatedLineBreaks`
   includes header and quoted-field line breaks and counts CR and LF separately.
   It is unsuitable for exact job-size comparisons. Older queued chunks may lack
-  some options.
+  some options. At ratio 1, current CSV chunks include the hashed BullMQ
+  parent `jobId` and zero-based `batch` on the capture record.
+- `jobEnd` records that hash and the exact number of input `rows` after a
+  nonempty CSV pipeline succeeds at ratio 1. A missing marker or a gap in
+  the batches prevents verification, including for multiples of 50.
 - `stats` holds cumulative, content-free counts per process series. It records
   eligible envelopes, probability-selected samples, busy skips, oversize drops,
   engine failures, representation failures, successful capture writes and
@@ -131,6 +136,15 @@ non-secret selectors such as a cloud profile in the kubeconfig user's
 environment, pass their names explicitly with `--pass-env NAME[,NAME]`.
 For example, `--pass-env AWS_PROFILE` forwards the current `AWS_PROFILE` to
 kubectl and its credential plugin during discovery and export. Use names only.
+
+For the temporary production window, run `bash scripts/export-bulk-window.sh "$KUBE_CONTEXT"`
+every 10 seconds on the designated workstation. It uses `--incremental` to
+publish verified mode-0600 segments by SHA-256 in the private directory.
+Repeated reads skip matching files. There is no remote deletion. Run
+`bash scripts/export-bulk-window.sh --check` locally to verify digests,
+batch continuity and row totals. Exit 0 indicates at least one complete job,
+2 means none yet and 1 indicates an error. Only counts, bytes and hashes
+are printed. Keep the workstation awake and monitor export failures.
 
 Capture bodies and exports contain personal data. Restrict access to backend
 pod execution and workstation exports. Production manifests forward application
