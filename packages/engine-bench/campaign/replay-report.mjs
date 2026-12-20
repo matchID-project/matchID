@@ -868,19 +868,32 @@ export function assertNoForbiddenFields(obj, path = '', keyName = '') {
 }
 
 // Normalize and validate value-free indexing metrics from AMEND2 builders.
+function sanitizeIndexSettings(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const allowed = new Set(['refresh_interval', 'number_of_replicas', 'translog.durability', 'queries.cache.enabled']);
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!allowed.has(k)) continue;
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 function sanitizeIndexingEntry(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const pickNum = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const pickStr = (v) => (typeof v === 'string' ? v : null);
   return {
-    slot: typeof raw.slot === 'string' ? raw.slot : null,
-    engine: typeof raw.engine === 'string' ? raw.engine : null,
-    image: typeof raw.image === 'string' ? raw.image : null,
+    slot: pickStr(raw.slot),
+    engine: pickStr(raw.engine),
+    image: pickStr(raw.image),
     ok: typeof raw.ok === 'boolean' ? raw.ok : null,
     docs: pickNum(raw.docs),
     expected: pickNum(raw.expected),
     wall_s: pickNum(raw.wall_s),
     docs_per_s: pickNum(raw.docs_per_s),
     refresh_s: pickNum(raw.refresh_s),
+    restore_settings_s: pickNum(raw.restore_settings_s),
     cpu_s: pickNum(raw.cpu_s),
     cpu_s_per_doc: pickNum(raw.cpu_s_per_doc),
     rss_peak_bytes: pickNum(raw.rss_peak_bytes ?? raw.memory_peak_bytes),
@@ -890,6 +903,18 @@ function sanitizeIndexingEntry(raw) {
     errors: pickNum(raw.errors),
     item_errors: pickNum(raw.item_errors),
     hard_failures: pickNum(raw.hard_failures),
+    workers: pickNum(raw.workers),
+    concurrency: pickNum(raw.concurrency),
+    docs_per_request: pickNum(raw.docs_per_request),
+    max_bytes_per_request: pickNum(raw.max_bytes_per_request),
+    loader_mode: pickStr(raw.loader_mode),
+    container_memory: pickStr(raw.container_memory),
+    container_cpus: pickStr(raw.container_cpus),
+    es_heap: pickStr(raw.es_heap),
+    host_cpus: pickNum(raw.host_cpus),
+    host_mem_mib: pickNum(raw.host_mem_mib),
+    load_settings: sanitizeIndexSettings(raw.load_settings),
+    restored_settings: sanitizeIndexSettings(raw.restored_settings),
     oom_kill: pickNum(raw.oom_kill),
     docker_oom_killed: typeof raw.docker_oom_killed === 'boolean' ? raw.docker_oom_killed : null,
   };
@@ -1314,6 +1339,22 @@ export function renderMarkdown(summary) {
       lines.push(`| ${eng} | ${s.docs ?? '-'} | ${s.wall_s ?? '-'} | ${s.docs_per_s ?? '-'} | ${s.cpu_s_per_doc ?? '-'} | ${mib(s.rss_peak_bytes)} | ${mib(s.index_disk_bytes)} | ${s.snapshot_wall_s ?? '-'} | ${mib(s.snapshot_bytes)} | ${s.errors ?? '-'} |`);
     }
     lines.push('');
+    const hasLoaderMeta = Object.values(summary.indexing.engines).some(
+      (s) => s.workers !== null || s.concurrency !== null || s.docs_per_request !== null || s.container_memory !== null,
+    );
+    if (hasLoaderMeta) {
+      lines.push('| Engine | Loader | CPUs | Memory | Heap | Load Settings | Restored Settings |');
+      lines.push('|--------|--------|------|--------|------|---------------|-------------------|');
+      for (const [eng, s] of Object.entries(summary.indexing.engines)) {
+        const loader = (s.workers !== null || s.concurrency !== null || s.docs_per_request !== null)
+          ? `${s.workers ?? '-'}w x ${s.concurrency ?? '-'} x ${s.docs_per_request ?? '-'}`
+          : '-';
+        const loadS = s.load_settings ? JSON.stringify(s.load_settings) : '-';
+        const restS = s.restored_settings ? JSON.stringify(s.restored_settings) : '-';
+        lines.push(`| ${eng} | ${loader} | ${s.container_cpus ?? '-'} | ${s.container_memory ?? '-'} | ${s.es_heap ?? '-'} | \`${loadS}\` | \`${restS}\` |`);
+      }
+      lines.push('');
+    }
     const d = summary.indexing.candidateVsBaselineDeltaPct;
     if (d) {
       lines.push('### Indexing G5-style delta (surch-candidate vs surch-baseline, %)');

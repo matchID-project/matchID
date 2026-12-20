@@ -1963,10 +1963,18 @@ ingest_engine() {
   if { [ "${RUN_H:-0}" = 1 ] || [ "${RUN_I:-0}" = 1 ] || [ "${RUN_J:-0}" = 1 ]; } && [ "$side" = es ]; then
     settings='{"refresh_interval":"30s","number_of_replicas":0,"queries.cache.enabled":false}'
   fi
-  log "ingestion $side seule (profil $CONCURRENCY × $DOCS, --ingest-order sequential)"
+  if [ -n "${INGEST_SETTINGS_OVERRIDE:-}" ]; then
+    settings=$INGEST_SETTINGS_OVERRIDE
+  fi
+  local -a extra_args=()
+  [ -n "${INGEST_WORKERS:-}" ] && extra_args+=(--workers "$INGEST_WORKERS")
+  [ -n "${INGEST_MAX_BYTES:-}" ] && extra_args+=(--max-bytes "$INGEST_MAX_BYTES")
+  [ -n "${INGEST_RESTORE_SETTINGS:-}" ] && extra_args+=(--restore-settings "$INGEST_RESTORE_SETTINGS")
+  log "ingestion $side seule (profil ${INGEST_WORKERS:-1}w x $CONCURRENCY x $DOCS, --ingest-order sequential)"
   timeout "$T_INGEST" node "$B/bulk.mjs" --url "$url" --index "$INDEX" --corpus "$CORPUS_ZST" \
       --docs "$DOCS" --concurrency "$CONCURRENCY" --mapping "$MAPPING" \
       --settings "$settings" \
+      "${extra_args[@]}" \
       --ingest-order sequential \
       --expect "$EXPECT_COUNT" --recreate --out "$OUT/bulk-$side.json" \
     || log "ingestion $side : compte non conforme (voir bulk-$side.json)"

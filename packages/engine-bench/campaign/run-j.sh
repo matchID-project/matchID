@@ -73,6 +73,12 @@ M_SNAP_NAME_PREFIX=${M_SNAP_NAME_PREFIX:-snap}
 M_BUILD_MEM=${M_BUILD_MEM:-}
 M_BUILD_ES_HEAP=${M_BUILD_ES_HEAP:-}
 M_BUILD_CPUS=${M_BUILD_CPUS:-}
+M_BUILD_WORKERS=${M_BUILD_WORKERS:-}
+M_BUILD_CONCURRENCY=${M_BUILD_CONCURRENCY:-}
+M_BUILD_DOCS=${M_BUILD_DOCS:-}
+M_BUILD_MAX_BYTES=${M_BUILD_MAX_BYTES:-}
+M_BUILD_ES_LOAD_SETTINGS=${M_BUILD_ES_LOAD_SETTINGS:-}
+M_BUILD_ES_RESTORE_SETTINGS=${M_BUILD_ES_RESTORE_SETTINGS:-}
 M_SALT_FILE=
 M_ABORT_WATCH_PID=
 M_TMP_ROOT=
@@ -1208,6 +1214,67 @@ m_export_hashes_zst() {
   log "exported value-free keyed hashes: $dest ($(stat -c %s "$dest") bytes)"
 }
 
+m_compute_build_resources() {
+  # Size builder containers to the whole VM (mirroring ops dataprep on PRO2-L,
+  # dataprep-monthly.yml:39-50, with ES heap capped at 31g for compressed OOPs).
+  # Serving slots (m_serve_slot / m_g1_slot) remain strictly on prod caps.
+  local host_cpus host_mem_mib os_margin_mib mem_mib heap_mib
+  host_cpus=${M_HOST_CPUS:-$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
+  host_mem_mib=${M_HOST_MEM_MIB:-$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 16384)}
+  [[ "$host_cpus" =~ ^[1-9][0-9]*$ ]] || host_cpus=4
+  [[ "$host_mem_mib" =~ ^[1-9][0-9]*$ ]] || host_mem_mib=16384
+
+  if [ "$host_mem_mib" -ge 32768 ]; then
+    os_margin_mib=$(( host_mem_mib / 10 ))
+    [ "$os_margin_mib" -lt 8192 ] && os_margin_mib=8192
+  else
+    os_margin_mib=$(( host_mem_mib / 4 ))
+    [ "$os_margin_mib" -lt 2048 ] && os_margin_mib=2048
+  fi
+  mem_mib=$(( host_mem_mib - os_margin_mib ))
+  [ "$mem_mib" -lt 1024 ] && mem_mib=1024
+
+  # ES heap: half of VM RAM like ops dataprep (62000m on 125 GiB), capped at 31g (31744m).
+  heap_mib=$(( host_mem_mib / 2 ))
+  [ "$heap_mib" -gt 31744 ] && heap_mib=31744
+  if [ "$mem_mib" -gt 2560 ]; then
+    local max_heap_in_mem=$(( mem_mib - 2048 ))
+    [ "$heap_mib" -gt "$max_heap_in_mem" ] && heap_mib=$max_heap_in_mem
+  else
+    heap_mib=$(( mem_mib / 2 ))
+  fi
+  [ "$heap_mib" -lt 512 ] && heap_mib=512
+
+  local eff_cpus=${M_BUILD_CPUS:-$host_cpus}
+  local eff_mem=${M_BUILD_MEM:-${mem_mib}m}
+  local eff_heap=${M_BUILD_ES_HEAP:-${heap_mib}m}
+  # Dataprep ratio: 32 vCPU -> 30 ES threads (dataprep-monthly.yml:47), 16 vCPU -> 14 (cd.yml:417).
+  local default_conc=$(( host_cpus - 2 ))
+  [ "$default_conc" -lt 2 ] && default_conc=2
+  [ "$default_conc" -gt 30 ] && default_conc=30
+  local eff_conc=${M_BUILD_CONCURRENCY:-$default_conc}
+  local default_workers=$(( eff_conc / 4 ))
+  [ "$default_workers" -lt 1 ] && default_workers=1
+  [ "$default_workers" -gt 8 ] && default_workers=8
+  local eff_workers=${M_BUILD_WORKERS:-$default_workers}
+  local eff_docs=${M_BUILD_DOCS:-5000}
+  # Keep batches safely under surch's 16 MiB BULK_BODY_LIMIT_BYTES (surch-api/src/lib.rs:51).
+  local eff_max_bytes=${M_BUILD_MAX_BYTES:-12582912}
+
+  M_EFF_HOST_CPUS=$host_cpus
+  M_EFF_HOST_MEM_MIB=$host_mem_mib
+  M_EFF_BUILD_CPUS=$eff_cpus
+  M_EFF_BUILD_MEM=$eff_mem
+  M_EFF_BUILD_ES_HEAP=$eff_heap
+  M_EFF_BUILD_CONCURRENCY=$eff_conc
+  M_EFF_BUILD_WORKERS=$eff_workers
+  M_EFF_BUILD_DOCS=$eff_docs
+  M_EFF_BUILD_MAX_BYTES=$eff_max_bytes
+  M_EFF_ES_LOAD_SETTINGS=${M_BUILD_ES_LOAD_SETTINGS:-'{"refresh_interval":"-1","number_of_replicas":0,"translog.durability":"async","queries.cache.enabled":false}'}
+  M_EFF_ES_RESTORE_SETTINGS=${M_BUILD_ES_RESTORE_SETTINGS:-'{"refresh_interval":"30s","number_of_replicas":0,"translog.durability":"request"}'}
+  M_EFF_SURCH_LOAD_SETTINGS='{"refresh_interval":"30s","number_of_replicas":0}'
+}
+
 m_build_one_engine() {
   local label=$1 kind=$2 image_override=${3:-}
   local name vol port cpuset snap_subdir snap_name base_path
@@ -1215,6 +1282,18 @@ m_build_one_engine() {
   local cpu0=null cpu1=null cpu_s=null cpu_s_per_doc=null cg_json disk_bytes=null
   local bulk_file bulk_ok=false docs=null docs_s=null wall_s=null refresh_s=null item_err=null hard_fail=null errs=null
   local snap_wall_s=null snap_bytes=null img_tag
+  local eff_load_settings eff_restore_settings="" eff_heap_json=null
+  local loader_mode=single-thread restore_settings_s=null
+
+  m_compute_build_resources
+  if [ "$kind" = es ]; then
+    eff_load_settings=$M_EFF_ES_LOAD_SETTINGS
+    eff_restore_settings=$M_EFF_ES_RESTORE_SETTINGS
+    eff_heap_json=$(jq -nc --arg h "$M_EFF_BUILD_ES_HEAP" '$h')
+  else
+    eff_load_settings=$M_EFF_SURCH_LOAD_SETTINGS
+    eff_restore_settings=""
+  fi
 
   snap_subdir=$(m_engine_snap_subdir "$label")
   snap_name="${M_SNAP_NAME_PREFIX}-${snap_subdir}"
@@ -1236,27 +1315,26 @@ m_build_one_engine() {
   fi
 
   if [ "$DRY" = "1" ]; then
-    log "DRY m_build_one_engine: slot=${M_SLOT:-?} engine=$label ($img_tag) ingest -> snapshot s3://.../$S3_PREFIX/$base_path ($snap_name) -> snap/parts/${M_SLOT:-$label}.json"
+    log "DRY m_build_one_engine: slot=${M_SLOT:-?} engine=$label ($img_tag) cpus=$M_EFF_BUILD_CPUS mem=$M_EFF_BUILD_MEM heap=$([ "$kind" = es ] && echo "$M_EFF_BUILD_ES_HEAP" || echo n/a) loader=${M_EFF_BUILD_WORKERS}wx${M_EFF_BUILD_CONCURRENCY}x${M_EFF_BUILD_DOCS}(maxB=$M_EFF_BUILD_MAX_BYTES) ingest -> snapshot s3://.../$S3_PREFIX/$base_path ($snap_name) -> snap/parts/${M_SLOT:-$label}.json"
     SURCH_IMAGE=$saved_surch_image; SURCH_VOLUME=$saved_surch_volume
     return 0
   fi
 
   stop_all_engines
-  local -a build_limits=()
-  [ -n "${M_BUILD_CPUS:-}" ] && build_limits+=(--cpus="$M_BUILD_CPUS")
+  local -a build_limits=(--cpus="$M_EFF_BUILD_CPUS")
 
   if [ "$kind" = es ]; then
     es_prepare_s3_keystore "${ES_NAME}-config"
     docker volume create "$vol" >/dev/null
     transition_begin start "$name" "build-$label"
-    es_docker_run "${M_BUILD_MEM:-$MEM_ENGINE}" "${M_BUILD_ES_HEAP:-$ES_HEAP}" "${build_limits[@]}"
+    es_docker_run "$M_EFF_BUILD_MEM" "$M_EFF_BUILD_ES_HEAP" "${build_limits[@]}"
     wait_http "$ES_URL" "$name" 300
     transition_end start "$name"
   else
     prepare_surch_volume "$vol"
     m_surch_strip_memory_limit_env
     transition_begin start "$name" "build-$label"
-    surch_docker_run "$name" "$vol" "$port" "$cpuset" "${M_BUILD_MEM:-$MEM_ENGINE}" "${build_limits[@]}"
+    surch_docker_run "$name" "$vol" "$port" "$cpuset" "$M_EFF_BUILD_MEM" "${build_limits[@]}"
     wait_http "http://127.0.0.1:$port" "$name" 300
     transition_end start "$name"
     c_index_state "build-$label" "$name" fresh
@@ -1264,11 +1342,21 @@ m_build_one_engine() {
 
   cpu0=$(m_read_cgroup_cpu_usec "$name")
   if [ "$kind" = es ]; then
-    ingest_engine es "$ES_URL"
+    DOCS="$M_EFF_BUILD_DOCS" CONCURRENCY="$M_EFF_BUILD_CONCURRENCY" \
+      INGEST_WORKERS="$M_EFF_BUILD_WORKERS" INGEST_MAX_BYTES="$M_EFF_BUILD_MAX_BYTES" \
+      INGEST_SETTINGS_OVERRIDE="$eff_load_settings" \
+      INGEST_RESTORE_SETTINGS="$eff_restore_settings" \
+      ingest_engine es "$ES_URL"
     bulk_file=$OUT/bulk-es.json
+    # Flush translog and segments cleanly after restoring serving settings, before snapshot freeze.
+    timeout 300 curl -fsS -XPOST "$ES_URL/$INDEX/_flush" >/dev/null || log "WARNING: ES _flush returned non-zero before snapshot"
     record_count es "build-$label" "$ES_URL" "$INDEX"
   else
-    ingest_engine surch "http://127.0.0.1:$port"
+    DOCS="$M_EFF_BUILD_DOCS" CONCURRENCY="$M_EFF_BUILD_CONCURRENCY" \
+      INGEST_WORKERS="$M_EFF_BUILD_WORKERS" INGEST_MAX_BYTES="$M_EFF_BUILD_MAX_BYTES" \
+      INGEST_SETTINGS_OVERRIDE="$eff_load_settings" \
+      INGEST_RESTORE_SETTINGS="" \
+      ingest_engine surch "http://127.0.0.1:$port"
     [ -f "$OUT/bulk-surch.json" ] && mv -f -- "$OUT/bulk-surch.json" "$OUT/bulk-$label.json"
     bulk_file=$OUT/bulk-$label.json
     record_count surch "build-$label" "http://127.0.0.1:$port" "$INDEX"
@@ -1277,12 +1365,20 @@ m_build_one_engine() {
   cg_json=$(j_read_cgroup_mem "$name")
   disk_bytes=$(m_index_disk_bytes "$name" "$kind")
 
+  local load_settings_json restored_settings_json=null
+  load_settings_json=$(jq -c '.' <<< "$eff_load_settings" 2>/dev/null || echo 'null')
+  if [ -n "$eff_restore_settings" ]; then
+    restored_settings_json=$(jq -c '.' <<< "$eff_restore_settings" 2>/dev/null || echo 'null')
+  fi
+
   if [ -s "$bulk_file" ]; then
     bulk_ok=$(jq -r '.ok // false' "$bulk_file" 2>/dev/null || echo false)
     docs=$(jq -c '.docs // null' "$bulk_file" 2>/dev/null || echo null)
     docs_s=$(jq -c '.docs_per_s // null' "$bulk_file" 2>/dev/null || echo null)
     wall_s=$(jq -c '.wall_s // null' "$bulk_file" 2>/dev/null || echo null)
     refresh_s=$(jq -c '.refresh_s // null' "$bulk_file" 2>/dev/null || echo null)
+    restore_settings_s=$(jq -c '.restore_settings_s // null' "$bulk_file" 2>/dev/null || echo null)
+    loader_mode=$(jq -r '.loader_mode // "single-thread"' "$bulk_file" 2>/dev/null || echo single-thread)
     item_err=$(jq -c '.item_errors // 0' "$bulk_file" 2>/dev/null || echo 0)
     hard_fail=$(jq -c '.hard_failures // 0' "$bulk_file" 2>/dev/null || echo 0)
     errs=$(( ${item_err:-0} + ${hard_fail:-0} ))
@@ -1316,12 +1412,26 @@ m_build_one_engine() {
     --argjson disk_bytes "$disk_bytes" --argjson snap_wall_s "$snap_wall_s" \
     --argjson snap_bytes "$snap_bytes" --argjson errs "${errs:-null}" \
     --argjson item_err "${item_err:-null}" --argjson hard_fail "${hard_fail:-null}" \
+    --argjson workers "$M_EFF_BUILD_WORKERS" --argjson concurrency "$M_EFF_BUILD_CONCURRENCY" \
+    --argjson docs_per_request "$M_EFF_BUILD_DOCS" --argjson max_bytes_per_request "$M_EFF_BUILD_MAX_BYTES" \
+    --arg loader_mode "$loader_mode" \
+    --arg container_memory "$M_EFF_BUILD_MEM" --arg container_cpus "$M_EFF_BUILD_CPUS" \
+    --argjson es_heap "$eff_heap_json" \
+    --argjson host_cpus "$M_EFF_HOST_CPUS" --argjson host_mem_mib "$M_EFF_HOST_MEM_MIB" \
+    --argjson load_settings "$load_settings_json" --argjson restored_settings "$restored_settings_json" \
+    --argjson restore_settings_s "$restore_settings_s" \
     --argjson cg "$cg_json" \
     '{schema:"campaign-v1/indexing", slot:$slot, engine:$engine, image:$image, ok:$ok,
       docs:$docs, expected:$expected, wall_s:$wall_s, docs_per_s:$docs_per_s, refresh_s:$refresh_s,
       cpu_s:$cpu_s, cpu_s_per_doc:$cpu_s_per_doc, index_disk_bytes:$disk_bytes,
       snapshot_wall_s:$snap_wall_s, snapshot_bytes:$snap_bytes,
-      errors:$errs, item_errors:$item_err, hard_failures:$hard_fail} + $cg' \
+      errors:$errs, item_errors:$item_err, hard_failures:$hard_fail,
+      workers:$workers, concurrency:$concurrency, docs_per_request:$docs_per_request,
+      max_bytes_per_request:$max_bytes_per_request, loader_mode:$loader_mode,
+      container_memory:$container_memory, container_cpus:$container_cpus, es_heap:$es_heap,
+      host_cpus:$host_cpus, host_mem_mib:$host_mem_mib,
+      load_settings:$load_settings, restored_settings:$restored_settings,
+      restore_settings_s:$restore_settings_s} + $cg' \
     > "$OUT/indexing-$label.json"
 
   local part_file="$OUT/snap-manifest-part.json"

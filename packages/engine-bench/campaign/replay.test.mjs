@@ -2277,6 +2277,12 @@ test('INTEG report: G2/G2s print n per route (pass+n/a), ABBA 4 separate files, 
       docs: 10000, expected: 10000, wall_s: 20, docs_per_s: 500, cpu_s: 40, cpu_s_per_doc: 0.004,
       rss_peak_bytes: 2 * 1024 * 1024 * 1024, index_disk_bytes: 500 * 1024 * 1024,
       snapshot_wall_s: 10, snapshot_bytes: 400 * 1024 * 1024, errors: 0,
+      workers: 7, concurrency: 30, docs_per_request: 5000, max_bytes_per_request: 12582912,
+      loader_mode: 'parallel-workers', container_memory: '115200m', container_cpus: '32', es_heap: '31744m',
+      host_cpus: 32, host_mem_mib: 128000,
+      load_settings: { refresh_interval: '-1', number_of_replicas: 0, 'translog.durability': 'async', forbidden_key: 'DROPME' },
+      restored_settings: { refresh_interval: '30s', number_of_replicas: 0, 'translog.durability': 'request' },
+      restore_settings_s: 0.2,
     }));
     await writeFile(join(idxDir, 'indexing-cand.json'), JSON.stringify({
       schema: 'campaign-v1/indexing', slot: 'm-build-cand', engine: 'surch-candidate', ok: true,
@@ -2336,10 +2342,29 @@ test('INTEG report: G2/G2s print n per route (pass+n/a), ABBA 4 separate files, 
     assert.match(md, /## G5 same-VM ABBA detail/);
     // steal emitted even when candidate stealPct is null.
     assert.equal(summary.gates.G5.crossVm.steal.S1.baseline, 0.75);
-    // Indexing section present in both JSON and MD.
+    // Indexing section present in both JSON and MD, with loader/container/settings metadata.
     assert.equal(summary.indexing.reportOnly, true);
     assert.equal(summary.indexing.candidateVsBaselineDeltaPct.cpu_s_per_doc_pct, 5);
+    assert.equal(summary.indexing.engines.es.workers, 7);
+    assert.equal(summary.indexing.engines.es.concurrency, 30);
+    assert.equal(summary.indexing.engines.es.docs_per_request, 5000);
+    assert.equal(summary.indexing.engines.es.container_memory, '115200m');
+    assert.equal(summary.indexing.engines.es.container_cpus, '32');
+    assert.equal(summary.indexing.engines.es.es_heap, '31744m');
+    assert.deepEqual(summary.indexing.engines.es.load_settings, {
+      refresh_interval: '-1',
+      number_of_replicas: 0,
+      'translog.durability': 'async',
+    });
+    assert.deepEqual(summary.indexing.engines.es.restored_settings, {
+      refresh_interval: '30s',
+      number_of_replicas: 0,
+      'translog.durability': 'request',
+    });
+    assert.equal(md.includes('DROPME'), false);
     assert.match(md, /## Indexing \(report only/);
+    assert.match(md, /7w x 30 x 5000/);
+    assert.match(md, /115200m/);
     assert.match(md, /surch-candidate/);
     assert.match(md, /### Indexing G5-style delta/);
 
