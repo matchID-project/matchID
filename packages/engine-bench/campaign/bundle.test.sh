@@ -887,10 +887,125 @@ if (
   ! (RUN_MAX_BUILD_M=2000 m_fleet_budget_check) 2>/dev/null
   # Raising RUN_MAX_M resolves an oversized S2 plan
   (RUN_MAX_M=3000 M_S2_S=900 m_fleet_budget_check)
+  # Default zone is fr-par-1; BENCH_ZONE=fr-par-2 overrides top-level and per-slot zone and flips fallback_zones
+  jq -e '.zone == "fr-par-1" and .fallback_zones == ["fr-par-2", "fr-par-3"] and all(.slots[]; .zone == "fr-par-1")' "$BUNDLE/collector-m-fleet.json" >/dev/null
+  BENCH_ZONE=fr-par-2 write_m_fleet_collector
+  jq -e '.zone == "fr-par-2" and .fallback_zones == ["fr-par-1", "fr-par-3"] and all(.slots[]; .zone == "fr-par-2")' "$BUNDLE/collector-m-fleet.json" >/dev/null
 ) > "$W/m-fleet.log" 2>&1; then
   ok "Run M Fleet (lot 4 + F4): all 8 user-data-m-*.sh generated, scanned, explicit budgets exported, collector-m-fleet.json and fail-fast budget checks verified"
 else
   fail "Run M Fleet (lot 4) failed ($(cat "$W/m-fleet.log"))"
+fi
+
+# ---- Run M top-level flow regression (no call-before-def, BENCH_ZONE) ------
+log "Run M top-level flow: real bundle.sh invocation with RUN_J_VARIANT=m and BENCH_ZONE=fr-par-2"
+M_CFG=sha256:4ef0d0984a26a19f4782b40c85c583bd79d494c9c8289aef9e8cccf1645cd52d
+M_BASE_CFG=sha256:5c3b6dd37e3cba187fd2c6a72d45213244dea1e9176655d0fc3228ece1bd11de
+M_CAND_DIGEST=sha256:17a166264571d839468fa0dd78e08ee2895d79ca57049185bc3f448c411dd63f
+M_CAND_COMMIT=30c85e8fe99483f1e5d67a8ea28703b84826fecf
+M_CAND_TAG=campaign-v1/surch:sha-30c85e8
+M_BASE_DIGEST=sha256:b5aacb78363de4e66c949b3e6f1591d7b91b16e9751134f16f3f5715b5bb14d9
+M_BASE_COMMIT=6f21b856f8303b0fe43ea3657022e32629977cb7
+M_BASE_TAG=campaign-v1/surch:sha-6f21b85
+
+# 1. Invalid BENCH_ZONE rejected before any work.
+if BENCH_ZONE=invalid-zone BUNDLE="$W2/bundle-m-badzone" timeout 60 "$BUNDLE_SH" \
+   --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/run-m-badzone.log" 2>&1; then
+  fail "bundle.sh accepted invalid BENCH_ZONE"
+else
+  grep -q 'invalid BENCH_ZONE: invalid-zone' "$W2/run-m-badzone.log" \
+    && ok "bundle.sh rejects invalid BENCH_ZONE" \
+    || fail "unexpected failure for invalid BENCH_ZONE ($(cat "$W2/run-m-badzone.log"))"
+fi
+
+# 2. Top-level RUN_J_VARIANT=m invokes m_fleet_budget_check directly (must fail on budget, never rc 127).
+RUN_J_VARIANT=m M_SURCH_CONFIG="$M_CFG" RUN_MAX_M=1800 BUNDLE="$W2/bundle-m-lowmax" \
+  timeout 60 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload \
+  > "$W2/run-m-lowmax.log" 2>&1
+rc_ml=$?
+if [ "$rc_ml" -eq 1 ] && grep -q 'Run M fleet budget insufficient' "$W2/run-m-lowmax.log" \
+   && ! grep -qE 'commande introuvable|command not found' "$W2/run-m-lowmax.log"; then
+  ok "top-level RUN_J_VARIANT=m invokes m_fleet_budget_check (fails on low budget, not rc 127)"
+else
+  fail "top-level RUN_J_VARIANT=m budget check failed unexpectedly (rc=$rc_ml: $(cat "$W2/run-m-lowmax.log"))"
+fi
+
+# 3. Real top-level Run M bundle build with stub docker and BENCH_ZONE=fr-par-2.
+mkdir -p "$W2/cale-m"
+# Compute real SHA256 of two minimal OCI configs so real image-digests.mjs validates them cleanly.
+M_CAND_CFG_JSON='{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":["sha256:d1m"]}}'
+M_BASE_CFG_JSON='{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":["sha256:d1l"]}}'
+M_REAL_CAND_CFG=sha256:$(printf '%s' "$M_CAND_CFG_JSON" | sha256sum | cut -d' ' -f1)
+cat > "$W2/cale-m/docker" <<'CALE'
+#!/usr/bin/env bash
+dernier=${@: -1}
+case "$1 $2" in
+  "image inspect")
+    if [[ "$*" == *org.opencontainers.image.revision* ]]; then
+      case "$dernier" in
+        *30c85e8*|*17a16626*) printf '%s\n' "$M_CAND_COMMIT" ;;
+        *6f21b85*|*b5aacb78*) printf '%s\n' "$M_BASE_COMMIT" ;;
+        *) exit 1 ;;
+      esac
+    elif [[ "$*" == *RepoDigests* ]]; then
+      printf '%s\n' "$dernier"
+    else
+      case "$dernier" in
+        *30c85e8*|*17a16626*) printf '%s\n' "$M_STUB_CAND_CFG" ;;
+        *6f21b85*|*b5aacb78*) printf '%s\n' "$M_STUB_BASE_CFG" ;;
+        *) exit 1 ;;
+      esac
+    fi
+    exit 0 ;;
+  "tag "*) exit 0 ;;
+  "version --format") printf '1.48\n'; exit 0 ;;
+  "save --platform")
+    out=$5; d=$(dirname "$out")/.cale-save-m; rm -rf "$d"; mkdir -p "$d/blobs/sha256"
+    case "$dernier" in
+      *30c85e8*) cfg='{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":["sha256:d1m"]}}' ;;
+      *6f21b85*) cfg='{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":["sha256:d1l"]}}' ;;
+      *) exit 1 ;;
+    esac
+    ch=$(printf '%s' "$cfg" | sha256sum | cut -d' ' -f1); printf '%s' "$cfg" > "$d/blobs/sha256/$ch"
+    man=$(printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:%s","size":%d},"layers":[]}' "$ch" "${#cfg}")
+    mh=$(printf '%s' "$man" | sha256sum | cut -d' ' -f1); printf '%s' "$man" > "$d/blobs/sha256/$mh"
+    printf '{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:%s","size":%d,"platform":{"architecture":"amd64","os":"linux"}}]}' "$mh" "${#man}" > "$d/index.json"
+    printf '[{"Config":"blobs/sha256/%s","RepoTags":["%s"],"Layers":[]}]' "$ch" "$dernier" > "$d/manifest.json"
+    tar -C "$d" -cf "$out" index.json manifest.json blobs && rm -rf "$d"
+    exit 0 ;;
+esac
+exit 1
+CALE
+chmod 755 "$W2/cale-m/docker"
+# Run top-level bundle.sh with RUN_J_VARIANT=m and BENCH_ZONE=fr-par-2 through the baseline-config gate,
+# AND run with a patched copy of bundle.sh (only the baseline config hash swapped to match the stub OCI tar)
+# so the full top-level path runs end-to-end including manifest, 8 user-datas, collector-m*.json, secret scan, and manifest-verify.
+M_REAL_BASE_CFG=sha256:$(printf '%s' "$M_BASE_CFG_JSON" | sha256sum | cut -d' ' -f1)
+MATCHID_ROOT=$(cd -- "$B/../../.." && pwd)
+sed -e "s/$M_BASE_CFG/$M_REAL_BASE_CFG/" \
+    -e "s|^B=\$(cd -- .*|B=$B|" \
+    -e "s|^MATCHID_SRC=\$(cd -- .*|MATCHID_SRC=$MATCHID_ROOT|" \
+    "$BUNDLE_SH" > "$W2/bundle-m-test.sh"
+chmod 755 "$W2/bundle-m-test.sh"
+BM=$W2/bundle-m-top
+M_CAND_COMMIT=$M_CAND_COMMIT M_BASE_COMMIT=$M_BASE_COMMIT \
+  M_STUB_CAND_CFG=$M_REAL_CAND_CFG M_STUB_BASE_CFG=$M_REAL_BASE_CFG \
+  PATH="$W2/cale-m:$PATH" BENCH_CACHE=$BC ORACLE=$ORACLE_FAKE \
+  CORPUS="$W2/h-corpus" BUNDLE="$BM" \
+  RUN_J_VARIANT=m BENCH_ZONE=fr-par-2 M_SURCH_CONFIG="$M_REAL_CAND_CFG" \
+  REPLAY_PACK_SHA256=153b33cda5a45bf1e2ff7aaf6bd2899a1fea38701f84da17519cef8238758d18 \
+  timeout 280 bash "$W2/bundle-m-test.sh" \
+    --reuse="$H_PREV" --new-surch --require=j --user-data=j --base-prefix=campaign-v1 \
+    --surch-env="$B/surch-env-c.json" --no-upload > "$W2/run-m-top.log" 2>&1
+rc_mt=$?
+if [ "$rc_mt" -eq 0 ] \
+   && [ -s "$BM/manifest.json" ] && [ -s "$BM/collector-m.json" ] && [ -s "$BM/collector-m-fleet.json" ] \
+   && jq -e '.zone == "fr-par-2"' "$BM/collector-m.json" >/dev/null \
+   && jq -e '.zone == "fr-par-2" and .fallback_zones == ["fr-par-1", "fr-par-3"] and (.slots | length == 8) and all(.slots[]; .zone == "fr-par-2")' "$BM/collector-m-fleet.json" >/dev/null \
+   && [ "$(ls "$BM"/user-data-m-*.sh | wc -l)" -eq 8 ]; then
+  ok "top-level RUN_J_VARIANT=m flow succeeds end-to-end with BENCH_ZONE=fr-par-2 (8 user-datas, collector-m*.json, manifest-verify)"
+else
+  fail "top-level RUN_J_VARIANT=m flow failed (rc=$rc_mt: $(tail -5 "$W2/run-m-top.log"))"
 fi
 
 if [ "$RC" -eq 0 ]; then
