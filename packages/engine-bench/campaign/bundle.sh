@@ -119,6 +119,7 @@ S3_PREFIX=${S3_PREFIX:-campaign-v1}
 S3_BASE_PREFIX=${S3_BASE_PREFIX:-}
 S3_ENDPOINT=${S3_ENDPOINT:-https://s3.fr-par.scw.cloud}
 S3_REGION=${S3_REGION:-fr-par}
+BENCH_ZONE=${BENCH_ZONE:-fr-par-1}
 # Les quatre référentiels que deces-backend charge depuis /refs (même liste que
 # le préflight de run-b.sh et `ensure_refs` de stack.sh).
 REFS_FILES="wikidata.json communes.json disposable-mail.txt userDB.json"
@@ -208,6 +209,95 @@ done
 log() { printf '[bundle %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die() { log "FAIL: $*"; exit 1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+[[ "$BENCH_ZONE" =~ ^fr-par-[123]$ ]] || die "invalid BENCH_ZONE: $BENCH_ZONE"
+
+m_fleet_workload_seconds() {
+  local wl_csv=$1 total=0 w
+  IFS=',' read -ra _wls <<< "$wl_csv"
+  for w in "${_wls[@]}"; do
+    case "$w" in
+      warmup) total=$(( total + ${M_WARMUP_S:-60} )) ;;
+      S1) total=$(( total + ${M_S1_S:-300} )) ;;
+      S2) total=$(( total + ${M_S2_S:-600} )) ;;
+      R1b) total=$(( total + ${M_R1B_S:-630} )) ;;
+      G5_abba) total=$(( total + ${M_ABBA_S:-300} )) ;;
+      "") ;;
+      *) die "Run M fleet: unknown workload '$w' in '$wl_csv'" ;;
+    esac
+  done
+  printf '%s\n' "$total"
+}
+
+m_fleet_slot_budget() {
+  local role_mode=$1 workloads=$2 sync_barrier=$3 run_max_s=$4
+  local boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s
+  local usable_s required_replay_s required_total_s surplus_s
+  case "$role_mode" in
+    build)
+      boot_margin_s=${M_BUILD_BOOT_MARGIN_S:-600}
+      pack_reserve_s=${M_BUILD_PACK_RESERVE_S:-600}
+      restore_s=0
+      barrier_s=0
+      workload_s=${M_BUILD_INGEST_SNAP_S:-1500}
+      margin_s=${M_BUILD_MARGIN_S:-300}
+      ;;
+    g1)
+      boot_margin_s=${M_G1_BOOT_MARGIN_S:-${M_SERVE_BOOT_MARGIN_S:-300}}
+      pack_reserve_s=${M_SERVE_PACK_RESERVE_S:-300}
+      restore_s=${M_G1_RESTORE_S:-390}
+      barrier_s=0
+      workload_s=$(m_fleet_workload_seconds "$workloads")
+      margin_s=${M_SERVE_MARGIN_S:-300}
+      ;;
+    serve)
+      boot_margin_s=${M_SERVE_BOOT_MARGIN_S:-300}
+      pack_reserve_s=${M_SERVE_PACK_RESERVE_S:-300}
+      restore_s=${M_SERVE_RESTORE_S:-150}
+      if [ "$sync_barrier" = 1 ]; then barrier_s=${M_SYNC_WAIT_MAX_S:-300}; else barrier_s=0; fi
+      workload_s=$(m_fleet_workload_seconds "$workloads")
+      margin_s=${M_SERVE_MARGIN_S:-300}
+      ;;
+    *) die "Run M fleet: unknown role_mode '$role_mode'" ;;
+  esac
+  for _v in "$boot_margin_s" "$pack_reserve_s" "$restore_s" "$barrier_s" "$workload_s" "$margin_s" "$run_max_s"; do
+    [[ "$_v" =~ ^[0-9]+$ ]] || die "Run M fleet budget values must be non-negative integers (got '$_v')"
+  done
+  usable_s=$(( run_max_s - boot_margin_s - pack_reserve_s ))
+  required_replay_s=$(( restore_s + barrier_s + workload_s + margin_s ))
+  required_total_s=$(( boot_margin_s + required_replay_s + pack_reserve_s ))
+  surplus_s=$(( run_max_s - required_total_s ))
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+    "$boot_margin_s" "$pack_reserve_s" "$restore_s" "$barrier_s" "$workload_s" "$margin_s" \
+    "$usable_s" "$required_replay_s" "$required_total_s" "$surplus_s"
+}
+
+m_fleet_slot_specs() {
+  # Format: slot|stage|flavor|disk_gb|role_mode|engine|snap_subdir|needs_corpus|engine_filter|source|sync_barrier|workloads|run_max
+  cat <<EOF
+m-build-es|0|PRO2-L|150|build|es|m-es|1|es|ingest|0||$RUN_MAX_BUILD_M
+m-build-cand|0|PRO2-L|150|build|surch-candidate|m-surch-30c85e8|1|surch-candidate|ingest|0||$RUN_MAX_BUILD_M
+m-build-base|0|PRO2-L|150|build|surch-baseline|m-surch-6f21b85|1|surch-baseline|ingest|0||$RUN_MAX_BUILD_M
+m-es|1|BASIC3-X4C-16G|100|serve|es|m-es|0|es|snapshot|1|warmup,S1,S2|$RUN_MAX_M
+m-cand-a|1|BASIC3-X4C-16G|100|serve|surch-candidate|m-surch-30c85e8|0|surch-candidate|snapshot|1|warmup,S1,S2|$RUN_MAX_M
+m-cand-b|1|BASIC3-X4C-16G|100|serve|surch-candidate|m-surch-30c85e8|0|surch-candidate|snapshot|1|warmup,S1,S2|$RUN_MAX_M
+m-base|1|BASIC3-X4C-16G|100|serve|surch-baseline|m-surch-6f21b85|0|surch-baseline|snapshot|1|warmup,S1,S2|$RUN_MAX_M
+m-g1|1|BASIC3-X4C-16G|100|g1|all||0|all|snapshot|0|R1b,G5_abba|$RUN_MAX_M
+EOF
+}
+
+m_fleet_budget_check() {
+  local slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max
+  local boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s usable_s required_replay_s required_total_s surplus_s
+  while IFS='|' read -r slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max; do
+    [ -n "$slot" ] || continue
+    IFS='|' read -r boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s usable_s required_replay_s required_total_s surplus_s \
+      < <(m_fleet_slot_budget "$role_mode" "$workloads" "$sync_barrier" "$run_max")
+    if [ "$usable_s" -lt "$required_replay_s" ] || [ "$surplus_s" -lt 0 ]; then
+      die "Run M fleet budget insufficient for $slot ($role_mode): RUN_MAX=${run_max}s < required=${required_total_s}s (boot=${boot_margin_s}s + restore=${restore_s}s + barrier=${barrier_s}s + workloads=${workload_s}s + margin=${margin_s}s + pack_reserve=${pack_reserve_s}s; usable=${usable_s}s < required_replay=${required_replay_s}s)"
+    fi
+  done < <(m_fleet_slot_specs)
+}
 
 # run-c : rôles a, b, c (liste non vide, sans doublon ni inconnu).
 roles_valides() {
@@ -1548,93 +1638,6 @@ write_user_data() {
   log "user-data : user-data-$first.sh contrôlé par --dry-run (BENCH_ROOT jetable)"
 }
 
-m_fleet_workload_seconds() {
-  local wl_csv=$1 total=0 w
-  IFS=',' read -ra _wls <<< "$wl_csv"
-  for w in "${_wls[@]}"; do
-    case "$w" in
-      warmup) total=$(( total + ${M_WARMUP_S:-60} )) ;;
-      S1) total=$(( total + ${M_S1_S:-300} )) ;;
-      S2) total=$(( total + ${M_S2_S:-600} )) ;;
-      R1b) total=$(( total + ${M_R1B_S:-630} )) ;;
-      G5_abba) total=$(( total + ${M_ABBA_S:-300} )) ;;
-      "") ;;
-      *) die "Run M fleet: unknown workload '$w' in '$wl_csv'" ;;
-    esac
-  done
-  printf '%s\n' "$total"
-}
-
-m_fleet_slot_budget() {
-  local role_mode=$1 workloads=$2 sync_barrier=$3 run_max_s=$4
-  local boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s
-  local usable_s required_replay_s required_total_s surplus_s
-  case "$role_mode" in
-    build)
-      boot_margin_s=${M_BUILD_BOOT_MARGIN_S:-600}
-      pack_reserve_s=${M_BUILD_PACK_RESERVE_S:-600}
-      restore_s=0
-      barrier_s=0
-      workload_s=${M_BUILD_INGEST_SNAP_S:-1500}
-      margin_s=${M_BUILD_MARGIN_S:-300}
-      ;;
-    g1)
-      boot_margin_s=${M_G1_BOOT_MARGIN_S:-${M_SERVE_BOOT_MARGIN_S:-300}}
-      pack_reserve_s=${M_SERVE_PACK_RESERVE_S:-300}
-      restore_s=${M_G1_RESTORE_S:-390}
-      barrier_s=0
-      workload_s=$(m_fleet_workload_seconds "$workloads")
-      margin_s=${M_SERVE_MARGIN_S:-300}
-      ;;
-    serve)
-      boot_margin_s=${M_SERVE_BOOT_MARGIN_S:-300}
-      pack_reserve_s=${M_SERVE_PACK_RESERVE_S:-300}
-      restore_s=${M_SERVE_RESTORE_S:-150}
-      if [ "$sync_barrier" = 1 ]; then barrier_s=${M_SYNC_WAIT_MAX_S:-300}; else barrier_s=0; fi
-      workload_s=$(m_fleet_workload_seconds "$workloads")
-      margin_s=${M_SERVE_MARGIN_S:-300}
-      ;;
-    *) die "Run M fleet: unknown role_mode '$role_mode'" ;;
-  esac
-  for _v in "$boot_margin_s" "$pack_reserve_s" "$restore_s" "$barrier_s" "$workload_s" "$margin_s" "$run_max_s"; do
-    [[ "$_v" =~ ^[0-9]+$ ]] || die "Run M fleet budget values must be non-negative integers (got '$_v')"
-  done
-  usable_s=$(( run_max_s - boot_margin_s - pack_reserve_s ))
-  required_replay_s=$(( restore_s + barrier_s + workload_s + margin_s ))
-  required_total_s=$(( boot_margin_s + required_replay_s + pack_reserve_s ))
-  surplus_s=$(( run_max_s - required_total_s ))
-  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
-    "$boot_margin_s" "$pack_reserve_s" "$restore_s" "$barrier_s" "$workload_s" "$margin_s" \
-    "$usable_s" "$required_replay_s" "$required_total_s" "$surplus_s"
-}
-
-m_fleet_budget_check() {
-  local slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max
-  local boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s usable_s required_replay_s required_total_s surplus_s
-  while IFS='|' read -r slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max; do
-    [ -n "$slot" ] || continue
-    IFS='|' read -r boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s usable_s required_replay_s required_total_s surplus_s \
-      < <(m_fleet_slot_budget "$role_mode" "$workloads" "$sync_barrier" "$run_max")
-    if [ "$usable_s" -lt "$required_replay_s" ] || [ "$surplus_s" -lt 0 ]; then
-      die "Run M fleet budget insufficient for $slot ($role_mode): RUN_MAX=${run_max}s < required=${required_total_s}s (boot=${boot_margin_s}s + restore=${restore_s}s + barrier=${barrier_s}s + workloads=${workload_s}s + margin=${margin_s}s + pack_reserve=${pack_reserve_s}s; usable=${usable_s}s < required_replay=${required_replay_s}s)"
-    fi
-  done < <(m_fleet_slot_specs)
-}
-
-m_fleet_slot_specs() {
-  # Format: slot|stage|flavor|disk_gb|role_mode|engine|snap_subdir|needs_corpus|engine_filter|source|sync_barrier|workloads|run_max
-  cat <<EOF
-m-build-es|0|PRO2-L|150|build|es|m-es|1|es|ingest|0||$RUN_MAX_BUILD_M
-m-build-cand|0|PRO2-L|150|build|surch-candidate|m-surch-30c85e8|1|surch-candidate|ingest|0||$RUN_MAX_BUILD_M
-m-build-base|0|PRO2-L|150|build|surch-baseline|m-surch-6f21b85|1|surch-baseline|ingest|0||$RUN_MAX_BUILD_M
-m-es|1|BASIC3-X4C-16G|100|serve|es|m-es|0|es|snapshot|1|warmup,S1,S2|$RUN_MAX_M
-m-cand-a|1|BASIC3-X4C-16G|100|serve|surch-candidate|m-surch-30c85e8|0|surch-candidate|snapshot|1|warmup,S1,S2|$RUN_MAX_M
-m-cand-b|1|BASIC3-X4C-16G|100|serve|surch-candidate|m-surch-30c85e8|0|surch-candidate|snapshot|1|warmup,S1,S2|$RUN_MAX_M
-m-base|1|BASIC3-X4C-16G|100|serve|surch-baseline|m-surch-6f21b85|0|surch-baseline|snapshot|1|warmup,S1,S2|$RUN_MAX_M
-m-g1|1|BASIC3-X4C-16G|100|g1|all||0|all|snapshot|0|R1b,G5_abba|$RUN_MAX_M
-EOF
-}
-
 write_m_fleet_user_data() {
   local manifest_sha=$1
   local slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max
@@ -1737,8 +1740,9 @@ write_m_fleet_collector() {
       --argjson usable_replay_s "$usable_s" --argjson required_replay_s "$required_replay_s" \
       --argjson required_total_s "$required_total_s" --argjson surplus_s "$surplus_s" \
       --arg user_data "user-data-$slot.sh" --arg user_data_sha256 "$ud_sha" \
+      --arg zone "${BENCH_ZONE:-fr-par-1}" \
       '{slot:$slot, host:$host, stage:$stage, flavor:$flavor, disk_gb:$disk_gb, disk_type:"sbs_5k",
-        zone:"fr-par-1", role_mode:$role_mode, engine:$engine,
+        zone:$zone, role_mode:$role_mode, engine:$engine,
         snap_subdir:(if $snap_subdir == "" then null else $snap_subdir end),
         needs_corpus:($needs_corpus == 1), engine_filter:$engine_filter,
         source:$source, sync_barrier:($sync_barrier == 1),
@@ -1750,7 +1754,7 @@ write_m_fleet_collector() {
         no_marker_before_t0_s:($run_max_s + 1500),
         user_data:$user_data, user_data_sha256:$user_data_sha256}' >> "$ndjson"
   done < <(m_fleet_slot_specs)
-  jq -s --arg prefix "$S3_PREFIX" --argjson run_max_s "$RUN_MAX_M" --argjson run_max_build_s "$RUN_MAX_BUILD_M" \
+  jq -s --arg prefix "$S3_PREFIX" --arg zone "${BENCH_ZONE:-fr-par-1}" --argjson run_max_s "$RUN_MAX_M" --argjson run_max_build_s "$RUN_MAX_BUILD_M" \
     --argjson serve_boot_margin_s "${M_SERVE_BOOT_MARGIN_S:-300}" \
     --argjson g1_boot_margin_s "${M_G1_BOOT_MARGIN_S:-300}" \
     --argjson serve_pack_reserve_s "${M_SERVE_PACK_RESERVE_S:-300}" \
@@ -1765,8 +1769,8 @@ write_m_fleet_collector() {
       variant: "m",
       prefix: $prefix,
       output: "tmp/bench-cache/campaign-v1/results-m",
-      zone: "fr-par-1",
-      fallback_zones: ["fr-par-2", "fr-par-3"],
+      zone: $zone,
+      fallback_zones: (["fr-par-1", "fr-par-2", "fr-par-3"] | map(select(. != $zone))),
       interval_s: 15,
       sync_wait_max_s: $sync_wait_max_s,
       replica_fallback_s: 180,
@@ -1931,43 +1935,43 @@ fi
 write_manifest
 write_user_data
 if [ "$BUILD_H" = 1 ]; then
-  jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_H" '{
+  jq -n --arg prefix "$S3_PREFIX" --arg zone "$BENCH_ZONE" --argjson budget "$RUN_MAX_H" '{
     role:"h", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-h",
-    host:"bench-engine-2026-12-h", zone:"fr-par-1", interval_s:120, run_max_s:$budget,
+    host:"bench-engine-2026-12-h", zone:$zone, interval_s:120, run_max_s:$budget,
     no_marker_before_t0_s:($budget+1500)
   }' > "$BUNDLE/collector-h.json"
 fi
 if [ "$BUILD_I" = 1 ]; then
-  jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_I" '{
+  jq -n --arg prefix "$S3_PREFIX" --arg zone "$BENCH_ZONE" --argjson budget "$RUN_MAX_I" '{
     role:"i", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-i",
-    host:"bench-engine-2026-12-i", zone:"fr-par-1", interval_s:120, run_max_s:$budget,
+    host:"bench-engine-2026-12-i", zone:$zone, interval_s:120, run_max_s:$budget,
     no_marker_before_t0_s:($budget+1500)
   }' > "$BUNDLE/collector-i.json"
 fi
 if [ "$BUILD_J" = 1 ]; then
   if [ "${RUN_J_VARIANT:-j}" = k ]; then
-    jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_J" '{
+    jq -n --arg prefix "$S3_PREFIX" --arg zone "$BENCH_ZONE" --argjson budget "$RUN_MAX_J" '{
       role:"j", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-k",
-      host:"bench-engine-2026-12-k", zone:"fr-par-1", interval_s:120, run_max_s:$budget,
+      host:"bench-engine-2026-12-k", zone:$zone, interval_s:120, run_max_s:$budget,
       no_marker_before_t0_s:($budget+1500)
     }' > "$BUNDLE/collector-k.json"
   elif [ "$RUN_J_VARIANT" = l ]; then
-    jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_J" '{
+    jq -n --arg prefix "$S3_PREFIX" --arg zone "$BENCH_ZONE" --argjson budget "$RUN_MAX_J" '{
       role:"j", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-l",
-      host:"bench-engine-2026-12-l", zone:"fr-par-1", interval_s:120, run_max_s:$budget,
+      host:"bench-engine-2026-12-l", zone:$zone, interval_s:120, run_max_s:$budget,
       no_marker_before_t0_s:($budget+1500)
     }' > "$BUNDLE/collector-l.json"
   elif [ "$RUN_J_VARIANT" = m ]; then
-    jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_M" '{
+    jq -n --arg prefix "$S3_PREFIX" --arg zone "$BENCH_ZONE" --argjson budget "$RUN_MAX_M" '{
       role:"j", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-m",
-      host:"bench-engine-2026-12-m", zone:"fr-par-1", interval_s:15, run_max_s:$budget,
+      host:"bench-engine-2026-12-m", zone:$zone, interval_s:15, run_max_s:$budget,
       no_marker_before_t0_s:($budget+1500)
     }' > "$BUNDLE/collector-m.json"
     write_m_fleet_collector
   else
-    jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_J" '{
+    jq -n --arg prefix "$S3_PREFIX" --arg zone "$BENCH_ZONE" --argjson budget "$RUN_MAX_J" '{
       role:"j", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-j",
-      host:"bench-engine-2026-12-j", zone:"fr-par-1", interval_s:120, run_max_s:$budget,
+      host:"bench-engine-2026-12-j", zone:$zone, interval_s:120, run_max_s:$budget,
       no_marker_before_t0_s:($budget+1500)
     }' > "$BUNDLE/collector-j.json"
   fi
