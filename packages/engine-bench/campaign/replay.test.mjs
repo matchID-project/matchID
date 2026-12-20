@@ -3,19 +3,25 @@
 // Uses synthetic fixtures ONLY (invented names like TESTNOM, dates like 19000101).
 // Never touches /tmp; creates temp dirs inside the repo cache directory.
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
-import { prepareReplay, parseJsonSafe as prepareParseJson, computeSlices, pruneSliceScrollOrphans } from './replay-prepare.mjs';
+const execFileAsync = promisify(execFile);
+
+import { prepareReplay, parseJsonSafe as prepareParseJson, computeSlices, pruneSliceScrollOrphans, sanitizeEndpointPath } from './replay-prepare.mjs';
 import {
   assertNoForbiddenFields,
+  buildIndexingSummary,
   buildReport,
   classifyPair,
   latencyStats,
+  loadIndexingDir,
   parseJsonSafe as reportParseJson,
   percentile,
   renderMarkdown,
@@ -29,6 +35,7 @@ import {
   parseJsonSafe as runParseJson,
   readProcStatSteal,
   runReplay,
+  sanitizeEndpoint,
   scaleOffsetMs,
   stealPctBetween,
 } from './replay-run.mjs';
@@ -2035,4 +2042,206 @@ test('L3 legacy single-VM buildReport still works unchanged (backward compat)', 
   assert.equal(report.gates.G2s, undefined, 'no G2s outside fleet mode');
   assert.equal(report.gates.G5.status, 'skipped');
   assert.doesNotThrow(() => assertNoForbiddenFields(report));
+});
+
+test('INTEG privacy: sanitizeEndpoint/sanitizeEndpointPath strip raw _ids and query strings', () => {
+  assert.equal(sanitizeEndpoint('GET /deces/api/v1/id/:id', '/deces/api/v1/id/deadbeef123456'), '/deces/api/v1/id/:id');
+  assert.equal(sanitizeEndpoint('GET /deces/api/v1/id/:id', '/deces/api/v1/id/abc123?foo=bar'), '/deces/api/v1/id/:id');
+  assert.equal(sanitizeEndpoint('GET /deces/api/v1/search', '/deces/_doc/secret_doc_id_42'), '/deces/_doc/:id');
+  assert.equal(sanitizeEndpoint('GET /deces/api/v1/search', '/deces/_source/secret_doc_id_42'), '/deces/_source/:id');
+  assert.equal(sanitizeEndpoint('GET /deces/api/v1/search', '/deces/_search?q=TESTNOM'), '/deces/_search');
+  assert.equal(sanitizeEndpoint('GET /deces/api/v1/id/:id', '/deces/_count'), '/deces/_count');
+  assert.equal(sanitizeEndpointPath('/deces/api/v1/id/rawpersonid99'), '/deces/api/v1/id/:id');
+  assert.throws(() => assertNoForbiddenFields({ endpoint: '/deces/api/v1/id/rawpersonid99' }), /unsafe endpoint/);
+  assert.throws(() => assertNoForbiddenFields({ endpoint: '/deces/_doc/rawpersonid99' }), /unsafe endpoint/);
+  assert.throws(() => assertNoForbiddenFields({ '/deces/api/v1/id/rawpersonid99': 1 }), /Forbidden raw id in object key/);
+  assert.throws(() => assertNoForbiddenFields({ queryValue: 'TESTNOM' }), /Forbidden field/);
+  assert.doesNotThrow(() => assertNoForbiddenFields({ endpoint: '/deces/api/v1/id/:id' }));
+});
+
+test('INTEG CLI: replay-run rejects unknown flags, empty workloads, and fleet mode without salt/key', async () => {
+  const runScript = join(HERE, 'replay-run.mjs');
+  const repScript = join(HERE, 'replay-report.mjs');
+  const prepScript = join(HERE, 'replay-prepare.mjs');
+  await assert.rejects(
+    execFileAsync(process.execPath, [runScript, '--pack', 'x', '--engine', 'es', '--url', 'http://127.0.0.1:1', '--out', 'y', '--bogus-flag']),
+    (err) => err.code === 1 && /Unknown or incomplete argument: --bogus-flag/.test(err.stderr),
+  );
+  await assert.rejects(
+    execFileAsync(process.execPath, [runScript, '--pack', 'x', '--engine', 'es', '--url', 'http://127.0.0.1:1', '--out', 'y', '--workloads=']),
+    (err) => err.code === 1 && /Invalid --workloads/.test(err.stderr),
+  );
+  await assert.rejects(
+    execFileAsync(process.execPath, [repScript, '--es', 'a', '--candidate', 'b', '--out-json', 'c', '--out-md', 'd', '--unknown-opt']),
+    (err) => err.code === 1 && /Unknown or incomplete argument: --unknown-opt/.test(err.stderr),
+  );
+  await assert.rejects(
+    execFileAsync(process.execPath, [prepScript, '--abba-pass-s', '10', '--not-a-flag']),
+    (err) => err.code === 1 && /Unknown or incomplete argument: --not-a-flag/.test(err.stderr),
+  );
+
+  // Fleet workload without --parity-salt-file or --pack-key-file must fail closed.
+  const dir = await makeTempDir('integ-nosalt-');
+  try {
+    await writeFile(join(dir, 'meta.json'), JSON.stringify({ bulk: { observedMaxInFlight: 1 }, slices: { S1: { startMs: 0, endMs: 1000 } } }));
+    await writeFile(join(dir, 'bulk.ndjson'), '');
+    await writeFile(join(dir, 'interactive.ndjson'), '');
+    await assert.rejects(
+      runReplay({
+        packDir: dir,
+        engine: 'es',
+        url: 'http://127.0.0.1:1',
+        outFile: join(dir, 'out.ndjson'),
+        workloads: ['S1'],
+      }),
+      /require --parity-salt-file or --pack-key-file/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('INTEG report: G2/G2s print n per route (pass+n/a), ABBA 4 separate files, unkeyed G3 fail, steal fallback, Indexing section', async () => {
+  const dir = await makeTempDir('integ-report-');
+  try {
+    const fleetMeta = {
+      windows: 1,
+      jobSha256: 'a'.repeat(64),
+      bulk: { observedMaxInFlight: 1, batches: 2, rows: 100 },
+      interactive: { requests: 120, durationSpanMs: 60000, scroll: { tokens: 0, opened: 0, continuations: 0, orphans: 0 } },
+      windowSpanMs: 60000,
+      slices: { S1: { startMs: 0, endMs: 300000 }, S2: { startMs: 300000, endMs: 2700000 } },
+    };
+    const mkReq = (wl, route, ep, method, n, lat, keyed = true) =>
+      Array.from({ length: n }, (_, i) => ({
+        type: 'req', workload: wl, stream: 'interactive', idx: `${route}:${i}`,
+        route, endpoint: ep, method, status: 200, latencyMs: lat,
+        totalValue: 5, totalRelation: 'eq',
+        topKOrderedHash: 'a'.repeat(64), topKMultisetHash: 'b'.repeat(64),
+        ok: true,
+        ...(keyed ? {} : {}),
+      }));
+    const mkMeta = (engine, wl, cpuUsec, { parityKeyed = true, stealPct = null } = {}) => ({
+      type: 'workload_meta', engine, workload: wl, wallMs: 5000, cpuUsecDelta: cpuUsec,
+      stealPct, rssPeakBytes: 1000, rssFinalBytes: 900, oomKillDelta: 0, dmesgOomDelta: 0,
+      restarts: 0, parityKeyed,
+    });
+
+    const esRecs = [
+      ...mkReq('S1', 'GET /deces/api/v1/id/:id', '/deces/api/v1/id/:id', 'GET', 62, 50),
+      ...mkReq('S1', 'POST /deces/api/v1/agg', '/deces/api/v1/agg', 'POST', 20, 80),
+      mkMeta('es', 'S1', 10_000_000),
+    ];
+    const candRecs = [
+      ...mkReq('S1', 'GET /deces/api/v1/id/:id', '/deces/api/v1/id/:id', 'GET', 62, 25),
+      ...mkReq('S1', 'POST /deces/api/v1/agg', '/deces/api/v1/agg', 'POST', 20, 40),
+      mkMeta('surch-candidate', 'S1', 5_000_000, { stealPct: null }),
+    ];
+    const baseRecs = [
+      ...mkReq('S1', 'GET /deces/api/v1/id/:id', '/deces/api/v1/id/:id', 'GET', 62, 24),
+      ...mkReq('S1', 'POST /deces/api/v1/agg', '/deces/api/v1/agg', 'POST', 20, 39),
+      mkMeta('surch-baseline', 'S1', 5_000_000, { stealPct: 0.75 }),
+    ];
+
+    // Un-stamped separate ABBA pass files (p1, p2, p3, p4) — defaultPass must prevent collision!
+    const abbaC1 = [...mkReq('G5_abba', 'GET /deces/api/v1/id/:id', '/deces/api/v1/id/:id', 'GET', 55, 20), mkMeta('surch-candidate', 'G5_abba', 10_100_000)];
+    const abbaB1 = [...mkReq('G5_abba', 'GET /deces/api/v1/id/:id', '/deces/api/v1/id/:id', 'GET', 55, 20), mkMeta('surch-baseline', 'G5_abba', 10_000_000)];
+    const abbaB2 = [...mkReq('G5_abba', 'GET /deces/api/v1/id/:id', '/deces/api/v1/id/:id', 'GET', 55, 20), mkMeta('surch-baseline', 'G5_abba', 10_000_000)];
+    const abbaC2 = [...mkReq('G5_abba', 'GET /deces/api/v1/id/:id', '/deces/api/v1/id/:id', 'GET', 55, 20), mkMeta('surch-candidate', 'G5_abba', 10_200_000)];
+
+    // Indexing files (AMEND2) loaded via --indexing-dir CLI path.
+    const idxDir = join(dir, 'indexing');
+    await mkdir(idxDir);
+    await writeFile(join(idxDir, 'indexing-es.json'), JSON.stringify({
+      schema: 'campaign-v1/indexing', slot: 'm-build-es', engine: 'es', ok: true,
+      docs: 10000, expected: 10000, wall_s: 20, docs_per_s: 500, cpu_s: 40, cpu_s_per_doc: 0.004,
+      rss_peak_bytes: 2 * 1024 * 1024 * 1024, index_disk_bytes: 500 * 1024 * 1024,
+      snapshot_wall_s: 10, snapshot_bytes: 400 * 1024 * 1024, errors: 0,
+    }));
+    await writeFile(join(idxDir, 'indexing-cand.json'), JSON.stringify({
+      schema: 'campaign-v1/indexing', slot: 'm-build-cand', engine: 'surch-candidate', ok: true,
+      docs: 10000, expected: 10000, wall_s: 10, docs_per_s: 1000, cpu_s: 10.5, cpu_s_per_doc: 0.00105,
+      rss_peak_bytes: 1024 * 1024 * 1024, index_disk_bytes: 300 * 1024 * 1024,
+      snapshot_wall_s: 5, snapshot_bytes: 200 * 1024 * 1024, errors: 0,
+    }));
+    await writeFile(join(idxDir, 'indexing-base.json'), JSON.stringify({
+      schema: 'campaign-v1/indexing', slot: 'm-build-base', engine: 'surch-baseline', ok: true,
+      docs: 10000, expected: 10000, wall_s: 10, docs_per_s: 1000, cpu_s: 10, cpu_s_per_doc: 0.001,
+      rss_peak_bytes: 1024 * 1024 * 1024, index_disk_bytes: 300 * 1024 * 1024,
+      snapshot_wall_s: 5, snapshot_bytes: 200 * 1024 * 1024, errors: 0,
+    }));
+
+    const loadedIdx = await loadIndexingDir(idxDir);
+    assert.equal(loadedIdx.length, 3);
+    assert.equal(buildIndexingSummary(loadedIdx).candidateVsBaselineDeltaPct.cpu_s_per_doc_pct, 5);
+
+    const writeL = async (name, arr) => {
+      const p = join(dir, name);
+      await writeFile(p, arr.map((x) => JSON.stringify(x)).join('\n') + '\n');
+      return p;
+    };
+    const metaPath = join(dir, 'meta.json');
+    await writeFile(metaPath, JSON.stringify(fleetMeta));
+    const outJson = join(dir, 'summary.json');
+    const outMd = join(dir, 'summary.md');
+
+    await execFileAsync(process.execPath, [
+      join(HERE, 'replay-report.mjs'),
+      '--es', await writeL('es.ndjson', esRecs),
+      '--candidate', await writeL('cand.ndjson', candRecs),
+      '--baseline', await writeL('base.ndjson', baseRecs),
+      '--abba-candidate', await writeL('abba-p1.ndjson', abbaC1),
+      '--abba-baseline', await writeL('abba-p2.ndjson', abbaB1),
+      '--abba-baseline-2', await writeL('abba-p3.ndjson', abbaB2),
+      '--abba-candidate-2', await writeL('abba-p4.ndjson', abbaC2),
+      '--indexing-dir', idxDir,
+      '--meta', metaPath,
+      '--out-json', outJson,
+      '--out-md', outMd,
+    ]);
+
+    const summary = JSON.parse(await readFile(outJson, 'utf8'));
+    const md = await readFile(outMd, 'utf8');
+    // G2 keeps passing routes with n=62 and prints n next to each verdict.
+    assert.equal(summary.gates.G2.status, 'pass');
+    assert.equal(summary.gates.G2.routes.length, 1);
+    assert.equal(summary.gates.G2.routes[0].esCount, 62);
+    assert.match(md, /## G2 Route Verdicts \(n per route\)/);
+    assert.match(md, /62\/62/);
+    assert.match(md, /n\/a \(n<50\)/);
+    // ABBA all 4 passes kept separately (defaultPass 1,2,3,4).
+    assert.deepEqual(summary.gates.G5.abba.passes.candidate, [1, 4]);
+    assert.deepEqual(summary.gates.G5.abba.passes.baseline, [2, 3]);
+    assert.equal(summary.gates.G5.abba.status, 'pass');
+    assert.match(md, /## G5 same-VM ABBA detail/);
+    // steal emitted even when candidate stealPct is null.
+    assert.equal(summary.gates.G5.crossVm.steal.S1.baseline, 0.75);
+    // Indexing section present in both JSON and MD.
+    assert.equal(summary.indexing.reportOnly, true);
+    assert.equal(summary.indexing.candidateVsBaselineDeltaPct.cpu_s_per_doc_pct, 5);
+    assert.match(md, /## Indexing \(report only/);
+    assert.match(md, /surch-candidate/);
+    assert.match(md, /### Indexing G5-style delta/);
+
+    // Fleet mode must fail G3 when parityKeyed === false.
+    const unkeyed = buildReport({
+      esRecords: esRecs,
+      candidateRecords: [...mkReq('S1', 'GET /deces/api/v1/id/:id', '/deces/api/v1/id/:id', 'GET', 62, 25), mkMeta('surch-candidate', 'S1', 5_000_000, { parityKeyed: false })],
+      meta: fleetMeta,
+    });
+    assert.equal(unkeyed.gates.G3.status, 'fail');
+    assert.deepEqual(unkeyed.gates.G3.unkeyedWorkloads, ['surch-candidate:S1']);
+
+    // ABBA with 0 comparable metrics must report inconclusive, not silent pass.
+    const emptyAbba = buildReport({
+      esRecords: esRecs,
+      candidateRecords: candRecs,
+      abbaCandidateRecords: [{ type: 'workload_meta', engine: 'surch-candidate', workload: 'G5_abba', cpuUsecDelta: null, abbaPass: 1 }],
+      abbaBaselineRecords: [{ type: 'workload_meta', engine: 'surch-baseline', workload: 'G5_abba', cpuUsecDelta: null, abbaPass: 2 }],
+      meta: fleetMeta,
+    });
+    assert.equal(emptyAbba.gates.G5.abba.status, 'inconclusive');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

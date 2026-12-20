@@ -18,8 +18,8 @@
 //
 // Writes aggregates only (summary.json + summary.md). Never emits request
 // bodies, response documents, query values, or top-k IDs.
-import { readFile, writeFile } from 'node:fs/promises';
-import { basename, resolve } from 'node:path';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SCORE_EPS = 1e-9;
@@ -29,6 +29,7 @@ const G5_CPU_THRESHOLD_PCT = 5;
 const G5_P95_THRESHOLD_PCT = 10;
 const PARITY_CLASSES = ['identical', 'tie_order', 'set_gap', 'total_gap', 'status_gap', 'incomplete'];
 const SAFE_ENDPOINT_RE = /^\/[a-zA-Z0-9_./:-]*$/;
+const RAW_ID_PATH_RE = /(?:^\/deces\/api\/v1\/id\/(?!:id(?:\/|$))[^/]+|\/_doc\/(?!:id(?:\/|$))[^/]+|\/_source\/(?!:id(?:\/|$))[^/]+)/;
 const SAFE_ROUTE_RE = /^(?:bulk:_msearch|(?:GET|POST|HEAD) \/deces\/api\/v1\/(?:search|id\/:id|agg|updated|version))(?: \| (?:GET|POST|HEAD) \/[a-zA-Z0-9_./:-]*)?$/;
 const QUERYSTRING_VALUE_RE = /\?[a-zA-Z0-9_]+=/;
 const ENDPOINT_QUERY_RE = /(?:_search|_count|_msearch|\/deces\/)[^\s]*\?/i;
@@ -462,6 +463,7 @@ function evaluateRouteP95Gate({
     minCount,
     indicative,
     checked: checked.length,
+    routes: checked,
     notApplicable: notApplicable.length,
     notApplicableRoutes: notApplicable,
     failures,
@@ -504,8 +506,8 @@ function evaluateG5CrossVm({ candidate, replica, baseline, workloads: wlList, mi
       }
       if (Object.keys(pair).length > 0) noiseFloor[wl] = pair;
     }
-    if (candWl?.stealPct !== null && candWl?.stealPct !== undefined) {
-      steal[wl] = { candidate: candWl.stealPct, replica: repWl?.stealPct ?? null, baseline: baseWl?.stealPct ?? null };
+    if (candWl?.stealPct != null || repWl?.stealPct != null || baseWl?.stealPct != null) {
+      steal[wl] = { candidate: candWl?.stealPct ?? null, replica: repWl?.stealPct ?? null, baseline: baseWl?.stealPct ?? null };
     }
 
     if (!candWl) {
@@ -609,6 +611,8 @@ function evaluateG5Abba({ abbaCandidate, abbaBaseline, minCount }) {
 
   const cpuRegressions = [];
   const p95Regressions = [];
+  const pairs = [];
+  let comparedMetrics = 0;
   const n = Math.max(candList.length, baseList.length);
   for (let i = 0; i < n; i++) {
     const c = candList[i];
@@ -618,8 +622,18 @@ function evaluateG5Abba({ abbaCandidate, abbaBaseline, minCount }) {
       cpuRegressions.push({ pass: passNo, reason: 'missing_abba_pass', candidate: !!c, baseline: !!b });
       continue;
     }
+    const pairInfo = {
+      candidatePass: c.abbaPass ?? null,
+      baselinePass: b.abbaPass ?? null,
+      candidateCpuS: c.cpuSeconds ?? null,
+      baselineCpuS: b.cpuSeconds ?? null,
+      cpuDeltaPct: null,
+      routesCompared: 0,
+    };
     if (b.cpuSeconds !== null && c.cpuSeconds !== null && b.cpuSeconds > 0) {
+      comparedMetrics++;
       const pct = Math.round(((c.cpuSeconds - b.cpuSeconds) / b.cpuSeconds) * 10000) / 100;
+      pairInfo.cpuDeltaPct = pct;
       if (pct > G5_CPU_THRESHOLD_PCT) {
         cpuRegressions.push({ pass: passNo, baselineCpuS: b.cpuSeconds, candidateCpuS: c.cpuSeconds, deltaPct: pct });
       }
@@ -635,16 +649,26 @@ function evaluateG5Abba({ abbaCandidate, abbaBaseline, minCount }) {
         continue;
       }
       if (bRoute.p95 !== null && cRoute.p95 !== null && bRoute.p95 > 0) {
+        comparedMetrics++;
+        pairInfo.routesCompared++;
         const pct = Math.round(((cRoute.p95 - bRoute.p95) / bRoute.p95) * 10000) / 100;
         if (pct > G5_P95_THRESHOLD_PCT) {
           p95Regressions.push({ pass: passNo, route: key, baselineP95: bRoute.p95, candidateP95: cRoute.p95, deltaPct: pct });
         }
       }
     }
+    pairs.push(pairInfo);
   }
+  const hasFailures = cpuRegressions.length > 0 || p95Regressions.length > 0;
   return {
-    status: cpuRegressions.length === 0 && p95Regressions.length === 0 ? 'pass' : 'fail',
+    status: hasFailures ? 'fail' : (comparedMetrics === 0 ? 'inconclusive' : 'pass'),
+    ...(comparedMetrics === 0 && !hasFailures ? { reason: 'no_comparable_abba_metrics' } : {}),
     sameVm: true,
+    passes: {
+      candidate: candList.map((p) => p.abbaPass ?? null),
+      baseline: baseList.map((p) => p.abbaPass ?? null),
+    },
+    pairs,
     cpuThresholdPct: G5_CPU_THRESHOLD_PCT,
     p95ThresholdPct: G5_P95_THRESHOLD_PCT,
     cpuRegressions,
@@ -732,9 +756,18 @@ function evaluateGates({
   // G3: parity: 0 total gap, 0 unexplained set gap, status parity. Fleet
   // mode covers all S1+S2 interactive requests plus all R1b_full bulk
   // batches via keyed hashes (parity computed by the caller over the
-  // merged record sets).
+  // merged record sets). In fleet mode, refuse unkeyed parity records.
   const pt = parityCandidateVsEs?.total ?? emptyParityCounts();
-  const g3Ok = pt.total_gap === 0 && pt.set_gap === 0 && pt.status_gap === 0 && pt.incomplete === 0;
+  let unkeyedWorkloads = [];
+  if (fleetMode) {
+    for (const [engLabel, eng] of [['es', es], ['surch-candidate', candidate], ['surch-baseline', baseline], ['surch-candidate-replica', replica], ['g1-es', g1Es], ['g1-surch-candidate', g1Candidate], ['g1-surch-baseline', g1Baseline]]) {
+      if (!eng) continue;
+      for (const [wl, stats] of Object.entries(eng.workloads || {})) {
+        if (stats.parityKeyed === false) unkeyedWorkloads.push(`${engLabel}:${wl}`);
+      }
+    }
+  }
+  const g3Ok = pt.total_gap === 0 && pt.set_gap === 0 && pt.status_gap === 0 && pt.incomplete === 0 && unkeyedWorkloads.length === 0;
   const g3 = {
     status: g3Ok ? 'pass' : 'fail',
     totalGap: pt.total_gap,
@@ -743,7 +776,8 @@ function evaluateGates({
     incomplete: pt.incomplete,
     tieOrder: pt.tie_order,
     identical: pt.identical,
-    keyedHashes: fleetMode,
+    keyedHashes: fleetMode && unkeyedWorkloads.length === 0,
+    ...(unkeyedWorkloads.length > 0 ? { unkeyedWorkloads } : {}),
     note: fleetMode ? INTERACTIVE_HASH_NOTE : BULK_TIE_ORDER_NOTE,
   };
 
@@ -803,7 +837,7 @@ function evaluateGates({
 
 export function assertNoForbiddenFields(obj, path = '', keyName = '') {
   if (typeof obj === 'string') {
-    if (keyName === 'endpoint' && !SAFE_ENDPOINT_RE.test(obj)) {
+    if (keyName === 'endpoint' && (!SAFE_ENDPOINT_RE.test(obj) || RAW_ID_PATH_RE.test(obj))) {
       throw new Error(`Forbidden or unsafe endpoint value at ${path}`);
     }
     if (keyName === 'route' && !SAFE_ROUTE_RE.test(obj)) {
@@ -820,32 +854,110 @@ export function assertNoForbiddenFields(obj, path = '', keyName = '') {
     return;
   }
   for (const [k, v] of Object.entries(obj)) {
-    if (k === 'body' || k === '_source' || k === 'topKIds' || k === 'topKScores' || k === 'scroll_id') {
+    if (k === 'body' || k === '_source' || k === 'topKIds' || k === 'topKScores' || k === 'scroll_id' || k === 'queryValue') {
       throw new Error(`Forbidden field ${path}.${k} in aggregate summary`);
     }
     if (QUERYSTRING_VALUE_RE.test(k) || ENDPOINT_QUERY_RE.test(k)) {
       throw new Error(`Forbidden querystring in object key at ${path || '<root>'}`);
     }
+    if (RAW_ID_PATH_RE.test(k)) {
+      throw new Error(`Forbidden raw id in object key at ${path || '<root>'}`);
+    }
     assertNoForbiddenFields(v, `${path}.${k}`, k);
   }
+}
+
+// Normalize and validate value-free indexing metrics from AMEND2 builders.
+function sanitizeIndexingEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const pickNum = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return {
+    slot: typeof raw.slot === 'string' ? raw.slot : null,
+    engine: typeof raw.engine === 'string' ? raw.engine : null,
+    image: typeof raw.image === 'string' ? raw.image : null,
+    ok: typeof raw.ok === 'boolean' ? raw.ok : null,
+    docs: pickNum(raw.docs),
+    expected: pickNum(raw.expected),
+    wall_s: pickNum(raw.wall_s),
+    docs_per_s: pickNum(raw.docs_per_s),
+    refresh_s: pickNum(raw.refresh_s),
+    cpu_s: pickNum(raw.cpu_s),
+    cpu_s_per_doc: pickNum(raw.cpu_s_per_doc),
+    rss_peak_bytes: pickNum(raw.rss_peak_bytes ?? raw.memory_peak_bytes),
+    index_disk_bytes: pickNum(raw.index_disk_bytes),
+    snapshot_wall_s: pickNum(raw.snapshot_wall_s),
+    snapshot_bytes: pickNum(raw.snapshot_bytes),
+    errors: pickNum(raw.errors),
+    item_errors: pickNum(raw.item_errors),
+    hard_failures: pickNum(raw.hard_failures),
+    oom_kill: pickNum(raw.oom_kill),
+    docker_oom_killed: typeof raw.docker_oom_killed === 'boolean' ? raw.docker_oom_killed : null,
+  };
+}
+
+function pctDelta(cand, base) {
+  if (typeof cand !== 'number' || typeof base !== 'number' || !Number.isFinite(cand) || !Number.isFinite(base) || base === 0) {
+    return null;
+  }
+  return Math.round(((cand - base) / base) * 10000) / 100;
+}
+
+export function buildIndexingSummary(indexingRecords) {
+  if (!Array.isArray(indexingRecords) || indexingRecords.length === 0) return null;
+  const byEngine = {};
+  for (const raw of indexingRecords) {
+    const entry = sanitizeIndexingEntry(raw);
+    if (!entry || !entry.engine) continue;
+    byEngine[entry.engine] = entry;
+  }
+  if (Object.keys(byEngine).length === 0) return null;
+  const cand = byEngine['surch-candidate'] ?? null;
+  const base = byEngine['surch-baseline'] ?? null;
+  const g5Delta = cand && base ? {
+    wall_s_pct: pctDelta(cand.wall_s, base.wall_s),
+    docs_per_s_pct: pctDelta(cand.docs_per_s, base.docs_per_s),
+    cpu_s_per_doc_pct: pctDelta(cand.cpu_s_per_doc, base.cpu_s_per_doc),
+    rss_peak_bytes_pct: pctDelta(cand.rss_peak_bytes, base.rss_peak_bytes),
+    index_disk_bytes_pct: pctDelta(cand.index_disk_bytes, base.index_disk_bytes),
+    snapshot_wall_s_pct: pctDelta(cand.snapshot_wall_s, base.snapshot_wall_s),
+    snapshot_bytes_pct: pctDelta(cand.snapshot_bytes, base.snapshot_bytes),
+  } : null;
+  return {
+    reportOnly: true,
+    note: 'AMEND2 indexing benchmark on PRO2-L (report only; gates owner-defined later).',
+    engines: byEngine,
+    candidateVsBaselineDeltaPct: g5Delta,
+  };
+}
+
+export async function loadIndexingDir(dirPath) {
+  const abs = resolve(dirPath);
+  const names = (await readdir(abs)).sort();
+  const entries = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const data = parseJsonSafe(await readFile(join(abs, name), 'utf8'), name);
+    if (data?.schema === 'campaign-v1/indexing') {
+      entries.push(data);
+    } else if (data?.schema === 'campaign-v1/snap-manifest-part' && data.indexing) {
+      entries.push(data.indexing);
+    } else if (data?.schema === 'campaign-v1/snap-manifest' && Array.isArray(data.indexing)) {
+      entries.push(...data.indexing);
+    }
+  }
+  return entries;
 }
 
 // Merge per-pass G5_abba workload_meta + req records into per-pass summaries.
 // replay-run writes one G5_abba workload per invocation with abbaPass set;
 // summarizeEngineRecords keys workloads by name, so passes must be split by
 // the abbaPass field on the raw records before summarizing.
-function splitAbbaPasses(records) {
+function splitAbbaPasses(records, defaultPass = 1) {
   if (!records) return null;
   const byPass = new Map();
   for (const rec of records) {
-    if (rec.type === 'workload_meta' && rec.workload === 'G5_abba') {
-      const p = rec.abbaPass ?? 1;
-      if (!byPass.has(p)) byPass.set(p, []);
-      byPass.get(p).push(rec);
-    } else if (rec.type === 'req' && rec.workload === 'G5_abba') {
-      // req records carry no abbaPass; attribute by order of appearance is
-      // unsafe, so replay-run stamps abbaPass on req records too.
-      const p = rec.abbaPass ?? 1;
+    if ((rec.type === 'workload_meta' || rec.type === 'req') && rec.workload === 'G5_abba') {
+      const p = rec.abbaPass ?? defaultPass;
       if (!byPass.has(p)) byPass.set(p, []);
       byPass.get(p).push(rec);
     }
@@ -870,6 +982,9 @@ export function buildReport({
   g1BaselineRecords = null,
   abbaCandidateRecords = null,
   abbaBaselineRecords = null,
+  abbaCandidate2Records = null,
+  abbaBaseline2Records = null,
+  indexingRecords = null,
   meta = null,
   g2MinCount = G2_MIN_COUNT,
 }) {
@@ -882,10 +997,17 @@ export function buildReport({
   const g1Baseline = g1BaselineRecords ? summarizeEngineRecords(g1BaselineRecords) : null;
 
   // ABBA passes: split raw records per pass, then summarize each pass.
-  const abbaCandPasses = splitAbbaPasses(abbaCandidateRecords);
-  const abbaBasePasses = splitAbbaPasses(abbaBaselineRecords);
-  const abbaCandidate = abbaCandPasses ? { abbaPasses: abbaCandPasses } : null;
-  const abbaBaseline = abbaBasePasses ? { abbaPasses: abbaBasePasses } : null;
+  // Support both single concatenated files and separate p1/p2/p3/p4 files.
+  const abbaCandPasses = [
+    ...(splitAbbaPasses(abbaCandidateRecords, 1) ?? []),
+    ...(splitAbbaPasses(abbaCandidate2Records, 4) ?? []),
+  ].sort((a, b) => (a.abbaPass ?? 0) - (b.abbaPass ?? 0));
+  const abbaBasePasses = [
+    ...(splitAbbaPasses(abbaBaselineRecords, 2) ?? []),
+    ...(splitAbbaPasses(abbaBaseline2Records, 3) ?? []),
+  ].sort((a, b) => (a.abbaPass ?? 0) - (b.abbaPass ?? 0));
+  const abbaCandidate = abbaCandPasses.length > 0 ? { abbaPasses: abbaCandPasses } : null;
+  const abbaBaseline = abbaBasePasses.length > 0 ? { abbaPasses: abbaBasePasses } : null;
 
   // Parity vs ES: fleet mode merges the sync-VM records (S1+S2 interactive)
   // with the m-g1 R1b_full bulk records so G3 covers all interactive
@@ -920,9 +1042,12 @@ export function buildReport({
     g2MinCount,
   });
 
+  const indexing = buildIndexingSummary(indexingRecords);
+
   const summary = {
     schema: 'campaign-v1/m-replay-summary',
     mode: fleetMode ? 'fleet' : 'single-vm',
+    ...(indexing ? { indexing } : {}),
     meta: meta ? {
       windows: meta.windows,
       jobSha256: meta.jobSha256,
@@ -954,8 +1079,8 @@ export function buildReport({
       ...(g1Es ? { 'g1-es': g1Es.workloads } : {}),
       ...(g1Candidate ? { 'g1-surch-candidate': g1Candidate.workloads } : {}),
       ...(g1Baseline ? { 'g1-surch-baseline': g1Baseline.workloads } : {}),
-      ...(abbaCandPasses ? { 'g1-abba-candidate': Object.fromEntries(abbaCandPasses.map((p) => [`G5_abba#${p.abbaPass}`, p])) } : {}),
-      ...(abbaBasePasses ? { 'g1-abba-baseline': Object.fromEntries(abbaBasePasses.map((p) => [`G5_abba#${p.abbaPass}`, p])) } : {}),
+      ...(abbaCandPasses.length > 0 ? { 'g1-abba-candidate': Object.fromEntries(abbaCandPasses.map((p) => [`G5_abba#${p.abbaPass}`, p])) } : {}),
+      ...(abbaBasePasses.length > 0 ? { 'g1-abba-baseline': Object.fromEntries(abbaBasePasses.map((p) => [`G5_abba#${p.abbaPass}`, p])) } : {}),
     },
   };
 
@@ -1008,6 +1133,28 @@ export function renderMarkdown(summary) {
     lines.push(`| ${name} | **${g.status.toUpperCase()}** | ${details} |`);
   }
   lines.push('');
+
+  // G2/G2s per-route verdicts with real n (SURCH-NOTES.md P2: always print n next to each verdict).
+  for (const gateName of ['G2', 'G2s']) {
+    const g = summary.gates[gateName];
+    const checkedRoutes = g?.routes ?? [];
+    const naRoutes = g?.notApplicableRoutes ?? [];
+    if (checkedRoutes.length || naRoutes.length) {
+      const label = g?.indicative ? `${gateName} Route Verdicts (n per route, indicative)` : `${gateName} Route Verdicts (n per route)`;
+      lines.push(`## ${label}`);
+      lines.push('');
+      lines.push('| Workload | Route | n (ES/cand) | p95 ES/cand (ms) | Ratio | Verdict |');
+      lines.push('|----------|-------|-------------|------------------|-------|---------|');
+      for (const r of checkedRoutes) {
+        const verdict = r.reasons?.length ? `fail (${r.reasons.join(', ')})` : 'pass';
+        lines.push(`| ${r.workload} | ${r.route} | ${r.esCount}/${r.candidateCount} | ${r.esP95 ?? '-'}/${r.candidateP95 ?? '-'} | ${r.ratio ?? '-'} | ${verdict} |`);
+      }
+      for (const r of naRoutes) {
+        lines.push(`| ${r.workload} | ${r.route} | ${r.esCount}/${r.candidateCount} | -/- | - | n/a (n<${g.minCount}) |`);
+      }
+      lines.push('');
+    }
+  }
 
   // G2/G2s n/a routes (n < 50 -> n/a, never pass).
   for (const gateName of ['G2', 'G2s']) {
@@ -1127,9 +1274,19 @@ export function renderMarkdown(summary) {
     if (ab && ab.status !== 'skipped') {
       lines.push('## G5 same-VM ABBA detail (m-g1, zero inter-VM noise)');
       lines.push('');
+      if (ab.pairs?.length) {
+        lines.push('| Candidate Pass | Baseline Pass | CPU cand/base (s) | CPU delta % | Routes compared |');
+        lines.push('|----------------|---------------|-------------------|-------------|-----------------|');
+        for (const p of ab.pairs) {
+          lines.push(`| ${p.candidatePass ?? '-'} | ${p.baselinePass ?? '-'} | ${p.candidateCpuS ?? '-'}/${p.baselineCpuS ?? '-'} | ${p.cpuDeltaPct ?? '-'} | ${p.routesCompared ?? 0} |`);
+        }
+        lines.push('');
+      }
       const regs = [...(ab.cpuRegressions ?? []), ...(ab.p95Regressions ?? [])];
       if (regs.length === 0) {
-        lines.push('No regression beyond thresholds on any ABBA pass.');
+        lines.push(ab.status === 'inconclusive'
+          ? 'Inconclusive: no comparable ABBA metrics.'
+          : 'No regression beyond thresholds on any ABBA pass.');
         lines.push('');
       } else {
         lines.push('| Pass | Route | Baseline | Candidate | Delta % |');
@@ -1142,6 +1299,31 @@ export function renderMarkdown(summary) {
         }
         lines.push('');
       }
+    }
+  }
+
+  if (summary.indexing?.engines && Object.keys(summary.indexing.engines).length > 0) {
+    lines.push('## Indexing (report only — AMEND2 PRO2-L builders)');
+    lines.push('');
+    lines.push(`> ${summary.indexing.note}`);
+    lines.push('');
+    const mib = (b) => (b === null || b === undefined ? '-' : (b / (1024 * 1024)).toFixed(1));
+    lines.push('| Engine | Docs | Wall (s) | docs/s | CPU-s/doc | Peak RSS (MiB) | Index Disk (MiB) | Snap Wall (s) | Snap Size (MiB) | Errors |');
+    lines.push('|--------|------|----------|--------|-----------|----------------|------------------|---------------|-----------------|--------|');
+    for (const [eng, s] of Object.entries(summary.indexing.engines)) {
+      lines.push(`| ${eng} | ${s.docs ?? '-'} | ${s.wall_s ?? '-'} | ${s.docs_per_s ?? '-'} | ${s.cpu_s_per_doc ?? '-'} | ${mib(s.rss_peak_bytes)} | ${mib(s.index_disk_bytes)} | ${s.snapshot_wall_s ?? '-'} | ${mib(s.snapshot_bytes)} | ${s.errors ?? '-'} |`);
+    }
+    lines.push('');
+    const d = summary.indexing.candidateVsBaselineDeltaPct;
+    if (d) {
+      lines.push('### Indexing G5-style delta (surch-candidate vs surch-baseline, %)');
+      lines.push('');
+      lines.push('| Metric | Delta % |');
+      lines.push('|--------|---------|');
+      for (const [k, v] of Object.entries(d)) {
+        lines.push(`| ${k} | ${v ?? '-'} |`);
+      }
+      lines.push('');
     }
   }
 
@@ -1198,6 +1380,9 @@ function parseCli(argv) {
     g1Baseline: '',
     abbaCandidate: '',
     abbaBaseline: '',
+    abbaCandidate2: '',
+    abbaBaseline2: '',
+    indexingDir: '',
     meta: '',
     outJson: '',
     outMd: '',
@@ -1223,6 +1408,12 @@ function parseCli(argv) {
     else if (a.startsWith('--abba-candidate=')) args.abbaCandidate = a.slice(17);
     else if (a === '--abba-baseline' && argv[i + 1]) args.abbaBaseline = argv[++i];
     else if (a.startsWith('--abba-baseline=')) args.abbaBaseline = a.slice(16);
+    else if (a === '--abba-candidate-2' && argv[i + 1]) args.abbaCandidate2 = argv[++i];
+    else if (a.startsWith('--abba-candidate-2=')) args.abbaCandidate2 = a.slice(19);
+    else if (a === '--abba-baseline-2' && argv[i + 1]) args.abbaBaseline2 = argv[++i];
+    else if (a.startsWith('--abba-baseline-2=')) args.abbaBaseline2 = a.slice(18);
+    else if (a === '--indexing-dir' && argv[i + 1]) args.indexingDir = argv[++i];
+    else if (a.startsWith('--indexing-dir=')) args.indexingDir = a.slice(15);
     else if (a === '--meta' && argv[i + 1]) args.meta = argv[++i];
     else if (a.startsWith('--meta=')) args.meta = a.slice(7);
     else if (a === '--out-json' && argv[i + 1]) args.outJson = argv[++i];
@@ -1231,10 +1422,16 @@ function parseCli(argv) {
     else if (a.startsWith('--out-md=')) args.outMd = a.slice(9);
     else if (a === '--g2-min-count' && argv[i + 1]) args.g2MinCount = Number(argv[++i]);
     else if (a.startsWith('--g2-min-count=')) args.g2MinCount = Number(a.slice(15));
-    else throw new Error('Unknown argument');
+    else {
+      const flag = a.startsWith('--') ? a.split('=')[0] : '<positional>';
+      throw new Error(`Unknown or incomplete argument: ${flag}`);
+    }
   }
   if (!args.es || !args.candidate || !args.outJson || !args.outMd) {
     throw new Error('Required: --es --candidate --out-json --out-md');
+  }
+  if (!Number.isSafeInteger(args.g2MinCount) || args.g2MinCount < 1) {
+    throw new Error('Invalid --g2-min-count: expected positive integer');
   }
   return args;
 }
@@ -1251,6 +1448,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const g1BaselineRecords = cli.g1Baseline ? await readNdjson(cli.g1Baseline) : null;
     const abbaCandidateRecords = cli.abbaCandidate ? await readNdjson(cli.abbaCandidate) : null;
     const abbaBaselineRecords = cli.abbaBaseline ? await readNdjson(cli.abbaBaseline) : null;
+    const abbaCandidate2Records = cli.abbaCandidate2 ? await readNdjson(cli.abbaCandidate2) : null;
+    const abbaBaseline2Records = cli.abbaBaseline2 ? await readNdjson(cli.abbaBaseline2) : null;
+    const indexingRecords = cli.indexingDir ? await loadIndexingDir(cli.indexingDir) : null;
     const meta = cli.meta ? parseJsonSafe(await readFile(cli.meta, 'utf8'), 'meta.json') : null;
     const summary = buildReport({
       esRecords,
@@ -1262,6 +1462,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       g1BaselineRecords,
       abbaCandidateRecords,
       abbaBaselineRecords,
+      abbaCandidate2Records,
+      abbaBaseline2Records,
+      indexingRecords,
       meta,
       g2MinCount: cli.g2MinCount,
     });
