@@ -4,7 +4,7 @@
 // per-request metrics + cgroup CPU/memory/scroll stats.
 //
 // Workloads:
-//   R1a  bulk alone, original pacing, max observed concurrency (capped at 2)
+//   R1a  bulk alone, original pacing, concurrency from meta.bulk.observedMaxInFlight (1..3)
 //   R1b  bulk alone, 3 in-flight saturation (no pacing delay)
 //   R2x1 interactive alone, open loop at original inter-arrival (x1)
 //   R2x4 interactive alone, open loop at 4x rate (offsets / 4)
@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 
 const DEFAULT_WORKLOADS = ['R1a', 'R1b', 'R2x1', 'R2x4', 'R3'];
 const VALID_WORKLOADS = new Set(DEFAULT_WORKLOADS);
+const R1B_IN_FLIGHT = 3;
 const SCROLL_KEEPALIVE = '1m';
 
 const sha256Hex = (text) => createHash('sha256').update(text).digest('hex');
@@ -578,7 +579,6 @@ export async function runReplay({
   container = null,
   timeoutMs = 30000,
   topK = 20,
-  allowNonstandardInFlight = false,
 }) {
   const absPack = resolve(packDir);
   const absOut = resolve(outFile);
@@ -591,20 +591,14 @@ export async function runReplay({
   const interactive = await readNdjsonFile(join(absPack, 'interactive.ndjson'));
 
   const rawObserved = meta?.bulk?.observedMaxInFlight;
-  let observedMaxInFlight;
   if (rawObserved === undefined || rawObserved === null) {
-    observedMaxInFlight = 2;
-  } else if (!Number.isSafeInteger(rawObserved) || rawObserved < 1) {
-    throw new Error('Invalid meta.bulk.observedMaxInFlight value');
-  } else if (rawObserved !== 2) {
-    if (!allowNonstandardInFlight) {
-      throw new Error(`Unexpected meta.bulk.observedMaxInFlight (${rawObserved}); expected 2 (pass --allow-nonstandard-inflight to override)`);
-    }
-    process.stderr.write(`replay-run: warning: non-standard observedMaxInFlight=${rawObserved} (expected 2)\n`);
-    observedMaxInFlight = rawObserved;
-  } else {
-    observedMaxInFlight = 2;
+    throw new Error('Missing meta.bulk.observedMaxInFlight value (expected integer in 1..3)');
   }
+  if (!Number.isSafeInteger(rawObserved) || rawObserved < 1 || rawObserved > 3) {
+    const detail = typeof rawObserved === 'number' && Number.isFinite(rawObserved) ? ` (${rawObserved})` : '';
+    throw new Error(`Invalid meta.bulk.observedMaxInFlight${detail}; expected integer in 1..3`);
+  }
+  const observedMaxInFlight = rawObserved;
 
   const ws = createWriteStream(absOut, { mode: 0o600 });
   const writeRecord = (rec) => {
@@ -643,7 +637,7 @@ export async function runReplay({
       } else if (workload === 'R1b') {
         bulkRes = await runBulkStream({
           workload, batches: bulk, baseUrl: url,
-          maxInFlight: 3, paced: false, alignToOrigin: false,
+          maxInFlight: R1B_IN_FLIGHT, paced: false, alignToOrigin: false,
           originPerf, timeoutMs, topK, writeRecord,
         });
       } else if (workload === 'R2x1' || workload === 'R2x4') {
@@ -744,7 +738,6 @@ function parseCli(argv) {
     container: null,
     timeoutMs: 30000,
     topK: 20,
-    allowNonstandardInFlight: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -766,7 +759,6 @@ function parseCli(argv) {
     else if (a.startsWith('--timeout-ms=')) args.timeoutMs = Number(a.slice(13));
     else if (a === '--top-k' && argv[i + 1]) args.topK = Number(argv[++i]);
     else if (a.startsWith('--top-k=')) args.topK = Number(a.slice(8));
-    else if (a === '--allow-nonstandard-inflight') args.allowNonstandardInFlight = true;
     else throw new Error('Unknown argument');
   }
   if (!args.packDir || !args.engine || !args.url || !args.outFile) {

@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 const SCORE_EPS = 1e-9;
 const G2_MIN_COUNT = 50;
+const R1B_IN_FLIGHT = 3;
 const PARITY_CLASSES = ['identical', 'tie_order', 'set_gap', 'total_gap', 'status_gap', 'incomplete'];
 const SAFE_ENDPOINT_RE = /^\/[a-zA-Z0-9_./:-]*$/;
 const SAFE_ROUTE_RE = /^(?:bulk:_msearch|(?:GET|POST|HEAD) \/deces\/api\/v1\/(?:search|id\/:id|agg|updated|version))(?: \| (?:GET|POST|HEAD) \/[a-zA-Z0-9_./:-]*)?$/;
@@ -205,6 +206,7 @@ function summarizeEngineRecords(records) {
         scrollContextsPeak: rec.scrollContextsPeak ?? 0,
         bulkRequests: rec.bulkRequests ?? 0,
         bulkItems: rows,
+        observedMaxInFlight: rec.observedMaxInFlight ?? null,
         rowsPerCpuSec,
         interactiveRequests: rec.interactiveRequests ?? 0,
         errors: rec.errors ?? 0,
@@ -291,13 +293,39 @@ function computeParity(esMap, suMap) {
   return { total, byWorkload, byStream, bulkNote: BULK_TIE_ORDER_NOTE };
 }
 
-function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, g2MinCount = G2_MIN_COUNT }) {
+function resolveR1aInFlight({ meta, es, candidate }) {
+  const metaVal = meta?.bulk?.observedMaxInFlight;
+  if (Number.isSafeInteger(metaVal) && metaVal >= 1 && metaVal <= 3) {
+    return { value: metaVal, source: 'meta.bulk.observedMaxInFlight' };
+  }
+  const recVal = candidate?.workloads?.R1a?.observedMaxInFlight
+    ?? es?.workloads?.R1a?.observedMaxInFlight
+    ?? candidate?.workloads?.R1b?.observedMaxInFlight
+    ?? es?.workloads?.R1b?.observedMaxInFlight
+    ?? null;
+  if (Number.isSafeInteger(recVal) && recVal >= 1 && recVal <= 3) {
+    return { value: recVal, source: 'workload_meta.observedMaxInFlight (from pack meta)' };
+  }
+  return { value: null, source: null };
+}
+
+function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, meta = null, g2MinCount = G2_MIN_COUNT }) {
   // G1: matching throughput (R1b): rows per CPU-s Surch >= 2.0 x ES
+  const r1a = resolveR1aInFlight({ meta, es, candidate });
   const r1bEs = es?.workloads?.R1b?.rowsPerCpuSec ?? null;
   const r1bCand = candidate?.workloads?.R1b?.rowsPerCpuSec ?? null;
   let g1;
   if (r1bEs === null || r1bCand === null || r1bEs <= 0) {
-    g1 = { status: 'inconclusive', reason: 'missing_r1b_rows_per_cpu_s', esRowsPerCpuSec: r1bEs, candidateRowsPerCpuSec: r1bCand, ratio: null };
+    g1 = {
+      status: 'inconclusive',
+      reason: 'missing_r1b_rows_per_cpu_s',
+      esRowsPerCpuSec: r1bEs,
+      candidateRowsPerCpuSec: r1bCand,
+      ratio: null,
+      r1aInFlight: r1a.value,
+      r1aInFlightSource: r1a.source,
+      r1bInFlight: R1B_IN_FLIGHT,
+    };
   } else {
     const ratio = Math.round((r1bCand / r1bEs) * 1000) / 1000;
     g1 = {
@@ -306,6 +334,9 @@ function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, g2MinCoun
       candidateRowsPerCpuSec: r1bCand,
       ratio,
       threshold: 2.0,
+      r1aInFlight: r1a.value,
+      r1aInFlightSource: r1a.source,
+      r1bInFlight: R1B_IN_FLIGHT,
     };
   }
 
@@ -416,7 +447,26 @@ function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, g2MinCoun
     const p95Regressions = [];
     for (const [wl, baseWl] of Object.entries(baseline.workloads || {})) {
       const candWl = candidate?.workloads?.[wl];
-      if (!candWl) continue;
+      if (!candWl) {
+        cpuRegressions.push({
+          workload: wl,
+          baselineCpuS: baseWl.cpuSeconds ?? null,
+          candidateCpuS: null,
+          deltaPct: null,
+          reason: 'missing_candidate_workload',
+        });
+        p95Regressions.push({
+          workload: wl,
+          route: null,
+          baselineCount: null,
+          candidateCount: 0,
+          baselineP95: null,
+          candidateP95: null,
+          deltaPct: null,
+          reason: 'missing_candidate_workload',
+        });
+        continue;
+      }
       if (baseWl.cpuSeconds !== null && candWl.cpuSeconds !== null && baseWl.cpuSeconds > 0) {
         const pct = Math.round(((candWl.cpuSeconds - baseWl.cpuSeconds) / baseWl.cpuSeconds) * 10000) / 100;
         if (pct > 5.0) cpuRegressions.push({ workload: wl, baselineCpuS: baseWl.cpuSeconds, candidateCpuS: candWl.cpuSeconds, deltaPct: pct });
@@ -491,7 +541,7 @@ export function buildReport({ esRecords, baselineRecords = null, candidateRecord
 
   const parityCandidateVsEs = computeParity(es.byKey, candidate.byKey);
   const parityBaselineVsEs = baseline ? computeParity(es.byKey, baseline.byKey) : null;
-  const gates = evaluateGates({ es, baseline, candidate, parityCandidateVsEs, g2MinCount });
+  const gates = evaluateGates({ es, baseline, candidate, parityCandidateVsEs, meta, g2MinCount });
 
   const summary = {
     schema: 'campaign-v1/m-replay-summary',
@@ -538,7 +588,13 @@ export function renderMarkdown(summary) {
   lines.push('|------|--------|---------|');
   for (const [name, g] of Object.entries(summary.gates)) {
     let details = '';
-    if (name === 'G1') details = g.ratio !== null ? `ratio=${g.ratio}x (cand=${g.candidateRowsPerCpuSec}, es=${g.esRowsPerCpuSec} rows/CPU-s)` : g.reason;
+    if (name === 'G1') {
+      const base = g.ratio !== null ? `ratio=${g.ratio}x (cand=${g.candidateRowsPerCpuSec}, es=${g.esRowsPerCpuSec} rows/CPU-s)` : g.reason;
+      const r1aTxt = g.r1aInFlight !== null && g.r1aInFlight !== undefined
+        ? `R1a in-flight=${g.r1aInFlight} (${g.r1aInFlightSource || 'pack meta'})`
+        : 'R1a in-flight=unknown';
+      details = `${base}; ${r1aTxt}; R1b in-flight=${g.r1bInFlight ?? R1B_IN_FLIGHT}`;
+    }
     else if (name === 'G2') details = g.status === 'inconclusive' ? g.reason : `checked=${g.checked}, failures=${g.failures.length}`;
     else if (name === 'G3') details = `identical=${g.identical}, tie_order=${g.tieOrder}, set_gap=${g.setGap}, total_gap=${g.totalGap}, status_gap=${g.statusGap}, incomplete=${g.incomplete}`;
     else if (name === 'G4') details = g.issues.length === 0 ? `0 OOM, 0 restarts (${g.note})` : `${g.issues.length} issue(s) (${g.note})`;

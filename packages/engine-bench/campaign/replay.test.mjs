@@ -707,32 +707,65 @@ test('replay-run pacing verifies R2x1 vs R2x4 elapsed time, L2 inflight guard, a
   try {
     const packDir = join(root, 'pack');
     await mkdir(packDir, { recursive: true, mode: 0o700 });
-    const bulk = [{ idx: 0, batch: 0, offsetMs: 0, engineMs: 10, inFlight: 1, items: 1, body: msearchBody(1) }];
+    // Multiple bulk batches to observe actual R1a concurrency for value 1 vs 2.
+    const bulk = Array.from({ length: 4 }, (_, i) => ({
+      idx: i, batch: i, offsetMs: i * 2, engineMs: 10, inFlight: 1, items: 1, body: msearchBody(1),
+    }));
     const interactive = [
       { idx: 0, seq: 1, offsetMs: 0, engineMs: 5, route: 'POST /deces/api/v1/search', method: 'POST', endpoint: '/deces/_search?scroll=1m', status: 200, hits: 1, scrollOut: 'scroll:1', body: '{}' },
       { idx: 1, seq: 2, offsetMs: 160, engineMs: 5, route: 'GET /deces/api/v1/id/:id', method: 'GET', endpoint: '/deces/_count', status: 200, hits: 1, body: '' },
     ];
     await writeFile(join(packDir, 'bulk.ndjson'), bulk.map((b) => JSON.stringify(b)).join('\n') + '\n', { mode: 0o600 });
     await writeFile(join(packDir, 'interactive.ndjson'), interactive.map((r) => JSON.stringify(r)).join('\n') + '\n', { mode: 0o600 });
+
+    // Missing, <1, >3, and non-integer observedMaxInFlight are rejected.
+    for (const badMeta of [
+      {},
+      { bulk: {} },
+      { bulk: { observedMaxInFlight: null } },
+      { bulk: { observedMaxInFlight: 0 } },
+      { bulk: { observedMaxInFlight: -1 } },
+      { bulk: { observedMaxInFlight: 4 } },
+      { bulk: { observedMaxInFlight: 1.5 } },
+      { bulk: { observedMaxInFlight: 'TESTNOM_BAD' } },
+    ]) {
+      await writeFile(join(packDir, 'meta.json'), JSON.stringify(badMeta), { mode: 0o600 });
+      await assert.rejects(
+        () => runReplay({ packDir, engine: 'es', url: baseUrl, outFile: join(root, 'out-bad.ndjson'), workloads: ['R1a'] }),
+        (err) => {
+          assert.match(err.message, /observedMaxInFlight/);
+          assert.equal(err.message.includes('TESTNOM_BAD'), false);
+          return true;
+        },
+      );
+    }
+
+    // observedMaxInFlight=1 is valid directly (no override flag needed) and limits R1a concurrency to 1.
     await writeFile(join(packDir, 'meta.json'), JSON.stringify({ bulk: { observedMaxInFlight: 1 } }), { mode: 0o600 });
-
-    // L2: non-standard observedMaxInFlight rejected without explicit override.
-    await assert.rejects(
-      () => runReplay({ packDir, engine: 'es', url: baseUrl, outFile: join(root, 'out-bad.ndjson'), workloads: ['R1a'] }),
-      /observedMaxInFlight \(1\); expected 2/,
-    );
-
-    // Allowed with override.
-    const resOverride = await runReplay({
-      packDir, engine: 'es', url: baseUrl, outFile: join(root, 'out-ov.ndjson'),
-      workloads: ['R2x1', 'R2x4'], allowNonstandardInFlight: true,
+    seen.maxBulkInFlight = 0;
+    const res1 = await runReplay({
+      packDir, engine: 'es', url: baseUrl, outFile: join(root, 'out-if1.ndjson'),
+      workloads: ['R1a', 'R2x1', 'R2x4'],
     });
-    const r2x1 = resOverride.workloads.find((w) => w.workload === 'R2x1');
-    const r2x4 = resOverride.workloads.find((w) => w.workload === 'R2x4');
+    assert.equal(seen.maxBulkInFlight, 1, 'R1a must respect observedMaxInFlight=1');
+    assert.equal(res1.workloads.find((w) => w.workload === 'R1a').observedMaxInFlight, 1);
+
+    const r2x1 = res1.workloads.find((w) => w.workload === 'R2x1');
+    const r2x4 = res1.workloads.find((w) => w.workload === 'R2x4');
     // R2x1 spans ~160ms; R2x4 spans ~40ms. Both must NOT include the 200ms DELETE cleanup delay (L3)!
     assert.ok(r2x1.wallMs >= 130 && r2x1.wallMs < 300, `Expected R2x1 wallMs ~160ms (excluding 200ms cleanup), got ${r2x1.wallMs}`);
     assert.ok(r2x4.wallMs >= 25 && r2x4.wallMs < 130, `Expected R2x4 wallMs ~40ms (excluding 200ms cleanup), got ${r2x4.wallMs}`);
     assert.ok(seen.deleteCalledAt > 0);
+
+    // observedMaxInFlight=2 is valid directly and allows R1a concurrency of 2.
+    await writeFile(join(packDir, 'meta.json'), JSON.stringify({ bulk: { observedMaxInFlight: 2 } }), { mode: 0o600 });
+    seen.maxBulkInFlight = 0;
+    const res2 = await runReplay({
+      packDir, engine: 'es', url: baseUrl, outFile: join(root, 'out-if2.ndjson'),
+      workloads: ['R1a'],
+    });
+    assert.equal(seen.maxBulkInFlight, 2, 'R1a must respect observedMaxInFlight=2');
+    assert.equal(res2.workloads.find((w) => w.workload === 'R1a').observedMaxInFlight, 2);
   } finally {
     server.close();
     await rm(root, { recursive: true, force: true });
@@ -1104,4 +1137,100 @@ test('R2-4 G5 fails with insufficient_candidate_count when baseline has n >= 50 
   const rSmall = buildReport({ esRecords, baselineRecords: baseSmall, candidateRecords: candMissing });
   assert.equal(rSmall.gates.G5.status, 'pass');
   assert.equal(rSmall.gates.G5.p95Regressions.length, 0);
+});
+
+test('R3-1 G5 records missing_candidate_workload for CPU and p95 when candidate omits a baseline workload', () => {
+  const mkReq = (wl, n, lat) =>
+    Array.from({ length: n }, (_, i) => ({
+      type: 'req', workload: wl, stream: 'interactive', idx: i,
+      route: 'POST /deces/api/v1/search', endpoint: '/deces/_search', method: 'POST',
+      status: 200, latencyMs: lat, totalValue: 1, totalRelation: 'eq',
+      topKIds: [`d${i}`], topKScores: [1.0], ok: true, error: null,
+    }));
+
+  const esRecords = [
+    ...mkReq('R2x1', 60, 100),
+    { type: 'workload_meta', engine: 'es', workload: 'R2x1', wallMs: 5000, cpuUsecDelta: 10_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+    { type: 'workload_meta', engine: 'es', workload: 'R1b', wallMs: 10000, cpuUsecDelta: 20_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0, bulkRequests: 2, bulkItems: 100 },
+  ];
+  const baseRecords = [
+    ...mkReq('R2x1', 60, 80),
+    { type: 'workload_meta', engine: 'surch-baseline', workload: 'R2x1', wallMs: 4000, cpuUsecDelta: 5_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+    { type: 'workload_meta', engine: 'surch-baseline', workload: 'R1b', wallMs: 5000, cpuUsecDelta: 10_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0, bulkRequests: 2, bulkItems: 100 },
+  ];
+  // Candidate completely omits R2x1 (only ran R1b).
+  const candNoR2x1 = [
+    { type: 'workload_meta', engine: 'surch-candidate', workload: 'R1b', wallMs: 4000, cpuUsecDelta: 8_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0, bulkRequests: 2, bulkItems: 100 },
+  ];
+
+  const report = buildReport({ esRecords, baselineRecords: baseRecords, candidateRecords: candNoR2x1 });
+  assert.doesNotThrow(() => assertNoForbiddenFields(report));
+  assert.equal(report.gates.G5.status, 'fail');
+  assert.equal(report.gates.G5.cpuRegressions.length, 1);
+  assert.equal(report.gates.G5.cpuRegressions[0].workload, 'R2x1');
+  assert.equal(report.gates.G5.cpuRegressions[0].baselineCpuS, 5);
+  assert.equal(report.gates.G5.cpuRegressions[0].candidateCpuS, null);
+  assert.equal(report.gates.G5.cpuRegressions[0].deltaPct, null);
+  assert.equal(report.gates.G5.cpuRegressions[0].reason, 'missing_candidate_workload');
+
+  assert.equal(report.gates.G5.p95Regressions.length, 1);
+  assert.equal(report.gates.G5.p95Regressions[0].workload, 'R2x1');
+  assert.equal(report.gates.G5.p95Regressions[0].route, null);
+  assert.equal(report.gates.G5.p95Regressions[0].candidateCount, 0);
+  assert.equal(report.gates.G5.p95Regressions[0].deltaPct, null);
+  assert.equal(report.gates.G5.p95Regressions[0].reason, 'missing_candidate_workload');
+});
+
+test('G1 in summary.json and summary.md states R1a in-flight value (1 or 2) from pack meta and R1b value (3)', () => {
+  const esRecords = [
+    { type: 'workload_meta', engine: 'es', workload: 'R1b', wallMs: 10000, cpuUsecDelta: 20_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0, bulkRequests: 2, bulkItems: 100 },
+  ];
+  const candRecords = [
+    { type: 'workload_meta', engine: 'surch-candidate', workload: 'R1b', wallMs: 4000, cpuUsecDelta: 8_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0, bulkRequests: 2, bulkItems: 100 },
+  ];
+
+  for (const val of [1, 2]) {
+    const report = buildReport({
+      esRecords,
+      candidateRecords: candRecords,
+      meta: {
+        windows: 1,
+        jobSha256: sha256('j'),
+        bulk: { batches: 2, rows: 100, observedMaxInFlight: val },
+        interactive: { requests: 0, durationSpanMs: 0, scroll: { tokens: 0, opened: 0, continuations: 0, orphans: 0 } },
+        windowSpanMs: 1000,
+      },
+    });
+    assert.doesNotThrow(() => assertNoForbiddenFields(report));
+    assert.equal(report.gates.G1.status, 'pass');
+    assert.equal(report.gates.G1.r1aInFlight, val);
+    assert.equal(report.gates.G1.r1aInFlightSource, 'meta.bulk.observedMaxInFlight');
+    assert.equal(report.gates.G1.r1bInFlight, 3);
+
+    const md = renderMarkdown(report);
+    const g1Line = md.split('\n').find((l) => l.startsWith('| G1 |'));
+    assert.ok(g1Line, 'G1 row must exist in summary.md');
+    assert.match(g1Line, new RegExp(`R1a in-flight=${val} \\(meta\\.bulk\\.observedMaxInFlight\\)`));
+    assert.match(g1Line, /R1b in-flight=3/);
+  }
+
+  // Inconclusive G1 still reports R1a (from pack meta) and R1b (3).
+  const inconc = buildReport({
+    esRecords: [],
+    candidateRecords: [],
+    meta: {
+      windows: 1,
+      jobSha256: sha256('j'),
+      bulk: { batches: 1, rows: 1, observedMaxInFlight: 1 },
+      interactive: { requests: 0, durationSpanMs: 0, scroll: { tokens: 0, opened: 0, continuations: 0, orphans: 0 } },
+      windowSpanMs: 1000,
+    },
+  });
+  assert.equal(inconc.gates.G1.status, 'inconclusive');
+  assert.equal(inconc.gates.G1.r1aInFlight, 1);
+  assert.equal(inconc.gates.G1.r1aInFlightSource, 'meta.bulk.observedMaxInFlight');
+  assert.equal(inconc.gates.G1.r1bInFlight, 3);
+  const inconcG1Line = renderMarkdown(inconc).split('\n').find((l) => l.startsWith('| G1 |'));
+  assert.match(inconcG1Line, /R1a in-flight=1 \(meta\.bulk\.observedMaxInFlight\)/);
+  assert.match(inconcG1Line, /R1b in-flight=3/);
 });
