@@ -194,7 +194,7 @@ if [ -d /dev/shm ] && [ -w /dev/shm ] && [ "$(stat -f -c %T /dev/shm 2>/dev/null
   M_TEST_SHM=$(mktemp -d /dev/shm/run-j-m-test.XXXXXX)
   trap 'rm -rf "$W" "$M_TEST_SHM"' EXIT
   m_extract_funcs() {
-    for fn in m_shred_file m_shred_dir m_clean m_assert_tmpfs_path m_default_ssh_user m_emit_key_waiting m_wait_for_key m_init_tmpfs m_fetch_and_open; do
+    for fn in m_shred_file m_drop_dir_ok m_shred_dir m_read_key_fd m_clean m_assert_tmpfs_path m_default_ssh_user m_emit_key_waiting m_wait_for_key m_init_tmpfs m_fetch_and_open; do
       sed -n "/^${fn}()/,/^}/p" "$B/run-j.sh"
     done
   }
@@ -434,7 +434,7 @@ if [ -d /dev/shm ] && [ -w /dev/shm ] && [ "$(stat -f -c %T /dev/shm 2>/dev/null
     fi
   fi
 
-  # M3h: Run M preflight skips backend refs/BACKEND_IMAGE and checks SURCH_BASELINE_IMAGE instead.
+  # M3h (F4): Run M preflight derives variant from manifest.json and dies on env/manifest mismatch.
   mkdir -p "$W/pf-bin" "$W/pf-in/surch/scripts/bench" "$W/pf-in/surch/scripts/matchid" "$W/pf-in/surch/tests/matchid_compat/deces" "$W/pf-in/oracle" "$W/pf-in/engine-bench/campaign" "$W/pf-out" "$W/pf-run"
   printf '{}\n' > "$W/pf-in/surch/tests/matchid_compat/deces/mapping_real.json"
   printf 'x\n' > "$W/pf-in/corpus.zst"
@@ -444,7 +444,8 @@ if [ -d /dev/shm ] && [ -w /dev/shm ] && [ "$(stat -f -c %T /dev/shm 2>/dev/null
   printf '#!/bin/sh\nexit 0\n' > "$W/pf-in/engine-bench/stack.sh"
   printf '//\n' > "$W/pf-in/engine-bench/campaign/bulk.mjs"
   printf '//\n' > "$W/pf-in/engine-bench/campaign/temoins-28M.mjs"
-  for t in jq curl node zstd tsx; do
+  printf '{"runM":{"baselineTag":"base-ok"}}\n' > "$W/pf-in/manifest.json"
+  for t in curl node zstd tsx; do
     printf '#!/bin/sh\nexit 0\n' > "$W/pf-bin/$t"; chmod +x "$W/pf-bin/$t"
   done
   cat > "$W/pf-bin/docker" <<'DF'
@@ -460,40 +461,376 @@ if [ "$1" = "ps" ]; then exit 0; fi
 exit 0
 DF
   chmod +x "$W/pf-bin/docker"
-  if PATH="$W/pf-bin:$PATH" bash -c '
-    set -Eeuo pipefail
-    DRY=0 LOCAL=0 ROLE_TAG=j RUN_J_VARIANT=m
-    IN=$2 OUT=$3 RUN=$4 SURCH_REPO=$2/surch ENGINE_BENCH=$2/engine-bench B=$2/engine-bench/campaign
-    MAPPING=$2/surch/tests/matchid_compat/deces/mapping_real.json CORPUS_ZST=$2/corpus.zst
-    ORACLE=$2/oracle/b1_oracle BENCH_REFS_DIR=$2/no-refs
-    ES_IMAGE=es-ok SURCH_IMAGE=surch-ok BACKEND_IMAGE=backend-missing SURCH_BASELINE_IMAGE=base-ok CHOWN_IMAGE=chown-ok
-    ES_NAME=bench-es SURCH_NAME=bench-surch RESTORED_NAME=bench-surch-restored
-    phase() { :; }; log() { printf "%s\n" "$*" >&2; }; die() { printf "DIE: %s\n" "$*" >&2; exit 1; }
-    eval "$(sed -n "/^preflight()/,/^}/p" "$1/run-b.sh")"
-    preflight
-  ' _ "$B" "$W/pf-in" "$W/pf-out" "$W/pf-run" > "$W/m3h-ok.log" 2>&1; then
-    if PATH="$W/pf-bin:$PATH" bash -c '
+  run_pf() {
+    local manifest_mode=$1 env_var=$2 base_img=$3
+    local in_dir="$W/pf-in"
+    if [ "$manifest_mode" = non-m ]; then
+      in_dir="$W/pf-in-nonm"
+      mkdir -p "$in_dir"
+      cp -a "$W/pf-in/." "$in_dir/"
+      printf '{"runJ":{"draft":false}}\n' > "$in_dir/manifest.json"
+    elif [ "$manifest_mode" = absent ]; then
+      in_dir="$W/pf-in-noman"
+      mkdir -p "$in_dir"
+      cp -a "$W/pf-in/." "$in_dir/"
+      rm -f "$in_dir/manifest.json"
+    fi
+    PATH="$W/pf-bin:$PATH" PF_ENV_VAR="$env_var" PF_BASE_IMG="$base_img" bash -c '
       set -Eeuo pipefail
-      DRY=0 LOCAL=0 ROLE_TAG=j RUN_J_VARIANT=m
+      DRY=0 LOCAL=0 ROLE_TAG=j
+      if [ "$PF_ENV_VAR" != __UNSET__ ]; then RUN_J_VARIANT=$PF_ENV_VAR; else unset RUN_J_VARIANT || true; fi
       IN=$2 OUT=$3 RUN=$4 SURCH_REPO=$2/surch ENGINE_BENCH=$2/engine-bench B=$2/engine-bench/campaign
       MAPPING=$2/surch/tests/matchid_compat/deces/mapping_real.json CORPUS_ZST=$2/corpus.zst
       ORACLE=$2/oracle/b1_oracle BENCH_REFS_DIR=$2/no-refs
-      ES_IMAGE=es-ok SURCH_IMAGE=surch-ok BACKEND_IMAGE=backend-missing SURCH_BASELINE_IMAGE=base-missing CHOWN_IMAGE=chown-ok
+      ES_IMAGE=es-ok SURCH_IMAGE=surch-ok BACKEND_IMAGE=backend-missing CHOWN_IMAGE=chown-ok
+      if [ "$PF_BASE_IMG" != __UNSET__ ]; then SURCH_BASELINE_IMAGE=$PF_BASE_IMG; else unset SURCH_BASELINE_IMAGE || true; fi
       ES_NAME=bench-es SURCH_NAME=bench-surch RESTORED_NAME=bench-surch-restored
       phase() { :; }; log() { printf "%s\n" "$*" >&2; }; die() { printf "DIE: %s\n" "$*" >&2; exit 1; }
       eval "$(sed -n "/^preflight()/,/^}/p" "$1/run-b.sh")"
       preflight
-    ' _ "$B" "$W/pf-in" "$W/pf-out" "$W/pf-run" > "$W/m3h-bad.log" 2>&1; then
-      fail "M3h: Run M preflight must fail when SURCH_BASELINE_IMAGE is missing"
+    ' _ "$B" "$in_dir" "$W/pf-out" "$W/pf-run"
+  }
+  if run_pf m m base-ok > "$W/m3h-ok.log" 2>&1 \
+     && run_pf m __UNSET__ __UNSET__ > "$W/m3h-nomenv.log" 2>&1 \
+     && ! run_pf m m base-missing > "$W/m3h-badbase.log" 2>&1 \
+     && grep -q 'DIE: SURCH_BASELINE_IMAGE' "$W/m3h-badbase.log" \
+     && ! run_pf non-m m base-ok > "$W/m3h-nonm.log" 2>&1 \
+     && grep -q 'ne déclare pas runM' "$W/m3h-nonm.log" \
+     && ! run_pf m j base-ok > "$W/m3h-mismatch.log" 2>&1 \
+     && grep -q 'déclare runM' "$W/m3h-mismatch.log" \
+     && ! run_pf absent m base-ok > "$W/m3h-noman.log" 2>&1 \
+     && grep -q 'exige .*manifest.json' "$W/m3h-noman.log"; then
+    ok "M3h (F4): preflight derives Run M from manifest.json and dies on env/manifest/baseline mismatch"
+  else
+    fail "M3h (F4): preflight check failed (ok=$(cat "$W/m3h-ok.log") nomenv=$(cat "$W/m3h-nomenv.log") badbase=$(cat "$W/m3h-badbase.log") nonm=$(cat "$W/m3h-nonm.log") mismatch=$(cat "$W/m3h-mismatch.log") noman=$(cat "$W/m3h-noman.log"))"
+  fi
+
+  # M4a (F1): default drop dir uses randomized mktemp -d (replay-drop.XXXXXX) on tmpfs, mode 0700.
+  M4A_BASE="$M_TEST_SHM/m4a-base"
+  mkdir -p -m 700 "$M4A_BASE"
+  if (
+    set -Eeuo pipefail
+    log() { printf '[log] %s\n' "$*" >&2; }
+    die() { printf 'DIE: %s\n' "$*" >&2; exit 49; }
+    M_TMPFS_DIR=$M4A_BASE
+    M_TMP_ROOT= M_TMP_DEV_INO= M_TMP_UID= M_DROP_DIR= M_DROP_DEV_INO= M_DROP_UID= M_KEY_FILE= M_SEALED_FILE= M_PACK_DIR= M_PACK_DEV_INO= M_WORK_DIR= M_WORK_DEV_INO=
+    unset REPLAY_KEY_DROP_DIR || true
+    REPLAY_KEY_WAIT_S=1
+    REPLAY_KEY_POLL_S=0.2
+    REPLAY_KEY_CONSOLE=$W/no-console
+    eval "$(m_extract_funcs)"
+    m_init_tmpfs
+    (
+      for _ in $(seq 1 20); do
+        d=$(find "$M4A_BASE" -maxdepth 1 -type d -name 'replay-drop.*' | head -1 || true)
+        if [ -n "$d" ]; then
+          [ "$(stat -c %a "$d")" = 700 ] || exit 91
+          printf '%s\n' "$SYN_KEY_HEX" > "$d/replay.key"
+          exit 0
+        fi
+        sleep 0.1
+      done
+      exit 92
+    ) &
+    p=$!
+    m_wait_for_key
+    wait "$p"
+    [ -z "$(find "$M4A_BASE" -maxdepth 1 -name 'replay-drop.*')" ]
+    m_clean
+  ) > "$W/m4a.log" 2>&1; then
+    if grep -qE "^REPLAY_KEY_WAITING path=${M4A_BASE}/replay-drop\.[A-Za-z0-9]{6}$" "$W/m4a.log"; then
+      ok "M4a (F1): default drop dir uses randomized mktemp -d (0700) on tmpfs and shreds after accept"
     else
-      if grep -q 'DIE: image surch baseline absente' "$W/m3h-bad.log"; then
-        ok "M3h: Run M preflight skips refs/BACKEND_IMAGE and requires SURCH_BASELINE_IMAGE"
-      else
-        fail "M3h: unexpected failure ($(cat "$W/m3h-bad.log"))"
-      fi
+      fail "M4a (F1): unexpected REPLAY_KEY_WAITING path ($(cat "$W/m4a.log"))"
     fi
   else
-    fail "M3h: Run M preflight unexpectedly failed ($(cat "$W/m3h-ok.log"))"
+    fail "M4a (F1): randomized drop dir test failed ($(cat "$W/m4a.log"))"
+  fi
+
+  # M4b (F1/F2): symlink swap of drop dir after REPLAY_KEY_WAITING is refused; disk target is untouched (never read or shredded).
+  DROP_SWAP="$M_TEST_SHM/drop-swap-sym"
+  DISK_SWAP_DIR="$W/disk-swap-target"
+  mkdir -p -m 700 "$DISK_SWAP_DIR"
+  printf '%s\n' "$SYN_KEY_HEX" > "$DISK_SWAP_DIR/replay.key"
+  DISK_SENTINEL="DO_NOT_SHRED_DISK_TARGET"
+  printf '%s' "$DISK_SENTINEL" > "$DISK_SWAP_DIR/sentinel.txt"
+  : > "$W/m4b.log"
+  (
+    for _ in $(seq 1 100); do
+      if grep -q '^REPLAY_KEY_WAITING ' "$W/m4b.log" 2>/dev/null && [ -d "$DROP_SWAP" ] && [ ! -L "$DROP_SWAP" ]; then
+        rmdir "$DROP_SWAP"
+        ln -s "$DISK_SWAP_DIR" "$DROP_SWAP"
+        exit 0
+      fi
+      sleep 0.05
+    done
+    exit 1
+  ) &
+  SWAP_PID=$!
+  if (
+    set -Eeuo pipefail
+    log() { printf '[log] %s\n' "$*" >&2; }
+    die() { printf 'DIE: %s\n' "$*" >&2; exit 50; }
+    M_TMPFS_DIR=$M_TEST_SHM/m4b-tmp
+    mkdir -p -m 700 "$M_TMPFS_DIR"
+    M_TMP_ROOT= M_TMP_DEV_INO= M_TMP_UID= M_DROP_DIR= M_DROP_DEV_INO= M_DROP_UID= M_KEY_FILE= M_SEALED_FILE= M_PACK_DIR= M_PACK_DEV_INO= M_WORK_DIR= M_WORK_DEV_INO=
+    REPLAY_KEY_DROP_DIR=$DROP_SWAP
+    REPLAY_KEY_WAIT_S=5
+    REPLAY_KEY_POLL_S=0.2
+    REPLAY_KEY_CONSOLE=$W/no-console
+    eval "$(m_extract_funcs)"
+    m_init_tmpfs
+    m_wait_for_key
+  ) > "$W/m4b.log" 2>&1; then
+    wait "$SWAP_PID" || true
+    fail "M4b (F1): drop dir symlink swap must be refused"
+  else
+    wait "$SWAP_PID" || true
+    if grep -qE 'DIE: REPLAY_KEY_INVALID: drop dir (integrity check failed|changed before key intake)' "$W/m4b.log" \
+       && [ ! -e "$DROP_SWAP" ] && [ ! -L "$DROP_SWAP" ] \
+       && [ "$(cat "$DISK_SWAP_DIR/sentinel.txt")" = "$DISK_SENTINEL" ] \
+       && [ "$(tr -d '[:space:]' < "$DISK_SWAP_DIR/replay.key")" = "$SYN_KEY_HEX" ]; then
+      ok "M4b (F1/F2): drop dir symlink swap refused, symlink unlinked, disk target untouched"
+    else
+      fail "M4b (F1/F2): symlink swap violated guarantee ($(cat "$W/m4b.log"))"
+    fi
+  fi
+
+  # M4c (F1/F3): drop dir replaced with a different real tmpfs dir (same mode/owner, new inode) after REPLAY_KEY_WAITING is refused and untouched.
+  DROP_DSWAP="$M_TEST_SHM/drop-dir-swap"
+  DROP_DSWAP_OLD="$M_TEST_SHM/drop-dir-swap.old"
+  rm -rf "$DROP_DSWAP" "$DROP_DSWAP_OLD"
+  : > "$W/m4c.log"
+  (
+    for _ in $(seq 1 100); do
+      if grep -q '^REPLAY_KEY_WAITING ' "$W/m4c.log" 2>/dev/null && [ -d "$DROP_DSWAP" ] && [ ! -L "$DROP_DSWAP" ]; then
+        mv "$DROP_DSWAP" "$DROP_DSWAP_OLD"
+        mkdir -m 700 "$DROP_DSWAP"
+        printf '%s\n' "$SYN_KEY_HEX" > "$DROP_DSWAP/replay.key"
+        printf 'KEEP_ME' > "$DROP_DSWAP/keep.txt"
+        exit 0
+      fi
+      sleep 0.05
+    done
+    exit 1
+  ) &
+  DSWAP_PID=$!
+  if (
+    set -Eeuo pipefail
+    log() { printf '[log] %s\n' "$*" >&2; }
+    die() { printf 'DIE: %s\n' "$*" >&2; exit 51; }
+    M_TMPFS_DIR=$M_TEST_SHM/m4c-tmp
+    mkdir -p -m 700 "$M_TMPFS_DIR"
+    M_TMP_ROOT= M_TMP_DEV_INO= M_TMP_UID= M_DROP_DIR= M_DROP_DEV_INO= M_DROP_UID= M_KEY_FILE= M_SEALED_FILE= M_PACK_DIR= M_PACK_DEV_INO= M_WORK_DIR= M_WORK_DEV_INO=
+    REPLAY_KEY_DROP_DIR=$DROP_DSWAP
+    REPLAY_KEY_WAIT_S=5
+    REPLAY_KEY_POLL_S=0.2
+    REPLAY_KEY_CONSOLE=$W/no-console
+    eval "$(m_extract_funcs)"
+    m_init_tmpfs
+    m_wait_for_key
+  ) > "$W/m4c.log" 2>&1; then
+    wait "$DSWAP_PID" || true
+    fail "M4c (F1): drop dir inode swap must be refused"
+  else
+    wait "$DSWAP_PID" || true
+    if grep -q 'DIE: REPLAY_KEY_INVALID: drop dir integrity check failed' "$W/m4c.log" \
+       && [ "$(cat "$DROP_DSWAP/keep.txt" 2>/dev/null || true)" = "KEEP_ME" ]; then
+      ok "M4c (F1/F3): drop dir inode swap refused and replacement dir left untouched"
+    else
+      fail "M4c (F1/F3): dir swap check failed ($(cat "$W/m4c.log"))"
+    fi
+  fi
+  rm -rf "$DROP_DSWAP" "$DROP_DSWAP_OLD"
+
+  # M4d (F1): drop dir mode change (0700 -> 0755) after REPLAY_KEY_WAITING is refused.
+  DROP_MODE="$M_TEST_SHM/drop-mode"
+  : > "$W/m4d.log"
+  (
+    for _ in $(seq 1 100); do
+      if grep -q '^REPLAY_KEY_WAITING ' "$W/m4d.log" 2>/dev/null && [ -d "$DROP_MODE" ]; then
+        chmod 755 "$DROP_MODE"
+        exit 0
+      fi
+      sleep 0.05
+    done
+    exit 1
+  ) &
+  MODE_PID=$!
+  if (
+    set -Eeuo pipefail
+    log() { printf '[log] %s\n' "$*" >&2; }
+    die() { printf 'DIE: %s\n' "$*" >&2; exit 52; }
+    M_TMPFS_DIR=$M_TEST_SHM/m4d-tmp
+    mkdir -p -m 700 "$M_TMPFS_DIR"
+    M_TMP_ROOT= M_TMP_DEV_INO= M_TMP_UID= M_DROP_DIR= M_DROP_DEV_INO= M_DROP_UID= M_KEY_FILE= M_SEALED_FILE= M_PACK_DIR= M_PACK_DEV_INO= M_WORK_DIR= M_WORK_DEV_INO=
+    REPLAY_KEY_DROP_DIR=$DROP_MODE
+    REPLAY_KEY_WAIT_S=5
+    REPLAY_KEY_POLL_S=0.2
+    REPLAY_KEY_CONSOLE=$W/no-console
+    eval "$(m_extract_funcs)"
+    m_init_tmpfs
+    m_wait_for_key
+  ) > "$W/m4d.log" 2>&1; then
+    wait "$MODE_PID" || true
+    fail "M4d (F1): mode change from 0700 must be refused"
+  else
+    wait "$MODE_PID" || true
+    if grep -q 'DIE: REPLAY_KEY_INVALID: drop dir integrity check failed' "$W/m4d.log"; then
+      ok "M4d (F1): drop dir mode change (0700 -> 0755) refused"
+    else
+      fail "M4d (F1): unexpected mode check output ($(cat "$W/m4d.log"))"
+    fi
+  fi
+  rm -rf "$DROP_MODE"
+
+  # M4e (F2): m_shred_file never follows symlinks; target content and size remain intact.
+  printf 'PRESERVE_SYMLINK_TARGET' > "$W/sym-target.txt"
+  ln -s "$W/sym-target.txt" "$W/sym-link.txt"
+  printf 'PRESERVE_HARDLINK_SIBLING' > "$M_TEST_SHM/hl-orig.txt"
+  ln "$M_TEST_SHM/hl-orig.txt" "$M_TEST_SHM/hl-link.txt"
+  if (
+    set -Eeuo pipefail
+    log() { :; }
+    eval "$(m_extract_funcs)"
+    m_shred_file "$W/sym-link.txt"
+    m_shred_file "$M_TEST_SHM/hl-link.txt"
+    [ ! -L "$W/sym-link.txt" ] && [ ! -e "$W/sym-link.txt" ]
+    [ "$(cat "$W/sym-target.txt")" = "PRESERVE_SYMLINK_TARGET" ]
+    [ ! -e "$M_TEST_SHM/hl-link.txt" ]
+    [ "$(cat "$M_TEST_SHM/hl-orig.txt")" = "PRESERVE_HARDLINK_SIBLING" ]
+  ); then
+    ok "M4e (F2/F3): m_shred_file unlinks symlinks and hardlinks without shredding targets"
+  else
+    fail "M4e (F2/F3): m_shred_file destroyed a symlink or hardlink target"
+  fi
+
+  # M4f (F3): hardlinked replay.key is refused and sibling link content is preserved.
+  DROP_HL="$M_TEST_SHM/drop-hl"
+  mkdir -p -m 700 "$DROP_HL"
+  printf '%s\n' "$SYN_KEY_HEX" > "$M_TEST_SHM/hl-key-outside.txt"
+  ln "$M_TEST_SHM/hl-key-outside.txt" "$DROP_HL/replay.key"
+  if (
+    set -Eeuo pipefail
+    log() { printf '[log] %s\n' "$*" >&2; }
+    die() { printf 'DIE: %s\n' "$*" >&2; exit 53; }
+    M_TMPFS_DIR=$M_TEST_SHM/m4f-tmp
+    mkdir -p -m 700 "$M_TMPFS_DIR"
+    M_TMP_ROOT= M_TMP_DEV_INO= M_TMP_UID= M_DROP_DIR= M_DROP_DEV_INO= M_DROP_UID= M_KEY_FILE= M_SEALED_FILE= M_PACK_DIR= M_PACK_DEV_INO= M_WORK_DIR= M_WORK_DEV_INO=
+    REPLAY_KEY_DROP_DIR=$DROP_HL
+    REPLAY_KEY_WAIT_S=2
+    REPLAY_KEY_POLL_S=0.2
+    REPLAY_KEY_CONSOLE=$W/no-console
+    eval "$(m_extract_funcs)"
+    m_init_tmpfs
+    m_wait_for_key
+  ) > "$W/m4f.log" 2>&1; then
+    fail "M4f (F3): hardlinked replay.key must be refused"
+  else
+    if grep -q 'DIE: REPLAY_KEY_INVALID: hardlinked replay.key refused' "$W/m4f.log" \
+       && [ "$(tr -d '[:space:]' < "$M_TEST_SHM/hl-key-outside.txt")" = "$SYN_KEY_HEX" ]; then
+      ok "M4f (F3): hardlinked replay.key refused and outside link content preserved"
+    else
+      fail "M4f (F3): hardlink check failed ($(cat "$W/m4f.log"))"
+    fi
+  fi
+
+  # M4g (F3): wrong-length keys (oversized > 256B refused immediately; 32-hex & 128-hex never accepted).
+  DROP_SZ="$M_TEST_SHM/drop-sz"
+  mkdir -p -m 700 "$DROP_SZ"
+  printf '%0300d' 0 > "$DROP_SZ/replay.key"
+  if (
+    set -Eeuo pipefail
+    log() { printf '[log] %s\n' "$*" >&2; }
+    die() { printf 'DIE: %s\n' "$*" >&2; exit 54; }
+    M_TMPFS_DIR=$M_TEST_SHM/m4g-tmp
+    mkdir -p -m 700 "$M_TMPFS_DIR"
+    M_TMP_ROOT= M_TMP_DEV_INO= M_TMP_UID= M_DROP_DIR= M_DROP_DEV_INO= M_DROP_UID= M_KEY_FILE= M_SEALED_FILE= M_PACK_DIR= M_PACK_DEV_INO= M_WORK_DIR= M_WORK_DEV_INO=
+    REPLAY_KEY_DROP_DIR=$DROP_SZ
+    REPLAY_KEY_WAIT_S=2
+    REPLAY_KEY_POLL_S=0.2
+    REPLAY_KEY_CONSOLE=$W/no-console
+    eval "$(m_extract_funcs)"
+    m_init_tmpfs
+    m_wait_for_key
+  ) > "$W/m4g-big.log" 2>&1; then
+    fail "M4g (F3): oversized replay.key must be refused"
+  else
+    DROP_32="$M_TEST_SHM/drop-32"
+    mkdir -p -m 700 "$DROP_32"
+    printf '0123456789abcdef0123456789abcdef\n' > "$DROP_32/replay.key"
+    DROP_128="$M_TEST_SHM/drop-128"
+    mkdir -p -m 700 "$DROP_128"
+    printf '%s%s\n' "$SYN_KEY_HEX" "$SYN_KEY_HEX" > "$DROP_128/replay.key"
+    if grep -q 'DIE: REPLAY_KEY_INVALID: replay.key wrong size' "$W/m4g-big.log" \
+       && ! (set -Eeuo pipefail; log() { :; }; die() { printf 'DIE: %s\n' "$*" >&2; exit 54; }; M_TMPFS_DIR=$M_TEST_SHM/m4g2-tmp; mkdir -p -m 700 "$M_TMPFS_DIR"; M_TMP_ROOT= M_TMP_DEV_INO= M_TMP_UID= M_DROP_DIR= M_DROP_DEV_INO= M_DROP_UID= M_KEY_FILE= M_SEALED_FILE= M_PACK_DIR= M_PACK_DEV_INO= M_WORK_DIR= M_WORK_DEV_INO=; REPLAY_KEY_DROP_DIR=$DROP_32; REPLAY_KEY_WAIT_S=1; REPLAY_KEY_POLL_S=0.2; REPLAY_KEY_CONSOLE=$W/no-console; eval "$(m_extract_funcs)"; m_init_tmpfs; m_wait_for_key) > "$W/m4g-32.log" 2>&1 \
+       && grep -q 'DIE: REPLAY_KEY_TIMEOUT:' "$W/m4g-32.log" \
+       && ! (set -Eeuo pipefail; log() { printf '%s\n' "$*" >&2; }; die() { printf 'DIE: %s\n' "$*" >&2; exit 54; }; M_TMPFS_DIR=$M_TEST_SHM/m4g3-tmp; mkdir -p -m 700 "$M_TMPFS_DIR"; M_TMP_ROOT= M_TMP_DEV_INO= M_TMP_UID= M_DROP_DIR= M_DROP_DEV_INO= M_DROP_UID= M_KEY_FILE= M_SEALED_FILE= M_PACK_DIR= M_PACK_DEV_INO= M_WORK_DIR= M_WORK_DEV_INO=; REPLAY_KEY_DROP_DIR=$DROP_128; REPLAY_KEY_WAIT_S=1; REPLAY_KEY_POLL_S=0.2; REPLAY_KEY_CONSOLE=$W/no-console; eval "$(m_extract_funcs)"; m_init_tmpfs; m_wait_for_key) > "$W/m4g-128.log" 2>&1 \
+       && grep -q 'REPLAY_KEY_INVALID_FORMAT' "$W/m4g-128.log" \
+       && grep -q 'DIE: REPLAY_KEY_TIMEOUT:' "$W/m4g-128.log"; then
+      ok "M4g (F3): wrong-length replay.key rejected (oversized refused immediately; 32-hex and 128-hex never accepted)"
+    else
+      fail "M4g (F3): wrong-length checks failed (big=$(cat "$W/m4g-big.log") s32=$(cat "$W/m4g-32.log") s128=$(cat "$W/m4g-128.log"))"
+    fi
+  fi
+
+  # M4h (F3): non-regular replay.key (FIFO) refused immediately without blocking via O_NONBLOCK + fstat.
+  DROP_FIFO="$M_TEST_SHM/drop-fifo"
+  mkdir -p -m 700 "$DROP_FIFO"
+  mkfifo "$DROP_FIFO/replay.key"
+  if timeout 5 bash -c '
+    set -Eeuo pipefail
+    log() { :; }
+    die() { printf "DIE: %s\n" "$*" >&2; exit 55; }
+    B=$1; M_TMPFS_DIR=$2; REPLAY_KEY_DROP_DIR=$3
+    mkdir -p -m 700 "$M_TMPFS_DIR"
+    M_TMP_ROOT= M_TMP_DEV_INO= M_TMP_UID= M_DROP_DIR= M_DROP_DEV_INO= M_DROP_UID= M_KEY_FILE= M_SEALED_FILE= M_PACK_DIR= M_PACK_DEV_INO= M_WORK_DIR= M_WORK_DEV_INO=
+    REPLAY_KEY_WAIT_S=5; REPLAY_KEY_POLL_S=0.2; REPLAY_KEY_CONSOLE=/dev/null
+    for fn in m_shred_file m_drop_dir_ok m_shred_dir m_read_key_fd m_clean m_assert_tmpfs_path m_default_ssh_user m_emit_key_waiting m_wait_for_key m_init_tmpfs; do
+      eval "$(sed -n "/^${fn}()/,/^}/p" "$B/run-j.sh")"
+    done
+    m_init_tmpfs
+    m_wait_for_key
+  ' _ "$B" "$M_TEST_SHM/m4h-tmp" "$DROP_FIFO" > "$W/m4h.log" 2>&1; then
+    fail "M4h (F3): FIFO replay.key must be refused"
+  else
+    if grep -q 'DIE: REPLAY_KEY_INVALID: non-regular replay.key refused' "$W/m4h.log"; then
+      ok "M4h (F3): FIFO replay.key refused immediately via O_NONBLOCK + fstat"
+    else
+      fail "M4h (F3): unexpected FIFO output ($(cat "$W/m4h.log"))"
+    fi
+  fi
+
+  # M4i (F2): hostile post-mv branch in m_wait_for_key uses rm -f, never m_shred_file/shred.
+  if sed -n '/^m_wait_for_key()/,/^}/p' "$B/run-j.sh" \
+     | awk '/if mv -f/{m=1} m && /case "\$rc" in/{f=1} f{print} f && /esac/{exit}' \
+     | grep -q 'm_shred_file\|shred -'; then
+    fail "M4i (F2): hostile post-mv branch must never call m_shred_file or shred"
+  else
+    ok "M4i (F2): hostile post-mv branch uses rm -f only (never shred)"
+  fi
+
+  # M4j (F3): m_shred_dir refuses recursive delete on symlink or changed dev:ino dir.
+  M4J_DISK="$W/m4j-disk"
+  mkdir -p -m 700 "$M4J_DISK"
+  printf 'SAFE_DISK' > "$M4J_DISK/f.txt"
+  ln -s "$M4J_DISK" "$M_TEST_SHM/m4j-sym"
+  M4J_OTHER="$M_TEST_SHM/m4j-other"
+  mkdir -p -m 700 "$M4J_OTHER"
+  printf 'SAFE_OTHER' > "$M4J_OTHER/f.txt"
+  if (
+    set -Eeuo pipefail
+    log() { :; }
+    eval "$(m_extract_funcs)"
+    m_shred_dir "$M_TEST_SHM/m4j-sym" "1:1" "$(id -u)"
+    m_shred_dir "$M4J_OTHER" "1:1" "$(id -u)"
+    [ ! -L "$M_TEST_SHM/m4j-sym" ] && [ ! -e "$M_TEST_SHM/m4j-sym" ]
+    [ "$(cat "$M4J_DISK/f.txt")" = "SAFE_DISK" ]
+    [ "$(cat "$M4J_OTHER/f.txt")" = "SAFE_OTHER" ]
+  ); then
+    ok "M4j (F3): m_shred_dir unlinks symlink only and refuses changed dev:ino dir"
+  else
+    fail "M4j (F3): m_shred_dir touched target disk or wrong-inode dir"
   fi
 
   # M3g: collect.sh reports REPLAY_KEY_TIMEOUT reason in destroy-order-j.md for PARTIAL marker (no data).
