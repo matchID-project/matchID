@@ -70,6 +70,7 @@ M_ABORT_POLL_S=${M_ABORT_POLL_S:-15}
 M_ABBA_SWITCH_S=${M_ABBA_SWITCH_S:-15}
 M_SYNC_LOCAL_DIR=${M_SYNC_LOCAL_DIR:-}
 M_SNAP_NAME_PREFIX=${M_SNAP_NAME_PREFIX:-snap}
+M_BUILD_METHOD=${M_BUILD_METHOD:-dataprep}
 M_BUILD_MEM=${M_BUILD_MEM:-}
 M_BUILD_ES_HEAP=${M_BUILD_ES_HEAP:-}
 M_BUILD_CPUS=${M_BUILD_CPUS:-}
@@ -79,6 +80,24 @@ M_BUILD_DOCS=${M_BUILD_DOCS:-}
 M_BUILD_MAX_BYTES=${M_BUILD_MAX_BYTES:-}
 M_BUILD_ES_LOAD_SETTINGS=${M_BUILD_ES_LOAD_SETTINGS:-}
 M_BUILD_ES_RESTORE_SETTINGS=${M_BUILD_ES_RESTORE_SETTINGS:-}
+M_DATAPREP_BACKEND_IMAGE=${M_DATAPREP_BACKEND_IMAGE:-matchid/matchid-backend:0.4.0-300ef7}
+M_DATAPREP_CHUNK_SIZE=${M_DATAPREP_CHUNK_SIZE:-75000}
+M_DATAPREP_ES_THREADS=${M_DATAPREP_ES_THREADS:-30}
+M_DATAPREP_RECIPE_THREADS=${M_DATAPREP_RECIPE_THREADS:-32}
+M_DATAPREP_RECIPE_QUEUE=${M_DATAPREP_RECIPE_QUEUE:-34}
+M_DATAPREP_ES_CHUNK=${M_DATAPREP_ES_CHUNK:-500}
+M_DATAPREP_ES_MAX_TRIES=${M_DATAPREP_ES_MAX_TRIES:-3}
+M_DATAPREP_ES_PRELOAD=${M_DATAPREP_ES_PRELOAD:-[]}
+M_DATAPREP_ES_MEM=${M_DATAPREP_ES_MEM:-62000m}
+M_DATAPREP_RECIPE=${M_DATAPREP_RECIPE:-deces_dataprep}
+M_DATAPREP_PROJECT_NAME=${M_DATAPREP_PROJECT_NAME:-deces-dataprep}
+M_DATAPREP_CONNECTOR=${M_DATAPREP_CONNECTOR:-s3}
+M_DATAPREP_BUCKET=${M_DATAPREP_BUCKET:-fichier-des-personnes-decedees}
+M_DATAPREP_FILES_TO_PROCESS=${M_DATAPREP_FILES_TO_PROCESS:-'deces-((19[7-9][0-9]|20(0[0-9]|1[0-9]|2[0-4]))|202[56]-m(0[1-9]|1[0-2]))\.txt\.gz'}
+M_DATAPREP_PROJECTS_DIR=${M_DATAPREP_PROJECTS_DIR:-}
+M_DATAPREP_UPLOAD_DIR=${M_DATAPREP_UPLOAD_DIR:-}
+M_DATAPREP_PORT=${M_DATAPREP_PORT:-8081}
+M_DATAPREP_TIMEOUT_S=${M_DATAPREP_TIMEOUT_S:-2520}
 M_SALT_FILE=
 M_ABORT_WATCH_PID=
 M_TMP_ROOT=
@@ -1215,14 +1234,50 @@ m_export_hashes_zst() {
 }
 
 m_compute_build_resources() {
-  # Size builder containers to the whole VM (mirroring ops dataprep on PRO2-L,
-  # dataprep-monthly.yml:39-50, with ES heap capped at 31g for compressed OOPs).
-  # Serving slots (m_serve_slot / m_g1_slot) remain strictly on prod caps.
+  # Builder sizing:
+  # - M_BUILD_METHOD=dataprep (default for Run M): EXACT .github/workflows/dataprep-monthly.yml
+  #   conditions — uncapped container, ES_MEM=62000m, CHUNK_SIZE=75000, ES_THREADS=30,
+  #   RECIPE_THREADS=32, RECIPE_QUEUE=34, ES_CHUNK=500, refresh 30s, replicas 0.
+  # - M_BUILD_METHOD=bulk (legacy opt-in): VM-sized parallel bulk.mjs loader with ES heap <= 31g.
+  # Serving slots (m_serve_slot / m_g1_slot) remain strictly on prod caps (3.5 CPU / 10g / 3g heap).
   local host_cpus host_mem_mib os_margin_mib mem_mib heap_mib
   host_cpus=${M_HOST_CPUS:-$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
   host_mem_mib=${M_HOST_MEM_MIB:-$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 16384)}
   [[ "$host_cpus" =~ ^[1-9][0-9]*$ ]] || host_cpus=4
   [[ "$host_mem_mib" =~ ^[1-9][0-9]*$ ]] || host_mem_mib=16384
+
+  M_EFF_BUILD_METHOD=${M_BUILD_METHOD:-dataprep}
+  M_EFF_HOST_CPUS=$host_cpus
+  M_EFF_HOST_MEM_MIB=$host_mem_mib
+
+  if [ "$M_EFF_BUILD_METHOD" = dataprep ]; then
+    M_EFF_BUILD_CPUS=${M_BUILD_CPUS:-uncapped}
+    M_EFF_BUILD_MEM=${M_BUILD_MEM:-uncapped}
+    M_EFF_BUILD_ES_HEAP=${M_BUILD_ES_HEAP:-$M_DATAPREP_ES_MEM}
+    M_EFF_DP_CHUNK_SIZE=${M_DATAPREP_CHUNK_SIZE:-75000}
+    M_EFF_DP_ES_THREADS=${M_DATAPREP_ES_THREADS:-30}
+    M_EFF_DP_RECIPE_THREADS=${M_DATAPREP_RECIPE_THREADS:-32}
+    M_EFF_DP_RECIPE_QUEUE=${M_DATAPREP_RECIPE_QUEUE:-34}
+    M_EFF_DP_ES_CHUNK=${M_DATAPREP_ES_CHUNK:-500}
+    M_EFF_DP_ES_MAX_TRIES=${M_DATAPREP_ES_MAX_TRIES:-3}
+    M_EFF_DP_ES_PRELOAD=${M_DATAPREP_ES_PRELOAD:-[]}
+    M_EFF_DP_RECIPE=${M_DATAPREP_RECIPE:-deces_dataprep}
+    M_EFF_DP_PROJECT_NAME=${M_DATAPREP_PROJECT_NAME:-deces-dataprep}
+    M_EFF_DP_CONNECTOR=${M_DATAPREP_CONNECTOR:-s3}
+    M_EFF_DP_BUCKET=${M_DATAPREP_BUCKET:-fichier-des-personnes-decedees}
+    M_EFF_DP_IMAGE=${M_DATAPREP_BACKEND_IMAGE:-matchid/matchid-backend:0.4.0-300ef7}
+    M_EFF_DP_TIMEOUT_S=${M_DATAPREP_TIMEOUT_S:-2520}
+    M_EFF_DP_FILES_TO_PROCESS=${M_DATAPREP_FILES_TO_PROCESS:-'deces-((19[7-9][0-9]|20(0[0-9]|1[0-9]|2[0-4]))|202[56]-m(0[1-9]|1[0-2]))\.txt\.gz'}
+    # Keep loader summary fields consistent with dataprep-monthly parameters.
+    M_EFF_BUILD_CONCURRENCY=$M_EFF_DP_ES_THREADS
+    M_EFF_BUILD_WORKERS=$M_EFF_DP_RECIPE_THREADS
+    M_EFF_BUILD_DOCS=$M_EFF_DP_ES_CHUNK
+    M_EFF_BUILD_MAX_BYTES=0
+    M_EFF_ES_LOAD_SETTINGS='{"refresh_interval":"30s","number_of_replicas":0}'
+    M_EFF_ES_RESTORE_SETTINGS=''
+    M_EFF_SURCH_LOAD_SETTINGS='{"refresh_interval":"30s","number_of_replicas":0}'
+    return 0
+  fi
 
   if [ "$host_mem_mib" -ge 32768 ]; then
     os_margin_mib=$(( host_mem_mib / 10 ))
@@ -1261,8 +1316,6 @@ m_compute_build_resources() {
   # Keep batches safely under surch's 16 MiB BULK_BODY_LIMIT_BYTES (surch-api/src/lib.rs:51).
   local eff_max_bytes=${M_BUILD_MAX_BYTES:-12582912}
 
-  M_EFF_HOST_CPUS=$host_cpus
-  M_EFF_HOST_MEM_MIB=$host_mem_mib
   M_EFF_BUILD_CPUS=$eff_cpus
   M_EFF_BUILD_MEM=$eff_mem
   M_EFF_BUILD_ES_HEAP=$eff_heap
@@ -1275,15 +1328,195 @@ m_compute_build_resources() {
   M_EFF_SURCH_LOAD_SETTINGS='{"refresh_interval":"30s","number_of_replicas":0}'
 }
 
+m_dataprep_resolve_projects_dir() {
+  if [ -n "${M_DATAPREP_PROJECTS_DIR:-}" ]; then
+    printf '%s\n' "$M_DATAPREP_PROJECTS_DIR"
+    return 0
+  fi
+  if [ -d "$IN/dataprep/projects/$M_EFF_DP_PROJECT_NAME" ]; then
+    printf '%s\n' "$IN/dataprep/projects"
+    return 0
+  fi
+  local repo_proj="$J_DIR/../../deces-dataprep/projects"
+  if [ -d "$repo_proj/$M_EFF_DP_PROJECT_NAME" ]; then
+    printf '%s\n' "$(cd -- "$repo_proj" && pwd)"
+    return 0
+  fi
+  return 1
+}
+
+m_dataprep_segment_count() {
+  local url=$1 index=$2 resp body n=null
+  resp=$(timeout 60 curl -sS -w '\n%{http_code}' "$url/$index/_segments" 2>/dev/null || true)
+  local code
+  code=$(printf '%s\n' "$resp" | tail -n 1)
+  body=$(printf '%s\n' "$resp" | sed '$d')
+  if [[ "$code" =~ ^2[0-9][0-9]$ ]] && [ -n "$body" ]; then
+    n=$(jq -r '[.indices[$idx].shards // {} | .[] | .[] | (.segments // {} | length)] | add // null' \
+      --arg idx "$index" <<< "$body" 2>/dev/null || echo null)
+  fi
+  if [ "$n" = null ] || [ -z "$n" ]; then
+    resp=$(timeout 60 curl -sS -w '\n%{http_code}' "$url/$index/_stats/segments" 2>/dev/null || true)
+    code=$(printf '%s\n' "$resp" | tail -n 1)
+    body=$(printf '%s\n' "$resp" | sed '$d')
+    if [[ "$code" =~ ^2[0-9][0-9]$ ]] && [ -n "$body" ]; then
+      n=$(jq -r '.indices[$idx].primaries.segments.count // .indices[$idx].total.segments.count // null' \
+        --arg idx "$index" <<< "$body" 2>/dev/null || echo null)
+    fi
+  fi
+  [[ "$n" =~ ^[0-9]+$ ]] || n=null
+  printf '%s\n' "$n"
+}
+
+m_dataprep_parse_log() {
+  local log_file=$1 out_json=$2 wall_s=${3:-null}
+  local inserted_chunks=0 inserted_lines=0 retried_chunks=0 ooops_count=0
+  local http_429_count=0 item_errors=0 connection_timeouts=0 completed=false succeeded=false
+  if [ -s "$log_file" ]; then
+    inserted_chunks=$(grep -c 'inserted subchunk ' "$log_file" 2>/dev/null || true)
+    inserted_lines=$(awk '/inserted subchunk / { for (i = 1; i <= NF; i++) if ($(i+1) == "lines") s += $i } END { print s + 0 }' "$log_file" 2>/dev/null || echo 0)
+    retried_chunks=$(grep -cE 'inserted subchunk .* on [0-9]+th try' "$log_file" 2>/dev/null || true)
+    ooops_count=$(grep -c 'Ooops' "$log_file" 2>/dev/null || true)
+    http_429_count=$(grep -ciE '\b429\b|es_rejected_execution_exception|Too Many Requests' "$log_file" 2>/dev/null || true)
+    item_errors=$(grep -cE 'BulkIndexError|elasticsearch bulk of subchunk .* failed' "$log_file" 2>/dev/null || true)
+    connection_timeouts=$(grep -c 'ConnectionTimeout' "$log_file" 2>/dev/null || true)
+    grep -q 'end of all' "$log_file" 2>/dev/null && completed=true
+    grep -qE 'end : run.*successfully' "$log_file" 2>/dev/null && succeeded=true
+  fi
+  jq -nc \
+    --argjson wall_s "$wall_s" \
+    --argjson inserted_chunks "${inserted_chunks:-0}" \
+    --argjson inserted_lines "${inserted_lines:-0}" \
+    --argjson retried_chunks "${retried_chunks:-0}" \
+    --argjson ooops_count "${ooops_count:-0}" \
+    --argjson http_429_count "${http_429_count:-0}" \
+    --argjson item_errors "${item_errors:-0}" \
+    --argjson connection_timeouts "${connection_timeouts:-0}" \
+    --argjson completed "$completed" \
+    --argjson succeeded "$succeeded" \
+    '{schema:"bench.dataprep.v1", wall_s:$wall_s,
+      inserted_chunks:$inserted_chunks, inserted_lines:$inserted_lines,
+      retried_chunks:$retried_chunks, ooops_count:$ooops_count,
+      http_429_count:$http_429_count, item_errors:$item_errors,
+      connection_timeouts:$connection_timeouts,
+      completed:$completed, succeeded:$succeeded}' > "$out_json"
+}
+
+m_dataprep_run() {
+  local label=$1 target_host=$2 target_url=$3 out_json=$4
+  local be_name="bench-dataprep-$label"
+  local be_log_dir="$RUN/dataprep-logs-$label"
+  local projects_dir env_file start_ms elapsed_ms wall_s
+  local log_file="" waited=0 poll_s=5 trigger_code=""
+  local -a extra_mounts=()
+
+  projects_dir=$(m_dataprep_resolve_projects_dir) \
+    || die "dataprep project '$M_EFF_DP_PROJECT_NAME' not found (set M_DATAPREP_PROJECTS_DIR or ship in bundle)"
+  mkdir -p "$be_log_dir"
+  chmod 777 "$be_log_dir" 2>/dev/null || true
+
+  if [ "$M_EFF_DP_CONNECTOR" = upload ]; then
+    [ -n "${M_DATAPREP_UPLOAD_DIR:-}" ] && [ -d "$M_DATAPREP_UPLOAD_DIR" ] \
+      || die "M_DATAPREP_CONNECTOR=upload requires existing M_DATAPREP_UPLOAD_DIR"
+    extra_mounts+=(-v "$M_DATAPREP_UPLOAD_DIR:/matchID/upload:ro")
+  fi
+
+  env_file="$RUN/.dataprep-$label.env"
+  umask 077
+  {
+    printf 'BACKEND_PORT=%s\n' "$M_DATAPREP_PORT"
+    printf 'NO_AUTH=True\n'
+    printf 'ES_HOST=%s\n' "$target_host"
+    printf 'ES_THREADS=%s\n' "$M_EFF_DP_ES_THREADS"
+    printf 'ES_CHUNK=%s\n' "$M_EFF_DP_ES_CHUNK"
+    printf 'ES_MAX_TRIES=%s\n' "$M_EFF_DP_ES_MAX_TRIES"
+    printf 'ES_PRELOAD=%s\n' "$M_EFF_DP_ES_PRELOAD"
+    printf 'CHUNK_SIZE=%s\n' "$M_EFF_DP_CHUNK_SIZE"
+    printf 'RECIPE_THREADS=%s\n' "$M_EFF_DP_RECIPE_THREADS"
+    printf 'RECIPE_QUEUE=%s\n' "$M_EFF_DP_RECIPE_QUEUE"
+    printf 'DATAGOUV_CONNECTOR=%s\n' "$M_EFF_DP_CONNECTOR"
+    printf 'FILES_TO_PROCESS=%s\n' "$M_EFF_DP_FILES_TO_PROCESS"
+    printf 'DATAPREP_PROJECT_NAME=%s\n' "$M_EFF_DP_PROJECT_NAME"
+    printf 'STORAGE_BUCKET=%s\n' "$M_EFF_DP_BUCKET"
+    if [ "$M_EFF_DP_CONNECTOR" = s3 ]; then
+      printf 'STORAGE_ACCESS_KEY=%s\n' "${STORAGE_ACCESS_KEY:-${AWS_ACCESS_KEY_ID:-}}"
+      printf 'STORAGE_SECRET_KEY=%s\n' "${STORAGE_SECRET_KEY:-${AWS_SECRET_ACCESS_KEY:-}}"
+    fi
+  } > "$env_file"
+
+  docker rm -f "$be_name" >/dev/null 2>&1 || true
+  log "dataprep($label): starting $M_EFF_DP_IMAGE -> ES_HOST=$target_host:9200 connector=$M_EFF_DP_CONNECTOR CHUNK_SIZE=$M_EFF_DP_CHUNK_SIZE ES_THREADS=$M_EFF_DP_ES_THREADS RECIPE_THREADS=$M_EFF_DP_RECIPE_THREADS RECIPE_QUEUE=$M_EFF_DP_RECIPE_QUEUE ES_CHUNK=$M_EFF_DP_ES_CHUNK"
+  docker run -d --name "$be_name" --network "$NET" \
+    --log-driver=json-file --log-opt max-size=20m --log-opt max-file=2 \
+    --env-file "$env_file" \
+    -v "$projects_dir:/matchID/projects:ro" \
+    -v "$be_log_dir:/matchID/log" \
+    "${extra_mounts[@]}" \
+    "$M_EFF_DP_IMAGE" >/dev/null || { rm -f -- "$env_file"; die "dataprep($label): docker run failed for $M_EFF_DP_IMAGE"; }
+
+  # Wait for backend HTTP API inside container
+  local ready=0
+  for _ in $(seq 1 60); do
+    if docker exec "$be_name" curl -fsS --noproxy '*' -o /dev/null "http://localhost:$M_DATAPREP_PORT/matchID/api/v0/" 2>/dev/null; then
+      ready=1; break
+    fi
+    sleep 1
+  done
+  if [ "$ready" -ne 1 ]; then
+    docker logs --tail=100 "$be_name" >&2 2>&1 || true
+    docker rm -f "$be_name" >/dev/null 2>&1 || true
+    rm -f -- "$env_file"
+    die "dataprep($label): matchid-backend API did not become ready in 60s"
+  fi
+
+  start_ms=$(now_ms)
+  trigger_code=$(docker exec "$be_name" curl -sS --noproxy '*' -o "$RUN/.dataprep-trigger-$label.out" -w '%{http_code}' \
+    -XPUT "http://localhost:$M_DATAPREP_PORT/matchID/api/v0/recipes/$M_EFF_DP_RECIPE/run" || echo curl_err)
+  if [[ ! "$trigger_code" =~ ^2[0-9][0-9]$ ]]; then
+    log "ERROR dataprep($label) trigger HTTP $trigger_code"
+    docker logs --tail=100 "$be_name" >&2 2>&1 || true
+    docker rm -f "$be_name" >/dev/null 2>&1 || true
+    rm -f -- "$env_file"
+    die "dataprep($label): recipe PUT /run failed (HTTP $trigger_code)"
+  fi
+
+  while [ "$waited" -lt "$M_EFF_DP_TIMEOUT_S" ]; do
+    log_file=$(find "$be_log_dir" -maxdepth 2 -type f -iname "*${M_EFF_DP_RECIPE}*" 2>/dev/null | sort | tail -n 1 || true)
+    if [ -n "$log_file" ] && grep -q 'end of all' "$log_file" 2>/dev/null; then
+      break
+    fi
+    if ! docker inspect -f '{{.State.Running}}' "$be_name" 2>/dev/null | grep -qx true; then
+      log "ERROR dataprep($label): backend container exited before 'end of all'"
+      break
+    fi
+    sleep "$poll_s"
+    waited=$(( waited + poll_s ))
+  done
+
+  elapsed_ms=$(( $(now_ms) - start_ms ))
+  wall_s=$(awk -v ms="$elapsed_ms" 'BEGIN{printf "%.3f", ms / 1000}')
+  log_file=$(find "$be_log_dir" -maxdepth 2 -type f -iname "*${M_EFF_DP_RECIPE}*" 2>/dev/null | sort | tail -n 1 || true)
+  m_dataprep_parse_log "$log_file" "$out_json" "$wall_s"
+
+  # Keep value-free summary counts only; remove raw log & env file containing creds.
+  docker rm -f "$be_name" >/dev/null 2>&1 || true
+  rm -f -- "$env_file" "$RUN/.dataprep-trigger-$label.out"
+  rm -rf -- "$be_log_dir"
+  log "dataprep($label): finished in ${wall_s}s ($(jq -c '{inserted_chunks,inserted_lines,retried_chunks,http_429_count,item_errors,ooops_count,completed,succeeded}' "$out_json"))"
+}
+
 m_build_one_engine() {
   local label=$1 kind=$2 image_override=${3:-}
   local name vol port cpuset snap_subdir snap_name base_path
   local saved_surch_image=$SURCH_IMAGE saved_surch_volume=$SURCH_VOLUME
-  local cpu0=null cpu1=null cpu_s=null cpu_s_per_doc=null cg_json disk_bytes=null
-  local bulk_file bulk_ok=false docs=null docs_s=null wall_s=null refresh_s=null item_err=null hard_fail=null errs=null
+  local cpu0=null cpu1=null cpu_s=null cpu_s_per_doc=null cpu_s_per_1m_docs=null cg_json disk_bytes=null
+  local bulk_file bulk_ok=false docs=null docs_s=null wall_s=null refresh_s=null flush_s=null item_err=null hard_fail=null errs=null
+  local http_429_count=null retried_chunks=null ooops_count=null connection_timeouts=null segment_count=null
+  local peak_rss_bytes=null fits_10gi_pod=null count_match=null
   local snap_wall_s=null snap_bytes=null img_tag
   local eff_load_settings eff_restore_settings="" eff_heap_json=null
   local loader_mode=single-thread restore_settings_s=null
+  local dp_meta_json='{}'
 
   m_compute_build_resources
   if [ "$kind" = es ]; then
@@ -1315,13 +1548,22 @@ m_build_one_engine() {
   fi
 
   if [ "$DRY" = "1" ]; then
-    log "DRY m_build_one_engine: slot=${M_SLOT:-?} engine=$label ($img_tag) cpus=$M_EFF_BUILD_CPUS mem=$M_EFF_BUILD_MEM heap=$([ "$kind" = es ] && echo "$M_EFF_BUILD_ES_HEAP" || echo n/a) loader=${M_EFF_BUILD_WORKERS}wx${M_EFF_BUILD_CONCURRENCY}x${M_EFF_BUILD_DOCS}(maxB=$M_EFF_BUILD_MAX_BYTES) ingest -> snapshot s3://.../$S3_PREFIX/$base_path ($snap_name) -> snap/parts/${M_SLOT:-$label}.json"
+    if [ "$M_EFF_BUILD_METHOD" = dataprep ]; then
+      log "DRY m_build_one_engine: slot=${M_SLOT:-?} engine=$label ($img_tag) method=dataprep backend=$M_EFF_DP_IMAGE connector=$M_EFF_DP_CONNECTOR cpus=$M_EFF_BUILD_CPUS mem=$M_EFF_BUILD_MEM heap=$([ "$kind" = es ] && echo "$M_EFF_BUILD_ES_HEAP" || echo n/a) CHUNK_SIZE=$M_EFF_DP_CHUNK_SIZE ES_THREADS=$M_EFF_DP_ES_THREADS RECIPE_THREADS=$M_EFF_DP_RECIPE_THREADS RECIPE_QUEUE=$M_EFF_DP_RECIPE_QUEUE ES_CHUNK=$M_EFF_DP_ES_CHUNK -> snapshot s3://.../$S3_PREFIX/$base_path ($snap_name) -> snap/parts/${M_SLOT:-$label}.json"
+    else
+      log "DRY m_build_one_engine: slot=${M_SLOT:-?} engine=$label ($img_tag) method=bulk cpus=$M_EFF_BUILD_CPUS mem=$M_EFF_BUILD_MEM heap=$([ "$kind" = es ] && echo "$M_EFF_BUILD_ES_HEAP" || echo n/a) loader=${M_EFF_BUILD_WORKERS}wx${M_EFF_BUILD_CONCURRENCY}x${M_EFF_BUILD_DOCS}(maxB=$M_EFF_BUILD_MAX_BYTES) ingest -> snapshot s3://.../$S3_PREFIX/$base_path ($snap_name) -> snap/parts/${M_SLOT:-$label}.json"
+    fi
     SURCH_IMAGE=$saved_surch_image; SURCH_VOLUME=$saved_surch_volume
     return 0
   fi
 
   stop_all_engines
-  local -a build_limits=(--cpus="$M_EFF_BUILD_CPUS")
+  local -a build_limits=()
+  if [ "$M_EFF_BUILD_CPUS" = uncapped ]; then
+    build_limits=(--uncapped --log-driver=json-file --log-opt max-size=20m --log-opt max-file=2)
+  else
+    build_limits=(--cpus="$M_EFF_BUILD_CPUS" --log-driver=json-file --log-opt max-size=20m --log-opt max-file=2)
+  fi
 
   if [ "$kind" = es ]; then
     es_prepare_s3_keystore "${ES_NAME}-config"
@@ -1340,29 +1582,132 @@ m_build_one_engine() {
     c_index_state "build-$label" "$name" fresh
   fi
 
+  local engine_url
+  if [ "$kind" = es ]; then engine_url=$ES_URL; else engine_url="http://127.0.0.1:$port"; fi
+
   cpu0=$(m_read_cgroup_cpu_usec "$name")
-  if [ "$kind" = es ]; then
-    DOCS="$M_EFF_BUILD_DOCS" CONCURRENCY="$M_EFF_BUILD_CONCURRENCY" \
-      INGEST_WORKERS="$M_EFF_BUILD_WORKERS" INGEST_MAX_BYTES="$M_EFF_BUILD_MAX_BYTES" \
-      INGEST_SETTINGS_OVERRIDE="$eff_load_settings" \
-      INGEST_RESTORE_SETTINGS="$eff_restore_settings" \
-      ingest_engine es "$ES_URL"
-    bulk_file=$OUT/bulk-es.json
-    # Flush translog and segments cleanly after restoring serving settings, before snapshot freeze.
-    timeout 300 curl -fsS -XPOST "$ES_URL/$INDEX/_flush" >/dev/null || log "WARNING: ES _flush returned non-zero before snapshot"
-    record_count es "build-$label" "$ES_URL" "$INDEX"
+  if [ "$M_EFF_BUILD_METHOD" = dataprep ]; then
+    loader_mode=dataprep
+    local dp_file="$OUT/dataprep-$label.json"
+    m_dataprep_run "$label" "$name" "$engine_url" "$dp_file"
+    wall_s=$(jq -c '.wall_s // null' "$dp_file" 2>/dev/null || echo null)
+    item_err=$(jq -c '.item_errors // 0' "$dp_file" 2>/dev/null || echo 0)
+    hard_fail=0
+    http_429_count=$(jq -c '.http_429_count // 0' "$dp_file" 2>/dev/null || echo 0)
+    retried_chunks=$(jq -c '.retried_chunks // 0' "$dp_file" 2>/dev/null || echo 0)
+    ooops_count=$(jq -c '.ooops_count // 0' "$dp_file" 2>/dev/null || echo 0)
+    connection_timeouts=$(jq -c '.connection_timeouts // 0' "$dp_file" 2>/dev/null || echo 0)
+    errs=$(( ${item_err:-0} + ${ooops_count:-0} ))
+    local dp_completed
+    dp_completed=$(jq -r '.completed // false' "$dp_file" 2>/dev/null || echo false)
+
+    # Measure _refresh and _flush separately from dataprep bulk wall time.
+    local rf0 rf1 fl0 fl1
+    rf0=$(now_ms)
+    timeout 300 curl -sS -o /dev/null -XPOST "$engine_url/$INDEX/_refresh" || log "WARNING: $label _refresh returned non-zero"
+    rf1=$(now_ms)
+    refresh_s=$(awk -v d="$(( rf1 - rf0 ))" 'BEGIN{printf "%.3f", d / 1000}')
+
+    if [ "$kind" = es ]; then
+      fl0=$(now_ms)
+      timeout 300 curl -sS -o /dev/null -XPOST "$engine_url/$INDEX/_flush" || log "WARNING: ES _flush returned non-zero before snapshot"
+      fl1=$(now_ms)
+      flush_s=$(awk -v d="$(( fl1 - fl0 ))" 'BEGIN{printf "%.3f", d / 1000}')
+    fi
+
+    docs=$(count_of "$engine_url" "$INDEX" || echo null)
+    [[ "$docs" =~ ^[0-9]+$ ]] || docs=null
+    record_count "$kind" "build-$label" "$engine_url" "$INDEX"
+    segment_count=$(m_dataprep_segment_count "$engine_url" "$INDEX")
+    if [ "$docs" != null ] && [ "$wall_s" != null ] && awk -v w="$wall_s" 'BEGIN{exit !(w > 0)}'; then
+      docs_s=$(awk -v n="$docs" -v w="$wall_s" 'BEGIN{printf "%.1f", n / w}')
+    fi
+    if [ "$docs" != null ] && [[ "$EXPECT_COUNT" =~ ^[0-9]+$ ]] && [ "$EXPECT_COUNT" -gt 0 ]; then
+      if [ "$docs" -eq "$EXPECT_COUNT" ]; then count_match=true; else count_match=false; fi
+    fi
+    if [ "$dp_completed" = true ] && [ "${item_err:-0}" -eq 0 ] && { [ "$count_match" = true ] || [ "$count_match" = null ]; }; then
+      bulk_ok=true
+    else
+      bulk_ok=false
+    fi
+    dp_meta_json=$(jq -nc \
+      --arg build_method dataprep \
+      --arg dataprep_backend_image "$M_EFF_DP_IMAGE" \
+      --arg dataprep_connector "$M_EFF_DP_CONNECTOR" \
+      --arg dataprep_bucket "$M_EFF_DP_BUCKET" \
+      --arg dataprep_recipe "$M_EFF_DP_RECIPE" \
+      --argjson chunk_size "$M_EFF_DP_CHUNK_SIZE" \
+      --argjson es_threads "$M_EFF_DP_ES_THREADS" \
+      --argjson recipe_threads "$M_EFF_DP_RECIPE_THREADS" \
+      --argjson recipe_queue "$M_EFF_DP_RECIPE_QUEUE" \
+      --argjson es_chunk "$M_EFF_DP_ES_CHUNK" \
+      --argjson es_max_tries "$M_EFF_DP_ES_MAX_TRIES" \
+      --argjson flush_s "$flush_s" \
+      --argjson http_429_count "${http_429_count:-0}" \
+      --argjson retried_chunks "${retried_chunks:-0}" \
+      --argjson ooops_count "${ooops_count:-0}" \
+      --argjson connection_timeouts "${connection_timeouts:-0}" \
+      --argjson segment_count "$segment_count" \
+      --argjson count_match "${count_match:-null}" \
+      '{build_method:$build_method, dataprep_backend_image:$dataprep_backend_image,
+        dataprep_connector:$dataprep_connector, dataprep_bucket:$dataprep_bucket,
+        dataprep_recipe:$dataprep_recipe, chunk_size:$chunk_size,
+        es_threads:$es_threads, recipe_threads:$recipe_threads,
+        recipe_queue:$recipe_queue, es_chunk:$es_chunk, es_max_tries:$es_max_tries,
+        flush_s:$flush_s, http_429_count:$http_429_count, retried_chunks:$retried_chunks,
+        ooops_count:$ooops_count, connection_timeouts:$connection_timeouts,
+        segment_count:$segment_count, count_match:$count_match}')
   else
-    DOCS="$M_EFF_BUILD_DOCS" CONCURRENCY="$M_EFF_BUILD_CONCURRENCY" \
-      INGEST_WORKERS="$M_EFF_BUILD_WORKERS" INGEST_MAX_BYTES="$M_EFF_BUILD_MAX_BYTES" \
-      INGEST_SETTINGS_OVERRIDE="$eff_load_settings" \
-      INGEST_RESTORE_SETTINGS="" \
-      ingest_engine surch "http://127.0.0.1:$port"
-    [ -f "$OUT/bulk-surch.json" ] && mv -f -- "$OUT/bulk-surch.json" "$OUT/bulk-$label.json"
-    bulk_file=$OUT/bulk-$label.json
-    record_count surch "build-$label" "http://127.0.0.1:$port" "$INDEX"
+    if [ "$kind" = es ]; then
+      DOCS="$M_EFF_BUILD_DOCS" CONCURRENCY="$M_EFF_BUILD_CONCURRENCY" \
+        INGEST_WORKERS="$M_EFF_BUILD_WORKERS" INGEST_MAX_BYTES="$M_EFF_BUILD_MAX_BYTES" \
+        INGEST_SETTINGS_OVERRIDE="$eff_load_settings" \
+        INGEST_RESTORE_SETTINGS="$eff_restore_settings" \
+        ingest_engine es "$ES_URL"
+      bulk_file=$OUT/bulk-es.json
+      # Flush translog and segments cleanly after restoring serving settings, before snapshot freeze.
+      local fl0 fl1
+      fl0=$(now_ms)
+      timeout 300 curl -fsS -XPOST "$ES_URL/$INDEX/_flush" >/dev/null || log "WARNING: ES _flush returned non-zero before snapshot"
+      fl1=$(now_ms)
+      flush_s=$(awk -v d="$(( fl1 - fl0 ))" 'BEGIN{printf "%.3f", d / 1000}')
+      record_count es "build-$label" "$ES_URL" "$INDEX"
+    else
+      DOCS="$M_EFF_BUILD_DOCS" CONCURRENCY="$M_EFF_BUILD_CONCURRENCY" \
+        INGEST_WORKERS="$M_EFF_BUILD_WORKERS" INGEST_MAX_BYTES="$M_EFF_BUILD_MAX_BYTES" \
+        INGEST_SETTINGS_OVERRIDE="$eff_load_settings" \
+        INGEST_RESTORE_SETTINGS="" \
+        ingest_engine surch "http://127.0.0.1:$port"
+      [ -f "$OUT/bulk-surch.json" ] && mv -f -- "$OUT/bulk-surch.json" "$OUT/bulk-$label.json"
+      bulk_file=$OUT/bulk-$label.json
+      record_count surch "build-$label" "http://127.0.0.1:$port" "$INDEX"
+    fi
+    segment_count=$(m_dataprep_segment_count "$engine_url" "$INDEX")
+    if [ -s "$bulk_file" ]; then
+      bulk_ok=$(jq -r '.ok // false' "$bulk_file" 2>/dev/null || echo false)
+      docs=$(jq -c '.docs // null' "$bulk_file" 2>/dev/null || echo null)
+      docs_s=$(jq -c '.docs_per_s // null' "$bulk_file" 2>/dev/null || echo null)
+      wall_s=$(jq -c '.wall_s // null' "$bulk_file" 2>/dev/null || echo null)
+      refresh_s=$(jq -c '.refresh_s // null' "$bulk_file" 2>/dev/null || echo null)
+      restore_settings_s=$(jq -c '.restore_settings_s // null' "$bulk_file" 2>/dev/null || echo null)
+      loader_mode=$(jq -r '.loader_mode // "single-thread"' "$bulk_file" 2>/dev/null || echo single-thread)
+      item_err=$(jq -c '.item_errors // 0' "$bulk_file" 2>/dev/null || echo 0)
+      hard_fail=$(jq -c '.hard_failures // 0' "$bulk_file" 2>/dev/null || echo 0)
+      errs=$(( ${item_err:-0} + ${hard_fail:-0} ))
+    fi
+    if [ "$docs" != null ] && [[ "$EXPECT_COUNT" =~ ^[0-9]+$ ]] && [ "$EXPECT_COUNT" -gt 0 ]; then
+      if [ "$docs" -eq "$EXPECT_COUNT" ]; then count_match=true; else count_match=false; fi
+    fi
+    dp_meta_json=$(jq -nc --arg build_method bulk --argjson flush_s "$flush_s" \
+      --argjson segment_count "$segment_count" --argjson count_match "${count_match:-null}" \
+      '{build_method:$build_method, flush_s:$flush_s, segment_count:$segment_count, count_match:$count_match}')
   fi
   cpu1=$(m_read_cgroup_cpu_usec "$name")
   cg_json=$(j_read_cgroup_mem "$name")
+  peak_rss_bytes=$(jq -c '.memory_peak_bytes // null' <<< "$cg_json" 2>/dev/null || echo null)
+  if [[ "$peak_rss_bytes" =~ ^[0-9]+$ ]]; then
+    if [ "$peak_rss_bytes" -le 10737418240 ]; then fits_10gi_pod=true; else fits_10gi_pod=false; fi
+  fi
   disk_bytes=$(m_index_disk_bytes "$name" "$kind")
 
   local load_settings_json restored_settings_json=null
@@ -1371,22 +1716,11 @@ m_build_one_engine() {
     restored_settings_json=$(jq -c '.' <<< "$eff_restore_settings" 2>/dev/null || echo 'null')
   fi
 
-  if [ -s "$bulk_file" ]; then
-    bulk_ok=$(jq -r '.ok // false' "$bulk_file" 2>/dev/null || echo false)
-    docs=$(jq -c '.docs // null' "$bulk_file" 2>/dev/null || echo null)
-    docs_s=$(jq -c '.docs_per_s // null' "$bulk_file" 2>/dev/null || echo null)
-    wall_s=$(jq -c '.wall_s // null' "$bulk_file" 2>/dev/null || echo null)
-    refresh_s=$(jq -c '.refresh_s // null' "$bulk_file" 2>/dev/null || echo null)
-    restore_settings_s=$(jq -c '.restore_settings_s // null' "$bulk_file" 2>/dev/null || echo null)
-    loader_mode=$(jq -r '.loader_mode // "single-thread"' "$bulk_file" 2>/dev/null || echo single-thread)
-    item_err=$(jq -c '.item_errors // 0' "$bulk_file" 2>/dev/null || echo 0)
-    hard_fail=$(jq -c '.hard_failures // 0' "$bulk_file" 2>/dev/null || echo 0)
-    errs=$(( ${item_err:-0} + ${hard_fail:-0} ))
-  fi
   if [[ "$cpu0" =~ ^[0-9]+$ ]] && [[ "$cpu1" =~ ^[0-9]+$ ]] && [ "$cpu1" -ge "$cpu0" ]; then
     cpu_s=$(awk -v d="$(( cpu1 - cpu0 ))" 'BEGIN{printf "%.4f", d / 1000000}')
     if [[ "$docs" =~ ^[1-9][0-9]*$ ]]; then
       cpu_s_per_doc=$(awk -v c="$cpu_s" -v n="$docs" 'BEGIN{printf "%.8f", c / n}')
+      cpu_s_per_1m_docs=$(awk -v c="$cpu_s" -v n="$docs" 'BEGIN{printf "%.2f", (c / n) * 1000000}')
     fi
   fi
 
@@ -1409,6 +1743,7 @@ m_build_one_engine() {
     --argjson ok "$bulk_ok" --argjson docs "$docs" --argjson expected "$EXPECT_COUNT" \
     --argjson wall_s "$wall_s" --argjson docs_per_s "$docs_s" --argjson refresh_s "$refresh_s" \
     --argjson cpu_s "$cpu_s" --argjson cpu_s_per_doc "$cpu_s_per_doc" \
+    --argjson cpu_s_per_1m_docs "$cpu_s_per_1m_docs" \
     --argjson disk_bytes "$disk_bytes" --argjson snap_wall_s "$snap_wall_s" \
     --argjson snap_bytes "$snap_bytes" --argjson errs "${errs:-null}" \
     --argjson item_err "${item_err:-null}" --argjson hard_fail "${hard_fail:-null}" \
@@ -1420,18 +1755,20 @@ m_build_one_engine() {
     --argjson host_cpus "$M_EFF_HOST_CPUS" --argjson host_mem_mib "$M_EFF_HOST_MEM_MIB" \
     --argjson load_settings "$load_settings_json" --argjson restored_settings "$restored_settings_json" \
     --argjson restore_settings_s "$restore_settings_s" \
+    --argjson fits_10gi_pod "${fits_10gi_pod:-null}" \
+    --argjson dp "$dp_meta_json" \
     --argjson cg "$cg_json" \
     '{schema:"campaign-v1/indexing", slot:$slot, engine:$engine, image:$image, ok:$ok,
       docs:$docs, expected:$expected, wall_s:$wall_s, docs_per_s:$docs_per_s, refresh_s:$refresh_s,
-      cpu_s:$cpu_s, cpu_s_per_doc:$cpu_s_per_doc, index_disk_bytes:$disk_bytes,
-      snapshot_wall_s:$snap_wall_s, snapshot_bytes:$snap_bytes,
+      cpu_s:$cpu_s, cpu_s_per_doc:$cpu_s_per_doc, cpu_s_per_1m_docs:$cpu_s_per_1m_docs,
+      index_disk_bytes:$disk_bytes, snapshot_wall_s:$snap_wall_s, snapshot_bytes:$snap_bytes,
       errors:$errs, item_errors:$item_err, hard_failures:$hard_fail,
       workers:$workers, concurrency:$concurrency, docs_per_request:$docs_per_request,
       max_bytes_per_request:$max_bytes_per_request, loader_mode:$loader_mode,
       container_memory:$container_memory, container_cpus:$container_cpus, es_heap:$es_heap,
       host_cpus:$host_cpus, host_mem_mib:$host_mem_mib,
       load_settings:$load_settings, restored_settings:$restored_settings,
-      restore_settings_s:$restore_settings_s} + $cg' \
+      restore_settings_s:$restore_settings_s, fits_10gi_pod:$fits_10gi_pod} + $dp + $cg' \
     > "$OUT/indexing-$label.json"
 
   local part_file="$OUT/snap-manifest-part.json"
@@ -1481,7 +1818,7 @@ m_build_snapshots() {
 }
 
 m_start_serving_engine() {
-  local label=$1 kind=$2 image_override=${3:-} custom_name=${4:-} custom_port=${5:-} custom_vol=${6:-}
+  local label=$1 kind=$2 image_override=${3:-} custom_name=${4:-} custom_port=${5:-} custom_vol=${6:-} reuse_volume=${7:-0}
   local name url vol port snap_subdir snap_name base_path
   local run_deadline=$(( (RUN_DEADLINE_EPOCH - J_PACK_RESERVE_S) * 1000 ))
   local ready_deadline restore_s=0 count=0 status=start_failed
@@ -1507,7 +1844,7 @@ m_start_serving_engine() {
 
   local saved_es_name=$ES_NAME saved_es_vol=$ES_VOLUME saved_es_port=$ES_PORT saved_es_url=$ES_URL
   local saved_surch_image=$SURCH_IMAGE saved_surch_vol=$SURCH_VOLUME
-  local -a opts=("--cpus=$J_P1_CPUS" --log-driver=none --pull=never)
+  local -a opts=("--cpus=$J_P1_CPUS" --log-driver=json-file --log-opt max-size=20m --log-opt max-file=2 --pull=never)
 
   if [ "$kind" = es ]; then
     ES_NAME=$name; ES_VOLUME=$vol; ES_PORT=$port; ES_URL=$url
@@ -1522,7 +1859,9 @@ m_start_serving_engine() {
     fi
     transition_end start "$name"
     if [ "$status" = ready ]; then
-      if [ "${M_SOURCE:-snapshot}" = snapshot ]; then
+      if [ "$reuse_volume" = "1" ]; then
+        log "$label: reusing already-restored volume $vol (skipping second restore)"
+      elif [ "${M_SOURCE:-snapshot}" = snapshot ]; then
         restore_es "$snap_name" "$base_path"
         [ -s "$OUT/restore-timing.json" ] && restore_s=$(jq -r '.wall_s // 0' "$OUT/restore-timing.json" 2>/dev/null || echo 0)
       else
@@ -1537,7 +1876,9 @@ m_start_serving_engine() {
     [ -n "$image_override" ] && SURCH_IMAGE=$image_override
     SURCH_VOLUME=$vol
     m_surch_strip_memory_limit_env
-    prepare_surch_volume "$vol"
+    if [ "$reuse_volume" != "1" ]; then
+      prepare_surch_volume "$vol"
+    fi
     transition_begin start "$name" "serve-$label"
     if surch_docker_run "$name" "$vol" "$port" "$CPUSET_SURCH" "$J_P1_MEM" "${opts[@]}" >/dev/null; then
       ready_deadline=$(( $(now_ms) + T_READY * 1000 ))
@@ -1547,21 +1888,42 @@ m_start_serving_engine() {
     fi
     transition_end start "$name"
     if [ "$status" = ready ]; then
-      if [ "${M_SOURCE:-snapshot}" = snapshot ]; then
+      if [ "$reuse_volume" = "1" ]; then
+        # Reuse the volume already restored during R1b (C3 restore refuses to overwrite an open index).
+        log "$label: reusing already-restored volume $vol (no second restore)"
+        c_index_state "abba-$label" "$name" reopened
+        c_reopen_check "abba-$label" "$name"
+      elif [ "${M_SOURCE:-snapshot}" = snapshot ]; then
         S3_SNAP_PATH=$base_path
         SNAP_NAME=$snap_name
         local r_saved_name=$RESTORED_NAME r_saved_vol=$RESTORED_VOLUME r_saved_port=$RESTORED_PORT r_saved_url=$RESTORED_URL
         RESTORED_NAME=$name; RESTORED_VOLUME=$vol; RESTORED_PORT=$port; RESTORED_URL=$url
         printf '%s' "$(s3_repo_body true "$base_path")" > "$RUN/.s3repo.json"
-        timeout 300 curl -fsS -XPUT "$url/_snapshot/campaigndepot" -H 'content-type: application/json' \
-          --data-binary @"$RUN/.s3repo.json" >/dev/null || die "$label: snapshot repo (readonly) refused"
+        local repo_code repo_body
+        repo_code=$(timeout 300 curl -sS -o "$RUN/.s3repo.resp" -w '%{http_code}' \
+          -XPUT "$url/_snapshot/campaigndepot" -H 'content-type: application/json' \
+          --data-binary @"$RUN/.s3repo.json") || repo_code=curl_err
         rm -f "$RUN/.s3repo.json"
-        local r0 t_restore
+        if [[ ! "$repo_code" =~ ^2[0-9][0-9]$ ]]; then
+          repo_body=$(head -c 2000 "$RUN/.s3repo.resp" 2>/dev/null | tr '\n' ' ' || true)
+          rm -f "$RUN/.s3repo.resp"
+          log "ERROR $label snapshot repo PUT HTTP $repo_code: ${repo_body:-<empty>}"
+          docker logs --tail=100 "$name" >&2 2>&1 || true
+          die "$label: snapshot repo (readonly) refused (HTTP $repo_code)"
+        fi
+        rm -f "$RUN/.s3repo.resp"
+        local r0 t_restore restore_code restore_body_txt
         r0=$(now_ms)
-        timeout "$T_RESTORE" curl -fsS -XPOST "$url/_snapshot/campaigndepot/$snap_name/_restore?wait_for_completion=true" \
-          -H 'content-type: application/json' -d "$(restore_body)" > "$OUT/restore-$label.json" \
-          || die "$label: restore failed"
+        restore_code=$(timeout "$T_RESTORE" curl -sS -o "$OUT/restore-$label.json" -w '%{http_code}' \
+          -XPOST "$url/_snapshot/campaigndepot/$snap_name/_restore?wait_for_completion=true" \
+          -H 'content-type: application/json' -d "$(restore_body)") || restore_code=curl_err
         t_restore=$(( $(now_ms) - r0 ))
+        if [[ ! "$restore_code" =~ ^2[0-9][0-9]$ ]]; then
+          restore_body_txt=$(head -c 2000 "$OUT/restore-$label.json" 2>/dev/null | tr '\n' ' ' || true)
+          log "ERROR $label restore HTTP $restore_code: ${restore_body_txt:-<empty>}"
+          docker logs --tail=100 "$name" >&2 2>&1 || true
+          die "$label: restore failed (HTTP $restore_code)"
+        fi
         restore_s=$(awk -v ms="$t_restore" 'BEGIN{printf "%.1f", ms / 1000}')
         jq -nc --arg engine "$label" --arg index "$INDEX" --argjson wall_ms "$t_restore" \
           '{schema:"bench.restore.v1", engine:$engine, index:$index, wall_s:((($wall_ms/1000)*10|round)/10)}' \
@@ -1734,12 +2096,21 @@ m_g1_slot() {
 
   # 2. G5 ABBA (SURCH-NOTES.md P2): keep BOTH surch containers running during ABBA
   # (ES is stopped; 2 x ~5 GB fits in 16 GiB). No docker stop between 60 s passes!
+  # Reuse the volumes already restored in R1b (reuse_volume=1): C3 restore refuses
+  # to overwrite an open index (live defect 20/12 23:29Z on m-g1).
   phase g1-abba
   stop_all_engines
-  m_start_serving_engine surch-candidate surch "" bench-surch-cand "$SURCH_PORT" "${SURCH_VOLUME}"
-  local cand_status=$M_LAST_STATUS cand_name=$M_LAST_NAME cand_url=$M_LAST_URL
-  m_start_serving_engine surch-baseline surch "$SURCH_BASELINE_IMAGE" bench-surch-base "$RESTORED_PORT" "${SURCH_VOLUME}-baseline"
-  local base_status=$M_LAST_STATUS base_name=$M_LAST_NAME base_url=$M_LAST_URL
+  local abba_reuse=0
+  [ "${M_SOURCE:-snapshot}" = snapshot ] && abba_reuse=1
+  m_start_serving_engine surch-candidate surch "" bench-surch-cand "$SURCH_PORT" "${SURCH_VOLUME}" "$abba_reuse"
+  local cand_status=$M_LAST_STATUS cand_name=$M_LAST_NAME cand_url=$M_LAST_URL cand_count=$M_LAST_COUNT
+  m_start_serving_engine surch-baseline surch "$SURCH_BASELINE_IMAGE" bench-surch-base "$RESTORED_PORT" "${SURCH_VOLUME}-baseline" "$abba_reuse"
+  local base_status=$M_LAST_STATUS base_name=$M_LAST_NAME base_url=$M_LAST_URL base_count=$M_LAST_COUNT
+
+  if [ "$abba_reuse" = 1 ] && { [ "${cand_count:-0}" -le 0 ] || [ "${base_count:-0}" -le 0 ]; }; then
+    log "ERROR g1-abba: reused volume missing documents (cand=$cand_count base=$base_count)"
+    cand_status=reused_empty
+  fi
 
   if m_sync_check_abort; then
     aborted=1

@@ -896,13 +896,33 @@ function sanitizeIndexingEntry(raw) {
     restore_settings_s: pickNum(raw.restore_settings_s),
     cpu_s: pickNum(raw.cpu_s),
     cpu_s_per_doc: pickNum(raw.cpu_s_per_doc),
+    cpu_s_per_1m_docs: pickNum(raw.cpu_s_per_1m_docs),
     rss_peak_bytes: pickNum(raw.rss_peak_bytes ?? raw.memory_peak_bytes),
+    fits_10gi_pod: typeof raw.fits_10gi_pod === 'boolean' ? raw.fits_10gi_pod : null,
     index_disk_bytes: pickNum(raw.index_disk_bytes),
+    segment_count: pickNum(raw.segment_count),
+    flush_s: pickNum(raw.flush_s),
     snapshot_wall_s: pickNum(raw.snapshot_wall_s),
     snapshot_bytes: pickNum(raw.snapshot_bytes),
     errors: pickNum(raw.errors),
     item_errors: pickNum(raw.item_errors),
     hard_failures: pickNum(raw.hard_failures),
+    http_429_count: pickNum(raw.http_429_count),
+    retried_chunks: pickNum(raw.retried_chunks),
+    ooops_count: pickNum(raw.ooops_count),
+    connection_timeouts: pickNum(raw.connection_timeouts),
+    count_match: typeof raw.count_match === 'boolean' ? raw.count_match : null,
+    build_method: pickStr(raw.build_method),
+    dataprep_backend_image: pickStr(raw.dataprep_backend_image),
+    dataprep_connector: pickStr(raw.dataprep_connector),
+    dataprep_bucket: pickStr(raw.dataprep_bucket),
+    dataprep_recipe: pickStr(raw.dataprep_recipe),
+    chunk_size: pickNum(raw.chunk_size),
+    es_threads: pickNum(raw.es_threads),
+    recipe_threads: pickNum(raw.recipe_threads),
+    recipe_queue: pickNum(raw.recipe_queue),
+    es_chunk: pickNum(raw.es_chunk),
+    es_max_tries: pickNum(raw.es_max_tries),
     workers: pickNum(raw.workers),
     concurrency: pickNum(raw.concurrency),
     docs_per_request: pickNum(raw.docs_per_request),
@@ -1340,18 +1360,21 @@ export function renderMarkdown(summary) {
     }
     lines.push('');
     const hasLoaderMeta = Object.values(summary.indexing.engines).some(
-      (s) => s.workers !== null || s.concurrency !== null || s.docs_per_request !== null || s.container_memory !== null,
+      (s) => s.build_method !== null || s.workers !== null || s.concurrency !== null || s.docs_per_request !== null || s.container_memory !== null,
     );
     if (hasLoaderMeta) {
-      lines.push('| Engine | Loader | CPUs | Memory | Heap | Load Settings | Restored Settings |');
-      lines.push('|--------|--------|------|--------|------|---------------|-------------------|');
+      lines.push('| Engine | Method / Config | CPUs | Memory | Heap | Refresh (s) | Flush (s) | Segments | 429 | Retries | Fits 10Gi | Load Settings | Restored Settings |');
+      lines.push('|--------|-----------------|------|--------|------|-------------|-----------|----------|-----|---------|-----------|---------------|-------------------|');
       for (const [eng, s] of Object.entries(summary.indexing.engines)) {
-        const loader = (s.workers !== null || s.concurrency !== null || s.docs_per_request !== null)
-          ? `${s.workers ?? '-'}w x ${s.concurrency ?? '-'} x ${s.docs_per_request ?? '-'}`
-          : '-';
+        const loader = s.build_method === 'dataprep'
+          ? `dataprep (ES_THREADS=${s.es_threads ?? '-'}, RECIPE=${s.recipe_threads ?? '-'}/${s.recipe_queue ?? '-'}, CHUNK=${s.chunk_size ?? '-'}, ES_CHUNK=${s.es_chunk ?? '-'})`
+          : (s.workers !== null || s.concurrency !== null || s.docs_per_request !== null)
+            ? `${s.workers ?? '-'}w x ${s.concurrency ?? '-'} x ${s.docs_per_request ?? '-'}`
+            : '-';
         const loadS = s.load_settings ? JSON.stringify(s.load_settings) : '-';
         const restS = s.restored_settings ? JSON.stringify(s.restored_settings) : '-';
-        lines.push(`| ${eng} | ${loader} | ${s.container_cpus ?? '-'} | ${s.container_memory ?? '-'} | ${s.es_heap ?? '-'} | \`${loadS}\` | \`${restS}\` |`);
+        const fits = s.fits_10gi_pod === null ? '-' : (s.fits_10gi_pod ? 'yes' : 'no');
+        lines.push(`| ${eng} | ${loader} | ${s.container_cpus ?? '-'} | ${s.container_memory ?? '-'} | ${s.es_heap ?? '-'} | ${s.refresh_s ?? '-'} | ${s.flush_s ?? '-'} | ${s.segment_count ?? '-'} | ${s.http_429_count ?? '-'} | ${s.retried_chunks ?? '-'} | ${fits} | \`${loadS}\` | \`${restS}\` |`);
       }
       lines.push('');
     }

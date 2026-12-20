@@ -991,9 +991,9 @@ else
 fi
 
 # ---- 7. Run M Fleet tests (REDESIGN.md lots 5, AMEND2.md, SURCH-NOTES.md) ----
-# M5a: builder slot dry-runs (m-build-es, m-build-cand, m-build-base) with VM-sized defaults (PRO2-L simulated)
+# M5a: builder slot dry-runs (m-build-es, m-build-cand, m-build-base) with default dataprep-monthly.yml parameters
 m5a_ok=1
-for spec in "m-build-es|es|m-es|heap=31744m" "m-build-cand|surch-candidate|m-surch-30c85e8|heap=n/a" "m-build-base|surch-baseline|m-surch-6f21b85|heap=n/a"; do
+for spec in "m-build-es|es|m-es|heap=62000m" "m-build-cand|surch-candidate|m-surch-30c85e8|heap=n/a" "m-build-base|surch-baseline|m-surch-6f21b85|heap=n/a"; do
   IFS='|' read -r slot eng sub expected_heap <<< "$spec"
   if ! BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m-$slot" BENCH_RUN="$W/run-m-$slot" \
        M_HOST_CPUS=32 M_HOST_MEM_MIB=128000 \
@@ -1002,29 +1002,70 @@ for spec in "m-build-es|es|m-es|heap=31744m" "m-build-cand|surch-candidate|m-sur
     m5a_ok=0; break
   fi
   if ! grep -q "DRY m_build_one_engine: slot=$slot engine=$eng" "$W/dry-$slot.log" \
-     || ! grep -q "cpus=32 mem=115200m $expected_heap loader=7wx30x5000(maxB=12582912)" "$W/dry-$slot.log" \
+     || ! grep -q "method=dataprep backend=matchid/matchid-backend:0.4.0-300ef7 connector=s3 cpus=uncapped mem=uncapped $expected_heap CHUNK_SIZE=75000 ES_THREADS=30 RECIPE_THREADS=32 RECIPE_QUEUE=34 ES_CHUNK=500" "$W/dry-$slot.log" \
      || ! grep -q "snap/$sub" "$W/dry-$slot.log" \
      || ! grep -q "snap/parts/$slot.json" "$W/dry-$slot.log"; then
     m5a_ok=0; break
   fi
 done
-[ "$m5a_ok" = 1 ] && ok "M5a: builder slot dry-runs (PRO2-L VM-sized: 32 CPU / 115200m / heap<=31g / 7wx30x5000)" \
-  || fail "M5a: builder slot dry-run failed"
+[ "$m5a_ok" = 1 ] && ok "M5a: builder slot dry-runs (dataprep-monthly.yml defaults: uncapped / 62000m / 30 ES_THREADS / 32 RECIPE_THREADS / 34 queue / 75000 chunk / 500 es_chunk)" \
+  || fail "M5a: builder slot dry-run failed ($(cat "$W"/dry-m-build-*.log 2>/dev/null | grep DRY || true))"
 
-# M5a2: builder sizing helper adapts to 16 vCPU (cd.yml ratio -> 14 conc) and 16 GiB VM (heap 8g)
-if BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m-16" BENCH_RUN="$W/run-m-16" \
-     M_HOST_CPUS=16 M_HOST_MEM_MIB=65536 \
+# M5a2: legacy M_BUILD_METHOD=bulk sizing helper adapts to 32/16/4 vCPU (heap <= 31g)
+if BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m-32b" BENCH_RUN="$W/run-m-32b" \
+     M_BUILD_METHOD=bulk M_HOST_CPUS=32 M_HOST_MEM_MIB=128000 \
+     RUN_J_VARIANT=m M_SLOT=m-build-es VM_SLOT=m-build-es M_ROLE_MODE=build M_ENGINE=es M_SNAP_SUBDIR=m-es \
+     bash "$B/run-j.sh" --dry-run > "$W/dry-m32b.log" 2>&1 \
+   && grep -q "method=bulk cpus=32 mem=115200m heap=31744m loader=7wx30x5000(maxB=12582912)" "$W/dry-m32b.log" \
+   && BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m-16" BENCH_RUN="$W/run-m-16" \
+     M_BUILD_METHOD=bulk M_HOST_CPUS=16 M_HOST_MEM_MIB=65536 \
      RUN_J_VARIANT=m M_SLOT=m-build-es VM_SLOT=m-build-es M_ROLE_MODE=build M_ENGINE=es M_SNAP_SUBDIR=m-es \
      bash "$B/run-j.sh" --dry-run > "$W/dry-m16.log" 2>&1 \
-   && grep -q "cpus=16 mem=57344m heap=31744m loader=3wx14x5000(maxB=12582912)" "$W/dry-m16.log" \
+   && grep -q "method=bulk cpus=16 mem=57344m heap=31744m loader=3wx14x5000(maxB=12582912)" "$W/dry-m16.log" \
    && BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m-4" BENCH_RUN="$W/run-m-4" \
-     M_HOST_CPUS=4 M_HOST_MEM_MIB=16384 \
+     M_BUILD_METHOD=bulk M_HOST_CPUS=4 M_HOST_MEM_MIB=16384 \
      RUN_J_VARIANT=m M_SLOT=m-build-es VM_SLOT=m-build-es M_ROLE_MODE=build M_ENGINE=es M_SNAP_SUBDIR=m-es \
      bash "$B/run-j.sh" --dry-run > "$W/dry-m4.log" 2>&1 \
-   && grep -q "cpus=4 mem=12288m heap=8192m loader=1wx2x5000(maxB=12582912)" "$W/dry-m4.log"; then
-  ok "M5a2: builder sizing adapts to 16 vCPU/64 GiB and 4 vCPU/16 GiB (heap capped <= 31g)"
+   && grep -q "method=bulk cpus=4 mem=12288m heap=8192m loader=1wx2x5000(maxB=12582912)" "$W/dry-m4.log"; then
+  ok "M5a2: legacy M_BUILD_METHOD=bulk sizing adapts to 32/16/4 vCPU (heap capped <= 31g)"
 else
-  fail "M5a2: builder sizing adaptation failed ($(cat "$W/dry-m16.log" "$W/dry-m4.log" 2>/dev/null | grep DRY || true))"
+  fail "M5a2: builder sizing adaptation failed ($(cat "$W/dry-m32b.log" "$W/dry-m16.log" "$W/dry-m4.log" 2>/dev/null | grep DRY || true))"
+fi
+
+# M5a3: m_dataprep_parse_log extracts chunk counts, retries, 429, item errors, timeouts, completion
+if (
+  set -Eeuo pipefail
+  eval "$(awk '/^m_dataprep_parse_log\(\) \{/,/^\}/' "$B/run-j.sh")"
+  cat > "$W/dp-sample.log" <<'DPLOG'
+2026-12-20 12:00:01 - inserted subchunk 1, 500 lines to elasticsearch/deces
+2026-12-20 12:00:02 - inserted subchunk 2, 500 lines to elasticsearch/deces on 2th try
+2026-12-20 12:00:03 - Ooops: es_rejected_execution_exception (HTTP 429 Too Many Requests)
+2026-12-20 12:00:04 - Ooops: BulkIndexError ConnectionTimeout
+2026-12-20 12:00:05 - elasticsearch bulk of subchunk 3 failed after 3 tries elasticsearch/deces
+2026-12-20 12:00:06 - end of all
+2026-12-20 12:00:06 - end : run deces_dataprep successfully
+DPLOG
+  m_dataprep_parse_log "$W/dp-sample.log" "$W/dp-sample.json" 12.5
+  jq -e '.wall_s == 12.5 and .inserted_chunks == 2 and .inserted_lines == 1000 and .retried_chunks == 1 and .ooops_count == 2 and .http_429_count == 1 and .item_errors == 2 and .connection_timeouts == 1 and .completed == true and .succeeded == true' "$W/dp-sample.json" >/dev/null
+) > "$W/m5a3.log" 2>&1; then
+  ok "M5a3: m_dataprep_parse_log extracts backpressure, retries, errors, and completion"
+else
+  fail "M5a3: m_dataprep_parse_log failed ($(cat "$W/m5a3.log" "$W/dp-sample.json" 2>/dev/null || true))"
+fi
+
+# M5c2: static check for m-g1 ABBA volume reuse, restore HTTP error capture, and readable surch logs
+if awk '/^m_start_serving_engine\(\) \{/,/^\}/' "$B/run-j.sh" > "$W/m_start.fn" \
+   && awk '/^m_g1_slot\(\) \{/,/^\}/' "$B/run-j.sh" > "$W/m_g1.fn" \
+   && ! grep -q -- '--log-driver=none' "$W/m_start.fn" \
+   && grep -q 'log-driver=json-file' "$W/m_start.fn" \
+   && grep -q 'reuse_volume=\${7:-0}' "$W/m_start.fn" \
+   && grep -q "curl -sS -o \"\$OUT/restore-\$label.json\" -w '%{http_code}'" "$W/m_start.fn" \
+   && grep -q 'docker logs --tail=100 "\$name"' "$W/m_start.fn" \
+   && grep -q 'c_reopen_check "abba-\$label" "\$name"' "$W/m_start.fn" \
+   && grep -q '"\$abba_reuse"' "$W/m_g1.fn"; then
+  ok "M5c2: m-g1 reuses restored volumes for ABBA, captures restore HTTP body/logs, keeps surch logs readable"
+else
+  fail "M5c2: m-g1 ABBA / reopen log checks failed"
 fi
 
 # M5b: serving slot dry-runs (m-es, m-cand-a, m-cand-b, m-base) with prod caps 3.5 / 10g / 3g / stop_t=10

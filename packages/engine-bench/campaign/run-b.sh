@@ -576,14 +576,25 @@ es_docker_run() {
   local mem=$1 heap=$2
   shift 2
   local -a limits=(--cpuset-cpus "$CPUSET_ES")
+  local -a mem_args=()
   local -a extra_mounts=()
-  if [ "$#" -gt 0 ]; then limits=("$@"); fi
+  if [ "$#" -gt 0 ]; then
+    limits=()
+    local _a
+    for _a in "$@"; do
+      [ "$_a" = "--uncapped" ] && continue
+      limits+=("$_a")
+    done
+  fi
+  if [ -n "$mem" ] && [ "$mem" != "uncapped" ]; then
+    mem_args=(--memory "$mem" --memory-swap "$mem")
+  fi
   if [ -n "${ES_CONFIG_VOLUME:-}" ]; then
     extra_mounts+=(-v "$ES_CONFIG_VOLUME:/usr/share/elasticsearch/config")
   fi
   run docker rm -f "$ES_NAME" >/dev/null 2>&1 || true
   run docker run -d --name "$ES_NAME" --network "$NET" \
-    "${limits[@]}" --memory "$mem" --memory-swap "$mem" \
+    "${limits[@]}" "${mem_args[@]}" \
     "${extra_mounts[@]}" \
     -v "$ES_VOLUME:/usr/share/elasticsearch/data" \
     -e cluster.name=campaign-v1-b -e discovery.type=single-node \
@@ -600,11 +611,22 @@ surch_docker_run() {
   local name=$1 volume=$2 port=$3 cpuset=$4 mem=$5
   shift 5
   local -a limits=(--cpuset-cpus "$cpuset")
-  if [ "$#" -gt 0 ]; then limits=("$@"); fi
+  local -a mem_args=()
+  if [ "$#" -gt 0 ]; then
+    limits=()
+    local _a
+    for _a in "$@"; do
+      [ "$_a" = "--uncapped" ] && continue
+      limits+=("$_a")
+    done
+  fi
+  if [ -n "$mem" ] && [ "$mem" != "uncapped" ]; then
+    mem_args=(--memory "$mem" --memory-swap "$mem")
+  fi
   surch_env_args
   run docker rm -f "$name" >/dev/null 2>&1 || true
   run docker run -d --name "$name" --network "$NET" \
-    "${limits[@]}" --memory "$mem" --memory-swap "$mem" \
+    "${limits[@]}" "${mem_args[@]}" \
     -v "$volume:/data" \
     "${SURCH_RUN_ENV[@]}" \
     -p "127.0.0.1:$port:9200" "$SURCH_IMAGE"

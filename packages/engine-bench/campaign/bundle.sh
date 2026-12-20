@@ -100,6 +100,7 @@ SURCH_DIGEST=${SURCH_DIGEST:-sha256:e6d4355bb5002e98b39a59f5468fa92a555e8e860421
 ES_IMAGE_REF=docker.elastic.co/elasticsearch/elasticsearch:8.6.1@sha256:159534b0af912835c708face6c4620029adbbd0d27c8cccd34968d2dba8d74b8
 ES_DIGEST=sha256:159534b0af912835c708face6c4620029adbbd0d27c8cccd34968d2dba8d74b8
 BACKEND_IMAGE=${BENCH_BACKEND_IMAGE:-matchid/deces-backend:engine-bench-ref10k}
+DATAPREP_BACKEND_IMAGE=${M_DATAPREP_BACKEND_IMAGE:-matchid/matchid-backend:0.4.0-300ef7}
 # Étiquettes locales des images tirées par digest : `docker load` restitue une
 # référence utilisable par les runners, et le manifeste garde le digest d'origine.
 ES_TAG=campaign-v1/es:8.6.1
@@ -759,6 +760,16 @@ collect_scripts() {
       for fj in replay-seal.mjs replay-run.mjs replay-report.mjs expected-files-m.txt; do
         [ -s "$BUNDLE/inputs/scripts/$fj" ] || die "Missing Run M file: $fj"
       done
+      local dp_proj="$B/../../deces-dataprep/projects/deces-dataprep"
+      if [ -d "$dp_proj" ]; then
+        mkdir -p "$BUNDLE/inputs/dataprep/projects/deces-dataprep"
+        cp -a "$dp_proj/." "$BUNDLE/inputs/dataprep/projects/deces-dataprep/"
+        find "$BUNDLE/inputs/dataprep/projects/deces-dataprep" -type f | sort | while IFS= read -r _dpf; do
+          record "$_dpf"
+        done
+      else
+        log "WARNING: deces-dataprep project dir absent ($dp_proj)"
+      fi
     fi
   fi
   install -D -m 644 "$B/compose.ext.yml" "$BUNDLE/inputs/scripts/campaign/compose.ext.yml"
@@ -1000,6 +1011,9 @@ collect_images() {
     plan+=("$aux|$aux||$CORE_IMAGE_ROLES")
   done
   plan+=("$BACKEND_IMAGE|$BACKEND_IMAGE||$BACKEND_IMAGE_ROLES")
+  if [ "$BUILD_J" = 1 ] && [ "${RUN_J_VARIANT:-j}" = m ]; then
+    plan+=("$DATAPREP_BACKEND_IMAGE|$DATAPREP_BACKEND_IMAGE||j-dataprep")
+  fi
 
   local item tag source pinned digest roles file missing='' info
   local -a required_missing=()
@@ -1680,6 +1694,21 @@ write_m_fleet_user_data() {
       printf 'export M_SOURCE=%q\n' "$source"
       printf 'export M_SYNC_BARRIER=%q\n' "$sync_barrier"
       if [ -n "$snap_subdir" ]; then printf 'export M_SNAP_SUBDIR=%q\n' "$snap_subdir"; fi
+      if [ "$role_mode" = build ]; then
+        printf 'export M_BUILD_METHOD=%q\n' "${M_BUILD_METHOD:-dataprep}"
+        printf 'export M_DATAPREP_BACKEND_IMAGE=%q\n' "${M_DATAPREP_BACKEND_IMAGE:-${DATAPREP_BACKEND_IMAGE:-matchid/matchid-backend:0.4.0-300ef7}}"
+        printf 'export M_DATAPREP_CHUNK_SIZE=%q\n' "${M_DATAPREP_CHUNK_SIZE:-75000}"
+        printf 'export M_DATAPREP_ES_THREADS=%q\n' "${M_DATAPREP_ES_THREADS:-30}"
+        printf 'export M_DATAPREP_RECIPE_THREADS=%q\n' "${M_DATAPREP_RECIPE_THREADS:-32}"
+        printf 'export M_DATAPREP_RECIPE_QUEUE=%q\n' "${M_DATAPREP_RECIPE_QUEUE:-34}"
+        printf 'export M_DATAPREP_ES_CHUNK=%q\n' "${M_DATAPREP_ES_CHUNK:-500}"
+        printf 'export M_DATAPREP_ES_MAX_TRIES=%q\n' "${M_DATAPREP_ES_MAX_TRIES:-3}"
+        printf 'export M_DATAPREP_ES_PRELOAD=%q\n' "${M_DATAPREP_ES_PRELOAD:-[]}"
+        printf 'export M_DATAPREP_ES_MEM=%q\n' "${M_DATAPREP_ES_MEM:-62000m}"
+        printf 'export M_DATAPREP_RECIPE=%q\n' "${M_DATAPREP_RECIPE:-deces_dataprep}"
+        printf 'export M_DATAPREP_CONNECTOR=%q\n' "${M_DATAPREP_CONNECTOR:-s3}"
+        printf 'export M_DATAPREP_BUCKET=%q\n' "${M_DATAPREP_BUCKET:-fichier-des-personnes-decedees}"
+      fi
       if [ "$role_mode" != build ]; then
         printf 'export REPLAY_PACK_KEY=%q\n' "$REPLAY_PACK_KEY"
         if [ -n "$REPLAY_PACK_SHA256" ]; then printf 'export REPLAY_PACK_SHA256=%q\n' "$REPLAY_PACK_SHA256"; fi

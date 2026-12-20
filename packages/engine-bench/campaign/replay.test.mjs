@@ -2287,6 +2287,12 @@ test('INTEG report: G2/G2s print n per route (pass+n/a), ABBA 4 separate files, 
     await writeFile(join(idxDir, 'indexing-cand.json'), JSON.stringify({
       schema: 'campaign-v1/indexing', slot: 'm-build-cand', engine: 'surch-candidate', ok: true,
       docs: 10000, expected: 10000, wall_s: 10, docs_per_s: 1000, cpu_s: 10.5, cpu_s_per_doc: 0.00105,
+      cpu_s_per_1m_docs: 1050, refresh_s: 0.4, flush_s: null, segment_count: 12,
+      http_429_count: 3, retried_chunks: 2, ooops_count: 0, connection_timeouts: 0,
+      fits_10gi_pod: true, count_match: true,
+      build_method: 'dataprep', dataprep_connector: 's3', chunk_size: 75000,
+      es_threads: 30, recipe_threads: 32, recipe_queue: 34, es_chunk: 500, es_max_tries: 3,
+      container_memory: 'uncapped', container_cpus: 'uncapped',
       rss_peak_bytes: 1024 * 1024 * 1024, index_disk_bytes: 300 * 1024 * 1024,
       snapshot_wall_s: 5, snapshot_bytes: 200 * 1024 * 1024, errors: 0,
     }));
@@ -2361,8 +2367,17 @@ test('INTEG report: G2/G2s print n per route (pass+n/a), ABBA 4 separate files, 
       number_of_replicas: 0,
       'translog.durability': 'request',
     });
+    assert.equal(summary.indexing.engines['surch-candidate'].build_method, 'dataprep');
+    assert.equal(summary.indexing.engines['surch-candidate'].es_threads, 30);
+    assert.equal(summary.indexing.engines['surch-candidate'].recipe_threads, 32);
+    assert.equal(summary.indexing.engines['surch-candidate'].recipe_queue, 34);
+    assert.equal(summary.indexing.engines['surch-candidate'].http_429_count, 3);
+    assert.equal(summary.indexing.engines['surch-candidate'].retried_chunks, 2);
+    assert.equal(summary.indexing.engines['surch-candidate'].segment_count, 12);
+    assert.equal(summary.indexing.engines['surch-candidate'].fits_10gi_pod, true);
     assert.equal(md.includes('DROPME'), false);
     assert.match(md, /## Indexing \(report only/);
+    assert.match(md, /dataprep \(ES_THREADS=30, RECIPE=32\/34, CHUNK=75000, ES_CHUNK=500\)/);
     assert.match(md, /7w x 30 x 5000/);
     assert.match(md, /115200m/);
     assert.match(md, /surch-candidate/);
