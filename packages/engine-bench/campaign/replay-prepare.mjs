@@ -15,11 +15,12 @@
 // Optional slicing (--slice-x1-s/--slice-x4-s/--warmup-s) picks, from the
 // captured offsets only:
 //   - S1: the busiest --slice-x1-s window overlapping the selected bulk job,
-//     replayed at x1 with the concurrent bulk slice (inFlight from capture);
-//   - S2: --slice-x4-s of interactive capture NOT overlapping S1 nor the
-//     bulk job, replayed at x4;
+//     replayed at x1 with the concurrent bulk slice (fixed inFlight=1);
+//   - S2: the busiest --slice-x4-s window of interactive capture NOT
+//     overlapping S1 nor warmup (0 duplicate queries), replayed at x4;
 //   - warmup: the --warmup-s tail immediately preceding S1;
-//   - G5_abba: the busiest 4 x 60 s interactive sub-slices inside S2.
+//   - G5_abba: the single busiest 4 x --abba-pass-s (default 60 s)
+//     interactive window, replayed 4 times on the same window (ABBA).
 // Boundary-crossing scroll continuations are pruned per slice so every slice
 // replays with scrollOrphans=0. Slices are offset windows recorded in
 // meta.json (meta.slices); bulk.ndjson/interactive.ndjson keep every record
@@ -234,6 +235,7 @@ export function computeSlices({
   sliceX1S = 0,
   sliceX4S = 0,
   warmupS = 0,
+  abbaPassS = ABBA_PASS_S,
 }) {
   const slices = {};
   if (!(sliceX1S > 0) && !(sliceX4S > 0) && !(warmupS > 0)) return slices;
@@ -334,17 +336,17 @@ export function computeSlices({
     }
   }
 
-  // G5_abba: busiest 4 x 60 s interactive window (240 s capture at x4 = 60 s
-  // wall per pass), replayed 4 times on m-g1 with ABBA engine order. The same
+  // G5_abba: busiest 4 x abbaPassS interactive window (at x4 = abbaPassS wall
+  // per pass), replayed 4 times on m-g1 with ABBA engine order. The same
   // window is played on every pass so same-VM candidate-vs-baseline deltas
   // carry zero inter-VM noise.
-  if (sliceX4S > 0 && intEndMs > intStartMs) {
-    const winMs = ABBA_PASSES * ABBA_PASS_S * 1000;
+  if (sliceX4S > 0 && intEndMs > intStartMs && abbaPassS > 0) {
+    const winMs = ABBA_PASSES * abbaPassS * 1000;
     const pick = pickBusiestExcludingWindow({
       interactiveLines,
       winMs,
       spanStartMs: intStartMs,
-      spanEndMs: intEndMs,
+      spanEndMs: intEndMs + 1,
       exclude: [],
     });
     if (pick) {
@@ -365,7 +367,7 @@ export function computeSlices({
         endMs: pick.endMs,
         durationMs: pick.endMs - pick.startMs,
         rate: 'x4',
-        wallMsPerPass: ABBA_PASS_S * 1000,
+        wallMsPerPass: abbaPassS * 1000,
         order: ['candidate', 'baseline', 'baseline', 'candidate'],
         interactiveRequests: kept.length,
         prunedScrollContinuations: pruned,
@@ -404,6 +406,14 @@ function validWindowBinding(binding, dirPath) {
 function endpointPath(endpoint) {
   const idx = endpoint.indexOf('?');
   return idx === -1 ? endpoint : endpoint.slice(0, idx);
+}
+
+export function sanitizeEndpointPath(endpoint) {
+  const path = endpointPath(endpoint);
+  if (/^\/deces\/api\/v1\/id\/.+/.test(path)) return '/deces/api/v1/id/:id';
+  if (/^(\/[^/]+\/_doc\/).+/.test(path)) return path.replace(/^(\/[^/]+\/_doc\/).+/, '$1:id');
+  if (/^(\/[^/]+\/_source\/).+/.test(path)) return path.replace(/^(\/[^/]+\/_source\/).+/, '$1:id');
+  return path;
 }
 
 function computeInFlight(batches) {
@@ -489,6 +499,7 @@ export async function prepareReplay({
   sliceX1S = 0,
   sliceX4S = 0,
   warmupS = 0,
+  abbaPassS = ABBA_PASS_S,
 }) {
   if (!Array.isArray(windows) || windows.length === 0) {
     throw new Error('At least one --window directory is required');
@@ -497,6 +508,9 @@ export async function prepareReplay({
     if (!Number.isSafeInteger(v) || v < 0) {
       throw new Error(`Invalid ${name}: expected non-negative integer seconds`);
     }
+  }
+  if (!Number.isSafeInteger(abbaPassS) || abbaPassS < 1) {
+    throw new Error('Invalid --abba-pass-s: expected positive integer seconds');
   }
   if (!SHA256_RE.test(jobSha256)) {
     throw new Error('--job must be a 64-character lowercase hex sha256');
@@ -773,7 +787,7 @@ export async function prepareReplay({
   };
 
   const interactiveLines = searchRaw.map((s, idx) => {
-    const path = endpointPath(s.endpoint);
+    const path = sanitizeEndpointPath(s.endpoint);
     routeCounts[s.route] = (routeCounts[s.route] ?? 0) + 1;
     endpointCounts[path] = (endpointCounts[path] ?? 0) + 1;
     const statusKey = String(s.status);
@@ -845,6 +859,7 @@ export async function prepareReplay({
     sliceX1S,
     sliceX4S,
     warmupS,
+    abbaPassS,
   });
 
   const meta = {
@@ -886,6 +901,7 @@ export async function prepareReplay({
             sliceX1S,
             sliceX4S,
             warmupS,
+            ...(abbaPassS !== ABBA_PASS_S ? { abbaPassS } : {}),
           },
         }
       : {}),
@@ -935,6 +951,7 @@ function parseCli(argv) {
     sliceX1S: 0,
     sliceX4S: 0,
     warmupS: 0,
+    abbaPassS: ABBA_PASS_S,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -951,7 +968,12 @@ function parseCli(argv) {
     else if (a.startsWith('--slice-x4-s=')) args.sliceX4S = Number(a.slice(13));
     else if (a === '--warmup-s' && argv[i + 1]) args.warmupS = Number(argv[++i]);
     else if (a.startsWith('--warmup-s=')) args.warmupS = Number(a.slice(11));
-    else throw new Error('Unknown argument');
+    else if (a === '--abba-pass-s' && argv[i + 1]) args.abbaPassS = Number(argv[++i]);
+    else if (a.startsWith('--abba-pass-s=')) args.abbaPassS = Number(a.slice(14));
+    else {
+      const flag = a.startsWith('--') ? a.split('=')[0] : '<positional>';
+      throw new Error(`Unknown or incomplete argument: ${flag}`);
+    }
   }
   return args;
 }

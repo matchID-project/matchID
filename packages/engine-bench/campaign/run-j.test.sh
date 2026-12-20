@@ -1081,8 +1081,14 @@ if (
   ! m_verify_value_free_ndjson "$W/bad-ids.ndjson" 2>/dev/null
   printf '{"seq":1,"_source":{"NOM":"SECRET"}}\n' > "$W/bad-src.ndjson"
   ! m_verify_value_free_ndjson "$W/bad-src.ndjson" 2>/dev/null
+  printf '{"seq":1,"nested":{"topKIds":["id1"]}}\n' > "$W/bad-nested.ndjson"
+  ! m_verify_value_free_ndjson "$W/bad-nested.ndjson" 2>/dev/null
+  printf '{"seq":1,"endpoint":"/deces/api/v1/id/rawdocid123"}\n' > "$W/bad-rawid.ndjson"
+  ! m_verify_value_free_ndjson "$W/bad-rawid.ndjson" 2>/dev/null
+  printf '{"seq":1,"endpoint":"/deces/api/v1/id/:id"}\n' > "$W/clean-id.ndjson"
+  m_verify_value_free_ndjson "$W/clean-id.ndjson"
 ) > "$W/m5f.log" 2>&1; then
-  ok "M5f: m_verify_value_free_ndjson accepts keyed hashes and rejects raw topKIds/_source"
+  ok "M5f: m_verify_value_free_ndjson accepts keyed hashes/:id and rejects topKIds/_source/nested/raw-id"
 else
   fail "M5f: m_verify_value_free_ndjson check failed ($(cat "$W/m5f.log"))"
 fi
@@ -1154,8 +1160,10 @@ const engIdx = args.indexOf("--engine");
 const eng = engIdx >= 0 ? args[engIdx + 1] : "";
 const wlIdx = args.indexOf("--workloads");
 const wl = wlIdx >= 0 ? args[wlIdx + 1] : "";
+const passIdx = args.indexOf("--abba-pass");
+const passStr = passIdx >= 0 ? ":p" + args[passIdx + 1] : "";
 const callsFile = process.env.F2_CALLS_FILE;
-fs.appendFileSync(callsFile, wl + ":" + eng + "\n");
+fs.appendFileSync(callsFile, wl + ":" + eng + passStr + "\n");
 if (outFile) fs.writeFileSync(outFile, JSON.stringify({ engine: eng, wl }) + "\n");
 const mode = process.env.F2_ABORT_MODE || "";
 if (mode === "between-r1b" && eng === "es") {
@@ -1211,15 +1219,19 @@ EOF
   [ "$calls_2b" -eq 5 ]
   [[ "$(cat "$W/f2-res-during-abba")" == "PARTIAL|abort: mid-abba abort" ]]
   [ -s "$W/f2-clean-during-abba" ]
-  # 2c: No ABORT runs all 3 R1b + all 4 ABBA passes
+  # 2c: No ABORT runs all 3 R1b + all 4 ABBA passes with --abba-pass 1..4
   run_g1_case none
   calls_2c=$(wc -l < "$W/f2-calls-none")
   [ "$calls_2c" -eq 7 ]
+  grep -qxF 'G5_abba:surch-candidate:p1' "$W/f2-calls-none"
+  grep -qxF 'G5_abba:surch-baseline:p2' "$W/f2-calls-none"
+  grep -qxF 'G5_abba:surch-baseline:p3' "$W/f2-calls-none"
+  grep -qxF 'G5_abba:surch-candidate:p4' "$W/f2-calls-none"
   [[ "$(cat "$W/f2-res-none")" == "DONE|" ]]
   [ -s "$W/f2-out-none/per-req-hashes-abba-p3-surch-baseline.ndjson.zst" ]
   [ -s "$W/f2-out-none/per-req-hashes-abba-p4-surch-candidate.ndjson.zst" ]
 ) > "$W/m5i.log" 2>&1; then
-  ok "M5i (F2): m_g1_slot polls sync/ABORT.json between R1b engines, during ABBA, and cleans up"
+  ok "M5i (F2): m_g1_slot polls sync/ABORT.json, passes --abba-pass 1..4, and cleans up"
 else
   fail "M5i (F2): m_g1_slot ABORT polling failed ($(cat "$W/m5i.log"))"
 fi

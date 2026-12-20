@@ -1164,16 +1164,34 @@ m_verify_value_free_ndjson() {
   node -e '
     const fs = require("node:fs");
     const lines = fs.readFileSync(process.argv[1], "utf8").split("\n").filter(Boolean);
-    const forbidden = ["topKIds", "topKScores", "_source", "queryValue", "body"];
+    const forbidden = new Set(["topKIds", "topKScores", "_source", "queryValue", "body", "scroll_id"]);
+    const rawIdRe = /(?:^\/deces\/api\/v1\/id\/(?!:id(?:\/|$))[^/]+|\/_doc\/(?!:id(?:\/|$))[^/]+|\/_source\/(?!:id(?:\/|$))[^/]+)/;
+    const qsRe = /\?[a-zA-Z0-9_]+=/;
+    const walk = (val, lineNo, keyName) => {
+      if (typeof val === "string") {
+        if (keyName === "endpoint" && (rawIdRe.test(val) || qsRe.test(val))) {
+          process.stderr.write("unsafe endpoint at line " + lineNo + "\n");
+          process.exit(3);
+        }
+        return;
+      }
+      if (!val || typeof val !== "object") return;
+      if (Array.isArray(val)) {
+        for (const item of val) walk(item, lineNo, keyName);
+        return;
+      }
+      for (const [k, v] of Object.entries(val)) {
+        if (forbidden.has(k)) {
+          process.stderr.write("forbidden field " + k + " at line " + lineNo + "\n");
+          process.exit(3);
+        }
+        walk(v, lineNo, k);
+      }
+    };
     for (let i = 0; i < lines.length; i++) {
       let obj;
       try { obj = JSON.parse(lines[i]); } catch { process.exit(2); }
-      for (const k of forbidden) {
-        if (Object.prototype.hasOwnProperty.call(obj, k)) {
-          process.stderr.write("forbidden field " + k + " at line " + (i + 1) + "\n");
-          process.exit(3);
-        }
-      }
+      walk(obj, i + 1, "");
     }
   ' "$f"
 }
@@ -1632,8 +1650,8 @@ m_g1_slot() {
       IFS='|' read -r pass_idx p_label p_url p_name p_cg <<< "$pass_spec"
       local p_out=$M_WORK_DIR/abba-p${pass_idx}-${p_label}.ndjson
       local -a abba_args=(--pack "$M_PACK_DIR" --engine "$p_label" --url "$p_url"
-        --out "$p_out" --workloads G5_abba --timeout-ms "$J_REQUEST_TIMEOUT_MS"
-        --parity-salt-file "$M_SALT_FILE")
+        --out "$p_out" --workloads G5_abba --abba-pass "$pass_idx"
+        --timeout-ms "$J_REQUEST_TIMEOUT_MS" --parity-salt-file "$M_SALT_FILE")
       [ -n "$p_cg" ] && abba_args+=(--cgroup "$p_cg")
       abba_args+=(--container "$p_name")
       rr_rc=0

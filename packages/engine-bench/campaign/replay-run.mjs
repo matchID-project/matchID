@@ -113,6 +113,16 @@ export function normalizeEndpointPath(endpoint) {
   return idx === -1 ? endpoint : endpoint.slice(0, idx);
 }
 
+// Strip query strings AND replace raw document IDs in path segments with :id
+// so zero raw _ids ever leave a VM in per-request hash records.
+export function sanitizeEndpoint(route, endpoint) {
+  const path = normalizeEndpointPath(endpoint);
+  if (/^\/deces\/api\/v1\/id\/.+/.test(path)) return '/deces/api/v1/id/:id';
+  if (/^(\/[^/]+\/_doc\/).+/.test(path)) return path.replace(/^(\/[^/]+\/_doc\/).+/, '$1:id');
+  if (/^(\/[^/]+\/_source\/).+/.test(path)) return path.replace(/^(\/[^/]+\/_source\/).+/, '$1:id');
+  return path;
+}
+
 export function ensureScrollKeepaliveEndpoint(endpoint, keepalive = SCROLL_KEEPALIVE) {
   const qIdx = endpoint.indexOf('?');
   if (qIdx === -1) return endpoint;
@@ -582,7 +592,7 @@ async function runInteractiveStream({
     await sleepMs(target - performance.now());
 
     const p = (async () => {
-      const epPath = normalizeEndpointPath(r.endpoint);
+      const epPath = sanitizeEndpoint(r.route, r.endpoint);
       const prepared = await scrollMapper.prepareRequest(r, timeoutMs);
       if (prepared.missing) {
         scrollMissing++;
@@ -724,12 +734,16 @@ export async function runReplay({
 }) {
   const absPack = resolve(packDir);
   const absOut = resolve(outFile);
+  if (!Array.isArray(workloads) || workloads.length === 0) {
+    throw new Error('At least one workload is required');
+  }
   for (const wl of workloads) {
-    if (!VALID_WORKLOADS.has(wl)) throw new Error('Unknown workload');
+    if (!VALID_WORKLOADS.has(wl)) throw new Error(`Unknown workload: ${wl}`);
   }
 
   // Parity salt: explicit file wins; otherwise derive from the pack key file
-  // (HMAC-SHA256(packKey, "parity-salt")); otherwise null (legacy unkeyed).
+  // (HMAC-SHA256(packKey, "parity-salt")). Required for fleet workloads so
+  // multi-VM runs never silently downgrade to unkeyed SHA-256.
   let paritySalt = null;
   if (paritySaltFile) {
     const text = (await readFile(resolve(paritySaltFile), 'utf8')).trim();
@@ -740,6 +754,10 @@ export async function runReplay({
   } else if (packKeyFile) {
     const text = (await readFile(resolve(packKeyFile), 'utf8')).trim();
     paritySalt = deriveParitySalt(text);
+  }
+  const hasFleetWorkload = workloads.some((w) => FLEET_WORKLOADS.includes(w));
+  if (hasFleetWorkload && paritySalt === null) {
+    throw new Error('Fleet workloads require --parity-salt-file or --pack-key-file (refusing unkeyed hashes)');
   }
 
   const meta = parseJsonSafe(await readFile(join(absPack, 'meta.json'), 'utf8'), 'meta.json');
@@ -993,13 +1011,25 @@ function parseCli(argv) {
     else if (a.startsWith('--abba-pass=')) args.abbaPass = Number(a.slice(12));
     else if (a === '--proc-stat' && argv[i + 1]) args.procStatPath = argv[++i];
     else if (a.startsWith('--proc-stat=')) args.procStatPath = a.slice(12);
-    else throw new Error('Unknown argument');
+    else {
+      const flag = a.startsWith('--') ? a.split('=')[0] : '<positional>';
+      throw new Error(`Unknown or incomplete argument: ${flag}`);
+    }
   }
   if (!args.packDir || !args.engine || !args.url || !args.outFile) {
     throw new Error('Required: --pack --engine --url --out');
   }
+  if (!Number.isSafeInteger(args.timeoutMs) || args.timeoutMs < 1) {
+    throw new Error('Invalid --timeout-ms: expected positive integer');
+  }
+  if (!Number.isSafeInteger(args.topK) || args.topK < 1) {
+    throw new Error('Invalid --top-k: expected positive integer');
+  }
   if (args.abbaPass !== null && (!Number.isSafeInteger(args.abbaPass) || args.abbaPass < 1)) {
     throw new Error('Invalid --abba-pass: expected positive integer');
+  }
+  if (args.workloads.length === 0) {
+    throw new Error('Invalid --workloads: at least one workload required');
   }
   return args;
 }

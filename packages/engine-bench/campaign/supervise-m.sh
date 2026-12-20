@@ -403,7 +403,23 @@ run_local_report() {
   [ -n "$abba_base_2" ] && rep_args+=(--abba-baseline-2 "$abba_base_2")
   [ -n "$abba_cand_2" ] && rep_args+=(--abba-candidate-2 "$abba_cand_2")
   [ -n "$META_FILE" ] && [ -s "$META_FILE" ] && rep_args+=(--meta "$META_FILE")
-  [ -n "$INDEXING_DIR" ] && [ -d "$INDEXING_DIR" ] && rep_args+=(--indexing-dir "$INDEXING_DIR")
+  local eff_indexing_dir=$INDEXING_DIR
+  if [ -z "$eff_indexing_dir" ]; then
+    if [ -s "$OUT/snap-manifest.json" ]; then
+      eff_indexing_dir="$tmp_dir/indexing"
+      mkdir -p "$eff_indexing_dir"
+      cp -f -- "$OUT/snap-manifest.json" "$eff_indexing_dir/snap-manifest.json"
+    elif [ -d "$OUT/collected" ]; then
+      local -a idx_found=()
+      mapfile -t idx_found < <(find "$OUT/collected" -maxdepth 4 -type f \( -name 'indexing-*.json' -o -name 'snap-manifest-part.json' \) 2>/dev/null || true)
+      if [ "${#idx_found[@]}" -gt 0 ]; then
+        eff_indexing_dir="$tmp_dir/indexing"
+        mkdir -p "$eff_indexing_dir"
+        cp -f -- "${idx_found[@]}" "$eff_indexing_dir/"
+      fi
+    fi
+  fi
+  [ -n "$eff_indexing_dir" ] && [ -d "$eff_indexing_dir" ] && rep_args+=(--indexing-dir "$eff_indexing_dir")
 
   local rep_cmd=${SUPERVISE_REPORT_CMD:-} rc=0
   if [ -n "$rep_cmd" ]; then
