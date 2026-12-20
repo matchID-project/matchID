@@ -398,8 +398,106 @@ l_exp=$(grep -n 'export BENCH_ROOT=$ROOT BENCH_IN=$IN BENCH_OUT=$OUT BENCH_RUN=$
 l_set=$(grep -n 'setsid bash "$runner"' "$W/step_run.txt" | cut -d: -f1 | head -1)
 [ -n "$l_exp" ] && [ -n "$l_set" ] && [ "$l_exp" -lt "$l_set" ] \
   && ok "runner lancé avec BENCH_ROOT/IN/OUT/RUN exportés (sinon /srv/bench hors racine par défaut)" || fail "step_run : chemins non exportés avant setsid"
-grep -q 'results/$(printf' "$SCRIPT" && grep -q 'prefix=$S3_PREFIX/$sub/' "$SCRIPT" \
+grep -q 'S3_PREFIX/results/\$sub/\$marker.json' "$SCRIPT" && grep -q 'prefix=$S3_PREFIX/$sub/' "$SCRIPT" \
   && ok "battement et état hérité lus sous S3_PREFIX (jamais sous la base)" || fail "résultats hors S3_PREFIX"
+
+# ---- Run M Fleet tests (lot 4: VM_SLOT, skip corpus, VM_ENGINE_FILTER) ----
+# 1. VM_SLOT validation and heartbeat path
+if (
+  set -Eeuo pipefail
+  RUN="$W/slot-run"; IN="$W/slot-in"; OUT="$W/slot-out"
+  mkdir -p "$RUN" "$IN" "$OUT"
+  S3_PREFIX=campaign-v1-m; VM_ROLE=j; VM_SLOT=m-cand-a
+  PUT_KEY=
+  s3_put() { PUT_KEY=$2; return 0; }
+  log() { :; }
+  eval "$(awk '/^slot_or_role\(\) \{/,/^\}/; /^heartbeat\(\) \{/,/^\}/' "$SCRIPT")"
+  heartbeat BOOT
+  [ "$PUT_KEY" = "campaign-v1-m/results/m-cand-a/BOOT.json" ]
+  jq -e '.slot == "m-cand-a" and .role == "j" and .marker == "BOOT"' "$RUN/BOOT.json" >/dev/null
+) > "$W/slot-hb.log" 2>&1; then
+  ok "VM_SLOT: heartbeat pushes to results/m-cand-a/BOOT.json"
+else
+  fail "VM_SLOT heartbeat failed ($(cat "$W/slot-hb.log"))"
+fi
+
+# 2. Invalid VM_SLOT rejected
+if VM_ROLE=j VM_SLOT="../bad" bash "$SCRIPT" --dry-run >/dev/null 2>&1; then
+  fail "VM_SLOT must reject path traversal"
+else
+  ok "VM_SLOT rejects path traversal"
+fi
+
+# 3. h_inputs honors VM_NEEDS_CORPUS_ZST=0 and h_verify_inputs passes --no-corpus
+if sed -n '/^h_inputs() {/,/^}/p' "$SCRIPT" | grep -q 'VM_NEEDS_CORPUS_ZST' \
+   && sed -n '/^h_verify_inputs() {/,/^}/p' "$SCRIPT" | grep -q -- '--no-corpus'; then
+  ok "h_inputs skips corpus when VM_NEEDS_CORPUS_ZST=0 and h_verify_inputs passes --no-corpus"
+else
+  fail "h_inputs / h_verify_inputs missing VM_NEEDS_CORPUS_ZST / --no-corpus support"
+fi
+
+# 4. VM_ENGINE_FILTER per-slot image selection
+if (
+  set -Eeuo pipefail
+  eval "$(awk '/^image_filter_jq\(\) \{/,/^\}/' "$SCRIPT")"
+  DEFS=$(image_filter_jq)
+  cat > "$W/filter-manifest.json" <<'MJSON'
+{
+  "surch": {"tag": "campaign-v1/surch:sha-30c85e8"},
+  "runM": {"baselineTag": "campaign-v1/surch:sha-6f21b85"},
+  "es": {"image": "docker.elastic.co/elasticsearch/elasticsearch:8.6.1"},
+  "images": [
+    {"tag": "campaign-v1/es:8.6.1", "roles": ["j"], "file": "images/es.tar"},
+    {"tag": "campaign-v1/surch:sha-30c85e8", "roles": ["j"], "file": "images/cand.tar"},
+    {"tag": "campaign-v1/surch:sha-6f21b85", "roles": ["j"], "file": "images/base.tar"},
+    {"tag": "alpine:3", "roles": ["j"], "file": "images/alpine.tar"}
+  ]
+}
+MJSON
+  pick() {
+    jq -r --arg role j --arg filter "$1" "$DEFS"'
+      (.surch.tag // "") as $surch_tag | (.runM.baselineTag // "") as $base_tag | (.es.tag // "campaign-v1/es:8.6.1") as $es_tag |
+      .images[] | select((.roles // []) | index($role)) | select(matches_engine($filter; $surch_tag; $base_tag; $es_tag)) | .file' \
+      "$W/filter-manifest.json" | sort | tr '\n' ','
+  }
+  [ "$(pick es)" = "images/es.tar," ]
+  [ "$(pick surch-candidate)" = "images/alpine.tar,images/cand.tar," ]
+  [ "$(pick surch-baseline)" = "images/alpine.tar,images/base.tar," ]
+  [ "$(pick all)" = "images/alpine.tar,images/base.tar,images/cand.tar,images/es.tar," ]
+) > "$W/filter.log" 2>&1; then
+  ok "VM_ENGINE_FILTER selects exact per-slot images (es, surch-candidate, surch-baseline, all)"
+else
+  fail "VM_ENGINE_FILTER failed ($(cat "$W/filter.log"))"
+fi
+
+# 5. stale_bucket_preflight checks results/<slot> only on serving slots (not snap/j), and snap/<subdir> on builders
+if (
+  set -Eeuo pipefail
+  RUN="$W/stale-run"; mkdir -p "$RUN"
+  S3_PREFIX=campaign-v1-m; ALLOW_STALE_BUCKET=0; CURL_CONFIG=/dev/null; RUN_ID=r1
+  SEEN=
+  log() { :; }; die() { echo "die: $*" >&2; exit 1; }; fail_stop() { echo "stop: $*" >&2; exit 1; }
+  s3_url() { printf '%s\n' "$1"; }
+  timeout() { shift; "$@"; }
+  curl() {
+    local url="${@: -1}" out=""
+    while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out=$2; shift; done
+    SEEN="$SEEN $url"
+    printf '<ListBucketResult></ListBucketResult>\n' > "$out"
+  }
+  eval "$(awk '/^stale_bucket_preflight\(\) \{/,/^\}/' "$SCRIPT")"
+  VM_ROLE=j VM_SLOT=m-es M_SNAP_SUBDIR=
+  stale_bucket_preflight
+  [[ "$SEEN" == *"results/m-es/"* ]] && [[ "$SEEN" != *"snap/"* ]]
+  SEEN=
+  VM_ROLE=j VM_SLOT=m-build-es M_SNAP_SUBDIR=m-es
+  stale_bucket_preflight
+  [[ "$SEEN" == *"results/m-build-es/"* ]] && [[ "$SEEN" == *"snap/m-es/"* ]]
+) > "$W/stale.log" 2>&1; then
+  ok "stale_bucket_preflight uses results/<slot>/ and checks snap/<subdir>/ only for builders"
+else
+  fail "stale_bucket_preflight slot check failed ($(cat "$W/stale.log"))"
+fi
 
 if [ "$RC" -eq 0 ]; then
   printf 'PASS bootstrap.test.sh (%s)\n' "$W"

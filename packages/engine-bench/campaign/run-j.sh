@@ -20,11 +20,12 @@ RUN_ID=${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$RUN_J_VARIANT}
 if [ "$RUN_J_VARIANT" = m ]; then
   EXPECTED_FILES=${EXPECTED_FILES:-$J_DIR/expected-files-m.txt}
   S3_PREFIX=${S3_PREFIX:-campaign-v1-m}
+  RUN_MAX_S=${RUN_MAX_S:-2400}
 else
   EXPECTED_FILES=${EXPECTED_FILES:-$J_DIR/expected-files-j.txt}
   S3_PREFIX=${S3_PREFIX:-campaign-v1-j}
+  RUN_MAX_S=${RUN_MAX_S:-9600}
 fi
-RUN_MAX_S=${RUN_MAX_S:-9600}
 T_INGEST=${J_INGEST_TIMEOUT_S:-3600}
 G_BUDGET_S=${G_BUDGET_S:-600}
 G_PACK_RESERVE_S=${G_PACK_RESERVE_S:-900}
@@ -47,7 +48,7 @@ else
   C_PROTOCOL_ID=j-v1
   EXPECTED_FILES=${EXPECTED_FILES:-$J_DIR/expected-files-j.txt}
 fi
-REPLAY_WORKLOADS=${REPLAY_WORKLOADS:-R1a,R1b,R2x1,R2x4,R3}
+REPLAY_WORKLOADS=${REPLAY_WORKLOADS:-warmup,S1,S2}
 REPLAY_PACK_KEY=${REPLAY_PACK_KEY:-replay/pack.sealed}
 REPLAY_PACK_SHA256=${REPLAY_PACK_SHA256:-}
 REPLAY_PACK_LOCAL=${REPLAY_PACK_LOCAL:-}
@@ -57,6 +58,23 @@ REPLAY_KEY_DROP_USER=${REPLAY_KEY_DROP_USER:-}
 REPLAY_KEY_POLL_S=${REPLAY_KEY_POLL_S:-1}
 REPLAY_KEY_CONSOLE=${REPLAY_KEY_CONSOLE:-/dev/console}
 SURCH_BASELINE_IMAGE=${SURCH_BASELINE_IMAGE:-campaign-v1/surch:sha-6f21b85}
+M_SLOT=${M_SLOT:-${VM_SLOT:-}}
+M_ROLE_MODE=${M_ROLE_MODE:-}
+M_ENGINE=${M_ENGINE:-all}
+M_SOURCE=${M_SOURCE:-ingest}
+M_SNAP_SUBDIR=${M_SNAP_SUBDIR:-}
+M_SYNC_BARRIER=${M_SYNC_BARRIER:-0}
+M_SYNC_POLL_S=${M_SYNC_POLL_S:-5}
+M_SYNC_WAIT_MAX_S=${M_SYNC_WAIT_MAX_S:-300}
+M_ABORT_POLL_S=${M_ABORT_POLL_S:-15}
+M_ABBA_SWITCH_S=${M_ABBA_SWITCH_S:-15}
+M_SYNC_LOCAL_DIR=${M_SYNC_LOCAL_DIR:-}
+M_SNAP_NAME_PREFIX=${M_SNAP_NAME_PREFIX:-snap}
+M_BUILD_MEM=${M_BUILD_MEM:-}
+M_BUILD_ES_HEAP=${M_BUILD_ES_HEAP:-}
+M_BUILD_CPUS=${M_BUILD_CPUS:-}
+M_SALT_FILE=
+M_ABORT_WATCH_PID=
 M_TMP_ROOT=
 M_TMP_DEV_INO=
 M_TMP_UID=
@@ -73,9 +91,17 @@ T_INGEST=${J_INGEST_TIMEOUT_S:-3600}
 J_PARITY_BUDGET_S=${J_PARITY_BUDGET_S:-900}
 J_REQUEST_TIMEOUT_MS=${J_REQUEST_TIMEOUT_MS:-30000}
 J_PACK_RESERVE_S=${J_PACK_RESERVE_S:-900}
-J_P1_CPUS=${J_P1_CPUS:-2.5}
-J_P1_MEM=${J_P1_MEM:-8g}
-J_P1_ES_HEAP=${J_P1_ES_HEAP:-4g}
+if [ "$RUN_J_VARIANT" = m ]; then
+  # Prod serving caps (deploy/k8s/overlays/prod/elasticsearch.prod.yaml:44-57, AMEND.md)
+  J_P1_CPUS=${J_P1_CPUS:-3.5}
+  J_P1_MEM=${J_P1_MEM:-10g}
+  J_P1_ES_HEAP=${J_P1_ES_HEAP:-3g}
+  STOP_ENGINE_TIMEOUT_S=${STOP_ENGINE_TIMEOUT_S:-10}
+else
+  J_P1_CPUS=${J_P1_CPUS:-2.5}
+  J_P1_MEM=${J_P1_MEM:-8g}
+  J_P1_ES_HEAP=${J_P1_ES_HEAP:-4g}
+fi
 H_EXTRA_BODIES_FILE=${H_EXTRA_BODIES_FILE:-$IN/private/realq/h-extra-bodies.ndjson}
 J_PRIVATE_DIR=
 J_MARKER=DONE
@@ -92,6 +118,12 @@ for arg in "$@"; do
     --expect-count=*) EXPECT_COUNT=${arg#*=} ;;
     --corpus=*) CORPUS_ZST=${arg#*=} ;;
     --scale=*) SCALE_LABEL=${arg#*=} ;;
+    --slot=*) M_SLOT=${arg#*=}; VM_SLOT=$M_SLOT; export VM_SLOT ;;
+    --mode=*) M_ROLE_MODE=${arg#*=} ;;
+    --engine=*) M_ENGINE=${arg#*=} ;;
+    --source=*) M_SOURCE=${arg#*=} ;;
+    --snap-subdir=*) M_SNAP_SUBDIR=${arg#*=} ;;
+    --sync-barrier=*) M_SYNC_BARRIER=${arg#*=} ;;
     -h|--help) sed -n '2,/^set -Eeuo/p' "$0" | grep -v '^set -Eeuo' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) printf '[run-j] unknown option (see --help)\n' >&2; exit 2 ;;
   esac
@@ -482,6 +514,12 @@ m_read_key_fd() {
 
 m_clean() {
   unset REPLAY_KEY_HEX || true
+  if [ -n "${M_ABORT_WATCH_PID:-}" ]; then
+    kill "$M_ABORT_WATCH_PID" 2>/dev/null || true
+    wait "$M_ABORT_WATCH_PID" 2>/dev/null || true
+    M_ABORT_WATCH_PID=
+  fi
+  if [ -n "${M_SALT_FILE:-}" ]; then m_shred_file "$M_SALT_FILE"; M_SALT_FILE=; fi
   if [ -n "$M_DROP_DIR" ]; then
     m_shred_dir "$M_DROP_DIR" "$M_DROP_DEV_INO" "$M_DROP_UID"
     M_DROP_DIR=; M_DROP_DEV_INO=; M_DROP_UID=
@@ -499,6 +537,9 @@ m_clean() {
   if [ -n "$M_TMP_ROOT" ]; then
     m_shred_dir "$M_TMP_ROOT" "$M_TMP_DEV_INO" "$M_TMP_UID"
     M_TMP_ROOT=; M_TMP_DEV_INO=; M_TMP_UID=
+  fi
+  if type es_cleanup_s3_keystore >/dev/null 2>&1; then
+    es_cleanup_s3_keystore || true
   fi
 }
 
@@ -769,6 +810,19 @@ m_fetch_and_open() {
   node "$J_DIR/replay-seal.mjs" open --in "$M_SEALED_FILE" --key "$M_KEY_FILE" --out "$M_PACK_DIR" \
     || die "Failed to open sealed replay pack"
 
+  # Derive keyed parity salt = HMAC-SHA256(packKey, "parity-salt") on tmpfs (mode 0600)
+  # before shredding the pack key; shredded in m_clean() before upload.
+  M_SALT_FILE=$M_TMP_ROOT/parity.salt
+  node -e '
+    const crypto = require("node:crypto");
+    const fs = require("node:fs");
+    const keyHex = fs.readFileSync(process.argv[1], "utf8").trim();
+    if (!/^[0-9a-fA-F]{64}$/.test(keyHex)) process.exit(2);
+    const salt = crypto.createHmac("sha256", Buffer.from(keyHex, "hex")).update("parity-salt").digest("hex");
+    fs.writeFileSync(process.argv[2], salt + "\n", { mode: 0o600 });
+  ' "$M_KEY_FILE" "$M_SALT_FILE" || die "Failed to derive parity salt"
+  chmod 600 "$M_SALT_FILE"
+
   # Destroy key file and sealed copy immediately after opening.
   m_shred_file "$M_KEY_FILE"; M_KEY_FILE=
   m_shred_file "$M_SEALED_FILE"; M_SEALED_FILE=
@@ -881,7 +935,638 @@ m_replay_engine() {
   SURCH_VOLUME=$saved_surch_volume
 }
 
+m_sync_put() {
+  local src=$1 rel=$2
+  if [ -n "${M_SYNC_LOCAL_DIR:-}" ]; then
+    mkdir -p -- "$(dirname -- "$M_SYNC_LOCAL_DIR/$rel")"
+    cp -f -- "$src" "$M_SYNC_LOCAL_DIR/$rel.part"
+    mv -f -- "$M_SYNC_LOCAL_DIR/$rel.part" "$M_SYNC_LOCAL_DIR/$rel"
+    return 0
+  fi
+  [ "$S3_ON" = 1 ] || return 0
+  timeout 60 s5cmd --endpoint-url "$S3_ENDPOINT" cp "$src" "s3://$S3_BUCKET/$S3_PREFIX/$rel" >/dev/null
+}
+
+m_sync_get() {
+  local rel=$1 dest=$2
+  if [ -n "${M_SYNC_LOCAL_DIR:-}" ]; then
+    [ -s "$M_SYNC_LOCAL_DIR/$rel" ] || return 1
+    cp -f -- "$M_SYNC_LOCAL_DIR/$rel" "$dest"
+    return 0
+  fi
+  [ "$S3_ON" = 1 ] || return 1
+  timeout 30 s5cmd --endpoint-url "$S3_ENDPOINT" cp "s3://$S3_BUCKET/$S3_PREFIX/$rel" "$dest" >/dev/null 2>&1
+}
+
+m_sync_check_abort() {
+  local dest=${M_TMP_ROOT:-$RUN}/.abort.json
+  if m_sync_get "sync/ABORT.json" "$dest"; then
+    local reason
+    reason=$(jq -r '.reason // "conductor abort"' "$dest" 2>/dev/null || echo "conductor abort")
+    rm -f -- "$dest"
+    REASON="abort: $reason"
+    J_MARKER=PARTIAL
+    log "ABORT.json received: $reason"
+    return 0
+  fi
+  return 1
+}
+
+m_sync_post_ready() {
+  local slot=$1 restore_s=$2 count=$3
+  local f=$RUN/READY.json
+  jq -nc --arg slot "$slot" --arg at "$(date -u +%FT%TZ)" \
+    --arg host "$(hostname -s 2>/dev/null || echo vm)" \
+    --argjson restore_s "${restore_s:-0}" \
+    --argjson count "${count:-0}" \
+    '{marker:"READY", slot:$slot, at:$at, host:$host, restore_s:$restore_s, count:$count}' > "$f"
+  m_sync_put "$f" "results/$slot/READY.json" || die "Failed to post READY.json for $slot"
+  log "READY.json posted for slot $slot (restore=${restore_s}s, count=$count)"
+}
+
+m_sync_wait_go() {
+  local slot=$1
+  local first_ready_ts now deadline go_file=${M_TMP_ROOT:-$RUN}/.go.json start_epoch wait_s
+  first_ready_ts=$(date -u +%s)
+  deadline=$(( first_ready_ts + M_SYNC_WAIT_MAX_S ))
+  log "waiting for sync/GO.json (max ${M_SYNC_WAIT_MAX_S}s, poll ${M_SYNC_POLL_S}s)"
+  while :; do
+    if m_sync_check_abort; then
+      return 2
+    fi
+    if m_sync_get "sync/GO.json" "$go_file"; then
+      start_epoch=$(jq -er '.startEpoch | select(type == "number" and . > 0) | floor' "$go_file" 2>/dev/null || echo 0)
+      rm -f -- "$go_file"
+      if [ "$start_epoch" -gt 0 ]; then
+        log "GO.json received: startEpoch=$start_epoch"
+        while :; do
+          now=$(date -u +%s)
+          [ "$now" -ge "$start_epoch" ] && return 0
+          if m_sync_check_abort; then return 2; fi
+          wait_s=$(( start_epoch - now ))
+          [ "$wait_s" -gt "$M_SYNC_POLL_S" ] && wait_s=$M_SYNC_POLL_S
+          sleep "$wait_s"
+        done
+      fi
+    fi
+    now=$(date -u +%s)
+    if [ "$now" -ge "$deadline" ]; then
+      REASON="sync barrier timeout waiting for GO.json (${M_SYNC_WAIT_MAX_S}s)"
+      J_MARKER=PARTIAL
+      log "FAIL: $REASON"
+      return 1
+    fi
+    sleep "$M_SYNC_POLL_S"
+  done
+}
+
+m_start_abort_watcher() {
+  local target_pid=$1
+  [ -n "${M_SYNC_LOCAL_DIR:-}" ] || [ "$S3_ON" = 1 ] || return 0
+  (
+    while kill -0 "$target_pid" 2>/dev/null; do
+      sleep "$M_ABORT_POLL_S"
+      kill -0 "$target_pid" 2>/dev/null || exit 0
+      if m_sync_check_abort >/dev/null 2>&1; then
+        printf '%s\n' "abort" > "$RUN/.m-aborted"
+        kill -TERM "$target_pid" 2>/dev/null || true
+        exit 0
+      fi
+    done
+  ) &
+  M_ABORT_WATCH_PID=$!
+}
+
+m_stop_abort_watcher() {
+  if [ -n "${M_ABORT_WATCH_PID:-}" ]; then
+    kill "$M_ABORT_WATCH_PID" 2>/dev/null || true
+    wait "$M_ABORT_WATCH_PID" 2>/dev/null || true
+    M_ABORT_WATCH_PID=
+  fi
+}
+
+m_read_cgroup_cpu_usec() {
+  local name=$1 dir
+  dir=$(g_cgroup "$name") || dir=
+  if [ -n "$dir" ] && [ -r "$dir/cpu.stat" ]; then
+    awk '$1 == "usage_usec" {print $2}' "$dir/cpu.stat" 2>/dev/null || echo null
+  else
+    echo null
+  fi
+}
+
+m_index_disk_bytes() {
+  local name=$1 kind=$2 path bytes
+  if [ "$kind" = es ]; then path=/usr/share/elasticsearch/data; else path=/data; fi
+  bytes=$(docker exec "$name" du -sb "$path" 2>/dev/null | awk '{print $1}' || echo "")
+  [[ "$bytes" =~ ^[0-9]+$ ]] && printf '%s\n' "$bytes" || printf 'null\n'
+}
+
+m_engine_snap_subdir() {
+  local label=$1
+  if [ -n "${M_SNAP_SUBDIR:-}" ] && [ "${M_ENGINE:-all}" != "all" ]; then
+    printf '%s\n' "$M_SNAP_SUBDIR"
+    return 0
+  fi
+  case "$label" in
+    es) printf 'm-es\n' ;;
+    surch-candidate) printf 'm-surch-30c85e8\n' ;;
+    surch-baseline) printf 'm-surch-6f21b85\n' ;;
+    *) die "Unknown Run M engine label: $label" ;;
+  esac
+}
+
+m_surch_strip_memory_limit_env() {
+  # SURCH-NOTES.md P1: Do NOT pass SURCH_MEMORY_LIMIT_BYTES (with --memory=10g
+  # surch admission budget = max(cgroup/4, 8 GiB) = 8 GiB naturally).
+  local -a inherited=("${SURCH_MANIFEST_ENV[@]}")
+  local kv
+  SURCH_MANIFEST_ENV=()
+  for kv in "${inherited[@]}"; do
+    case "${kv%%=*}" in
+      SURCH_MEMORY_LIMIT_BYTES|SURCH_SEARCH_THREADS|SURCH_SEARCH_QUEUE_CAPACITY|SURCH_SEARCH_QUEUE_BYTES) continue ;;
+    esac
+    SURCH_MANIFEST_ENV+=("$kv")
+  done
+  SURCH_MANIFEST_ENV+=(SURCH_SEARCH_QUEUE_CAPACITY=1000 SURCH_SEARCH_QUEUE_BYTES=104857600)
+}
+
+m_verify_value_free_ndjson() {
+  local f=$1
+  [ -s "$f" ] || return 0
+  node -e '
+    const fs = require("node:fs");
+    const lines = fs.readFileSync(process.argv[1], "utf8").split("\n").filter(Boolean);
+    const forbidden = ["topKIds", "topKScores", "_source", "queryValue", "body"];
+    for (let i = 0; i < lines.length; i++) {
+      let obj;
+      try { obj = JSON.parse(lines[i]); } catch { process.exit(2); }
+      for (const k of forbidden) {
+        if (Object.prototype.hasOwnProperty.call(obj, k)) {
+          process.stderr.write("forbidden field " + k + " at line " + (i + 1) + "\n");
+          process.exit(3);
+        }
+      }
+    }
+  ' "$f"
+}
+
+m_export_hashes_zst() {
+  local src=$1 dest=$2
+  if [ ! -s "$src" ]; then
+    log "no per-request hash file to export: $src"
+    return 0
+  fi
+  m_verify_value_free_ndjson "$src" || die "Refusing to export $dest: forbidden raw field detected"
+  zstd -q -f "$src" -o "$dest" || die "Failed to compress $dest"
+  chmod 644 "$dest"
+  log "exported value-free keyed hashes: $dest ($(stat -c %s "$dest") bytes)"
+}
+
+m_build_one_engine() {
+  local label=$1 kind=$2 image_override=${3:-}
+  local name vol port cpuset snap_subdir snap_name base_path
+  local saved_surch_image=$SURCH_IMAGE saved_surch_volume=$SURCH_VOLUME
+  local cpu0=null cpu1=null cpu_s=null cpu_s_per_doc=null cg_json disk_bytes=null
+  local bulk_file bulk_ok=false docs=null docs_s=null wall_s=null refresh_s=null item_err=null hard_fail=null errs=null
+  local snap_wall_s=null snap_bytes=null img_tag
+
+  snap_subdir=$(m_engine_snap_subdir "$label")
+  snap_name="${M_SNAP_NAME_PREFIX}-${snap_subdir}"
+  base_path="snap/${snap_subdir}"
+  phase "build-$label"
+
+  if [ "$kind" = es ]; then
+    name=$ES_NAME; vol=$ES_VOLUME; port=$ES_PORT; cpuset=$CPUSET_ES; img_tag=$ES_IMAGE
+  else
+    name=$SURCH_NAME; port=$SURCH_PORT; cpuset=$CPUSET_SURCH
+    if [ "$label" = surch-baseline ]; then
+      vol=${SURCH_VOLUME}-baseline
+      SURCH_VOLUME=$vol
+    else
+      vol=$SURCH_VOLUME
+    fi
+    if [ -n "$image_override" ]; then SURCH_IMAGE=$image_override; fi
+    img_tag=$SURCH_IMAGE
+  fi
+
+  if [ "$DRY" = "1" ]; then
+    log "DRY m_build_one_engine: slot=${M_SLOT:-?} engine=$label ($img_tag) ingest -> snapshot s3://.../$S3_PREFIX/$base_path ($snap_name) -> snap/parts/${M_SLOT:-$label}.json"
+    SURCH_IMAGE=$saved_surch_image; SURCH_VOLUME=$saved_surch_volume
+    return 0
+  fi
+
+  stop_all_engines
+  local -a build_limits=()
+  [ -n "${M_BUILD_CPUS:-}" ] && build_limits+=(--cpus="$M_BUILD_CPUS")
+
+  if [ "$kind" = es ]; then
+    es_prepare_s3_keystore "${ES_NAME}-config"
+    docker volume create "$vol" >/dev/null
+    transition_begin start "$name" "build-$label"
+    es_docker_run "${M_BUILD_MEM:-$MEM_ENGINE}" "${M_BUILD_ES_HEAP:-$ES_HEAP}" "${build_limits[@]}"
+    wait_http "$ES_URL" "$name" 300
+    transition_end start "$name"
+  else
+    prepare_surch_volume "$vol"
+    m_surch_strip_memory_limit_env
+    transition_begin start "$name" "build-$label"
+    surch_docker_run "$name" "$vol" "$port" "$cpuset" "${M_BUILD_MEM:-$MEM_ENGINE}" "${build_limits[@]}"
+    wait_http "http://127.0.0.1:$port" "$name" 300
+    transition_end start "$name"
+    c_index_state "build-$label" "$name" fresh
+  fi
+
+  cpu0=$(m_read_cgroup_cpu_usec "$name")
+  if [ "$kind" = es ]; then
+    ingest_engine es "$ES_URL"
+    bulk_file=$OUT/bulk-es.json
+    record_count es "build-$label" "$ES_URL" "$INDEX"
+  else
+    ingest_engine surch "http://127.0.0.1:$port"
+    [ -f "$OUT/bulk-surch.json" ] && mv -f -- "$OUT/bulk-surch.json" "$OUT/bulk-$label.json"
+    bulk_file=$OUT/bulk-$label.json
+    record_count surch "build-$label" "http://127.0.0.1:$port" "$INDEX"
+  fi
+  cpu1=$(m_read_cgroup_cpu_usec "$name")
+  cg_json=$(j_read_cgroup_mem "$name")
+  disk_bytes=$(m_index_disk_bytes "$name" "$kind")
+
+  if [ -s "$bulk_file" ]; then
+    bulk_ok=$(jq -r '.ok // false' "$bulk_file" 2>/dev/null || echo false)
+    docs=$(jq -c '.docs // null' "$bulk_file" 2>/dev/null || echo null)
+    docs_s=$(jq -c '.docs_per_s // null' "$bulk_file" 2>/dev/null || echo null)
+    wall_s=$(jq -c '.wall_s // null' "$bulk_file" 2>/dev/null || echo null)
+    refresh_s=$(jq -c '.refresh_s // null' "$bulk_file" 2>/dev/null || echo null)
+    item_err=$(jq -c '.item_errors // 0' "$bulk_file" 2>/dev/null || echo 0)
+    hard_fail=$(jq -c '.hard_failures // 0' "$bulk_file" 2>/dev/null || echo 0)
+    errs=$(( ${item_err:-0} + ${hard_fail:-0} ))
+  fi
+  if [[ "$cpu0" =~ ^[0-9]+$ ]] && [[ "$cpu1" =~ ^[0-9]+$ ]] && [ "$cpu1" -ge "$cpu0" ]; then
+    cpu_s=$(awk -v d="$(( cpu1 - cpu0 ))" 'BEGIN{printf "%.4f", d / 1000000}')
+    if [[ "$docs" =~ ^[1-9][0-9]*$ ]]; then
+      cpu_s_per_doc=$(awk -v c="$cpu_s" -v n="$docs" 'BEGIN{printf "%.8f", c / n}')
+    fi
+  fi
+
+  # Snapshot to S3 under campaign-v1-m/snap/<engine>/
+  SNAP_NAME=$snap_name
+  S3_SNAP_PATH=$base_path
+  if [ "$kind" = es ]; then
+    snapshot_es "$snap_name" "$base_path"
+  else
+    snapshot_surch
+  fi
+  if [ -s "$OUT/snapshot-timing.json" ]; then
+    snap_wall_s=$(jq -c '.wall_s // null' "$OUT/snapshot-timing.json" 2>/dev/null || echo null)
+    snap_bytes=$(jq -c '.bytes // null' "$OUT/snapshot-timing.json" 2>/dev/null || echo null)
+  fi
+
+  local slot_id=${M_SLOT:-$label}
+  jq -nc \
+    --arg slot "$slot_id" --arg engine "$label" --arg image "$img_tag" \
+    --argjson ok "$bulk_ok" --argjson docs "$docs" --argjson expected "$EXPECT_COUNT" \
+    --argjson wall_s "$wall_s" --argjson docs_per_s "$docs_s" --argjson refresh_s "$refresh_s" \
+    --argjson cpu_s "$cpu_s" --argjson cpu_s_per_doc "$cpu_s_per_doc" \
+    --argjson disk_bytes "$disk_bytes" --argjson snap_wall_s "$snap_wall_s" \
+    --argjson snap_bytes "$snap_bytes" --argjson errs "${errs:-null}" \
+    --argjson item_err "${item_err:-null}" --argjson hard_fail "${hard_fail:-null}" \
+    --argjson cg "$cg_json" \
+    '{schema:"campaign-v1/indexing", slot:$slot, engine:$engine, image:$image, ok:$ok,
+      docs:$docs, expected:$expected, wall_s:$wall_s, docs_per_s:$docs_per_s, refresh_s:$refresh_s,
+      cpu_s:$cpu_s, cpu_s_per_doc:$cpu_s_per_doc, index_disk_bytes:$disk_bytes,
+      snapshot_wall_s:$snap_wall_s, snapshot_bytes:$snap_bytes,
+      errors:$errs, item_errors:$item_err, hard_failures:$hard_fail} + $cg' \
+    > "$OUT/indexing-$label.json"
+
+  local part_file="$OUT/snap-manifest-part.json"
+  jq -n \
+    --arg slot "$slot_id" --arg engine "$label" --arg snap_subdir "$snap_subdir" \
+    --arg snap_name "$snap_name" --arg base_path "$base_path" --arg image "$img_tag" \
+    --argjson docs "$docs" --argjson bytes "${snap_bytes:-null}" \
+    --argjson snap_wall_s "$snap_wall_s" --argjson ok "$bulk_ok" \
+    --arg at "$(date -u +%FT%TZ)" \
+    --slurpfile idx "$OUT/indexing-$label.json" \
+    '{schema:"campaign-v1/snap-manifest-part", slot:$slot, engine:$engine,
+      snap_subdir:$snap_subdir, snap_name:$snap_name, base_path:$base_path,
+      image:$image, docs:$docs, bytes:$bytes, snapshot_wall_s:$snap_wall_s,
+      ok:$ok, at:$at, indexing:$idx[0]}' > "$part_file"
+  m_sync_put "$part_file" "snap/parts/$slot_id.json" || log "WARNING: snap-manifest part upload failed for $slot_id"
+
+  if [ "$bulk_ok" != true ] || [ "$(jq -r '.docker_oom_killed' <<< "$cg_json")" = true ] \
+     || [ "$(jq -r '(.oom_kill // 0) > 0' <<< "$cg_json")" = true ]; then
+    J_MARKER=PARTIAL
+  fi
+
+  stop_engine "$name"
+  if [ "$kind" = es ]; then es_cleanup_s3_keystore; fi
+  SURCH_IMAGE=$saved_surch_image
+  SURCH_VOLUME=$saved_surch_volume
+}
+
+m_build_snapshots() {
+  phase m-build-snapshots
+  case "${M_ENGINE:-all}" in
+    es)
+      m_build_one_engine es es
+      ;;
+    surch-candidate|candidate)
+      m_build_one_engine surch-candidate surch
+      ;;
+    surch-baseline|baseline)
+      m_build_one_engine surch-baseline surch "$SURCH_BASELINE_IMAGE"
+      ;;
+    all)
+      m_build_one_engine es es
+      m_build_one_engine surch-candidate surch
+      m_build_one_engine surch-baseline surch "$SURCH_BASELINE_IMAGE"
+      ;;
+    *) die "Unknown M_ENGINE for build mode: $M_ENGINE" ;;
+  esac
+}
+
+m_start_serving_engine() {
+  local label=$1 kind=$2 image_override=${3:-} custom_name=${4:-} custom_port=${5:-} custom_vol=${6:-}
+  local name url vol port snap_subdir snap_name base_path
+  local run_deadline=$(( (RUN_DEADLINE_EPOCH - J_PACK_RESERVE_S) * 1000 ))
+  local ready_deadline restore_s=0 count=0 status=start_failed
+
+  snap_subdir=$(m_engine_snap_subdir "$label")
+  snap_name="${M_SNAP_NAME_PREFIX}-${snap_subdir}"
+  base_path="snap/${snap_subdir}"
+
+  if [ "$kind" = es ]; then
+    name=${custom_name:-$ES_NAME}; vol=${custom_vol:-$ES_VOLUME}; port=${custom_port:-$ES_PORT}
+    url="http://127.0.0.1:$port"
+  else
+    name=${custom_name:-$SURCH_NAME}; port=${custom_port:-$SURCH_PORT}
+    if [ -n "$custom_vol" ]; then
+      vol=$custom_vol
+    elif [ "$label" = surch-baseline ]; then
+      vol=${SURCH_VOLUME}-baseline
+    else
+      vol=$SURCH_VOLUME
+    fi
+    url="http://127.0.0.1:$port"
+  fi
+
+  local saved_es_name=$ES_NAME saved_es_vol=$ES_VOLUME saved_es_port=$ES_PORT saved_es_url=$ES_URL
+  local saved_surch_image=$SURCH_IMAGE saved_surch_vol=$SURCH_VOLUME
+  local -a opts=("--cpus=$J_P1_CPUS" --log-driver=none --pull=never)
+
+  if [ "$kind" = es ]; then
+    ES_NAME=$name; ES_VOLUME=$vol; ES_PORT=$port; ES_URL=$url
+    es_prepare_s3_keystore "${name}-config"
+    docker volume create "$vol" >/dev/null
+    transition_begin start "$name" "serve-$label"
+    if es_docker_run "$J_P1_MEM" "$J_P1_ES_HEAP" "${opts[@]}" >/dev/null; then
+      ready_deadline=$(( $(now_ms) + T_READY * 1000 ))
+      [ "$ready_deadline" -gt "$run_deadline" ] && ready_deadline=$run_deadline
+      status=not_ready
+      if g_wait_ready "$name" "$url" "$ready_deadline"; then status=ready; fi
+    fi
+    transition_end start "$name"
+    if [ "$status" = ready ]; then
+      if [ "${M_SOURCE:-snapshot}" = snapshot ]; then
+        restore_es "$snap_name" "$base_path"
+        [ -s "$OUT/restore-timing.json" ] && restore_s=$(jq -r '.wall_s // 0' "$OUT/restore-timing.json" 2>/dev/null || echo 0)
+      else
+        ingest_engine es "$url"
+      fi
+      count=$(count_of "$url" "$INDEX" || echo 0)
+      record_count es "serve-$label" "$url" "$INDEX"
+      record_caps "$name" "serve-$label"
+    fi
+    ES_NAME=$saved_es_name; ES_VOLUME=$saved_es_vol; ES_PORT=$saved_es_port; ES_URL=$saved_es_url
+  else
+    [ -n "$image_override" ] && SURCH_IMAGE=$image_override
+    SURCH_VOLUME=$vol
+    m_surch_strip_memory_limit_env
+    prepare_surch_volume "$vol"
+    transition_begin start "$name" "serve-$label"
+    if surch_docker_run "$name" "$vol" "$port" "$CPUSET_SURCH" "$J_P1_MEM" "${opts[@]}" >/dev/null; then
+      ready_deadline=$(( $(now_ms) + T_READY * 1000 ))
+      [ "$ready_deadline" -gt "$run_deadline" ] && ready_deadline=$run_deadline
+      status=not_ready
+      if g_wait_ready "$name" "$url" "$ready_deadline"; then status=ready; fi
+    fi
+    transition_end start "$name"
+    if [ "$status" = ready ]; then
+      if [ "${M_SOURCE:-snapshot}" = snapshot ]; then
+        S3_SNAP_PATH=$base_path
+        SNAP_NAME=$snap_name
+        local r_saved_name=$RESTORED_NAME r_saved_vol=$RESTORED_VOLUME r_saved_port=$RESTORED_PORT r_saved_url=$RESTORED_URL
+        RESTORED_NAME=$name; RESTORED_VOLUME=$vol; RESTORED_PORT=$port; RESTORED_URL=$url
+        printf '%s' "$(s3_repo_body true "$base_path")" > "$RUN/.s3repo.json"
+        timeout 300 curl -fsS -XPUT "$url/_snapshot/campaigndepot" -H 'content-type: application/json' \
+          --data-binary @"$RUN/.s3repo.json" >/dev/null || die "$label: snapshot repo (readonly) refused"
+        rm -f "$RUN/.s3repo.json"
+        local r0 t_restore
+        r0=$(now_ms)
+        timeout "$T_RESTORE" curl -fsS -XPOST "$url/_snapshot/campaigndepot/$snap_name/_restore?wait_for_completion=true" \
+          -H 'content-type: application/json' -d "$(restore_body)" > "$OUT/restore-$label.json" \
+          || die "$label: restore failed"
+        t_restore=$(( $(now_ms) - r0 ))
+        restore_s=$(awk -v ms="$t_restore" 'BEGIN{printf "%.1f", ms / 1000}')
+        jq -nc --arg engine "$label" --arg index "$INDEX" --argjson wall_ms "$t_restore" \
+          '{schema:"bench.restore.v1", engine:$engine, index:$index, wall_s:((($wall_ms/1000)*10|round)/10)}' \
+          > "$OUT/restore-timing-$label.json"
+        RESTORED_NAME=$r_saved_name; RESTORED_VOLUME=$r_saved_vol; RESTORED_PORT=$r_saved_port; RESTORED_URL=$r_saved_url
+        c_index_state "serve-$label" "$name" reopened
+        c_reopen_check "serve-$label" "$name"
+      else
+        ingest_engine surch "$url"
+        [ -f "$OUT/bulk-surch.json" ] && mv -f -- "$OUT/bulk-surch.json" "$OUT/bulk-$label.json"
+      fi
+      surch_conditions_record "$name"
+      count=$(count_of "$url" "$INDEX" || echo 0)
+      record_count surch "serve-$label" "$url" "$INDEX"
+      record_caps "$name" "serve-$label"
+    fi
+    SURCH_IMAGE=$saved_surch_image; SURCH_VOLUME=$saved_surch_vol
+  fi
+  M_LAST_STATUS=$status
+  M_LAST_RESTORE_S=$restore_s
+  M_LAST_COUNT=$count
+  M_LAST_NAME=$name
+  M_LAST_URL=$url
+}
+
+m_serve_slot() {
+  local slot=${M_SLOT:-${VM_SLOT:-serve}}
+  local label kind image_override=
+  case "${M_ENGINE:-}" in
+    es) label=es; kind=es ;;
+    surch-candidate|candidate) label=surch-candidate; kind=surch ;;
+    surch-baseline|baseline) label=surch-baseline; kind=surch; image_override=$SURCH_BASELINE_IMAGE ;;
+    *) die "m_serve_slot requires M_ENGINE=es|surch-candidate|surch-baseline (got ${M_ENGINE:-<empty>})" ;;
+  esac
+  phase "serve-$slot"
+  if [ "$DRY" = "1" ]; then
+    log "DRY m_serve_slot: slot=$slot engine=$label source=${M_SOURCE:-snapshot} sync_barrier=${M_SYNC_BARRIER:-0} caps=(cpus=$J_P1_CPUS mem=$J_P1_MEM es_heap=$J_P1_ES_HEAP stop_t=$STOP_ENGINE_TIMEOUT_S) workloads=$REPLAY_WORKLOADS"
+    return 0
+  fi
+
+  m_init_tmpfs
+  m_fetch_and_open
+  stop_all_engines
+  DROP_APPLIED=false
+  drop_caches "serve-$slot"
+  [ "$DROP_APPLIED" = true ] || log "WARNING: drop_caches not applied before serve-$slot"
+
+  m_start_serving_engine "$label" "$kind" "$image_override"
+  local status=$M_LAST_STATUS restore_s=$M_LAST_RESTORE_S count=$M_LAST_COUNT name=$M_LAST_NAME url=$M_LAST_URL
+  local cg_json restarts=null out_ndjson=$M_WORK_DIR/$slot.ndjson
+
+  if [ "$status" = ready ]; then
+    if [ "${M_SYNC_BARRIER:-0}" = "1" ]; then
+      m_sync_post_ready "$slot" "$restore_s" "$count"
+      local go_rc=0
+      m_sync_wait_go "$slot" || go_rc=$?
+      if [ "$go_rc" -ne 0 ]; then
+        status=aborted
+        J_MARKER=PARTIAL
+      fi
+    fi
+  else
+    J_MARKER=PARTIAL
+  fi
+
+  if [ "$status" = ready ]; then
+    local cg_dir
+    cg_dir=$(g_cgroup "$name") || cg_dir=
+    local -a rr_args=(--pack "$M_PACK_DIR" --engine "$label" --url "$url"
+      --out "$out_ndjson" --workloads "$REPLAY_WORKLOADS"
+      --timeout-ms "$J_REQUEST_TIMEOUT_MS" --parity-salt-file "$M_SALT_FILE")
+    [ -n "$cg_dir" ] && rr_args+=(--cgroup "$cg_dir")
+    rr_args+=(--container "$name")
+    rm -f "$RUN/.m-aborted"
+    node "$J_DIR/replay-run.mjs" "${rr_args[@]}" &
+    local rr_pid=$!
+    m_start_abort_watcher "$rr_pid"
+    if ! wait "$rr_pid"; then
+      status=partial
+      J_MARKER=PARTIAL
+    fi
+    m_stop_abort_watcher
+    [ -f "$RUN/.m-aborted" ] && { status=aborted; J_MARKER=PARTIAL; rm -f "$RUN/.m-aborted"; }
+    m_export_hashes_zst "$out_ndjson" "$OUT/per-req-hashes.ndjson.zst"
+  fi
+
+  cg_json=$(j_read_cgroup_mem "$name")
+  restarts=$(docker inspect -f '{{.RestartCount}}' "$name" 2>/dev/null || echo null)
+  [[ "$restarts" =~ ^[0-9]+$ ]] || restarts=null
+  jq -nc --arg slot "$slot" --arg label "$label" --arg status "$status" \
+    --argjson restore_s "${restore_s:-0}" --argjson cg "$cg_json" --argjson restarts "$restarts" \
+    '{schema:"campaign-v1/m-caps", slot:$slot, engine:$label, status:$status, restore_s:$restore_s, restarts:$restarts} + $cg' \
+    > "$OUT/m-caps-$slot.json"
+  if [ "$status" != ready ] || [ "$(jq -r '.docker_oom_killed' <<< "$cg_json")" = true ] \
+     || [ "$(jq -r '(.oom_kill // 0) > 0' <<< "$cg_json")" = true ] || [ "${restarts:-null}" != 0 ]; then
+    J_MARKER=PARTIAL
+  fi
+
+  stop_engine "$name"
+  if [ "$kind" = es ]; then es_cleanup_s3_keystore; fi
+  m_clean
+}
+
+m_g1_slot() {
+  local slot=${M_SLOT:-m-g1}
+  phase "g1-$slot"
+  if [ "$DRY" = "1" ]; then
+    log "DRY m_g1_slot: slot=$slot R1b (es, surch-candidate, surch-baseline sequentially, docker stop -t $STOP_ENGINE_TIMEOUT_S) + G5_abba (both surch containers kept running, SURCH-NOTES P2, no docker stop between passes)"
+    return 0
+  fi
+
+  m_init_tmpfs
+  m_fetch_and_open
+
+  # 1. R1b full: one engine active at a time, isolated cgroup, zero inter-VM noise
+  local label kind img status cg_dir cg_json restarts out_ndjson
+  for spec in "es|es|" "surch-candidate|surch|" "surch-baseline|surch|$SURCH_BASELINE_IMAGE"; do
+    IFS='|' read -r label kind img <<< "$spec"
+    phase "g1-r1b-$label"
+    stop_all_engines
+    DROP_APPLIED=false
+    drop_caches "g1-r1b-$label"
+    [ "$DROP_APPLIED" = true ] || log "WARNING: drop_caches not applied before g1-r1b-$label"
+    m_start_serving_engine "$label" "$kind" "$img"
+    status=$M_LAST_STATUS
+    out_ndjson=$M_WORK_DIR/g1-$label.ndjson
+    if [ "$status" = ready ]; then
+      cg_dir=$(g_cgroup "$M_LAST_NAME") || cg_dir=
+      local -a rr_args=(--pack "$M_PACK_DIR" --engine "$label" --url "$M_LAST_URL"
+        --out "$out_ndjson" --workloads R1b --timeout-ms "$J_REQUEST_TIMEOUT_MS"
+        --parity-salt-file "$M_SALT_FILE")
+      [ -n "$cg_dir" ] && rr_args+=(--cgroup "$cg_dir")
+      rr_args+=(--container "$M_LAST_NAME")
+      node "$J_DIR/replay-run.mjs" "${rr_args[@]}" || { status=partial; J_MARKER=PARTIAL; }
+      m_export_hashes_zst "$out_ndjson" "$OUT/per-req-hashes-g1-$label.ndjson.zst"
+    else
+      J_MARKER=PARTIAL
+    fi
+    cg_json=$(j_read_cgroup_mem "$M_LAST_NAME")
+    restarts=$(docker inspect -f '{{.RestartCount}}' "$M_LAST_NAME" 2>/dev/null || echo null)
+    [[ "$restarts" =~ ^[0-9]+$ ]] || restarts=null
+    jq -nc --arg slot "$slot" --arg label "$label" --arg workload R1b --arg status "$status" \
+      --argjson cg "$cg_json" --argjson restarts "$restarts" \
+      '{schema:"campaign-v1/m-caps", slot:$slot, engine:$label, workload:$workload, status:$status, restarts:$restarts} + $cg' \
+      > "$OUT/m-caps-g1-$label.json"
+    stop_engine "$M_LAST_NAME"
+    if [ "$kind" = es ]; then es_cleanup_s3_keystore; fi
+  done
+
+  # 2. G5 ABBA (SURCH-NOTES.md P2): keep BOTH surch containers running during ABBA
+  # (ES is stopped; 2 x ~5 GB fits in 16 GiB). No docker stop between 60 s passes!
+  phase g1-abba
+  stop_all_engines
+  m_start_serving_engine surch-candidate surch "" bench-surch-cand "$SURCH_PORT" "${SURCH_VOLUME}"
+  local cand_status=$M_LAST_STATUS cand_name=$M_LAST_NAME cand_url=$M_LAST_URL
+  m_start_serving_engine surch-baseline surch "$SURCH_BASELINE_IMAGE" bench-surch-base "$RESTORED_PORT" "${SURCH_VOLUME}-baseline"
+  local base_status=$M_LAST_STATUS base_name=$M_LAST_NAME base_url=$M_LAST_URL
+
+  if [ "$cand_status" = ready ] && [ "$base_status" = ready ]; then
+    local cand_cg base_cg pass_idx=0
+    cand_cg=$(g_cgroup "$cand_name") || cand_cg=
+    base_cg=$(g_cgroup "$base_name") || base_cg=
+    for pass_spec in "1|surch-candidate|$cand_url|$cand_name|$cand_cg" \
+                     "2|surch-baseline|$base_url|$base_name|$base_cg" \
+                     "3|surch-baseline|$base_url|$base_name|$base_cg" \
+                     "4|surch-candidate|$cand_url|$cand_name|$cand_cg"; do
+      IFS='|' read -r pass_idx p_label p_url p_name p_cg <<< "$pass_spec"
+      local p_out=$M_WORK_DIR/abba-p${pass_idx}-${p_label}.ndjson
+      local -a abba_args=(--pack "$M_PACK_DIR" --engine "$p_label" --url "$p_url"
+        --out "$p_out" --workloads G5_abba --timeout-ms "$J_REQUEST_TIMEOUT_MS"
+        --parity-salt-file "$M_SALT_FILE")
+      [ -n "$p_cg" ] && abba_args+=(--cgroup "$p_cg")
+      abba_args+=(--container "$p_name")
+      node "$J_DIR/replay-run.mjs" "${abba_args[@]}" || J_MARKER=PARTIAL
+      m_export_hashes_zst "$p_out" "$OUT/per-req-hashes-abba-p${pass_idx}-${p_label}.ndjson.zst"
+      if [ "$pass_idx" -lt 4 ] && [ "${M_ABBA_SWITCH_S:-15}" -gt 0 ]; then
+        sleep "$M_ABBA_SWITCH_S"
+      fi
+    done
+  else
+    J_MARKER=PARTIAL
+  fi
+
+  stop_engine "$cand_name"
+  stop_engine "$base_name"
+  m_clean
+}
+
 m_run() {
+  if [ "${M_ROLE_MODE:-}" = build ]; then
+    m_build_snapshots
+    return 0
+  elif [ "${M_ROLE_MODE:-}" = serve ]; then
+    m_serve_slot
+    return 0
+  elif [ "${M_ROLE_MODE:-}" = g1 ]; then
+    m_g1_slot
+    return 0
+  fi
+
   phase m-replay
   if [ "$DRY" = "1" ]; then
     log "DRY Run M replay: fetch sealed pack s3://.../$S3_PREFIX/$REPLAY_PACK_KEY, key via 0700 tmpfs drop dir (${REPLAY_KEY_DROP_DIR:-${M_TMPFS_DIR:-/dev/shm}/replay-drop.XXXXXX}, REPLAY_KEY_WAITING, wait ${REPLAY_KEY_WAIT_S}s) or REPLAY_KEY_HEX test env -> 0600 tmpfs file, open via replay-seal.mjs"
@@ -1105,6 +1790,39 @@ collect_evidence() {
 finalize() {
   j_clean
   lib_finalize "$@"
+}
+
+eval "$(declare -f missing_expected | sed '1s/^missing_expected/lib_missing_expected/')"
+missing_expected() {
+  if [ "$RUN_J_VARIANT" = m ] && [ -n "${M_ROLE_MODE:-}" ]; then
+    local manquants=0 rel
+    local -a req=(versions.txt)
+    case "$M_ROLE_MODE" in
+      build)
+        case "${M_ENGINE:-all}" in
+          es) req+=(indexing-es.json snap-manifest-part.json) ;;
+          surch-candidate|candidate) req+=(indexing-surch-candidate.json snap-manifest-part.json) ;;
+          surch-baseline|baseline) req+=(indexing-surch-baseline.json snap-manifest-part.json) ;;
+          all) req+=(indexing-es.json indexing-surch-candidate.json indexing-surch-baseline.json snap-manifest-part.json) ;;
+        esac
+        ;;
+      serve)
+        req+=("m-caps-${M_SLOT:-${VM_SLOT:-serve}}.json")
+        ;;
+      g1)
+        req+=(m-caps-g1-es.json m-caps-g1-surch-candidate.json m-caps-g1-surch-baseline.json)
+        ;;
+    esac
+    for rel in "${req[@]}"; do
+      if [ ! -s "$OUT/$rel" ]; then
+        log "missing fleet expected file: $rel"
+        manquants=$((manquants + 1))
+      fi
+    done
+    printf '%s\n' "$manquants"
+    return 0
+  fi
+  lib_missing_expected "$@"
 }
 
 eval "$(declare -f cleanup | sed '1s/^cleanup/lib_cleanup/')"
