@@ -1276,9 +1276,9 @@ test('L1 computeSlices picks busiest bulk-overlapping S1, non-overlapping S2, wa
     warmupS: 2,      // 2 s tail
   });
 
-  // S1 exists, overlaps the bulk span, and is the busiest such window.
+  // S1 exists, lies entirely inside the bulk span, and is the busiest such window.
   assert.ok(slices.S1, 'S1 slice must exist');
-  assert.ok(slices.S1.startMs < 50000 && slices.S1.endMs > 10000, 'S1 must overlap bulk span');
+  assert.ok(slices.S1.startMs >= 10000 && slices.S1.endMs <= 50000, 'S1 must lie inside bulk span');
   assert.equal(slices.S1.rate, 'x1');
   assert.equal(slices.S1.bulkInFlight, 1, 'S1 bulk slice runs at fixed inFlight=1');
   assert.ok(slices.S1.interactiveRequests > 0);
@@ -1312,6 +1312,126 @@ test('L1 computeSlices picks busiest bulk-overlapping S1, non-overlapping S2, wa
   for (const s of [slices.S1, slices.S2, slices.warmup]) {
     assert.equal(s.scrollOrphans, 0);
   }
+});
+
+test('L1 computeSlices keeps S1 inside bulk span even when interactive peaks before the job, with ties earliest, short-span full cover, and G5_abba outside S1', () => {
+  const overlap = (a, b) => a.startMs < b.endMs && b.startMs < a.endMs;
+  const inside = (inner, outer) => inner.startMs >= outer.startMs && inner.endMs <= outer.endMs;
+
+  // Reproduce real-pack layout (value-free offsets):
+  // - bulk job: 200 batches of 50 rows, offsetStartMs=376328, offsetEndMs~=1288000 (span ~912 s, inFlight=1)
+  // - busiest interactive of the whole capture sits BEFORE the job ([77328, 377328))
+  // - inside the bulk job, interactive peaks in [650000, 950000) (plus an equal tie later in [950000, 1250000) omitted here; tested below)
+  const bulkStartMs = 376328;
+  const bulkStepMs = 4581; // 199 * 4581 = 911619 -> last start ~1287947
+  const bulkLines = Array.from({ length: 200 }, (_, i) => ({
+    idx: i, batch: i, offsetMs: bulkStartMs + i * bulkStepMs, engineMs: 2000, inFlight: 1, items: 50, body: 'x',
+  }));
+  const bulkEndMs = bulkLines[bulkLines.length - 1].offsetMs + bulkLines[bulkLines.length - 1].engineMs;
+
+  const interactiveLines = [];
+  let idx = 0;
+  const addInt = (offsetMs) => {
+    interactiveLines.push({
+      idx: idx++, seq: idx, offsetMs, engineMs: 5,
+      route: 'POST /deces/api/v1/search', method: 'POST', endpoint: '/deces/_search',
+      status: 200, hits: 1, body: '{}',
+    });
+  };
+  // Heavy burst before bulk start (would have pulled the old overlapping picker to [77328, 377328)).
+  for (let t = 77328; t < 377328; t += 100) addInt(t);
+  // Moderate traffic across the whole 1 h capture.
+  for (let t = 0; t < 3_600_000; t += 10_000) addInt(t);
+  // Peak inside the bulk job in [650328, 950328) (must be chosen for S1).
+  for (let t = 650328; t < 950328; t += 500) addInt(t);
+  // Secondary cluster outside bulk/S1 for S2 and G5_abba.
+  for (let t = 1_800_000; t < 2_400_000; t += 1000) addInt(t);
+  interactiveLines.sort((a, b) => a.offsetMs - b.offsetMs);
+
+  const slices = computeSlices({
+    bulkLines,
+    interactiveLines,
+    sliceX1S: 300,
+    sliceX4S: 600,
+    warmupS: 60,
+  });
+
+  // S1 must lie entirely inside [bulkStartMs, bulkEndMs] and hit the interior peak, NOT [77328, 377328).
+  assert.ok(slices.S1, 'S1 must exist');
+  assert.ok(slices.S1.startMs >= bulkStartMs, `S1.startMs ${slices.S1.startMs} < bulkStartMs ${bulkStartMs}`);
+  assert.ok(slices.S1.endMs <= bulkEndMs, `S1.endMs ${slices.S1.endMs} > bulkEndMs ${bulkEndMs}`);
+  assert.equal(slices.S1.durationMs, 300_000);
+  assert.equal(slices.S1.startMs, 650328);
+  assert.equal(slices.S1.endMs, 950328);
+  assert.ok(slices.S1.bulkBatches >= 64 && slices.S1.bulkBatches <= 67, `expected ~65 bulk batches, got ${slices.S1.bulkBatches}`);
+  assert.equal(slices.S1.bulkRows, slices.S1.bulkBatches * 50);
+  assert.equal(slices.S1.bulkInFlight, 1);
+
+  // warmup is the 60 s immediately preceding S1 (here overlapping the bulk job, not measured).
+  assert.ok(slices.warmup, 'warmup must exist');
+  assert.equal(slices.warmup.endMs, slices.S1.startMs);
+  assert.equal(slices.warmup.durationMs, 60_000);
+  assert.equal(slices.warmup.bulkBatches, 0);
+
+  // S2 must not overlap S1 or warmup.
+  assert.ok(slices.S2, 'S2 must exist');
+  assert.equal(overlap(slices.S2, slices.S1), false, 'S2 must not overlap S1');
+  assert.equal(overlap(slices.S2, slices.warmup), false, 'S2 must not overlap warmup');
+
+  // G5_abba must not be inside (nor overlap) S1.
+  assert.ok(slices.G5_abba, 'G5_abba must exist');
+  assert.equal(inside(slices.G5_abba, slices.S1), false, 'G5_abba must not be inside S1');
+  assert.equal(overlap(slices.G5_abba, slices.S1), false, 'G5_abba must not overlap S1');
+
+  // Ties inside the bulk span break to the earliest window.
+  const tieBulk = [
+    { idx: 0, batch: 0, offsetMs: 10_000, engineMs: 1000, inFlight: 1, items: 50, body: 'x' },
+    { idx: 1, batch: 1, offsetMs: 29_000, engineMs: 1000, inFlight: 1, items: 50, body: 'x' },
+  ];
+  const tieInt = [];
+  for (let t = 11_000; t < 16_000; t += 1000) tieInt.push({ idx: tieInt.length, seq: tieInt.length, offsetMs: t, engineMs: 1, route: 'POST /deces/api/v1/search', method: 'POST', endpoint: '/deces/_search', status: 200, hits: 1, body: '{}' });
+  for (let t = 21_000; t < 26_000; t += 1000) tieInt.push({ idx: tieInt.length, seq: tieInt.length, offsetMs: t, engineMs: 1, route: 'POST /deces/api/v1/search', method: 'POST', endpoint: '/deces/_search', status: 200, hits: 1, body: '{}' });
+  const tieSlices = computeSlices({ bulkLines: tieBulk, interactiveLines: tieInt, sliceX1S: 5, sliceX4S: 0, warmupS: 0 });
+  assert.equal(tieSlices.S1.startMs, 11_000);
+  assert.equal(tieSlices.S1.endMs, 16_000);
+
+  // Short bulk span (< sliceX1S): S1 covers the full bulk span and includes every batch/row.
+  const shortBulk = Array.from({ length: 4 }, (_, i) => ({
+    idx: i, batch: i, offsetMs: 50_000 + i * 10_000, engineMs: 1000, inFlight: 1, items: 50, body: 'x',
+  }));
+  const shortInt = [
+    { idx: 0, seq: 1, offsetMs: 10_000, engineMs: 1, route: 'POST /deces/api/v1/search', method: 'POST', endpoint: '/deces/_search', status: 200, hits: 1, body: '{}' },
+    { idx: 1, seq: 2, offsetMs: 65_000, engineMs: 1, route: 'POST /deces/api/v1/search', method: 'POST', endpoint: '/deces/_search', status: 200, hits: 1, body: '{}' },
+  ];
+  const shortSlices = computeSlices({ bulkLines: shortBulk, interactiveLines: shortInt, sliceX1S: 300, sliceX4S: 0, warmupS: 10 });
+  assert.equal(shortSlices.S1.startMs, 50_000);
+  assert.equal(shortSlices.S1.endMs, 81_000);
+  assert.equal(shortSlices.S1.durationMs, 31_000);
+  assert.equal(shortSlices.S1.bulkBatches, 4);
+  assert.equal(shortSlices.S1.bulkRows, 200);
+  assert.equal(shortSlices.S1.interactiveRequests, 1);
+  assert.equal(shortSlices.warmup.startMs, 40_000);
+  assert.equal(shortSlices.warmup.endMs, 50_000);
+
+  // Even when the busiest 240 s interactive burst lies strictly inside S1 (300 s),
+  // G5_abba must not land inside S1.
+  const burstInsideBulk = [
+    { idx: 0, batch: 0, offsetMs: 100_000, engineMs: 1000, inFlight: 1, items: 50, body: 'x' },
+    { idx: 1, batch: 1, offsetMs: 399_000, engineMs: 1000, inFlight: 1, items: 50, body: 'x' },
+  ];
+  const burstInsideInt = [];
+  for (let t = 120_000; t < 360_000; t += 100) {
+    burstInsideInt.push({ idx: burstInsideInt.length, seq: burstInsideInt.length, offsetMs: t, engineMs: 1, route: 'POST /deces/api/v1/search', method: 'POST', endpoint: '/deces/_search', status: 200, hits: 1, body: '{}' });
+  }
+  for (let t = 450_000; t < 750_000; t += 5000) {
+    burstInsideInt.push({ idx: burstInsideInt.length, seq: burstInsideInt.length, offsetMs: t, engineMs: 1, route: 'POST /deces/api/v1/search', method: 'POST', endpoint: '/deces/_search', status: 200, hits: 1, body: '{}' });
+  }
+  const burstSlices = computeSlices({ bulkLines: burstInsideBulk, interactiveLines: burstInsideInt, sliceX1S: 300, sliceX4S: 60, warmupS: 10 });
+  assert.equal(burstSlices.S1.startMs, 100_000);
+  assert.equal(burstSlices.S1.endMs, 400_000);
+  assert.ok(burstSlices.G5_abba, 'G5_abba must still be selected outside S1');
+  assert.equal(inside(burstSlices.G5_abba, burstSlices.S1), false);
+  assert.equal(overlap(burstSlices.G5_abba, burstSlices.S1), false);
 });
 
 test('L1 pruneSliceScrollOrphans removes boundary-crossing continuations to a fixed point', () => {
