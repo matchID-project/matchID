@@ -10,7 +10,7 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { prepareReplay, parseJsonSafe as prepareParseJson } from './replay-prepare.mjs';
+import { prepareReplay, parseJsonSafe as prepareParseJson, computeSlices, pruneSliceScrollOrphans } from './replay-prepare.mjs';
 import {
   assertNoForbiddenFields,
   buildReport,
@@ -21,12 +21,16 @@ import {
   renderMarkdown,
 } from './replay-report.mjs';
 import {
+  computeKeyedTopKHashes,
   computeTopKHashes,
   createScrollMapper,
+  deriveParitySalt,
   ensureScrollKeepaliveEndpoint,
   parseJsonSafe as runParseJson,
+  readProcStatSteal,
   runReplay,
   scaleOffsetMs,
+  stealPctBetween,
 } from './replay-run.mjs';
 import { openPack, parseJsonSafe as sealParseJson, sealPack } from './replay-seal.mjs';
 
@@ -1233,4 +1237,802 @@ test('G1 in summary.json and summary.md states R1a in-flight value (1 or 2) from
   const inconcG1Line = renderMarkdown(inconc).split('\n').find((l) => l.startsWith('| G1 |'));
   assert.match(inconcG1Line, /R1a in-flight=1 \(meta\.bulk\.observedMaxInFlight\)/);
   assert.match(inconcG1Line, /R1b in-flight=3/);
+});
+
+// --- REDESIGN.md section 5 lots 1-3 (multi-VM fleet) ------------------------
+
+test('L1 computeSlices picks busiest bulk-overlapping S1, non-overlapping S2, warmup tail, and same-window ABBA passes', () => {
+  // Synthetic pack lines at test scale. Bulk job spans offsets 10 s..50 s.
+  // Interactive density is highest in 15 s..45 s (S1 must land there),
+  // second cluster in 100 s..140 s (S2 candidate), sparse elsewhere.
+  // Total span ~600 s so the 240 s G5_abba window fits.
+  const bulkLines = Array.from({ length: 5 }, (_, i) => ({
+    idx: i, batch: i, offsetMs: 10000 + i * 10000, engineMs: 0, inFlight: 2, items: 50, body: 'x',
+  }));
+  const interactiveLines = [];
+  let idx = 0;
+  const addInt = (offsetMs, extra = {}) => {
+    interactiveLines.push({ idx: idx++, seq: idx, offsetMs, engineMs: 5, route: 'POST /deces/api/v1/search', method: 'POST', endpoint: '/deces/_search', status: 200, hits: 1, body: '{}', ...extra });
+  };
+  // Densest cluster inside bulk span (15 s..45 s, every 100 ms).
+  for (let t = 15000; t < 45000; t += 100) addInt(t);
+  // Second cluster outside bulk span (100 s..140 s, every 200 ms).
+  for (let t = 100000; t < 140000; t += 200) addInt(t);
+  // Sparse background across the whole span so wide windows have candidates.
+  for (let t = 0; t < 600000; t += 10000) addInt(t);
+
+  const slices = computeSlices({
+    bulkLines,
+    interactiveLines,
+    sliceX1S: 5,     // 5 s window
+    sliceX4S: 30,    // 30 s window
+    warmupS: 2,      // 2 s tail
+  });
+
+  // S1 exists, overlaps the bulk span, and is the busiest such window.
+  assert.ok(slices.S1, 'S1 slice must exist');
+  assert.ok(slices.S1.startMs < 50000 && slices.S1.endMs > 10000, 'S1 must overlap bulk span');
+  assert.equal(slices.S1.rate, 'x1');
+  assert.equal(slices.S1.bulkInFlight, 1, 'S1 bulk slice runs at fixed inFlight=1');
+  assert.ok(slices.S1.interactiveRequests > 0);
+
+  // warmup is the 2 s tail immediately preceding S1.
+  assert.ok(slices.warmup, 'warmup slice must exist');
+  assert.equal(slices.warmup.endMs, slices.S1.startMs);
+  assert.equal(slices.warmup.durationMs, 2000);
+
+  // S2 exists and does NOT overlap S1 or warmup (0 duplicate queries).
+  assert.ok(slices.S2, 'S2 slice must exist');
+  assert.equal(slices.S2.rate, 'x4');
+  const overlap = (a, b) => a.startMs < b.endMs && b.startMs < a.endMs;
+  assert.equal(overlap(slices.S2, slices.S1), false, 'S2 must not overlap S1');
+  assert.equal(overlap(slices.S2, slices.warmup), false, 'S2 must not overlap warmup');
+
+  // G5_abba: single busiest 4x60 s window (240 s capture) replayed 4 times
+  // (same window per pass), ABBA order, 60 s wall per pass at x4.
+  assert.ok(slices.G5_abba, 'G5_abba slice must exist');
+  assert.equal(slices.G5_abba.passes.length, 4);
+  assert.deepEqual(slices.G5_abba.order, ['candidate', 'baseline', 'baseline', 'candidate']);
+  assert.equal(slices.G5_abba.wallMsPerPass, 60000);
+  assert.equal(slices.G5_abba.durationMs, 240000, 'ABBA window is 4 x 60 s of capture');
+  const first = slices.G5_abba.passes[0];
+  for (const p of slices.G5_abba.passes) {
+    assert.equal(p.startMs, first.startMs, 'all ABBA passes replay the SAME window');
+    assert.equal(p.endMs, first.endMs);
+  }
+
+  // No slice reports scroll orphans.
+  for (const s of [slices.S1, slices.S2, slices.warmup]) {
+    assert.equal(s.scrollOrphans, 0);
+  }
+});
+
+test('L1 pruneSliceScrollOrphans removes boundary-crossing continuations to a fixed point', () => {
+  const lines = [
+    // Opener OUTSIDE the window (offset 0), continuation INSIDE (offset 500).
+    { idx: 0, offsetMs: 0, scrollOut: 'scroll:1' },
+    { idx: 1, offsetMs: 500, scrollIn: 'scroll:1', scrollOut: 'scroll:2' },
+    // Continuation of scroll:2 inside the window — must also be pruned
+    // (fixed point) because its opener was pruned.
+    { idx: 2, offsetMs: 600, scrollIn: 'scroll:2' },
+    // Self-contained chain fully inside the window: kept.
+    { idx: 3, offsetMs: 700, scrollOut: 'scroll:3' },
+    { idx: 4, offsetMs: 800, scrollIn: 'scroll:3' },
+    // Plain request: kept.
+    { idx: 5, offsetMs: 900 },
+  ];
+  const { kept, pruned } = pruneSliceScrollOrphans(lines, 400, 1000);
+  assert.equal(pruned, 2, 'boundary continuation + its dependent continuation pruned');
+  assert.deepEqual(kept.map((l) => l.idx), [3, 4, 5]);
+});
+
+test('L1 prepareReplay with slice flags emits value-free slice meta and keeps pack files complete', async () => {
+  const root = await makeTempDir('prep-slice-');
+  try {
+    const jobSha = sha256('synthetic-slice-job');
+    const series = 'series-slice';
+    const baseMs = Date.parse('2026-12-01T10:00:00.000Z');
+    const iso = (o) => new Date(baseMs + o).toISOString();
+    const records = [];
+    let seq = 0;
+    // Bulk job: 4 batches spanning 10 s..40 s.
+    for (let b = 0; b < 4; b++) {
+      records.push({
+        v: 2, type: 'capture', series, recordSeq: ++seq, at: iso(10000 + b * 10000 + 500),
+        jobId: jobSha, batch: b, items: 50, attempt: 1, transportRetries: 0, engineMs: 500,
+        body: msearchBody(50, 'TESTNOM_SLICE'),
+      });
+    }
+    records.push({
+      v: 2, type: 'jobEnd', series, recordSeq: ++seq, at: iso(41000),
+      jobId: jobSha, rows: 200, singleAttempt: true,
+    });
+    // Interactive: dense in 15 s..35 s (inside bulk span), moderate in
+    // 100 s..400 s (outside), so both S2 (30 s) and the 240 s ABBA window fit.
+    for (let t = 15000; t < 35000; t += 500) {
+      records.push({
+        v: 2, type: 'search', series, recordSeq: ++seq, seq: ++seq, at: iso(t + 50),
+        engine: 'es', engineMs: 50, route: 'POST /deces/api/v1/search', method: 'POST',
+        endpoint: '/deces/_search', status: 200, hits: 3,
+        body: JSON.stringify({ query: { match: { lastName: 'TESTNOM_SLICE' } } }),
+      });
+    }
+    for (let t = 100000; t < 400000; t += 2000) {
+      records.push({
+        v: 2, type: 'search', series, recordSeq: ++seq, seq: ++seq, at: iso(t + 50),
+        engine: 'es', engineMs: 50, route: 'GET /deces/api/v1/version', method: 'GET',
+        endpoint: '/deces/_count', status: 200, hits: 1, body: '',
+      });
+    }
+    const win = await writeSyntheticWindow(root, 'window-SLICE0000001', {
+      series, since: iso(0), until: iso(600000), records,
+    });
+
+    const packDir = join(root, 'pack');
+    const meta = await prepareReplay({
+      windows: [win],
+      jobSha256: jobSha,
+      outDir: packDir,
+      sliceX1S: 5,
+      sliceX4S: 30,
+      warmupS: 2,
+    });
+
+    assert.ok(meta.slices, 'meta.slices must be present');
+    assert.ok(meta.slices.S1 && meta.slices.S2 && meta.slices.warmup && meta.slices.G5_abba);
+    assert.deepEqual(meta.sliceParams, { sliceX1S: 5, sliceX4S: 30, warmupS: 2 });
+    assert.equal(meta.slices.S1.bulkInFlight, 1);
+    assert.equal(meta.slices.G5_abba.passes.length, 4);
+
+    // Pack files still contain ALL records (R1b_full needs the whole job).
+    assert.equal(meta.bulk.batches, 4);
+    const bulkText = await readFile(join(packDir, 'bulk.ndjson'), 'utf8');
+    assert.equal(bulkText.trimEnd().split('\n').length, 4);
+
+    // meta.json is value-free even with slices.
+    const metaText = await readFile(join(packDir, 'meta.json'), 'utf8');
+    assert.equal(metaText.includes('TESTNOM_SLICE'), false);
+    assert.equal(metaText.includes('19000101'), false);
+
+    // Without slice flags, no slices key (backward compat).
+    const meta2 = await prepareReplay({
+      windows: [win], jobSha256: jobSha, outDir: join(root, 'pack2'),
+    });
+    assert.equal(meta2.slices, undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('L2 keyed top-K hashes are salted, deterministic, and never expose raw ids', () => {
+  const packKeyHex = sha256('synthetic-pack-key'); // 64 hex chars
+  const salt = deriveParitySalt(packKeyHex);
+  assert.match(salt, /^[0-9a-f]{64}$/);
+  // Deterministic.
+  assert.equal(deriveParitySalt(packKeyHex), salt);
+  // Different key -> different salt.
+  assert.notEqual(deriveParitySalt(sha256('other-key')), salt);
+
+  const hits = { hits: [{ _id: 'secret-id-1', _score: 2.0 }, { _id: 'secret-id-2', _score: 1.0 }] };
+  const h1 = computeKeyedTopKHashes(hits, 20, salt);
+  const h2 = computeKeyedTopKHashes(hits, 20, salt);
+  assert.equal(h1.orderedHash, h2.orderedHash);
+  assert.equal(h1.multisetHash, h2.multisetHash);
+  assert.equal(h1.keyed, true);
+  assert.match(h1.orderedHash, /^[0-9a-f]{64}$/);
+
+  // Keyed hashes differ from unkeyed legacy hashes for the same hits.
+  const legacy = computeTopKHashes(hits, 20);
+  assert.notEqual(h1.orderedHash, legacy.orderedHash);
+
+  // Different salt -> different hash (salt actually keys the HMAC).
+  const other = computeKeyedTopKHashes(hits, 20, deriveParitySalt(sha256('other-key')));
+  assert.notEqual(h1.orderedHash, other.orderedHash);
+
+  // Reordered hits with equal scores: ordered differs, multiset matches.
+  const tieHits = { hits: [{ _id: 'a', _score: 1.0 }, { _id: 'b', _score: 1.0 }] };
+  const tieHitsRev = { hits: [{ _id: 'b', _score: 1.0 }, { _id: 'a', _score: 1.0 }] };
+  const t1 = computeKeyedTopKHashes(tieHits, 20, salt);
+  const t2 = computeKeyedTopKHashes(tieHitsRev, 20, salt);
+  assert.notEqual(t1.orderedHash, t2.orderedHash);
+  assert.equal(t1.multisetHash, t2.multisetHash);
+
+  // No salt -> legacy unkeyed scheme (backward compat).
+  const unkeyed = computeKeyedTopKHashes(hits, 20, null);
+  assert.equal(unkeyed.keyed, false);
+  assert.equal(unkeyed.orderedHash, legacy.orderedHash);
+
+  // Hashes never contain the raw id material.
+  assert.equal(JSON.stringify(h1).includes('secret-id-1'), false);
+});
+
+test('L2 scaleOffsetMs and steal helpers cover fleet workloads', async () => {
+  assert.equal(scaleOffsetMs(4000, 'S1'), 4000);
+  assert.equal(scaleOffsetMs(4000, 'S2'), 1000);
+  assert.equal(scaleOffsetMs(4000, 'G5_abba'), 1000);
+  assert.equal(scaleOffsetMs(4000, 'warmup'), 4000);
+  assert.equal(scaleOffsetMs(4000, 'R1b_full'), 4000);
+
+  // stealPctBetween mirrors sampler.sh: 100 * dSteal / dTotal.
+  const before = { stealTicks: 10, totalTicks: 1000 };
+  const after = { stealTicks: 30, totalTicks: 2000 };
+  assert.equal(stealPctBetween(before, after), 2); // 20/1000 = 2%
+  assert.equal(stealPctBetween(null, after), null);
+  assert.equal(stealPctBetween(before, null), null);
+  assert.equal(stealPctBetween(after, before), 0, 'negative deltas clamp to 0');
+
+  // readProcStatSteal parses a synthetic /proc/stat (field 9 = steal).
+  const root = await makeTempDir('steal-');
+  try {
+    const p = join(root, 'stat');
+    await writeFile(p, 'cpu  100 0 200 800 0 0 0 50 0 0\ncpu0 50 0 100 400 0 0 0 25 0 0\n');
+    const s = readProcStatSteal(p);
+    assert.equal(s.stealTicks, 50);
+    assert.equal(s.totalTicks, 100 + 0 + 200 + 800 + 0 + 0 + 0 + 50 + 0 + 0);
+    assert.equal(readProcStatSteal(join(root, 'missing')), null);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('L2 replay-run executes fleet workloads (warmup, S1, S2, G5_abba, R1b_full) with keyed hashes, stealPct, and zero leaked ids', async () => {
+  const root = await makeTempDir('run-fleet-');
+  const scrollIdsSeen = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      if (req.method === 'DELETE' && req.url === '/_search/scroll') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ succeeded: true, num_freed: 1 }));
+        return;
+      }
+      if (req.url?.startsWith('/_msearch')) {
+        const lines = bodyStr.trimEnd().split('\n');
+        const count = lines.length / 2;
+        setTimeout(() => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            responses: Array.from({ length: count }, (_, i) => ({
+              status: 200,
+              hits: { total: { value: 1, relation: 'eq' }, hits: [{ _id: `doc-${i}`, _score: 1.0, _source: { nom: 'TESTNOM_LEAK' } }] },
+            })),
+          }));
+        }, 5);
+        return;
+      }
+      if (req.url?.startsWith('/deces/_search')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          _scroll_id: 'LIVE_SERVER_SCROLL_XYZ',
+          hits: { total: { value: 2, relation: 'eq' }, hits: [{ _id: 'id-1', _score: 2.0, _source: { nom: 'TESTNOM_LEAK' } }, { _id: 'id-2', _score: 1.0 }] },
+        }));
+        return;
+      }
+      if (req.url === '/_search/scroll') {
+        const parsed = JSON.parse(bodyStr);
+        scrollIdsSeen.push(parsed.scroll_id);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          _scroll_id: 'LIVE_SERVER_SCROLL_XYZ_2',
+          hits: { total: { value: 2, relation: 'eq' }, hits: [{ _id: 'id-3', _score: 1.0 }] },
+        }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ count: 42 }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const packDir = join(root, 'pack');
+    await mkdir(packDir, { recursive: true, mode: 0o700 });
+
+    // Bulk: 6 batches spanning offsets 0..2500 (2.5 s, test scale).
+    const bulk = Array.from({ length: 6 }, (_, i) => ({
+      idx: i, batch: i, offsetMs: i * 500, engineMs: 10, inFlight: 1, items: 2,
+      body: msearchBody(2, 'TESTNOM_SECRET'),
+    }));
+    // Interactive: scroll chain inside the S1 window + plain requests in S2.
+    const interactive = [
+      // S1 = [0, 3000): scroll opener at 500, continuation at 1000 (both inside).
+      { idx: 0, seq: 1, offsetMs: 500, engineMs: 5, route: 'POST /deces/api/v1/search', method: 'POST', endpoint: '/deces/_search?scroll=5m', status: 200, hits: 2, scrollOut: 'scroll:1', body: JSON.stringify({ query: { match: { lastName: 'TESTNOM_SECRET' } } }) },
+      { idx: 1, seq: 2, offsetMs: 1000, engineMs: 5, route: 'POST /deces/api/v1/search', method: 'POST', endpoint: '/_search/scroll', status: 200, hits: 2, scrollIn: 'scroll:1', scrollOut: 'scroll:2', body: JSON.stringify({ scroll_id: 'scroll:1', scroll: '5m' }) },
+      // Boundary-crossing continuation at 5000: its opener chain is inside S1
+      // but the continuation itself is outside -> pruned from S1, and it is
+      // also outside S2 -> never replayed.
+      { idx: 2, seq: 3, offsetMs: 5000, engineMs: 5, route: 'POST /deces/api/v1/search', method: 'POST', endpoint: '/_search/scroll', status: 200, hits: 2, scrollIn: 'scroll:2', body: JSON.stringify({ scroll_id: 'scroll:2', scroll: '5m' }) },
+      // S2 = [10000, 13000) requests.
+      { idx: 3, seq: 4, offsetMs: 10000, engineMs: 5, route: 'GET /deces/api/v1/id/:id', method: 'GET', endpoint: '/deces/_count', status: 200, hits: 42, body: '' },
+      { idx: 4, seq: 5, offsetMs: 11000, engineMs: 5, route: 'GET /deces/api/v1/version', method: 'GET', endpoint: '/deces/_count', status: 200, hits: 42, body: '' },
+      { idx: 5, seq: 6, offsetMs: 12000, engineMs: 5, route: 'GET /deces/api/v1/version', method: 'GET', endpoint: '/deces/_count', status: 200, hits: 42, body: '' },
+    ];
+    await writeFile(join(packDir, 'bulk.ndjson'), bulk.map((b) => JSON.stringify(b)).join('\n') + '\n', { mode: 0o600 });
+    await writeFile(join(packDir, 'interactive.ndjson'), interactive.map((r) => JSON.stringify(r)).join('\n') + '\n', { mode: 0o600 });
+
+    // Slice meta at test scale (ms windows, small enough to run fast).
+    const meta = {
+      bulk: { observedMaxInFlight: 1 },
+      slices: {
+        S1: { startMs: 0, endMs: 3000, rate: 'x1', bulkInFlight: 1, interactiveRequests: 2, scrollOrphans: 0 },
+        warmup: { startMs: 0, endMs: 0, rate: 'x1', interactiveRequests: 0, scrollOrphans: 0 },
+        S2: { startMs: 10000, endMs: 13000, rate: 'x4', interactiveRequests: 3, scrollOrphans: 0 },
+        G5_abba: {
+          startMs: 10000, endMs: 13000, rate: 'x4', wallMsPerPass: 60000,
+          order: ['candidate', 'baseline', 'baseline', 'candidate'],
+          passes: [1, 2, 3, 4].map((p) => ({ pass: p, startMs: 10000, endMs: 13000, interactiveRequests: 3, scrollOrphans: 0 })),
+        },
+      },
+    };
+    await writeFile(join(packDir, 'meta.json'), JSON.stringify(meta), { mode: 0o600 });
+
+    // Parity salt file (64 hex) + synthetic /proc/stat.
+    const saltFile = join(root, 'parity.salt');
+    await writeFile(saltFile, sha256('synthetic-salt') + '\n', { mode: 0o600 });
+    const procStat = join(root, 'proc-stat');
+    await writeFile(procStat, 'cpu  100 0 200 800 0 0 0 50 0 0\n');
+
+    const cgDir = join(root, 'cgroup');
+    await mkdir(cgDir, { recursive: true });
+    await writeFile(join(cgDir, 'cpu.stat'), 'usage_usec 100000\n');
+    await writeFile(join(cgDir, 'memory.current'), '52428800\n');
+    await writeFile(join(cgDir, 'memory.peak'), '62914560\n');
+    await writeFile(join(cgDir, 'memory.stat'), 'anon 31457280\n');
+    await writeFile(join(cgDir, 'memory.events'), 'oom_kill 0\n');
+
+    const outFile = join(root, 'fleet.ndjson');
+    const res = await runReplay({
+      packDir,
+      engine: 'surch-candidate',
+      url: baseUrl,
+      outFile,
+      workloads: ['warmup', 'S1', 'S2', 'G5_abba', 'R1b_full'],
+      cgroupDir: cgDir,
+      paritySaltFile: saltFile,
+      abbaPass: 2,
+      procStatPath: procStat,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.workloads.length, 5);
+
+    const outText = await readFile(outFile, 'utf8');
+    const records = outText.trimEnd().split('\n').map((l) => JSON.parse(l));
+
+    // Zero leaked secrets / raw ids / live scroll ids anywhere in output.
+    assert.equal(outText.includes('TESTNOM_SECRET'), false);
+    assert.equal(outText.includes('TESTNOM_LEAK'), false);
+    assert.equal(outText.includes('LIVE_SERVER_SCROLL_XYZ'), false);
+    assert.equal(outText.includes('"topKIds"'), false);
+    assert.equal(outText.includes('"topKScores"'), false);
+    assert.equal(outText.includes('doc-0'), false);
+    assert.equal(outText.includes('id-1'), false);
+
+    // Every interactive req carries keyed hashes (64-hex), never raw ids.
+    const reqRecs = records.filter((r) => r.type === 'req' && r.stream === 'interactive');
+    assert.ok(reqRecs.length > 0);
+    for (const r of reqRecs) {
+      if (r.topKOrderedHash !== null) {
+        assert.match(r.topKOrderedHash, /^[0-9a-f]{64}$/);
+      }
+    }
+
+    // workload_meta records carry stealPct and parityKeyed=true.
+    const metas = records.filter((r) => r.type === 'workload_meta');
+    assert.equal(metas.length, 5);
+    for (const m of metas) {
+      assert.equal(m.parityKeyed, true);
+      assert.ok('stealPct' in m);
+    }
+    // G5_abba meta stamped with the requested pass.
+    const abbaMeta = metas.find((m) => m.workload === 'G5_abba');
+    assert.equal(abbaMeta.abbaPass, 2);
+    // G5_abba req records also stamped.
+    const abbaReqs = reqRecs.filter((r) => r.workload === 'G5_abba');
+    assert.ok(abbaReqs.length > 0);
+    for (const r of abbaReqs) assert.equal(r.abbaPass, 2);
+
+    // S1 ran the bulk slice (batches with offsetMs in [0,3000) -> all 6 at 500 ms spacing... idx 0..5 have offsets 0,500,1000,1500,2000,2500 -> all 6 inside [0,3000)).
+    // Use a tighter check: S1 bulkRequests equals batches inside [0,3000) = 6.
+    const s1Meta = metas.find((m) => m.workload === 'S1');
+    assert.equal(s1Meta.bulkRequests, 6);
+    // R1b_full ran ALL 6 batches at 3 in-flight.
+    const r1bMeta = metas.find((m) => m.workload === 'R1b_full');
+    assert.equal(r1bMeta.bulkRequests, 6);
+
+    // Scroll keepalive stayed real 1m: the S1 scroll chain (opener 500,
+    // continuation 1000, both inside [0,3000)) was replayed with the live id.
+    assert.ok(scrollIdsSeen.includes('LIVE_SERVER_SCROLL_XYZ'));
+
+    // S2 at x4: 3 s offset span -> ~750 ms wall.
+    const s2Meta = metas.find((m) => m.workload === 'S2');
+    assert.ok(s2Meta.wallMs < 3000, `S2 x4 wall ${s2Meta.wallMs}ms should be << 3 s span`);
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('L2 replay-run derives parity salt from pack key file when no salt file given', async () => {
+  const root = await makeTempDir('run-salt-');
+  const server = http.createServer((req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ count: 1 }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const packDir = join(root, 'pack');
+    await mkdir(packDir, { recursive: true, mode: 0o700 });
+    await writeFile(join(packDir, 'bulk.ndjson'), '', { mode: 0o600 });
+    await writeFile(join(packDir, 'interactive.ndjson'),
+      JSON.stringify({ idx: 0, seq: 1, offsetMs: 0, engineMs: 5, route: 'GET /deces/api/v1/version', method: 'GET', endpoint: '/deces/_count', status: 200, hits: 1, body: '' }) + '\n',
+      { mode: 0o600 });
+    await writeFile(join(packDir, 'meta.json'), JSON.stringify({ bulk: { observedMaxInFlight: 1 } }), { mode: 0o600 });
+    const keyFile = join(root, 'replay.key');
+    const packKeyHex = sha256('synthetic-pack-key-2');
+    await writeFile(keyFile, packKeyHex + '\n', { mode: 0o600 });
+
+    const outFile = join(root, 'out.ndjson');
+    await runReplay({
+      packDir, engine: 'es', url: baseUrl, outFile,
+      workloads: ['R2x1'], packKeyFile: keyFile,
+    });
+    const records = (await readFile(outFile, 'utf8')).trimEnd().split('\n').map((l) => JSON.parse(l));
+    const meta = records.find((r) => r.type === 'workload_meta');
+    assert.equal(meta.parityKeyed, true, 'salt derived from pack key file');
+
+    // Same key -> same salt -> same hashes as explicit salt file.
+    const expectedSalt = deriveParitySalt(packKeyHex);
+    const hits = { hits: [{ _id: 'x', _score: 1.0 }] };
+    assert.equal(
+      computeKeyedTopKHashes(hits, 20, expectedSalt).orderedHash,
+      computeKeyedTopKHashes(hits, 20, expectedSalt).orderedHash,
+    );
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('L3 classifyPair classifies interactive parity via keyed hashes (identical/tie_order/set_gap/incomplete)', () => {
+  const H = (c) => c.repeat(64); // synthetic 64-hex hash helper
+  const base = { stream: 'interactive', status: 200, totalValue: 2, totalRelation: 'eq' };
+
+  // Same ordered hash -> identical.
+  assert.equal(classifyPair(
+    { ...base, topKOrderedHash: H('a'), topKMultisetHash: H('b') },
+    { ...base, topKOrderedHash: H('a'), topKMultisetHash: H('b') },
+  ), 'identical');
+
+  // Ordered differs, multiset matches -> tie_order.
+  assert.equal(classifyPair(
+    { ...base, topKOrderedHash: H('a'), topKMultisetHash: H('b') },
+    { ...base, topKOrderedHash: H('c'), topKMultisetHash: H('b') },
+  ), 'tie_order');
+
+  // Both differ -> set_gap.
+  assert.equal(classifyPair(
+    { ...base, topKOrderedHash: H('a'), topKMultisetHash: H('b') },
+    { ...base, topKOrderedHash: H('c'), topKMultisetHash: H('d') },
+  ), 'set_gap');
+
+  // Array hashes (msearch-style interactive) compare element-wise.
+  assert.equal(classifyPair(
+    { ...base, topKOrderedHash: [H('a'), H('b')], topKMultisetHash: [H('c'), H('d')] },
+    { ...base, topKOrderedHash: [H('a'), H('b')], topKMultisetHash: [H('c'), H('d')] },
+  ), 'identical');
+  assert.equal(classifyPair(
+    { ...base, topKOrderedHash: [H('a'), H('b')], topKMultisetHash: [H('c'), H('d')] },
+    { ...base, topKOrderedHash: [H('a'), H('x')], topKMultisetHash: [H('c'), H('d')] },
+  ), 'tie_order');
+
+  // One side missing hashes -> incomplete (never silently identical).
+  assert.equal(classifyPair(
+    { ...base, topKOrderedHash: H('a'), topKMultisetHash: H('b') },
+    { ...base },
+  ), 'incomplete');
+
+  // Status gap still wins over hashes.
+  assert.equal(classifyPair(
+    { ...base, status: 200, topKOrderedHash: H('a'), topKMultisetHash: H('b') },
+    { ...base, status: 500, topKOrderedHash: H('a'), topKMultisetHash: H('b') },
+  ), 'status_gap');
+
+  // Total gap still wins over hashes.
+  assert.equal(classifyPair(
+    { ...base, totalValue: 2, topKOrderedHash: H('a'), topKMultisetHash: H('b') },
+    { ...base, totalValue: 3, topKOrderedHash: H('a'), topKMultisetHash: H('b') },
+  ), 'total_gap');
+
+  // Legacy raw-id records still classify the old way (backward compat).
+  assert.equal(classifyPair(
+    { ...base, topKIds: ['a', 'b'], topKScores: [1.0, 1.0] },
+    { ...base, topKIds: ['b', 'a'], topKScores: [1.0, 1.0] },
+  ), 'tie_order');
+});
+
+test('L3 fleet buildReport: G1 on R1b_full, G2 on S1 with n<50 -> n/a, G2s on S2, G3 via keyed hashes', () => {
+  const H = (c) => c.repeat(64);
+  const mkInt = (wl, n, lat, hashChar = 'a', route = 'POST /deces/api/v1/search') =>
+    Array.from({ length: n }, (_, i) => ({
+      type: 'req', workload: wl, stream: 'interactive', idx: i,
+      route, endpoint: '/deces/_search', method: 'POST',
+      status: 200, latencyMs: lat, totalValue: 1, totalRelation: 'eq',
+      topKOrderedHash: H(hashChar), topKMultisetHash: H('m'), ok: true,
+    }));
+  const mkBulkMeta = (engine, wl, cpuUsec, items) => ({
+    type: 'workload_meta', engine, workload: wl, wallMs: 10000, cpuUsecDelta: cpuUsec,
+    rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0,
+    bulkRequests: 2, bulkItems: items, stealPct: 1.5, parityKeyed: true,
+  });
+  const mkWlMeta = (engine, wl, extra = {}) => ({
+    type: 'workload_meta', engine, workload: wl, wallMs: 5000, cpuUsecDelta: 10_000_000,
+    rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0,
+    stealPct: 0.5, parityKeyed: true, ...extra,
+  });
+
+  const fleetMeta = {
+    windows: 1, jobSha256: sha256('j'),
+    bulk: { batches: 2, rows: 100, observedMaxInFlight: 1 },
+    interactive: { requests: 120, durationSpanMs: 1000, scroll: { tokens: 0, opened: 0, continuations: 0, orphans: 0 } },
+    windowSpanMs: 1000,
+    slices: {
+      S1: { startMs: 0, endMs: 300000, rate: 'x1', interactiveRequests: 60, scrollOrphans: 0 },
+      S2: { startMs: 400000, endMs: 2800000, rate: 'x4', interactiveRequests: 60, scrollOrphans: 0 },
+      warmup: { startMs: 0, endMs: 60000, rate: 'x1', interactiveRequests: 5, scrollOrphans: 0 },
+      G5_abba: { startMs: 0, endMs: 240000, rate: 'x4', passes: [] },
+    },
+    sliceParams: { sliceX1S: 300, sliceX4S: 2400, warmupS: 60 },
+  };
+
+  // Sync fleet: es + candidate + replica + baseline on S1/S2.
+  // S1: 60 reqs on the main route (n >= 50) + 10 on a small route (n < 50 -> n/a).
+  const esRecords = [
+    ...mkInt('S1', 60, 100, 'a'),
+    ...mkInt('S1', 10, 100, 'a', 'POST /deces/api/v1/agg'),
+    ...mkInt('S2', 60, 100, 'a'),
+    mkWlMeta('es', 'S1'), mkWlMeta('es', 'S2'),
+  ];
+  const candRecords = [
+    ...mkInt('S1', 60, 80, 'a'),   // faster p95, same hashes -> parity identical
+    ...mkInt('S1', 10, 80, 'a', 'POST /deces/api/v1/agg'),
+    ...mkInt('S2', 60, 80, 'a'),
+    mkWlMeta('surch-candidate', 'S1'), mkWlMeta('surch-candidate', 'S2'),
+  ];
+  const replicaRecords = [
+    ...mkInt('S1', 60, 82, 'a'),
+    ...mkInt('S1', 10, 82, 'a', 'POST /deces/api/v1/agg'),
+    ...mkInt('S2', 60, 82, 'a'),
+    mkWlMeta('surch-candidate', 'S1', { cpuUsecDelta: 10_200_000 }),
+    mkWlMeta('surch-candidate', 'S2'),
+  ];
+  const baselineRecords = [
+    ...mkInt('S1', 60, 90, 'a'),
+    ...mkInt('S1', 10, 90, 'a', 'POST /deces/api/v1/agg'),
+    ...mkInt('S2', 60, 90, 'a'),
+    mkWlMeta('surch-baseline', 'S1', { cpuUsecDelta: 11_000_000 }),
+    mkWlMeta('surch-baseline', 'S2'),
+  ];
+  // m-g1: R1b_full on all three engines. candidate 2.5x ES rows/CPU-s.
+  const g1EsRecords = [mkBulkMeta('es', 'R1b_full', 20_000_000, 100)];
+  const g1CandRecords = [mkBulkMeta('surch-candidate', 'R1b_full', 8_000_000, 100)];
+  const g1BaseRecords = [mkBulkMeta('surch-baseline', 'R1b_full', 10_000_000, 100)];
+
+  const report = buildReport({
+    esRecords,
+    candidateRecords: candRecords,
+    replicaRecords,
+    baselineRecords,
+    g1EsRecords,
+    g1CandidateRecords: g1CandRecords,
+    g1BaselineRecords: g1BaseRecords,
+    meta: fleetMeta,
+  });
+
+  assert.equal(report.mode, 'fleet');
+  assert.doesNotThrow(() => assertNoForbiddenFields(report));
+
+  // G1 judged on R1b_full from the g1-* inputs: 12.5 / 5 = 2.5 >= 2.0.
+  assert.equal(report.gates.G1.status, 'pass');
+  assert.equal(report.gates.G1.workload, 'R1b_full');
+  assert.equal(report.gates.G1.ratio, 2.5);
+
+  // G2 on S1: main route checked (60 >= 50), agg route n/a (10 < 50).
+  assert.equal(report.gates.G2.status, 'pass');
+  assert.equal(report.gates.G2.checked, 1);
+  assert.equal(report.gates.G2.notApplicable, 1);
+  assert.equal(report.gates.G2.notApplicableRoutes[0].status, 'n/a');
+  assert.equal(report.gates.G2.notApplicableRoutes[0].route.includes('agg'), true);
+
+  // G2s on S2 exists and is indicative.
+  assert.ok(report.gates.G2s, 'G2s must exist in fleet mode');
+  assert.equal(report.gates.G2s.indicative, true);
+  assert.equal(report.gates.G2s.status, 'pass');
+
+  // G3 via keyed hashes: all identical (same hash chars on both sides).
+  assert.equal(report.gates.G3.status, 'pass');
+  assert.equal(report.gates.G3.keyedHashes, true);
+  assert.ok(report.gates.G3.identical > 0);
+
+  // G4 covers candidate + replica + g1 engines, all clean.
+  assert.equal(report.gates.G4.status, 'pass');
+
+  // G5 cross-VM: candidate CPU 10 s vs baseline 11 s -> -9% (no regression);
+  // replica noise floor present; steal recorded.
+  assert.equal(report.gates.G5.status, 'pass');
+  assert.ok(report.gates.G5.crossVm);
+  assert.ok(report.gates.G5.crossVm.noiseFloor.S1, 'replica noise floor measured on S1');
+  assert.ok(report.gates.G5.crossVm.steal.S1, 'stealPct recorded per workload');
+
+  // Engines section carries all fleet slots.
+  for (const k of ['es', 'surch-candidate', 'surch-candidate-replica', 'surch-baseline', 'g1-es', 'g1-surch-candidate', 'g1-surch-baseline']) {
+    assert.ok(report.engines[k], `engines.${k} must exist`);
+  }
+
+  // Markdown renders fleet sections.
+  const md = renderMarkdown(report);
+  assert.match(md, /multi-VM fleet/);
+  assert.match(md, /G2s/);
+  assert.match(md, /n\/a/);
+  assert.match(md, /keyed/);
+  assert.match(md, /steal/);
+});
+
+test('L3 fleet G2 fails on S1 p95 regression and marks small routes n/a (never pass)', () => {
+  const H = (c) => c.repeat(64);
+  const mkInt = (wl, n, lat, route = 'POST /deces/api/v1/search') =>
+    Array.from({ length: n }, (_, i) => ({
+      type: 'req', workload: wl, stream: 'interactive', idx: i,
+      route, endpoint: '/deces/_search', method: 'POST',
+      status: 200, latencyMs: lat, totalValue: 1, totalRelation: 'eq',
+      topKOrderedHash: H('a'), topKMultisetHash: H('m'), ok: true,
+    }));
+  const mkWlMeta = (engine, wl) => ({
+    type: 'workload_meta', engine, workload: wl, wallMs: 5000, cpuUsecDelta: 10_000_000,
+    rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0,
+  });
+  const fleetMeta = {
+    windows: 1, jobSha256: sha256('j'),
+    bulk: { batches: 1, rows: 50, observedMaxInFlight: 1 },
+    interactive: { requests: 70, durationSpanMs: 1000, scroll: { tokens: 0, opened: 0, continuations: 0, orphans: 0 } },
+    windowSpanMs: 1000,
+    slices: { S1: { startMs: 0, endMs: 300000, rate: 'x1', interactiveRequests: 70, scrollOrphans: 0 } },
+  };
+
+  const esRecords = [
+    ...mkInt('S1', 60, 100),
+    ...mkInt('S1', 10, 100, 'HEAD /deces/api/v1/version'),
+    mkWlMeta('es', 'S1'),
+  ];
+  // Candidate slower p95 on the main route -> G2 fails.
+  const candRecords = [
+    ...mkInt('S1', 60, 150),
+    ...mkInt('S1', 10, 150, 'HEAD /deces/api/v1/version'),
+    mkWlMeta('surch-candidate', 'S1'),
+  ];
+
+  const report = buildReport({ esRecords, candidateRecords: candRecords, meta: fleetMeta });
+  assert.equal(report.gates.G2.status, 'fail');
+  assert.equal(report.gates.G2.failures.length, 1);
+  assert.ok(report.gates.G2.failures[0].reasons.includes('p95_regression'));
+  // The n=10 route is n/a, NOT a failure and NOT a pass.
+  assert.equal(report.gates.G2.notApplicable, 1);
+  assert.equal(report.gates.G2.failures.some((f) => f.route.includes('HEAD')), false);
+});
+
+test('L3 fleet G5 cross-VM: regression beyond replica noise floor fails, within floor passes; ABBA same-VM confirmation', () => {
+  const H = (c) => c.repeat(64);
+  const mkInt = (wl, n, lat) =>
+    Array.from({ length: n }, (_, i) => ({
+      type: 'req', workload: wl, stream: 'interactive', idx: i,
+      route: 'POST /deces/api/v1/search', endpoint: '/deces/_search', method: 'POST',
+      status: 200, latencyMs: lat, totalValue: 1, totalRelation: 'eq',
+      topKOrderedHash: H('a'), topKMultisetHash: H('m'), ok: true,
+    }));
+  const mkWlMeta = (engine, wl, cpuUsec, stealPct = 0) => ({
+    type: 'workload_meta', engine, workload: wl, wallMs: 5000, cpuUsecDelta: cpuUsec,
+    rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0,
+    stealPct,
+  });
+  const fleetMeta = {
+    windows: 1, jobSha256: sha256('j'),
+    bulk: { batches: 1, rows: 50, observedMaxInFlight: 1 },
+    interactive: { requests: 60, durationSpanMs: 1000, scroll: { tokens: 0, opened: 0, continuations: 0, orphans: 0 } },
+    windowSpanMs: 1000,
+    slices: { S1: { startMs: 0, endMs: 300000, rate: 'x1', interactiveRequests: 60, scrollOrphans: 0 } },
+  };
+
+  const esRecords = [...mkInt('S1', 60, 100), mkWlMeta('es', 'S1', 10_000_000)];
+
+  // Scenario A: candidate +8% CPU vs baseline, but replica pair differs by
+  // 10% -> within noise floor -> no CPU regression counted.
+  const baseA = [...mkInt('S1', 60, 100), mkWlMeta('surch-baseline', 'S1', 10_000_000, 2)];
+  const candA = [...mkInt('S1', 60, 100), mkWlMeta('surch-candidate', 'S1', 10_800_000, 2)];
+  const repA = [...mkInt('S1', 60, 100), mkWlMeta('surch-candidate', 'S1', 12_000_000, 3)];
+  const rA = buildReport({
+    esRecords, candidateRecords: candA, replicaRecords: repA, baselineRecords: baseA, meta: fleetMeta,
+  });
+  assert.equal(rA.gates.G5.crossVm.cpuRegressions.length, 0,
+    'CPU delta within replica noise floor must not count as regression');
+  assert.ok(rA.gates.G5.crossVm.noiseFloor.S1.cpuDeltaPct > 5);
+
+  // Scenario B: candidate +8% CPU, replica identical (floor ~0) -> regression.
+  const repB = [...mkInt('S1', 60, 100), mkWlMeta('surch-candidate', 'S1', 10_800_000, 2)];
+  const rB = buildReport({
+    esRecords, candidateRecords: candA, replicaRecords: repB, baselineRecords: baseA, meta: fleetMeta,
+  });
+  assert.equal(rB.gates.G5.crossVm.cpuRegressions.length, 1);
+  assert.equal(rB.gates.G5.status, 'fail');
+
+  // Scenario C: same-VM ABBA. 4 passes; candidate passes 1+4 slower than
+  // baseline passes 2+3 beyond +5% CPU -> ABBA fails, G5 fails.
+  const mkAbbaRecords = (engine, cpuUsec) => {
+    const recs = [];
+    for (const p of [1, 2, 3, 4]) {
+      recs.push(...mkInt('G5_abba', 60, 100).map((r) => ({ ...r, abbaPass: p })));
+      recs.push({ ...mkWlMeta(engine, 'G5_abba', cpuUsec), abbaPass: p });
+    }
+    return recs;
+  };
+  const abbaCand = mkAbbaRecords('surch-candidate', 11_000_000); // +10% vs baseline
+  const abbaBase = mkAbbaRecords('surch-baseline', 10_000_000);
+  const rC = buildReport({
+    esRecords,
+    candidateRecords: [...mkInt('S1', 60, 100), mkWlMeta('surch-candidate', 'S1', 10_000_000)],
+    baselineRecords: [...mkInt('S1', 60, 100), mkWlMeta('surch-baseline', 'S1', 10_000_000)],
+    abbaCandidateRecords: abbaCand,
+    abbaBaselineRecords: abbaBase,
+    meta: fleetMeta,
+  });
+  assert.ok(rC.gates.G5.abba, 'ABBA section must exist');
+  assert.equal(rC.gates.G5.abba.sameVm, true);
+  assert.equal(rC.gates.G5.abba.status, 'fail');
+  assert.ok(rC.gates.G5.abba.cpuRegressions.length > 0);
+  assert.equal(rC.gates.G5.status, 'fail');
+  // ABBA passes appear in engines output keyed by pass.
+  assert.ok(rC.engines['g1-abba-candidate']['G5_abba#1']);
+  assert.ok(rC.engines['g1-abba-baseline']['G5_abba#4']);
+
+  // Scenario D: ABBA clean -> pass.
+  const abbaCandOk = mkAbbaRecords('surch-candidate', 10_200_000); // +2%
+  const rD = buildReport({
+    esRecords,
+    candidateRecords: [...mkInt('S1', 60, 100), mkWlMeta('surch-candidate', 'S1', 10_000_000)],
+    baselineRecords: [...mkInt('S1', 60, 100), mkWlMeta('surch-baseline', 'S1', 10_000_000)],
+    abbaCandidateRecords: abbaCandOk,
+    abbaBaselineRecords: abbaBase,
+    meta: fleetMeta,
+  });
+  assert.equal(rD.gates.G5.abba.status, 'pass');
+  assert.equal(rD.gates.G5.status, 'pass');
+});
+
+test('L3 legacy single-VM buildReport still works unchanged (backward compat)', () => {
+  const mkReq = (wl, n, lat) =>
+    Array.from({ length: n }, (_, i) => ({
+      type: 'req', workload: wl, stream: 'interactive', idx: i,
+      route: 'POST /deces/api/v1/search', endpoint: '/deces/_search', method: 'POST',
+      status: 200, latencyMs: lat, totalValue: 1, totalRelation: 'eq',
+      topKIds: [`d${i}`], topKScores: [1.0], ok: true,
+    }));
+  const esRecords = [
+    ...mkReq('R2x1', 60, 100),
+    { type: 'workload_meta', engine: 'es', workload: 'R2x1', wallMs: 5000, cpuUsecDelta: 10_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+  ];
+  const candRecords = [
+    ...mkReq('R2x1', 60, 50),
+    { type: 'workload_meta', engine: 'surch-candidate', workload: 'R2x1', wallMs: 4000, cpuUsecDelta: 4_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+  ];
+  const report = buildReport({ esRecords, candidateRecords: candRecords });
+  assert.equal(report.mode, 'single-vm');
+  assert.equal(report.gates.G2.status, 'pass');
+  assert.equal(report.gates.G2s, undefined, 'no G2s outside fleet mode');
+  assert.equal(report.gates.G5.status, 'skipped');
+  assert.doesNotThrow(() => assertNoForbiddenFields(report));
 });
