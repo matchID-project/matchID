@@ -16,7 +16,7 @@ const SAFE_ENDPOINT_RE = /^\/[a-zA-Z0-9_./:-]*$/;
 const SAFE_ROUTE_RE = /^(?:bulk:_msearch|(?:GET|POST|HEAD) \/deces\/api\/v1\/(?:search|id\/:id|agg|updated|version))(?: \| (?:GET|POST|HEAD) \/[a-zA-Z0-9_./:-]*)?$/;
 const QUERYSTRING_VALUE_RE = /\?[a-zA-Z0-9_]+=/;
 const ENDPOINT_QUERY_RE = /(?:_search|_count|_msearch|\/deces\/)[^\s]*\?/i;
-const BULK_TIE_ORDER_NOTE = 'Bulk _msearch parity uses top-k ID hashes only; tie-order not distinguishable from set_gap for bulk.';
+const BULK_TIE_ORDER_NOTE = 'Bulk _msearch parity compares ordered top-k ID hashes, order-independent (id, score) multiset hashes, totals, and statuses (hashes only, no IDs or scores stored).';
 
 export function parseJsonSafe(text, context = 'JSON input') {
   try {
@@ -131,17 +131,35 @@ export function classifyPair(esRec, suRec) {
     const suTot = suRec.itemTotals || [];
     const esHashes = esRec.itemTopKHashes || [];
     const suHashes = suRec.itemTopKHashes || [];
-    const len = Math.max(esSt.length, suSt.length, esTot.length, suTot.length);
+    const esMulti = esRec.itemTopKMultisetHashes || [];
+    const suMulti = suRec.itemTopKMultisetHashes || [];
+    const len = Math.max(
+      esSt.length, suSt.length,
+      esTot.length, suTot.length,
+      esHashes.length, suHashes.length,
+      esMulti.length, suMulti.length,
+    );
     if (len === 0) return 'identical';
     let hasSetGap = false;
+    let hasTieOrder = false;
     for (let i = 0; i < len; i++) {
       if (esSt[i] !== suSt[i]) return 'status_gap';
       if (esTot[i]?.value !== suTot[i]?.value || esTot[i]?.relation !== suTot[i]?.relation) {
         return 'total_gap';
       }
-      if (esHashes[i] !== suHashes[i]) hasSetGap = true;
+      if (esHashes[i] !== suHashes[i]) {
+        const eM = esMulti[i];
+        const sM = suMulti[i];
+        if (typeof eM === 'string' && eM.length > 0 && eM === sM) {
+          hasTieOrder = true;
+        } else {
+          hasSetGap = true;
+        }
+      }
     }
-    return hasSetGap ? 'set_gap' : 'identical';
+    if (hasSetGap) return 'set_gap';
+    if (hasTieOrder) return 'tie_order';
+    return 'identical';
   }
 
   if (esRec.totalValue !== suRec.totalValue || esRec.totalRelation !== suRec.totalRelation) {
@@ -291,9 +309,9 @@ function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, g2MinCoun
     };
   }
 
-  // G2: route p95 (R2x1, R3): candidate p95 <= ES p95 on every route where
-  // BOTH ES and candidate have n >= 50; candidate error/timeout rate above ES's
-  // on that route fails G2 for that route.
+  // G2: route p95 (R2x1, R3): when ES has n >= 50 on a route, candidate must
+  // also have n >= 50 (else fails with insufficient_candidate_count), p95 <= ES
+  // p95, and error/timeout rates <= ES rates.
   const g2Failures = [];
   const g2Checked = [];
   for (const wl of ['R2x1', 'R3']) {
@@ -302,7 +320,30 @@ function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, g2MinCoun
     for (const [key, esStats] of Object.entries(esRoutes)) {
       const candStats = candRoutes[key];
       if (esStats.count < g2MinCount) continue;
-      if (!candStats || candStats.count < g2MinCount) continue;
+      if (!candStats || candStats.count < g2MinCount) {
+        const esErrorRate = roundRate(esStats.errors ?? 0, esStats.count) ?? 0;
+        const candCount = candStats?.count ?? 0;
+        const candErrorRate = candStats ? (roundRate(candStats.errors ?? 0, candStats.count) ?? 0) : null;
+        const esTimeoutRate = roundRate(esStats.timeouts ?? 0, esStats.count) ?? 0;
+        const candTimeoutRate = candStats ? (roundRate(candStats.timeouts ?? 0, candStats.count) ?? 0) : null;
+        const entry = {
+          workload: wl,
+          route: key,
+          esCount: esStats.count,
+          candidateCount: candCount,
+          esP95: esStats.p95,
+          candidateP95: candStats?.p95 ?? null,
+          ratio: null,
+          esErrorRate,
+          candidateErrorRate: candErrorRate,
+          esTimeoutRate,
+          candidateTimeoutRate: candTimeoutRate,
+          reasons: ['insufficient_candidate_count'],
+        };
+        g2Checked.push(entry);
+        g2Failures.push(entry);
+        continue;
+      }
       const esErrorRate = roundRate(esStats.errors ?? 0, esStats.count) ?? 0;
       const candErrorRate = roundRate(candStats.errors ?? 0, candStats.count) ?? 0;
       const esTimeoutRate = roundRate(esStats.timeouts ?? 0, esStats.count) ?? 0;
@@ -382,7 +423,20 @@ function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, g2MinCoun
       }
       for (const [key, baseRoute] of Object.entries(baseWl.routes || {})) {
         const candRoute = candWl.routes?.[key];
-        if (!candRoute || baseRoute.count < g2MinCount) continue;
+        if (baseRoute.count < g2MinCount) continue;
+        if (!candRoute || candRoute.count < g2MinCount) {
+          p95Regressions.push({
+            workload: wl,
+            route: key,
+            baselineCount: baseRoute.count,
+            candidateCount: candRoute?.count ?? 0,
+            baselineP95: baseRoute.p95,
+            candidateP95: candRoute?.p95 ?? null,
+            deltaPct: null,
+            reason: 'insufficient_candidate_count',
+          });
+          continue;
+        }
         if (baseRoute.p95 !== null && candRoute.p95 !== null && baseRoute.p95 > 0) {
           const pct = Math.round(((candRoute.p95 - baseRoute.p95) / baseRoute.p95) * 10000) / 100;
           if (pct > 10.0) p95Regressions.push({ workload: wl, route: key, baselineP95: baseRoute.p95, candidateP95: candRoute.p95, deltaPct: pct });
@@ -422,6 +476,9 @@ export function assertNoForbiddenFields(obj, path = '', keyName = '') {
   for (const [k, v] of Object.entries(obj)) {
     if (k === 'body' || k === '_source' || k === 'topKIds' || k === 'scroll_id') {
       throw new Error(`Forbidden field ${path}.${k} in aggregate summary`);
+    }
+    if (QUERYSTRING_VALUE_RE.test(k) || ENDPOINT_QUERY_RE.test(k)) {
+      throw new Error(`Forbidden querystring in object key at ${path || '<root>'}`);
     }
     assertNoForbiddenFields(v, `${path}.${k}`, k);
   }
@@ -492,7 +549,7 @@ export function renderMarkdown(summary) {
 
   lines.push('## Parity vs ES (candidate)');
   lines.push('');
-  lines.push(`> Bulk parity note: **tie-order not distinguishable** from \`set_gap\` for bulk \`_msearch\` requests (top-k ID hashes only).`);
+  lines.push(`> Bulk parity note: compares ordered top-k ID hashes, order-independent \`(id, score)\` multiset hashes, totals, and statuses (hashes only).`);
   lines.push('');
   lines.push('| Workload | identical | tie_order | set_gap | total_gap | status_gap | incomplete |');
   lines.push('|----------|-----------|-----------|---------|-----------|------------|------------|');
@@ -508,7 +565,7 @@ export function renderMarkdown(summary) {
     const ic = summary.parity.candidateVsEs.byStream.interactive;
     const bc = summary.parity.candidateVsEs.byStream.bulk;
     lines.push(`| interactive | ${ic.identical} | ${ic.tie_order} | ${ic.set_gap} | ${ic.total_gap} | ${ic.status_gap} | ${ic.incomplete} | - |`);
-    lines.push(`| bulk | ${bc.identical} | ${bc.tie_order} | ${bc.set_gap} | ${bc.total_gap} | ${bc.status_gap} | ${bc.incomplete} | tie-order not distinguishable |`);
+    lines.push(`| bulk | ${bc.identical} | ${bc.tie_order} | ${bc.set_gap} | ${bc.total_gap} | ${bc.status_gap} | ${bc.incomplete} | tie-order aware (multiset hash) |`);
     lines.push('');
   }
 
