@@ -102,7 +102,7 @@ spec:
               value: "3"
             # Replace at merge with the authorized UTC merge time plus 26 hours.
             - name: BACKEND_CAPTURE_UNTIL
-              value: "2026-12-20T03:30:00Z"
+              value: "2026-12-19T22:46:47Z"
             - name: BACKEND_BULK_CAPTURE_DIR
               value: /var/run/matchid/bulk-capture
             - name: BACKEND_BULK_CAPTURE_RATIO
