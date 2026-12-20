@@ -14,13 +14,14 @@
 //
 // Optional slicing (--slice-x1-s/--slice-x4-s/--warmup-s) picks, from the
 // captured offsets only:
-//   - S1: the busiest --slice-x1-s window overlapping the selected bulk job,
-//     replayed at x1 with the concurrent bulk slice (fixed inFlight=1);
+//   - S1: the busiest --slice-x1-s window contained entirely within the
+//     selected bulk job span (or the full bulk span if shorter), replayed at
+//     x1 with the concurrent bulk slice (fixed inFlight=1);
 //   - S2: the busiest --slice-x4-s window of interactive capture NOT
 //     overlapping S1 nor warmup (0 duplicate queries), replayed at x4;
-//   - warmup: the --warmup-s tail immediately preceding S1;
+//   - warmup: the --warmup-s tail immediately preceding S1 (may overlap bulk);
 //   - G5_abba: the single busiest 4 x --abba-pass-s (default 60 s)
-//     interactive window, replayed 4 times on the same window (ABBA).
+//     interactive window outside S1, replayed 4 times on the same window (ABBA).
 // Boundary-crossing scroll continuations are pruned per slice so every slice
 // replays with scrollOrphans=0. Slices are offset windows recorded in
 // meta.json (meta.slices); bulk.ndjson/interactive.ndjson keep every record
@@ -134,10 +135,12 @@ function countInWindow(lines, startMs, endMs) {
   return lowerBoundOffset(lines, endMs) - lowerBoundOffset(lines, startMs);
 }
 
-// Busiest window of length winMs whose [start, end) intersects the bulk job
-// span [bulkStartMs, bulkEndMs). Candidates start every stepMs; ties broken
-// by earliest start. Returns null when no candidate overlaps the bulk span.
-export function pickBusiestBulkOverlappingWindow({
+// Busiest window of length winMs contained entirely inside the bulk job span
+// [bulkStartMs, bulkEndMs). Candidates start every stepMs; ties broken by
+// earliest start. If the bulk span is shorter than winMs, returns the window
+// covering the full bulk span [bulkStartMs, bulkEndMs). Returns null when the
+// bulk span is empty or every candidate is excluded.
+export function pickBusiestWithinBulkSpan({
   interactiveLines,
   winMs,
   stepMs = 1000,
@@ -148,13 +151,17 @@ export function pickBusiestBulkOverlappingWindow({
   if (!(winMs > 0) || !(stepMs > 0)) throw new Error('Invalid slice window/step');
   if (!(bulkEndMs > bulkStartMs)) return null;
   const excluded = (s, e) => exclude.some((x) => s < x.endMs && e > x.startMs);
+  if (bulkEndMs - bulkStartMs < winMs) {
+    if (excluded(bulkStartMs, bulkEndMs)) return null;
+    return {
+      startMs: bulkStartMs,
+      endMs: bulkEndMs,
+      count: countInWindow(interactiveLines, bulkStartMs, bulkEndMs),
+    };
+  }
   let best = null;
-  // Candidate starts: from bulkStartMs - winMs (window ending at bulk start)
-  // to bulkEndMs (window starting at bulk end), stepped.
-  const firstStart = Math.max(0, bulkStartMs - winMs + stepMs);
-  for (let s = firstStart; s <= bulkEndMs; s += stepMs) {
+  for (let s = bulkStartMs; s + winMs <= bulkEndMs; s += stepMs) {
     const e = s + winMs;
-    if (e <= bulkStartMs || s >= bulkEndMs) continue; // must overlap bulk span
     if (excluded(s, e)) continue;
     const n = countInWindow(interactiveLines, s, e);
     if (best === null || n > best.count) {
@@ -219,16 +226,18 @@ export function pruneSliceScrollOrphans(interactiveLines, startMs, endMs) {
 
 // Build the slice table for meta.json. Pure function of the pack lines.
 //
-// S1: busiest slice-x1 window overlapping the selected bulk job, replayed at
-//     x1 with the concurrent bulk slice at fixed inFlight=1 (REDESIGN.md
-//     section 3: "concurrent bulk slice (inFlight=1, ~66 batches / 3,300
-//     rows)"). bulkObservedMaxInFlight keeps the captured value for context.
-// warmup: warmup-s tail immediately preceding S1 (JVM JIT + cache warm-up).
+// S1: busiest slice-x1 window contained entirely inside the selected bulk job
+//     span (or the full bulk span if shorter), replayed at x1 with the
+//     concurrent bulk slice at fixed inFlight=1 (REDESIGN.md section 3:
+//     "concurrent bulk slice (inFlight=1, ~66 batches / 3,300 rows)").
+//     bulkObservedMaxInFlight keeps the captured value for context.
+// warmup: warmup-s tail immediately preceding S1 (JVM JIT + cache warm-up;
+//     may overlap bulk, not measured).
 // S2: busiest slice-x4 window of interactive capture non-overlapping with
 //     S1 and warmup (S1+S2 have 0 duplicate queries), replayed at x4.
 // G5_abba: the busiest 4 x 60 s interactive window (240 s of capture, played
-//     at x4 -> 60 s wall per pass), replayed 4 times on m-g1 with engines
-//     alternating candidate/baseline/baseline/candidate (ABBA).
+//     at x4 -> 60 s wall per pass) outside S1, replayed 4 times on m-g1 with
+//     engines alternating candidate/baseline/baseline/candidate (ABBA).
 export function computeSlices({
   bulkLines,
   interactiveLines,
@@ -254,10 +263,11 @@ export function computeSlices({
     return { kept, pruned };
   };
 
-  // S1: busiest slice-x1 window overlapping the bulk job.
+  // S1: busiest slice-x1 window contained entirely inside the bulk job span
+  // (or full span when shorter than winMs).
   if (sliceX1S > 0 && bulkEndMs > bulkStartMs) {
     const winMs = sliceX1S * 1000;
-    const pick = pickBusiestBulkOverlappingWindow({
+    const pick = pickBusiestWithinBulkSpan({
       interactiveLines,
       winMs,
       bulkStartMs,
@@ -337,9 +347,9 @@ export function computeSlices({
   }
 
   // G5_abba: busiest 4 x abbaPassS interactive window (at x4 = abbaPassS wall
-  // per pass), replayed 4 times on m-g1 with ABBA engine order. The same
-  // window is played on every pass so same-VM candidate-vs-baseline deltas
-  // carry zero inter-VM noise.
+  // per pass) outside S1, replayed 4 times on m-g1 with ABBA engine order.
+  // The same window is played on every pass so same-VM candidate-vs-baseline
+  // deltas carry zero inter-VM noise.
   if (sliceX4S > 0 && intEndMs > intStartMs && abbaPassS > 0) {
     const winMs = ABBA_PASSES * abbaPassS * 1000;
     const pick = pickBusiestExcludingWindow({
@@ -347,7 +357,7 @@ export function computeSlices({
       winMs,
       spanStartMs: intStartMs,
       spanEndMs: intEndMs + 1,
-      exclude: [],
+      exclude: slices.S1 ? [{ startMs: slices.S1.startMs, endMs: slices.S1.endMs }] : [],
     });
     if (pick) {
       const { kept, pruned } = sliceSummary(interactiveLines, pick.startMs, pick.endMs);
