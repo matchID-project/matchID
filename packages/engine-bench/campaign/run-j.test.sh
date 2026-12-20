@@ -991,23 +991,41 @@ else
 fi
 
 # ---- 7. Run M Fleet tests (REDESIGN.md lots 5, AMEND2.md, SURCH-NOTES.md) ----
-# M5a: builder slot dry-runs (m-build-es, m-build-cand, m-build-base)
+# M5a: builder slot dry-runs (m-build-es, m-build-cand, m-build-base) with VM-sized defaults (PRO2-L simulated)
 m5a_ok=1
-for spec in "m-build-es|es|m-es" "m-build-cand|surch-candidate|m-surch-30c85e8" "m-build-base|surch-baseline|m-surch-6f21b85"; do
-  IFS='|' read -r slot eng sub <<< "$spec"
+for spec in "m-build-es|es|m-es|heap=31744m" "m-build-cand|surch-candidate|m-surch-30c85e8|heap=n/a" "m-build-base|surch-baseline|m-surch-6f21b85|heap=n/a"; do
+  IFS='|' read -r slot eng sub expected_heap <<< "$spec"
   if ! BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m-$slot" BENCH_RUN="$W/run-m-$slot" \
+       M_HOST_CPUS=32 M_HOST_MEM_MIB=128000 \
        RUN_J_VARIANT=m M_SLOT="$slot" VM_SLOT="$slot" M_ROLE_MODE=build M_ENGINE="$eng" M_SNAP_SUBDIR="$sub" \
        bash "$B/run-j.sh" --dry-run > "$W/dry-$slot.log" 2>&1; then
     m5a_ok=0; break
   fi
   if ! grep -q "DRY m_build_one_engine: slot=$slot engine=$eng" "$W/dry-$slot.log" \
+     || ! grep -q "cpus=32 mem=115200m $expected_heap loader=7wx30x5000(maxB=12582912)" "$W/dry-$slot.log" \
      || ! grep -q "snap/$sub" "$W/dry-$slot.log" \
      || ! grep -q "snap/parts/$slot.json" "$W/dry-$slot.log"; then
     m5a_ok=0; break
   fi
 done
-[ "$m5a_ok" = 1 ] && ok "M5a: builder slot dry-runs (m-build-es, m-build-cand, m-build-base)" \
+[ "$m5a_ok" = 1 ] && ok "M5a: builder slot dry-runs (PRO2-L VM-sized: 32 CPU / 115200m / heap<=31g / 7wx30x5000)" \
   || fail "M5a: builder slot dry-run failed"
+
+# M5a2: builder sizing helper adapts to 16 vCPU (cd.yml ratio -> 14 conc) and 16 GiB VM (heap 8g)
+if BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m-16" BENCH_RUN="$W/run-m-16" \
+     M_HOST_CPUS=16 M_HOST_MEM_MIB=65536 \
+     RUN_J_VARIANT=m M_SLOT=m-build-es VM_SLOT=m-build-es M_ROLE_MODE=build M_ENGINE=es M_SNAP_SUBDIR=m-es \
+     bash "$B/run-j.sh" --dry-run > "$W/dry-m16.log" 2>&1 \
+   && grep -q "cpus=16 mem=57344m heap=31744m loader=3wx14x5000(maxB=12582912)" "$W/dry-m16.log" \
+   && BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m-4" BENCH_RUN="$W/run-m-4" \
+     M_HOST_CPUS=4 M_HOST_MEM_MIB=16384 \
+     RUN_J_VARIANT=m M_SLOT=m-build-es VM_SLOT=m-build-es M_ROLE_MODE=build M_ENGINE=es M_SNAP_SUBDIR=m-es \
+     bash "$B/run-j.sh" --dry-run > "$W/dry-m4.log" 2>&1 \
+   && grep -q "cpus=4 mem=12288m heap=8192m loader=1wx2x5000(maxB=12582912)" "$W/dry-m4.log"; then
+  ok "M5a2: builder sizing adapts to 16 vCPU/64 GiB and 4 vCPU/16 GiB (heap capped <= 31g)"
+else
+  fail "M5a2: builder sizing adaptation failed ($(cat "$W/dry-m16.log" "$W/dry-m4.log" 2>/dev/null | grep DRY || true))"
+fi
 
 # M5b: serving slot dry-runs (m-es, m-cand-a, m-cand-b, m-base) with prod caps 3.5 / 10g / 3g / stop_t=10
 m5b_ok=1

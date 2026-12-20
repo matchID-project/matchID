@@ -653,3 +653,134 @@ test('Run I : _bulk enrichi (_version, _seq_no, result, _shards) — seuls error
     await moteur.fermer();
   }
 });
+
+test('multi-worker mode ingests all docs concurrently and reports worker metadata', async () => {
+  const moteur = await demarrerMoteur({ latenceMs: 15 });
+  const dossier = dossierTemporaire('bulk-workers-');
+  try {
+    const corpus = ecrireCorpus(dossier, 400);
+    const out = join(dossier, 'bulk.json');
+    const run = await lancer([
+      '--url', moteur.url, '--index', 'deces', '--corpus', corpus,
+      '--docs', '25', '--concurrency', '8', '--workers', '4',
+      '--expect', '400', '--recreate', '--backoff-ms', '0,0,0', '--out', out,
+    ]);
+    assert.equal(run.status, 0, run.stderr || run.stdout);
+    const rapport = rapportDe(out);
+    assert.equal(rapport.ok, true);
+    assert.equal(rapport.docs, 400);
+    assert.equal(rapport.count.value, 400);
+    assert.equal(rapport.hard_failures, 0);
+    assert.equal(rapport.workers, 4);
+    assert.equal(rapport.loader_mode, 'parallel-workers');
+    assert.ok(rapport.max_in_flight >= 2, `expected parallel in-flight >= 2, got ${rapport.max_in_flight}`);
+    assert.equal(moteur.etat.docsAcceptes, 400);
+  } finally {
+    rmSync(dossier, { recursive: true, force: true });
+    await moteur.fermer();
+  }
+});
+
+test('max-bytes splits batches below the byte cap and restore-settings runs after bulk and before _refresh', async () => {
+  const taillesBulk = [];
+  const moteur = await demarrerMoteur({
+    bulk: (_etat, documents) => {
+      taillesBulk.push(documents);
+      return null;
+    },
+  });
+  const dossier = dossierTemporaire('bulk-restore-');
+  try {
+    const corpus = ecrireCorpus(dossier, 50);
+    const out = join(dossier, 'bulk.json');
+    const run = await lancer([
+      '--url', moteur.url, '--index', 'deces', '--corpus', corpus,
+      '--docs', '50', '--max-bytes', '800', '--concurrency', '2', '--workers', '2',
+      '--settings', '{"refresh_interval":"-1","number_of_replicas":0,"translog.durability":"async"}',
+      '--restore-settings', '{"refresh_interval":"30s","number_of_replicas":0,"translog.durability":"request"}',
+      '--expect', '50', '--recreate', '--backoff-ms', '0,0,0', '--out', out,
+    ]);
+    assert.equal(run.status, 0, run.stderr || run.stdout);
+    const rapport = rapportDe(out);
+    assert.equal(rapport.ok, true);
+    assert.ok(taillesBulk.length > 5, `expected byte-based splitting (>5 batches), got ${taillesBulk.length}`);
+    assert.equal(rapport.max_bytes_per_request, 800);
+    assert.deepEqual(rapport.load_settings, {
+      refresh_interval: '-1',
+      number_of_replicas: 0,
+      'translog.durability': 'async',
+    });
+    assert.deepEqual(rapport.restored_settings, {
+      refresh_interval: '30s',
+      number_of_replicas: 0,
+      'translog.durability': 'request',
+    });
+    const lastBulkIdx = moteur.etat.urls.map((u, i) => (u === 'POST /_bulk' ? i : -1)).reduce((a, b) => Math.max(a, b), -1);
+    const restoreIdx = moteur.etat.urls.indexOf('PUT /deces/_settings');
+    const refreshIdx = moteur.etat.urls.indexOf('POST /deces/_refresh');
+    assert.ok(restoreIdx > lastBulkIdx, `restore (${restoreIdx}) must run after last _bulk (${lastBulkIdx})`);
+    assert.ok(refreshIdx > restoreIdx, `_refresh (${refreshIdx}) must run after restore (${restoreIdx})`);
+  } finally {
+    rmSync(dossier, { recursive: true, force: true });
+    await moteur.fermer();
+  }
+});
+
+test('fast-path _id fallback still reads document.UID when action omits _id', async () => {
+  const moteur = await demarrerMoteur();
+  const dossier = dossierTemporaire('bulk-uid-');
+  try {
+    const corpus = join(dossier, 'uid.ndjson');
+    const lines = [
+      JSON.stringify({ index: { _index: 'deces' } }),
+      JSON.stringify({ UID: 'fallback_001', NOM: 'MARTIN' }),
+      JSON.stringify({ index: { _id: 'explicit_002', _index: 'deces' } }),
+      JSON.stringify({ UID: 'ignored_002', NOM: 'BERNARD' }),
+    ];
+    writeFileSync(corpus, `${lines.join('\n')}\n`);
+    const out = join(dossier, 'bulk.json');
+    const run = await lancer([
+      '--url', moteur.url, '--index', 'deces', '--corpus', corpus,
+      '--docs', '10', '--concurrency', '2', '--workers', '2',
+      '--expect', '2', '--recreate', '--backoff-ms', '0,0,0', '--out', out,
+    ]);
+    assert.equal(run.status, 0, run.stderr || run.stdout);
+    const ids = moteur.etat.actions.map((a) => a.index._id).sort();
+    assert.deepEqual(ids, ['explicit_002', 'fallback_001']);
+  } finally {
+    rmSync(dossier, { recursive: true, force: true });
+    await moteur.fermer();
+  }
+});
+
+test('restore-settings HTTP failure fails closed with non-zero exit', async () => {
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const send = (obj, status = 200) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(obj));
+    };
+    if (req.method === 'HEAD') return send({}, 404);
+    if (req.method === 'PUT' && url.pathname === '/deces') return send({ acknowledged: true });
+    if (req.method === 'PUT' && url.pathname === '/deces/_settings') return send({ error: 'boom' }, 500);
+    if (url.pathname === '/_bulk') return send({ took: 1, errors: false, items: [] });
+    return send({ ok: true });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const dossier = dossierTemporaire('bulk-restore-fail-');
+  try {
+    const corpus = ecrireCorpus(dossier, 5);
+    const out = join(dossier, 'bulk.json');
+    const run = await lancer([
+      '--url', `http://127.0.0.1:${server.address().port}`, '--index', 'deces', '--corpus', corpus,
+      '--docs', '5', '--concurrency', '1', '--restore-settings', '{"refresh_interval":"30s"}',
+      '--expect', '5', '--recreate', '--backoff-ms', '0,0,0', '--out', out,
+    ]);
+    assert.equal(run.status, 2);
+  } finally {
+    rmSync(dossier, { recursive: true, force: true });
+    await new Promise((r) => server.close(r));
+  }
+});

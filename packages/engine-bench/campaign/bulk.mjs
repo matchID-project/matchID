@@ -37,14 +37,16 @@
 
 import { createReadStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { createInterface } from 'node:readline';
 import { dirname, extname } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 
 const DEFAUTS = {
   index: 'deces',
   docs: 500,
   concurrency: 30,
+  workers: 1,
+  maxBytes: 0,
   retries: 3,
   backoffMs: '1000,2000,4000',
   timeoutS: 300,
@@ -58,9 +60,12 @@ function parseArgs(argv) {
     corpus: null,
     docs: DEFAUTS.docs,
     concurrency: DEFAUTS.concurrency,
+    workers: DEFAUTS.workers,
+    maxBytes: DEFAUTS.maxBytes,
     retries: DEFAUTS.retries,
     mapping: null,
     settings: DEFAUTS.settings,
+    restoreSettings: null,
     expect: null,
     out: null,
     recreate: false,
@@ -79,8 +84,11 @@ function parseArgs(argv) {
     else if (token === '--corpus') args.corpus = argv[++i];
     else if (token === '--docs') args.docs = Number(argv[++i]);
     else if (token === '--concurrency') args.concurrency = Number(argv[++i]);
+    else if (token === '--workers') args.workers = Number(argv[++i]);
+    else if (token === '--max-bytes') args.maxBytes = Number(argv[++i]);
     else if (token === '--mapping') args.mapping = argv[++i];
     else if (token === '--settings') args.settings = argv[++i];
+    else if (token === '--restore-settings') args.restoreSettings = argv[++i];
     else if (token === '--expect') args.expect = Number(argv[++i]);
     else if (token === '--out') args.out = argv[++i];
     else if (token === '--backoff-ms') args.backoffMs = argv[++i];
@@ -100,6 +108,14 @@ function parseArgs(argv) {
   if (!Number.isFinite(args.expect) || args.expect < 0) throw new Error('--expect est requis (nombre de documents attendu)');
   if (!Number.isInteger(args.docs) || args.docs < 1) throw new Error('--docs doit être un entier ≥ 1');
   if (!Number.isInteger(args.concurrency) || args.concurrency < 1) throw new Error('--concurrency doit être un entier ≥ 1');
+  if (!Number.isInteger(args.workers) || args.workers < 1) throw new Error('--workers doit être un entier ≥ 1');
+  if (!Number.isInteger(args.maxBytes) || args.maxBytes < 0) throw new Error('--max-bytes doit être un entier ≥ 0');
+  if (args.restoreSettings !== null) {
+    const parsedRestore = JSON.parse(args.restoreSettings);
+    if (!parsedRestore || typeof parsedRestore !== 'object' || Array.isArray(parsedRestore)) {
+      throw new Error('--restore-settings doit être un objet JSON');
+    }
+  }
   // Un nombre de rejeux non entier rendrait la boucle d'envoi muette : aucune
   // requête partie, aucun compte, un rapport à zéro qui passerait pour un succès.
   if (!Number.isInteger(args.retries) || args.retries < 0) throw new Error('--retries doit être un entier ≥ 0');
@@ -193,71 +209,121 @@ function ouvrirFlux(chemin) {
   const extension = extname(chemin).toLowerCase();
   const decompresseur = extension === '.zst' ? 'zstd' : extension === '.gz' ? 'gzip' : null;
   if (!decompresseur) {
-    return { lignes: createInterface({ input: createReadStream(chemin), crlfDelay: Infinity }), enfant: null };
+    return { flux: createReadStream(chemin, { highWaterMark: 1024 * 1024 }), enfant: null, erreur: () => '' };
   }
   const enfant = spawn(decompresseur, ['-dc', chemin], { stdio: ['ignore', 'pipe', 'pipe'] });
   let erreur = '';
+  let codeSortie = null;
+  const finEnfant = new Promise((resolve) => {
+    enfant.once('close', (code) => {
+      codeSortie = code;
+      resolve(code);
+    });
+  });
   enfant.stderr.on('data', (morceau) => {
     erreur += morceau;
   });
   enfant.on('error', (cause) => {
     erreur += String(cause.message || cause);
   });
-  const lignes = createInterface({ input: enfant.stdout, crlfDelay: Infinity });
-  return { lignes, enfant, erreur: () => erreur };
+  return { flux: enfant.stdout, enfant, erreur: () => erreur, finEnfant, codeSortie: () => codeSortie };
 }
 
 /**
- * Lit le corpus et rend des lots de `docs` paires (action, document), l'action
- * réécrite vers `_index` = index visé. Les lignes vides sont ignorées ; une
- * action sans `_id` prend celui du document (`UID`).
+ * Lit le corpus par blocs de `Buffer` (évite le surcoût `readline` sur 28,9 M
+ * de lignes) et rend des lots de `docs` paires (action, document), bornés aussi
+ * par `maxBytes` si > 0. L'action est réécrite vers `_index` = index visé.
+ * Quand l'action porte déjà `_id`, la ligne document n'est pas re-parsée.
  */
-export async function* lotsDuCorpus(chemin, { index, docs }) {
-  const { lignes, enfant, erreur } = ouvrirFlux(chemin);
+export async function* lotsDuCorpus(chemin, { index, docs, maxBytes = 0 }) {
+  const { flux, enfant, erreur, finEnfant, codeSortie } = ouvrirFlux(chemin);
+  const indexJson = JSON.stringify(index);
+  const enteteSansId = `{"index":{"_index":${indexJson}}}`;
+  const prefixeAvecId = `{"index":{"_index":${indexJson},"_id":`;
   let numero = 0;
   let action = null;
   let lot = [];
   let docsLot = 0;
+  let bytesLot = 0;
   let actions = 0;
   let documents = 0;
   let vides = 0;
+  let reste = '';
+
   const jeter = () => {
-    if (enfant) enfant.kill('SIGTERM');
-    lignes.close();
+    if (enfant && enfant.exitCode === null) enfant.kill('SIGTERM');
+    flux.destroy();
   };
-  try {
-    for await (const brute of lignes) {
-      const ligne = brute.trim();
-      if (ligne === '') {
-        vides += 1;
-        continue;
-      }
-      if (action === null) {
-        action = JSON.parse(ligne);
-        continue;
-      }
+
+  const traiterLigne = (brute) => {
+    const ligne = brute.trim();
+    if (ligne === '') {
+      vides += 1;
+      return null;
+    }
+    if (action === null) {
+      action = JSON.parse(ligne);
+      return null;
+    }
+    const operation = action.index || action.create || action;
+    let identifiant = operation._id;
+    if (identifiant === undefined) {
       const document = JSON.parse(ligne);
-      const operation = action.index || action.create || action;
-      const identifiant = operation._id ?? document.UID;
-      const entete = identifiant === undefined ? { index: { _index: index } } : { index: { _index: index, _id: identifiant } };
-      lot.push(JSON.stringify(entete), ligne);
-      docsLot += 1;
-      actions += 1;
-      documents += 1;
-      numero += 1;
-      action = null;
-      if (docsLot === docs) {
-        yield { ndjson: `${lot.join('\n')}\n`, docs: docsLot };
-        lot = [];
-        docsLot = 0;
+      identifiant = document.UID;
+    }
+    const entete = identifiant === undefined ? enteteSansId : `${prefixeAvecId}${JSON.stringify(identifiant)}}}`;
+    const paireBytes = Buffer.byteLength(entete, 'utf8') + Buffer.byteLength(ligne, 'utf8') + 2;
+    let aEmettre = null;
+    if (maxBytes > 0 && docsLot > 0 && bytesLot + paireBytes > maxBytes) {
+      aEmettre = { ndjson: `${lot.join('\n')}\n`, docs: docsLot, bytes: bytesLot };
+      lot = [];
+      docsLot = 0;
+      bytesLot = 0;
+    }
+    lot.push(entete, ligne);
+    docsLot += 1;
+    bytesLot += paireBytes;
+    actions += 1;
+    documents += 1;
+    numero += 1;
+    action = null;
+    if (docsLot === docs && aEmettre === null) {
+      aEmettre = { ndjson: `${lot.join('\n')}\n`, docs: docsLot, bytes: bytesLot };
+      lot = [];
+      docsLot = 0;
+      bytesLot = 0;
+    }
+    return aEmettre;
+  };
+
+  try {
+    flux.setEncoding('utf8');
+    for await (const morceau of flux) {
+      reste += morceau;
+      let debut = 0;
+      for (;;) {
+        const fin = reste.indexOf('\n', debut);
+        if (fin === -1) break;
+        const emettre = traiterLigne(reste.slice(debut, fin));
+        debut = fin + 1;
+        if (emettre) yield emettre;
       }
+      if (debut > 0) reste = reste.slice(debut);
+    }
+    if (reste.length > 0) {
+      const emettre = traiterLigne(reste);
+      if (emettre) yield emettre;
+      reste = '';
     }
     // Une action orpheline à la fin du flux n'est pas un document : elle est
     // signalée, jamais indexée en silence.
     const orpheline = action !== null;
-    if (docsLot > 0) yield { ndjson: `${lot.join('\n')}\n`, docs: docsLot, dernier: true };
-    if (enfant && enfant.exitCode !== null && enfant.exitCode !== 0) {
-      throw new Error(`${chemin} : décompression en échec (code ${enfant.exitCode}) ${(erreur() || '').slice(0, 300)}`);
+    if (docsLot > 0) yield { ndjson: `${lot.join('\n')}\n`, docs: docsLot, bytes: bytesLot, dernier: true };
+    if (enfant) {
+      const code = codeSortie() !== null ? codeSortie() : await finEnfant;
+      if (code !== null && code !== 0) {
+        throw new Error(`${chemin} : décompression en échec (code ${code}) ${(erreur() || '').slice(0, 300)}`);
+      }
     }
     yield { fin: true, actions, documents, vides, orpheline, paires: numero };
   } finally {
@@ -427,10 +493,123 @@ async function envoyer(args, lot, compteurs, latences, attenteListe) {
 }
 
 /**
+ * Exécute les requêtes `_bulk` via `workerCount` threads Node (`worker_threads`).
+ * Les créneaux d'envoi (`concurrency` au total) sont répartis sur les ouvriers ;
+ * le thread principal borne la file à `2 × concurrency` lots et agrège les
+ * compteurs et latences.
+ */
+async function envoyerAvecWorkers(args, workerCount, compteurs, latences, attenteListe) {
+  const selfPath = fileURLToPath(import.meta.url);
+  const workers = [];
+  const slotsLibres = [];
+  const attentesSlot = [];
+  let erreurWorker = null;
+  let enVol = 0;
+  let maxEnVol = 0;
+  let flux = null;
+
+  const wakeSlot = () => {
+    const f = attentesSlot.shift();
+    if (f) f();
+  };
+
+  for (let w = 0; w < workerCount; w += 1) {
+    const worker = new Worker(selfPath, {
+      workerData: {
+        mode: 'bulk-worker',
+        args: {
+          url: args.url,
+          retries: args.retries,
+          itemRetries: args.itemRetries,
+          timeoutS: args.timeoutS,
+          backoffMs: args.backoffMs,
+        },
+        attenteListe,
+      },
+    });
+    workers.push(worker);
+    worker.on('message', (msg) => {
+      if (msg.type === 'result') {
+        enVol -= 1;
+        compteurs.docs += msg.compteurs.docs;
+        compteurs.item_errors += msg.compteurs.item_errors;
+        compteurs.hard_failures += msg.compteurs.hard_failures;
+        compteurs.retries += msg.compteurs.retries;
+        compteurs.item_retries += msg.compteurs.item_retries;
+        compteurs.docs_perdus += msg.compteurs.docs_perdus;
+        for (const e of msg.compteurs.erreurs) {
+          if (compteurs.erreurs.length >= 20) break;
+          compteurs.erreurs.push(e);
+        }
+        for (const e of msg.compteurs.erreurs_items) {
+          if (compteurs.erreurs_items.length >= 20) break;
+          compteurs.erreurs_items.push(e);
+        }
+        for (const l of msg.latences) latences.push(l);
+        slotsLibres.push({ worker, slotId: msg.slotId });
+        wakeSlot();
+      }
+    });
+    worker.on('error', (err) => {
+      erreurWorker = err;
+      while (attentesSlot.length > 0) wakeSlot();
+    });
+    worker.on('exit', (code) => {
+      if (code !== 0 && !erreurWorker) {
+        erreurWorker = new Error(`worker bulk arrêté avec code ${code}`);
+        while (attentesSlot.length > 0) wakeSlot();
+      }
+    });
+  }
+
+  for (let s = 0; s < args.concurrency; s += 1) {
+    slotsLibres.push({ worker: workers[s % workerCount], slotId: s });
+  }
+
+  try {
+    for await (const element of lotsDuCorpus(args.corpus, { index: args.index, docs: args.docs, maxBytes: args.maxBytes })) {
+      if (erreurWorker) throw erreurWorker;
+      if (element.fin) {
+        flux = element;
+        break;
+      }
+      while (slotsLibres.length === 0) {
+        if (erreurWorker) throw erreurWorker;
+        await new Promise((resolve) => attentesSlot.push(resolve));
+      }
+      if (erreurWorker) throw erreurWorker;
+      const slot = slotsLibres.shift();
+      enVol += 1;
+      if (enVol > maxEnVol) maxEnVol = enVol;
+      slot.worker.postMessage({ type: 'batch', slotId: slot.slotId, lot: element });
+    }
+    while (slotsLibres.length < args.concurrency) {
+      if (erreurWorker) throw erreurWorker;
+      await new Promise((resolve) => attentesSlot.push(resolve));
+    }
+    if (erreurWorker) throw erreurWorker;
+  } finally {
+    await Promise.all(
+      workers.map(async (worker) => {
+        try {
+          worker.postMessage({ type: 'stop' });
+        } catch {
+          // ignore if already exited
+        }
+        await worker.terminate();
+      }),
+    );
+  }
+  return { flux, maxEnVol };
+}
+
+/**
  * Ingestion complète : préparation de l'index, flux borné par `2 × concurrency`,
- * `_refresh`, contrôle de `_count`.
+ * restauration optionnelle des réglages d'index, `_refresh`, contrôle de `_count`.
  */
 export async function ingerer(args) {
+  const effectiveWorkers = Math.min(args.workers || 1, args.concurrency);
+  const loadSettingsRequested = JSON.parse(args.settings || '{}');
   const rapport = {
     schema: 'bench.bulk.v1',
     generated_at: new Date().toISOString(),
@@ -439,80 +618,109 @@ export async function ingerer(args) {
     corpus: args.corpus,
     docs_per_request: args.docs,
     concurrency: args.concurrency,
+    workers: effectiveWorkers,
+    max_bytes_per_request: args.maxBytes > 0 ? args.maxBytes : null,
     // Déclaré, jamais deviné : P4 exige `sequential` (un seul moteur à la fois).
     ingest_mode: args.ingestOrder,
+    loader_mode: effectiveWorkers > 1 ? 'parallel-workers' : 'single-thread',
     retries_max: args.retries,
     item_retries_max: args.itemRetries,
     expect: args.expect,
-    profile: 'production: 30 in-flight _bulk x 500 docs (dataprep-monthly.yml:36-43)',
+    profile: `bulk: ${args.concurrency} in-flight x ${args.docs} docs, ${effectiveWorkers} worker(s)${args.maxBytes > 0 ? `, max ${args.maxBytes} B/req` : ''}`,
+    load_settings: loadSettingsRequested,
+    restored_settings: null,
+    restore_settings_s: null,
   };
   await preparerIndex(args, rapport);
 
   const compteurs = { docs: 0, item_errors: 0, hard_failures: 0, retries: 0, item_retries: 0, docs_perdus: 0, erreurs: [], erreurs_items: [] };
   const latences = [];
   const attenteListe = attentes(args.backoffMs, args.retries);
-  const file = [];
-  const attentesFile = [];
-  let place = null;
-  let finFlux = false;
-  let enVol = 0;
   let maxEnVol = 0;
   let flux = null;
 
-  const reveiller = () => {
-    const liste = attentesFile.splice(0, attentesFile.length);
-    for (const fini of liste) fini();
-  };
-
   const demarre = Date.now();
-  // Producteur : suspend la lecture du flux quand la file atteint 2 × ouvriers.
-  const produire = (async () => {
-    for await (const element of lotsDuCorpus(args.corpus, { index: args.index, docs: args.docs })) {
-      if (element.fin) {
-        flux = element;
-        break;
+  if (effectiveWorkers > 1) {
+    const res = await envoyerAvecWorkers(args, effectiveWorkers, compteurs, latences, attenteListe);
+    flux = res.flux;
+    maxEnVol = res.maxEnVol;
+  } else {
+    const file = [];
+    const attentesFile = [];
+    let place = null;
+    let finFlux = false;
+    let enVol = 0;
+
+    const reveiller = () => {
+      const liste = attentesFile.splice(0, attentesFile.length);
+      for (const fini of liste) fini();
+    };
+
+    // Producteur : suspend la lecture du flux quand la file atteint 2 × ouvriers.
+    const produire = (async () => {
+      for await (const element of lotsDuCorpus(args.corpus, { index: args.index, docs: args.docs, maxBytes: args.maxBytes })) {
+        if (element.fin) {
+          flux = element;
+          break;
+        }
+        while (file.length >= 2 * args.concurrency) {
+          await new Promise((fini) => {
+            place = fini;
+          });
+        }
+        file.push(element);
+        reveiller();
       }
-      while (file.length >= 2 * args.concurrency) {
-        await new Promise((fini) => {
-          place = fini;
-        });
-      }
-      file.push(element);
+    })().catch((cause) => {
+      flux = { erreur: String(cause.message || cause) };
+    }).finally(() => {
+      finFlux = true;
       reveiller();
-    }
-  })().catch((cause) => {
-    flux = { erreur: String(cause.message || cause) };
-  }).finally(() => {
-    finFlux = true;
-    reveiller();
-  });
+    });
 
-  const ouvrier = async () => {
-    for (;;) {
-      while (file.length === 0) {
-        if (finFlux) return;
-        await new Promise((fini) => attentesFile.push(fini));
+    const ouvrier = async () => {
+      for (;;) {
+        while (file.length === 0) {
+          if (finFlux) return;
+          await new Promise((fini) => attentesFile.push(fini));
+        }
+        const lot = file.shift();
+        if (place) {
+          const fini = place;
+          place = null;
+          fini();
+        }
+        enVol += 1;
+        if (enVol > maxEnVol) maxEnVol = enVol;
+        try {
+          await envoyer(args, lot, compteurs, latences, attenteListe);
+        } finally {
+          enVol -= 1;
+        }
       }
-      const lot = file.shift();
-      if (place) {
-        const fini = place;
-        place = null;
-        fini();
-      }
-      enVol += 1;
-      if (enVol > maxEnVol) maxEnVol = enVol;
-      try {
-        await envoyer(args, lot, compteurs, latences, attenteListe);
-      } finally {
-        enVol -= 1;
-      }
-    }
-  };
+    };
 
-  await Promise.all([produire, ...Array.from({ length: args.concurrency }, ouvrier)]);
-  if (flux && flux.erreur) throw new Error(`lecture du corpus : ${flux.erreur}`);
+    await Promise.all([produire, ...Array.from({ length: args.concurrency }, ouvrier)]);
+    if (flux && flux.erreur) throw new Error(`lecture du corpus : ${flux.erreur}`);
+  }
 
   const indexationS = Math.round((Date.now() - demarre) / 100) / 10;
+
+  if (args.restoreSettings !== null) {
+    const restoreObj = JSON.parse(args.restoreSettings);
+    const tRestore = Date.now();
+    const restoreResp = await http(`${args.url}/${args.index}/_settings`, {
+      method: 'PUT',
+      timeoutS: args.timeoutS,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ index: restoreObj }),
+    });
+    if (!restoreResp.ok) {
+      throw new Error(`restauration des réglages sur ${args.index} impossible (${restoreResp.status}) : ${restoreResp.texte.slice(0, 300)}`);
+    }
+    rapport.restored_settings = restoreObj;
+    rapport.restore_settings_s = Math.round((Date.now() - tRestore) / 100) / 10;
+  }
 
   const lireCompte = async () => {
     const reponse = await http(`${args.url}/${args.index}/_count`, { method: 'GET', timeoutS: args.timeoutS });
@@ -653,7 +861,8 @@ async function main() {
     console.error(`bulk.mjs : ${cause.message}`);
     console.error(
       'usage : node bulk.mjs --url <url> --index <nom> --corpus <fichier[.zst|.gz]> --expect <N> --recreate|--reuse --out <rapport.json>' +
-        ' [--docs 500] [--concurrency 30] [--mapping <mapping.json>] [--settings <json>] [--retries 3] [--item-retries 3]' +
+        ' [--docs 500] [--concurrency 30] [--workers 1] [--max-bytes 0] [--mapping <mapping.json>] [--settings <json>]' +
+        ' [--restore-settings <json>] [--retries 3] [--item-retries 3]' +
         ' [--ingest-order sequential|concurrent] [--count-poll-max-s 60] [--count-poll-ms 1000] [--backoff-ms 1000,2000,4000]',
     );
     process.exit(2);
@@ -666,11 +875,33 @@ async function main() {
     process.exit(2);
   }
   console.error(
-    `bulk.mjs : ${rapport.docs} docs en ${rapport.wall_s} s (${rapport.docs_per_s} docs/s), ` +
+    `bulk.mjs : ${rapport.docs} docs en ${rapport.wall_s} s (${rapport.docs_per_s} docs/s, ${rapport.workers}w x ${rapport.concurrency} x ${rapport.docs_per_request}), ` +
       `${rapport.item_errors} item_errors, ${rapport.hard_failures} échecs durs, ${rapport.retries} rejeux, ` +
       `max in flight ${rapport.max_in_flight}, _count ${rapport.count.value}/${rapport.count.expected} — ${rapport.reason}`,
   );
   process.exit(rapport.ok ? 0 : 1);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+if (!isMainThread && workerData?.mode === 'bulk-worker') {
+  const { args: workerArgs, attenteListe } = workerData;
+  parentPort.on('message', (msg) => {
+    if (msg.type === 'stop') {
+      parentPort.close();
+      return;
+    }
+    if (msg.type === 'batch') {
+      const c = { docs: 0, item_errors: 0, hard_failures: 0, retries: 0, item_retries: 0, docs_perdus: 0, erreurs: [], erreurs_items: [] };
+      const l = [];
+      envoyer(workerArgs, msg.lot, c, l, attenteListe)
+        .then(() => parentPort.postMessage({ type: 'result', slotId: msg.slotId, compteurs: c, latences: l }))
+        .catch((err) => {
+          c.hard_failures += 1;
+          c.docs_perdus += msg.lot.docs;
+          c.erreurs.push({ docs: msg.lot.docs, essais: 1, cause: String(err.message || err).slice(0, 200) });
+          parentPort.postMessage({ type: 'result', slotId: msg.slotId, compteurs: c, latences: l });
+        });
+    }
+  });
+} else if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main();
+}
