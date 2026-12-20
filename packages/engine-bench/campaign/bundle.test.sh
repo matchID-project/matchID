@@ -836,7 +836,7 @@ if (
   SURCH_BASELINE_CONFIG=sha256:5c3b6dd37e3cba187fd2c6a72d45213244dea1e9176655d0fc3228ece1bd11de
   log() { :; }; die() { echo "die: $*" >&2; exit 1; }
   sha() { sha256sum "$1" | cut -d' ' -f1; }
-  eval "$(awk '/^check_user_data_no_key\(\) \{/,/^\}/; /^m_fleet_slot_specs\(\) \{/,/^\}/; /^write_m_fleet_user_data\(\) \{/,/^\}/; /^write_m_fleet_collector\(\) \{/,/^\}/' "$BUNDLE_SH")"
+  eval "$(awk '/^check_user_data_no_key\(\) \{/,/^\}/; /^m_fleet_workload_seconds\(\) \{/,/^\}/; /^m_fleet_slot_budget\(\) \{/,/^\}/; /^m_fleet_budget_check\(\) \{/,/^\}/; /^m_fleet_slot_specs\(\) \{/,/^\}/; /^write_m_fleet_user_data\(\) \{/,/^\}/; /^write_m_fleet_collector\(\) \{/,/^\}/' "$BUNDLE_SH")"
   write_m_fleet_user_data aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   write_m_fleet_collector
   for s in m-build-es m-build-cand m-build-base m-es m-cand-a m-cand-b m-base m-g1; do
@@ -848,11 +848,20 @@ if (
   for s in m-build-es m-build-cand m-build-base; do
     grep -q '^export VM_NEEDS_CORPUS_ZST=1$' "$BUNDLE/user-data-$s.sh"
     grep -q '^export RUN_MAX_S=3600$' "$BUNDLE/user-data-$s.sh"
+    grep -q '^export C_BOOT_MARGIN_S=600$' "$BUNDLE/user-data-$s.sh"
+    grep -q '^export J_PACK_RESERVE_S=600$' "$BUNDLE/user-data-$s.sh"
   done
   for s in m-es m-cand-a m-cand-b m-base m-g1; do
     grep -q '^export VM_NEEDS_CORPUS_ZST=0$' "$BUNDLE/user-data-$s.sh"
     grep -q '^export RUN_MAX_S=2400$' "$BUNDLE/user-data-$s.sh"
+    grep -q '^export C_BOOT_MARGIN_S=300$' "$BUNDLE/user-data-$s.sh"
+    grep -q '^export J_PACK_RESERVE_S=300$' "$BUNDLE/user-data-$s.sh"
   done
+  grep -q '^export M_WARMUP_S=60$' "$BUNDLE/user-data-m-es.sh"
+  grep -q '^export M_S1_S=300$' "$BUNDLE/user-data-m-es.sh"
+  grep -q '^export M_S2_S=600$' "$BUNDLE/user-data-m-es.sh"
+  grep -q '^export M_R1B_S=630$' "$BUNDLE/user-data-m-g1.sh"
+  grep -q '^export M_ABBA_S=300$' "$BUNDLE/user-data-m-g1.sh"
   grep -q '^export VM_ENGINE_FILTER=es$' "$BUNDLE/user-data-m-es.sh"
   grep -q '^export VM_ENGINE_FILTER=surch-candidate$' "$BUNDLE/user-data-m-cand-a.sh"
   grep -q '^export VM_ENGINE_FILTER=surch-baseline$' "$BUNDLE/user-data-m-base.sh"
@@ -861,15 +870,25 @@ if (
     .schema == "campaign-v1/collector-m-fleet" and
     .interval_s == 15 and
     .run_max_s == 2400 and
+    .budget.serve_boot_margin_s == 300 and
+    .budget.serve_pack_reserve_s == 300 and
+    .budget.serve_margin_s == 300 and
     .stages["0"].flavor == "PRO2-L" and
     (.stages["0"].slots == ["m-build-es","m-build-cand","m-build-base"]) and
     .stages["1"].flavor == "BASIC3-X4C-16G" and
     (.stages["1"].slots == ["m-es","m-cand-a","m-cand-b","m-base","m-g1"]) and
     .serving_caps.cpus == 3.5 and .serving_caps.memory == "10g" and .serving_caps.es_heap == "3g" and
-    (.slots | length == 8 and all((.user_data_sha256 | length) == 64))
+    (.slots | length == 8 and all((.user_data_sha256 | length) == 64 and .budget.usable_replay_s >= .budget.required_replay_s and .budget.surplus_s >= 0))
   ' "$BUNDLE/collector-m-fleet.json" >/dev/null
+  # F4 fail-fast checks: insufficient RUN_MAX, oversized workload plan, old 1200/900 margins, low build RUN_MAX
+  ! (RUN_MAX_M=1800 m_fleet_budget_check) 2>/dev/null
+  ! (RUN_MAX_M=2400 M_S2_S=900 m_fleet_budget_check) 2>/dev/null
+  ! (RUN_MAX_M=2400 M_SERVE_BOOT_MARGIN_S=1200 M_SERVE_PACK_RESERVE_S=900 m_fleet_budget_check) 2>/dev/null
+  ! (RUN_MAX_BUILD_M=2000 m_fleet_budget_check) 2>/dev/null
+  # Raising RUN_MAX_M resolves an oversized S2 plan
+  (RUN_MAX_M=3000 M_S2_S=900 m_fleet_budget_check)
 ) > "$W/m-fleet.log" 2>&1; then
-  ok "Run M Fleet (lot 4): all 8 user-data-m-*.sh generated, scanned (no 64-hex leak), corpus/filter/RUN_MAX=2400 and collector-m-fleet.json verified"
+  ok "Run M Fleet (lot 4 + F4): all 8 user-data-m-*.sh generated, scanned, explicit budgets exported, collector-m-fleet.json and fail-fast budget checks verified"
 else
   fail "Run M Fleet (lot 4) failed ($(cat "$W/m-fleet.log"))"
 fi

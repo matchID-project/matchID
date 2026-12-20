@@ -346,7 +346,7 @@ maybe_decompress_ndjson() {
 
 run_local_report() {
   [ "$STAGE" = 1 ] || return 0
-  local es_f cand_f cand_b_f base_f g1_es g1_cand g1_base abba_cand abba_base
+  local es_f cand_f cand_b_f base_f g1_es g1_cand g1_base abba_cand abba_base abba_base_2 abba_cand_2
   local tmp_dir="$OUT/.report-tmp"
   rm -rf "$tmp_dir"
   es_f=$(find_slot_file m-es 'per-req-hashes.ndjson.zst' || find_slot_file m-es 'per-req-hashes.ndjson' || find_slot_file m-es 'es.ndjson' || true)
@@ -358,10 +358,21 @@ run_local_report() {
   g1_base=$(find_slot_file m-g1 'per-req-hashes-g1-surch-baseline.ndjson.zst' || true)
   abba_cand=$(find_slot_file m-g1 'per-req-hashes-abba-p1-surch-candidate.ndjson.zst' || true)
   abba_base=$(find_slot_file m-g1 'per-req-hashes-abba-p2-surch-baseline.ndjson.zst' || true)
+  abba_base_2=$(find_slot_file m-g1 'per-req-hashes-abba-p3-surch-baseline.ndjson.zst' || true)
+  abba_cand_2=$(find_slot_file m-g1 'per-req-hashes-abba-p4-surch-candidate.ndjson.zst' || true)
 
   if [ -z "$es_f" ] || [ -z "$cand_f" ]; then
     log "local replay-report skipped: missing required es or cand-a hash records"
     return 1
+  fi
+
+  local abba_count=0
+  [ -n "$abba_cand" ] && abba_count=$(( abba_count + 1 ))
+  [ -n "$abba_base" ] && abba_count=$(( abba_count + 1 ))
+  [ -n "$abba_base_2" ] && abba_count=$(( abba_count + 1 ))
+  [ -n "$abba_cand_2" ] && abba_count=$(( abba_count + 1 ))
+  if [ "$abba_count" -gt 0 ] && [ "$abba_count" -lt 4 ]; then
+    log "WARNING: incomplete ABBA set collected from m-g1 ($abba_count/4 passes)"
   fi
 
   es_f=$(maybe_decompress_ndjson "$es_f" "$tmp_dir" es)
@@ -373,6 +384,8 @@ run_local_report() {
   g1_base=$(maybe_decompress_ndjson "$g1_base" "$tmp_dir" g1-baseline)
   abba_cand=$(maybe_decompress_ndjson "$abba_cand" "$tmp_dir" abba-candidate)
   abba_base=$(maybe_decompress_ndjson "$abba_base" "$tmp_dir" abba-baseline)
+  abba_base_2=$(maybe_decompress_ndjson "$abba_base_2" "$tmp_dir" abba-baseline-2)
+  abba_cand_2=$(maybe_decompress_ndjson "$abba_cand_2" "$tmp_dir" abba-candidate-2)
 
   local -a rep_args=(
     --es "$es_f"
@@ -387,6 +400,8 @@ run_local_report() {
   [ -n "$g1_base" ] && rep_args+=(--g1-baseline "$g1_base")
   [ -n "$abba_cand" ] && rep_args+=(--abba-candidate "$abba_cand")
   [ -n "$abba_base" ] && rep_args+=(--abba-baseline "$abba_base")
+  [ -n "$abba_base_2" ] && rep_args+=(--abba-baseline-2 "$abba_base_2")
+  [ -n "$abba_cand_2" ] && rep_args+=(--abba-candidate-2 "$abba_cand_2")
   [ -n "$META_FILE" ] && [ -s "$META_FILE" ] && rep_args+=(--meta "$META_FILE")
   [ -n "$INDEXING_DIR" ] && [ -d "$INDEXING_DIR" ] && rep_args+=(--indexing-dir "$INDEXING_DIR")
 

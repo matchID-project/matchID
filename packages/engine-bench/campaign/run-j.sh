@@ -90,14 +90,16 @@ M_WORK_DEV_INO=
 T_INGEST=${J_INGEST_TIMEOUT_S:-3600}
 J_PARITY_BUDGET_S=${J_PARITY_BUDGET_S:-900}
 J_REQUEST_TIMEOUT_MS=${J_REQUEST_TIMEOUT_MS:-30000}
-J_PACK_RESERVE_S=${J_PACK_RESERVE_S:-900}
 if [ "$RUN_J_VARIANT" = m ]; then
+  # Run M fleet default pack reserve (5 min vs 1 min nominal clean/upload); builders override via user-data.
+  J_PACK_RESERVE_S=${J_PACK_RESERVE_S:-300}
   # Prod serving caps (deploy/k8s/overlays/prod/elasticsearch.prod.yaml:44-57, AMEND.md)
   J_P1_CPUS=${J_P1_CPUS:-3.5}
   J_P1_MEM=${J_P1_MEM:-10g}
   J_P1_ES_HEAP=${J_P1_ES_HEAP:-3g}
   STOP_ENGINE_TIMEOUT_S=${STOP_ENGINE_TIMEOUT_S:-10}
 else
+  J_PACK_RESERVE_S=${J_PACK_RESERVE_S:-900}
   J_P1_CPUS=${J_P1_CPUS:-2.5}
   J_P1_MEM=${J_P1_MEM:-8g}
   J_P1_ES_HEAP=${J_P1_ES_HEAP:-4g}
@@ -986,7 +988,7 @@ m_sync_post_ready() {
 
 m_sync_wait_go() {
   local slot=$1
-  local first_ready_ts now deadline go_file=${M_TMP_ROOT:-$RUN}/.go.json start_epoch wait_s
+  local first_ready_ts now deadline go_file=${M_TMP_ROOT:-$RUN}/.go.json start_epoch wait_s slot_allowed
   first_ready_ts=$(date -u +%s)
   deadline=$(( first_ready_ts + M_SYNC_WAIT_MAX_S ))
   log "waiting for sync/GO.json (max ${M_SYNC_WAIT_MAX_S}s, poll ${M_SYNC_POLL_S}s)"
@@ -996,9 +998,16 @@ m_sync_wait_go() {
     fi
     if m_sync_get "sync/GO.json" "$go_file"; then
       start_epoch=$(jq -er '.startEpoch | select(type == "number" and . > 0) | floor' "$go_file" 2>/dev/null || echo 0)
-      rm -f -- "$go_file"
       if [ "$start_epoch" -gt 0 ]; then
-        log "GO.json received: startEpoch=$start_epoch"
+        slot_allowed=$(jq -r --arg s "$slot" 'if (.slots | type == "array") and (.slots | index($s) != null) then "yes" else "no" end' "$go_file" 2>/dev/null || echo "no")
+        rm -f -- "$go_file"
+        if [ "$slot_allowed" != "yes" ]; then
+          REASON="slot $slot excluded from GO.json"
+          J_MARKER=PARTIAL
+          log "REFUSED: $REASON"
+          return 2
+        fi
+        log "GO.json received: startEpoch=$start_epoch slot=$slot"
         while :; do
           now=$(date -u +%s)
           [ "$now" -ge "$start_epoch" ] && return 0
@@ -1008,6 +1017,7 @@ m_sync_wait_go() {
           sleep "$wait_s"
         done
       fi
+      rm -f -- "$go_file"
     fi
     now=$(date -u +%s)
     if [ "$now" -ge "$deadline" ]; then
@@ -1028,7 +1038,7 @@ m_start_abort_watcher() {
       sleep "$M_ABORT_POLL_S"
       kill -0 "$target_pid" 2>/dev/null || exit 0
       if m_sync_check_abort >/dev/null 2>&1; then
-        printf '%s\n' "abort" > "$RUN/.m-aborted"
+        printf '%s\n' "${REASON:-abort: conductor abort}" > "$RUN/.m-aborted"
         kill -TERM "$target_pid" 2>/dev/null || true
         exit 0
       fi
@@ -1042,6 +1052,63 @@ m_stop_abort_watcher() {
     kill "$M_ABORT_WATCH_PID" 2>/dev/null || true
     wait "$M_ABORT_WATCH_PID" 2>/dev/null || true
     M_ABORT_WATCH_PID=
+  fi
+}
+
+# Run replay-run.mjs under the ABORT.json watcher.
+# Returns: 0 success, 1 replay failure, 2 aborted via sync/ABORT.json.
+m_run_replay_with_abort() {
+  local rr_pid rc=0 aborted_reason
+  rm -f -- "$RUN/.m-aborted"
+  node "$J_DIR/replay-run.mjs" "$@" &
+  rr_pid=$!
+  m_start_abort_watcher "$rr_pid"
+  wait "$rr_pid" || rc=$?
+  m_stop_abort_watcher
+  if [ -f "$RUN/.m-aborted" ]; then
+    aborted_reason=$(cat "$RUN/.m-aborted" 2>/dev/null || true)
+    rm -f -- "$RUN/.m-aborted"
+    REASON=${aborted_reason:-abort: conductor abort}
+    J_MARKER=PARTIAL
+    return 2
+  fi
+  [ "$rc" -eq 0 ] && return 0
+  J_MARKER=PARTIAL
+  return 1
+}
+
+m_workload_plan_seconds() {
+  local wl_csv=$1 total=0 w
+  IFS=',' read -ra _wls <<< "$wl_csv"
+  for w in "${_wls[@]}"; do
+    case "$w" in
+      warmup) total=$(( total + ${M_WARMUP_S:-60} )) ;;
+      S1) total=$(( total + ${M_S1_S:-300} )) ;;
+      S2) total=$(( total + ${M_S2_S:-600} )) ;;
+      R1b) total=$(( total + ${M_R1B_S:-630} )) ;;
+      G5_abba) total=$(( total + ${M_ABBA_S:-300} )) ;;
+      "") ;;
+    esac
+  done
+  printf '%s\n' "$total"
+}
+
+m_check_serving_budget() {
+  local slot=$1 wl_csv=$2 restore_s=${3:-0}
+  local now usable_left_s workload_s required_s
+  workload_s=$(m_workload_plan_seconds "$wl_csv")
+  required_s=$(( workload_s + restore_s ))
+  if [[ "${RUN_DEADLINE_EPOCH:-}" =~ ^[0-9]+$ ]] && [ "$RUN_DEADLINE_EPOCH" -gt 0 ]; then
+    now=$(date -u +%s)
+    usable_left_s=$(( RUN_DEADLINE_EPOCH - now - ${J_PACK_RESERVE_S:-300} ))
+    log "budget preflight [$slot]: usable_left=${usable_left_s}s (deadline=$RUN_DEADLINE_EPOCH pack_reserve=${J_PACK_RESERVE_S:-300}s) required=${required_s}s (restore=${restore_s}s workloads=${wl_csv}:${workload_s}s)"
+    if [ "$usable_left_s" -lt "$required_s" ]; then
+      REASON="insufficient serving budget for $slot: usable=${usable_left_s}s < required=${required_s}s (pack_reserve=${J_PACK_RESERVE_S:-300}s)"
+      J_MARKER=PARTIAL
+      die "$REASON"
+    fi
+  else
+    log "budget preflight [$slot]: RUN_DEADLINE_EPOCH unset; plan required=${required_s}s (restore=${restore_s}s workloads=${wl_csv}:${workload_s}s pack_reserve=${J_PACK_RESERVE_S:-300}s)"
   fi
 }
 
@@ -1403,10 +1470,11 @@ m_serve_slot() {
   esac
   phase "serve-$slot"
   if [ "$DRY" = "1" ]; then
-    log "DRY m_serve_slot: slot=$slot engine=$label source=${M_SOURCE:-snapshot} sync_barrier=${M_SYNC_BARRIER:-0} caps=(cpus=$J_P1_CPUS mem=$J_P1_MEM es_heap=$J_P1_ES_HEAP stop_t=$STOP_ENGINE_TIMEOUT_S) workloads=$REPLAY_WORKLOADS"
+    log "DRY m_serve_slot: slot=$slot engine=$label source=${M_SOURCE:-snapshot} sync_barrier=${M_SYNC_BARRIER:-0} caps=(cpus=$J_P1_CPUS mem=$J_P1_MEM es_heap=$J_P1_ES_HEAP stop_t=$STOP_ENGINE_TIMEOUT_S) pack_reserve_s=$J_PACK_RESERVE_S workloads=$REPLAY_WORKLOADS"
     return 0
   fi
 
+  m_check_serving_budget "$slot" "$REPLAY_WORKLOADS" "${M_SERVE_RESTORE_S:-150}"
   m_init_tmpfs
   m_fetch_and_open
   stop_all_engines
@@ -1433,23 +1501,19 @@ m_serve_slot() {
   fi
 
   if [ "$status" = ready ]; then
-    local cg_dir
+    local cg_dir rr_rc=0
     cg_dir=$(g_cgroup "$name") || cg_dir=
     local -a rr_args=(--pack "$M_PACK_DIR" --engine "$label" --url "$url"
       --out "$out_ndjson" --workloads "$REPLAY_WORKLOADS"
       --timeout-ms "$J_REQUEST_TIMEOUT_MS" --parity-salt-file "$M_SALT_FILE")
     [ -n "$cg_dir" ] && rr_args+=(--cgroup "$cg_dir")
     rr_args+=(--container "$name")
-    rm -f "$RUN/.m-aborted"
-    node "$J_DIR/replay-run.mjs" "${rr_args[@]}" &
-    local rr_pid=$!
-    m_start_abort_watcher "$rr_pid"
-    if ! wait "$rr_pid"; then
+    m_run_replay_with_abort "${rr_args[@]}" || rr_rc=$?
+    if [ "$rr_rc" -eq 2 ]; then
+      status=aborted
+    elif [ "$rr_rc" -ne 0 ]; then
       status=partial
-      J_MARKER=PARTIAL
     fi
-    m_stop_abort_watcher
-    [ -f "$RUN/.m-aborted" ] && { status=aborted; J_MARKER=PARTIAL; rm -f "$RUN/.m-aborted"; }
     m_export_hashes_zst "$out_ndjson" "$OUT/per-req-hashes.ndjson.zst"
   fi
 
@@ -1474,16 +1538,22 @@ m_g1_slot() {
   local slot=${M_SLOT:-m-g1}
   phase "g1-$slot"
   if [ "$DRY" = "1" ]; then
-    log "DRY m_g1_slot: slot=$slot R1b (es, surch-candidate, surch-baseline sequentially, docker stop -t $STOP_ENGINE_TIMEOUT_S) + G5_abba (both surch containers kept running, SURCH-NOTES P2, no docker stop between passes)"
+    log "DRY m_g1_slot: slot=$slot R1b (es, surch-candidate, surch-baseline sequentially, docker stop -t $STOP_ENGINE_TIMEOUT_S) + G5_abba (both surch containers kept running, SURCH-NOTES P2, no docker stop between passes) pack_reserve_s=$J_PACK_RESERVE_S abort_poll_s=$M_ABORT_POLL_S"
     return 0
   fi
 
+  m_check_serving_budget "$slot" "${REPLAY_WORKLOADS:-R1b,G5_abba}" "${M_G1_RESTORE_S:-390}"
   m_init_tmpfs
   m_fetch_and_open
 
   # 1. R1b full: one engine active at a time, isolated cgroup, zero inter-VM noise
-  local label kind img status cg_dir cg_json restarts out_ndjson
+  local label kind img status cg_dir cg_json restarts out_ndjson aborted=0 rr_rc=0
   for spec in "es|es|" "surch-candidate|surch|" "surch-baseline|surch|$SURCH_BASELINE_IMAGE"; do
+    if [ "$aborted" = 1 ] || m_sync_check_abort; then
+      aborted=1
+      J_MARKER=PARTIAL
+      break
+    fi
     IFS='|' read -r label kind img <<< "$spec"
     phase "g1-r1b-$label"
     stop_all_engines
@@ -1493,14 +1563,25 @@ m_g1_slot() {
     m_start_serving_engine "$label" "$kind" "$img"
     status=$M_LAST_STATUS
     out_ndjson=$M_WORK_DIR/g1-$label.ndjson
-    if [ "$status" = ready ]; then
+    if m_sync_check_abort; then
+      status=aborted
+      aborted=1
+      J_MARKER=PARTIAL
+    elif [ "$status" = ready ]; then
       cg_dir=$(g_cgroup "$M_LAST_NAME") || cg_dir=
       local -a rr_args=(--pack "$M_PACK_DIR" --engine "$label" --url "$M_LAST_URL"
         --out "$out_ndjson" --workloads R1b --timeout-ms "$J_REQUEST_TIMEOUT_MS"
         --parity-salt-file "$M_SALT_FILE")
       [ -n "$cg_dir" ] && rr_args+=(--cgroup "$cg_dir")
       rr_args+=(--container "$M_LAST_NAME")
-      node "$J_DIR/replay-run.mjs" "${rr_args[@]}" || { status=partial; J_MARKER=PARTIAL; }
+      rr_rc=0
+      m_run_replay_with_abort "${rr_args[@]}" || rr_rc=$?
+      if [ "$rr_rc" -eq 2 ]; then
+        status=aborted
+        aborted=1
+      elif [ "$rr_rc" -ne 0 ]; then
+        status=partial
+      fi
       m_export_hashes_zst "$out_ndjson" "$OUT/per-req-hashes-g1-$label.ndjson.zst"
     else
       J_MARKER=PARTIAL
@@ -1514,7 +1595,14 @@ m_g1_slot() {
       > "$OUT/m-caps-g1-$label.json"
     stop_engine "$M_LAST_NAME"
     if [ "$kind" = es ]; then es_cleanup_s3_keystore; fi
+    [ "$aborted" = 1 ] && break
   done
+
+  if [ "$aborted" = 1 ] || m_sync_check_abort; then
+    J_MARKER=PARTIAL
+    m_clean
+    return 0
+  fi
 
   # 2. G5 ABBA (SURCH-NOTES.md P2): keep BOTH surch containers running during ABBA
   # (ES is stopped; 2 x ~5 GB fits in 16 GiB). No docker stop between 60 s passes!
@@ -1525,7 +1613,10 @@ m_g1_slot() {
   m_start_serving_engine surch-baseline surch "$SURCH_BASELINE_IMAGE" bench-surch-base "$RESTORED_PORT" "${SURCH_VOLUME}-baseline"
   local base_status=$M_LAST_STATUS base_name=$M_LAST_NAME base_url=$M_LAST_URL
 
-  if [ "$cand_status" = ready ] && [ "$base_status" = ready ]; then
+  if m_sync_check_abort; then
+    aborted=1
+    J_MARKER=PARTIAL
+  elif [ "$cand_status" = ready ] && [ "$base_status" = ready ]; then
     local cand_cg base_cg pass_idx=0
     cand_cg=$(g_cgroup "$cand_name") || cand_cg=
     base_cg=$(g_cgroup "$base_name") || base_cg=
@@ -1533,6 +1624,11 @@ m_g1_slot() {
                      "2|surch-baseline|$base_url|$base_name|$base_cg" \
                      "3|surch-baseline|$base_url|$base_name|$base_cg" \
                      "4|surch-candidate|$cand_url|$cand_name|$cand_cg"; do
+      if m_sync_check_abort; then
+        aborted=1
+        J_MARKER=PARTIAL
+        break
+      fi
       IFS='|' read -r pass_idx p_label p_url p_name p_cg <<< "$pass_spec"
       local p_out=$M_WORK_DIR/abba-p${pass_idx}-${p_label}.ndjson
       local -a abba_args=(--pack "$M_PACK_DIR" --engine "$p_label" --url "$p_url"
@@ -1540,10 +1636,25 @@ m_g1_slot() {
         --parity-salt-file "$M_SALT_FILE")
       [ -n "$p_cg" ] && abba_args+=(--cgroup "$p_cg")
       abba_args+=(--container "$p_name")
-      node "$J_DIR/replay-run.mjs" "${abba_args[@]}" || J_MARKER=PARTIAL
+      rr_rc=0
+      m_run_replay_with_abort "${abba_args[@]}" || rr_rc=$?
+      if [ "$rr_rc" -eq 2 ]; then
+        aborted=1
+        m_export_hashes_zst "$p_out" "$OUT/per-req-hashes-abba-p${pass_idx}-${p_label}.ndjson.zst"
+        break
+      elif [ "$rr_rc" -ne 0 ]; then
+        J_MARKER=PARTIAL
+      fi
       m_export_hashes_zst "$p_out" "$OUT/per-req-hashes-abba-p${pass_idx}-${p_label}.ndjson.zst"
       if [ "$pass_idx" -lt 4 ] && [ "${M_ABBA_SWITCH_S:-15}" -gt 0 ]; then
-        sleep "$M_ABBA_SWITCH_S"
+        local sw_left=$M_ABBA_SWITCH_S sw_step
+        while [ "$sw_left" -gt 0 ]; do
+          if m_sync_check_abort; then aborted=1; J_MARKER=PARTIAL; break 2; fi
+          sw_step=$sw_left
+          [ "$sw_step" -gt "$M_ABORT_POLL_S" ] && sw_step=$M_ABORT_POLL_S
+          sleep "$sw_step"
+          sw_left=$(( sw_left - sw_step ))
+        done
       fi
     done
   else

@@ -477,6 +477,17 @@ cat > "$FAKE_REP" <<EOF
 #!/usr/bin/env bash
 set -eu
 out_json="" out_md=""
+printf '%s\n' "\$@" > "$W/sup1-report-args.txt"
+prev=""
+for a in "\$@"; do
+  case "\$prev" in
+    --abba-candidate) cp -f "\$a" "$W/got-abba-p1.ndjson" ;;
+    --abba-baseline) cp -f "\$a" "$W/got-abba-p2.ndjson" ;;
+    --abba-baseline-2) cp -f "\$a" "$W/got-abba-p3.ndjson" ;;
+    --abba-candidate-2) cp -f "\$a" "$W/got-abba-p4.ndjson" ;;
+  esac
+  prev="\$a"
+done
 while [ \$# -gt 0 ]; do
   case "\$1" in --out-json) out_json=\$2; shift 2 ;; --out-md) out_md=\$2; shift 2 ;; *) shift ;; esac
 done
@@ -490,7 +501,28 @@ for s in m-es m-cand-a m-cand-b m-base; do
   jq -nc --arg s "$s" '{marker:"READY", slot:$s}' > "$FS10C/results/$s/READY.json"
   make_slot_done "$FS10C" "$s" DONE "bench-engine-2026-12-$s" "per-req-hashes.ndjson" '{"seq":1,"status":200}'
 done
-make_slot_done "$FS10C" m-g1 DONE
+# Seed m-g1 with R1b and all 4 ABBA hash archives (F1)
+G1_STAGE="$W/mk-g1-stage"
+mkdir -p "$G1_STAGE" "$FS10C/results/m-g1"
+printf 'ok\n' > "$G1_STAGE/versions.txt"
+for g1f in "per-req-hashes-g1-es.ndjson|g1-es" \
+           "per-req-hashes-g1-surch-candidate.ndjson|g1-cand" \
+           "per-req-hashes-g1-surch-baseline.ndjson|g1-base" \
+           "per-req-hashes-abba-p1-surch-candidate.ndjson|abba-p1" \
+           "per-req-hashes-abba-p2-surch-baseline.ndjson|abba-p2" \
+           "per-req-hashes-abba-p3-surch-baseline.ndjson|abba-p3" \
+           "per-req-hashes-abba-p4-surch-candidate.ndjson|abba-p4"; do
+  IFS='|' read -r fname tag <<< "$g1f"
+  printf '{"pass":"%s","status":200}\n' "$tag" | zstd -q -f -o "$G1_STAGE/$fname.zst"
+done
+tar --zstd -cf "$FS10C/results/m-g1/run-m-g1.tar.zst" -C "$G1_STAGE" .
+(cd "$FS10C/results/m-g1" && sha256sum run-m-g1.tar.zst > run-m-g1.tar.zst.sha256)
+g1_sha=$(awk '{print $1}' "$FS10C/results/m-g1/run-m-g1.tar.zst.sha256")
+g1_bytes=$(stat -c %s "$FS10C/results/m-g1/run-m-g1.tar.zst")
+jq -nc --arg sha "$g1_sha" --argjson b "$g1_bytes" \
+  '{marker:"DONE", role:"j", slot:"m-g1", runId:"run-m-g1", at:"2026-12-20T12:00:00Z", host:"bench-engine-2026-12-m-g1", reason:"ok", evidence_complete:true, archive:{file:"run-m-g1.tar.zst", sha256:$sha, bytes:$b}}' \
+  > "$FS10C/results/m-g1/DONE.json"
+rm -rf "$G1_STAGE"
 
 if SUPERVISE_ALLOW_DROP_PREFIX="$W/drops" SUPERVISE_SSH_CMD="$FAKE_SSH" SUPERVISE_REPORT_CMD="$FAKE_REP" \
    bash "$B/supervise-m.sh" --stage=1 --source "local:$FS10C" --out "$W/sup1" \
@@ -509,6 +541,21 @@ if SUPERVISE_ALLOW_DROP_PREFIX="$W/drops" SUPERVISE_SSH_CMD="$FAKE_SSH" SUPERVIS
   [ "$keys_ok" = 1 ] \
     && ok "cas 10c : supervise-m.sh stage 1 SSH stdin push (0600, no argv/log leak), READY->GO, report et ordre groupé" \
     || fail "cas 10c : key files missing or wrong mode"
+  if grep -qx -- '--g1-es' "$W/sup1-report-args.txt" \
+     && grep -qx -- '--g1-candidate' "$W/sup1-report-args.txt" \
+     && grep -qx -- '--g1-baseline' "$W/sup1-report-args.txt" \
+     && grep -qx -- '--abba-candidate' "$W/sup1-report-args.txt" \
+     && grep -qx -- '--abba-baseline' "$W/sup1-report-args.txt" \
+     && grep -qx -- '--abba-baseline-2' "$W/sup1-report-args.txt" \
+     && grep -qx -- '--abba-candidate-2' "$W/sup1-report-args.txt" \
+     && grep -q '"pass":"abba-p1"' "$W/got-abba-p1.ndjson" \
+     && grep -q '"pass":"abba-p2"' "$W/got-abba-p2.ndjson" \
+     && grep -q '"pass":"abba-p3"' "$W/got-abba-p3.ndjson" \
+     && grep -q '"pass":"abba-p4"' "$W/got-abba-p4.ndjson"; then
+    ok "cas 10c-F1 : tous les 4 passages ABBA (p1..p4) et R1b (g1-*) transmis à replay-report"
+  else
+    fail "cas 10c-F1 : arguments ABBA incomplets ($(cat "$W/sup1-report-args.txt" 2>/dev/null || true))"
+  fi
 else
   fail "cas 10c : supervise-m.sh stage 1 ($(cat "$W/sup1.log"))"
 fi
@@ -557,6 +604,34 @@ if [ "$sup1e_rc" -eq 2 ] && [ -s "$FS10E/sync/ABORT.json" ] && grep -q 'Aborted:
   ok "cas 10e : supervise-m.sh écrit ABORT.json et ordre groupé sur échec critique (m-es PARTIAL)"
 else
   fail "cas 10e : abort check failed rc=$sup1e_rc ($(cat "$W/sup1e.log"))"
+fi
+
+# 10f. F1 warning when only partial ABBA passes (p1+p2) are collected from m-g1
+FS10F="$W/fake-s3-abba-partial"
+mkdir -p "$FS10F/results/m-g1" "$FS10F/sync" "$W/sup1f"
+for s in m-es m-cand-a m-cand-b m-base; do
+  mkdir -p "$FS10F/results/$s"
+  jq -nc --arg s "$s" '{marker:"READY", slot:$s}' > "$FS10F/results/$s/READY.json"
+  make_slot_done "$FS10F" "$s" DONE "bench-engine-2026-12-$s" "per-req-hashes.ndjson" '{"seq":1,"status":200}'
+done
+G1_PART="$W/mk-g1-part"
+mkdir -p "$G1_PART"
+printf '{"pass":"abba-p1"}\n' | zstd -q -f -o "$G1_PART/per-req-hashes-abba-p1-surch-candidate.ndjson.zst"
+printf '{"pass":"abba-p2"}\n' | zstd -q -f -o "$G1_PART/per-req-hashes-abba-p2-surch-baseline.ndjson.zst"
+tar --zstd -cf "$FS10F/results/m-g1/run-m-g1.tar.zst" -C "$G1_PART" .
+(cd "$FS10F/results/m-g1" && sha256sum run-m-g1.tar.zst > run-m-g1.tar.zst.sha256)
+g1p_sha=$(awk '{print $1}' "$FS10F/results/m-g1/run-m-g1.tar.zst.sha256")
+g1p_bytes=$(stat -c %s "$FS10F/results/m-g1/run-m-g1.tar.zst")
+jq -nc --arg sha "$g1p_sha" --argjson b "$g1p_bytes" \
+  '{marker:"DONE", role:"j", slot:"m-g1", runId:"run-m-g1", at:"2026-12-20T12:00:00Z", host:"bench-engine-2026-12-m-g1", reason:"ok", evidence_complete:true, archive:{file:"run-m-g1.tar.zst", sha256:$sha, bytes:$b}}' \
+  > "$FS10F/results/m-g1/DONE.json"
+rm -rf "$G1_PART"
+if SUPERVISE_REPORT_CMD="$FAKE_REP" bash "$B/supervise-m.sh" --stage=1 --source "local:$FS10F" --out "$W/sup1f" --skip-key-push \
+   --since "2026-12-20T11:00:00Z" --poll-s=0 --go-lead-s=0 --max-wait-s=15 > "$W/sup1f.log" 2>&1 \
+   && grep -q 'WARNING: incomplete ABBA set collected from m-g1 (2/4 passes)' "$W/sup1f.log"; then
+  ok "cas 10f-F1 : avertissement si seulement 2/4 passages ABBA collectés"
+else
+  fail "cas 10f-F1 : partial ABBA warning missing ($(cat "$W/sup1f.log"))"
 fi
 
 if [ "$RC" -eq 0 ]; then
