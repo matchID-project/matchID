@@ -136,11 +136,12 @@ if BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m" BENCH_RUN="$W/run-m" RUN_J_VARIANT=m 
      && grep -q 'phase replay-surch-baseline' "$W/dry-m.log" \
      && grep -q 'phase replay-surch-candidate' "$W/dry-m.log" \
      && grep -q 'R1a,R1b,R2x1,R2x4,R3' "$W/dry-m.log" \
+     && grep -q 'REPLAY_KEY_WAITING' "$W/dry-m.log" \
      && grep -q 'REPLAY_KEY_HEX' "$W/dry-m.log" \
      && grep -q 'shred' "$W/dry-m.log" \
      && grep -q 'summary.json' "$W/dry-m.log" \
      && ! grep -qE '(^|[[:space:]])/tmp(/|$)' "$W/dry-m.log"; then
-    ok "run-j.sh RUN_J_VARIANT=m --dry-run covers 3 engines, workloads, key/shred, summary without /tmp"
+    ok "run-j.sh RUN_J_VARIANT=m --dry-run covers 3 engines, workloads, key drop/hex/shred, summary without /tmp"
   else
     fail "run-j.sh RUN_J_VARIANT=m --dry-run unexpected output ($(cat "$W/dry-m.log"))"
   fi
@@ -172,6 +173,7 @@ if bash -c '
   die() { echo "DIE: $*" >&2; exit 42; }
   RUN=$2
   M_TMPFS_DIR=$3
+  eval "$(sed -n "/^m_assert_tmpfs_path()/,/^}/p" "$1/run-j.sh")"
   eval "$(sed -n "/^m_init_tmpfs()/,/^}/p" "$1/run-j.sh")"
   m_init_tmpfs
 ' _ "$B" "$W/run-m-tmpfs" "$W/not-tmpfs" > "$W/m2.log" 2>&1; then
@@ -184,6 +186,341 @@ else
   else
     fail "M2: unexpected output or files written ($(cat "$W/m2.log"))"
   fi
+fi
+
+# M3: Key intake helper loader + synthetic sealed pack for testing both key paths & timeout.
+M_TEST_SHM=""
+if [ -d /dev/shm ] && [ -w /dev/shm ] && [ "$(stat -f -c %T /dev/shm 2>/dev/null || true)" = tmpfs ]; then
+  M_TEST_SHM=$(mktemp -d /dev/shm/run-j-m-test.XXXXXX)
+  trap 'rm -rf "$W" "$M_TEST_SHM"' EXIT
+  m_extract_funcs() {
+    for fn in m_shred_file m_shred_dir m_clean m_assert_tmpfs_path m_default_ssh_user m_emit_key_waiting m_wait_for_key m_init_tmpfs m_fetch_and_open; do
+      sed -n "/^${fn}()/,/^}/p" "$B/run-j.sh"
+    done
+  }
+  mkdir -p -m 700 "$W/syn-pack"
+  printf '{"seq":0,"offsetMs":0,"inFlight":1,"body":""}\n' > "$W/syn-pack/bulk.ndjson"
+  printf '' > "$W/syn-pack/interactive.ndjson"
+  bsha=$(sha256sum "$W/syn-pack/bulk.ndjson" | awk '{print $1}')
+  isha=$(sha256sum "$W/syn-pack/interactive.ndjson" | awk '{print $1}')
+  jq -n --arg b "$bsha" --arg i "$isha" '{schema:"m-replay-meta/v1",bulkCount:1,interactiveCount:0,observedMaxInFlight:1,files:{"bulk.ndjson":{sha256:$b,bytes:50},"interactive.ndjson":{sha256:$i,bytes:0}}}' > "$W/syn-pack/meta.json"
+  chmod 600 "$W/syn-pack"/*
+  node "$B/replay-seal.mjs" seal --pack "$W/syn-pack" --out "$W/syn.sealed" --key-out "$W/syn.key" > "$W/seal.out"
+  SYN_PACK_SHA=$(sha256sum "$W/syn.sealed" | awk '{print $1}')
+  SYN_KEY_HEX=$(tr -d '[:space:]' < "$W/syn.key")
+
+  # M3a: REPLAY_KEY_HEX path opens synthetic pack, unsets env, shreds key & sealed copy.
+  if (
+    set -Eeuo pipefail
+    log() { printf '[log] %s\n' "$*" >&2; }
+    REASON=
+    die() { REASON=${REASON:-"$*"}; printf 'DIE: %s\n' "$*" >&2; exit 43; }
+    J_DIR=$B
+    M_TMPFS_DIR=$M_TEST_SHM/hex
+    mkdir -p -m 700 "$M_TMPFS_DIR"
+    M_TMP_ROOT= M_DROP_DIR= M_KEY_FILE= M_SEALED_FILE= M_PACK_DIR= M_WORK_DIR=
+    REPLAY_PACK_LOCAL=$W/syn.sealed
+    REPLAY_PACK_SHA256=$SYN_PACK_SHA
+    REPLAY_KEY_HEX=$SYN_KEY_HEX
+    REPLAY_KEY_CONSOLE=$W/no-console
+    S3_ON=0
+    eval "$(m_extract_funcs)"
+    m_init_tmpfs
+    m_fetch_and_open
+    [ -z "${REPLAY_KEY_HEX:-}" ]
+    [ -z "$M_KEY_FILE" ]
+    [ -z "$M_SEALED_FILE" ]
+    [ -s "$M_PACK_DIR/meta.json" ]
+    [ ! -e "$M_TMP_ROOT/replay.key" ]
+    [ ! -e "$M_TMP_ROOT/pack.sealed" ]
+    m_clean
+    [ ! -e "$M_TMP_ROOT" ]
+  ) > "$W/m3a.log" 2>&1; then
+    ok "M3a: REPLAY_KEY_HEX path opens synthetic pack, unsets key, shreds key/sealed/root"
+  else
+    fail "M3a: REPLAY_KEY_HEX path failed ($(cat "$W/m3a.log"))"
+  fi
+
+  # M3b: SSH drop dir path (REPLAY_KEY_HEX absent) logs REPLAY_KEY_WAITING, enforces 0700, moves key, opens pack, shreds drop.
+  DROP_B="$M_TEST_SHM/drop-b"
+  (
+    sleep 1
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      if [ -d "$DROP_B" ]; then
+        printf '%s\n' "$SYN_KEY_HEX" > "$DROP_B/replay.key"
+        exit 0
+      fi
+      sleep 0.2
+    done
+  ) &
+  DROP_PID=$!
+  if (
+    set -Eeuo pipefail
+    log() { printf '[log] %s\n' "$*" >&2; }
+    REASON=
+    die() { REASON=${REASON:-"$*"}; printf 'DIE: %s\n' "$*" >&2; exit 44; }
+    J_DIR=$B
+    M_TMPFS_DIR=$M_TEST_SHM/drop-tmp
+    mkdir -p -m 700 "$M_TMPFS_DIR"
+    M_TMP_ROOT= M_DROP_DIR= M_KEY_FILE= M_SEALED_FILE= M_PACK_DIR= M_WORK_DIR=
+    unset REPLAY_KEY_HEX || true
+    REPLAY_KEY_DROP_DIR=$DROP_B
+    REPLAY_KEY_WAIT_S=10
+    REPLAY_KEY_POLL_S=0.2
+    REPLAY_KEY_CONSOLE=$W/fake-console
+    REPLAY_PACK_LOCAL=$W/syn.sealed
+    REPLAY_PACK_SHA256=$SYN_PACK_SHA
+    S3_ON=0
+    eval "$(m_extract_funcs)"
+    m_init_tmpfs
+    m_fetch_and_open
+    [ ! -e "$DROP_B" ]
+    [ -z "$M_DROP_DIR" ]
+    [ -z "$M_KEY_FILE" ]
+    [ -z "$M_SEALED_FILE" ]
+    [ -s "$M_PACK_DIR/meta.json" ]
+    m_clean
+    [ ! -e "$M_TMP_ROOT" ]
+  ) > "$W/m3b.log" 2>&1; then
+    wait "$DROP_PID" || true
+    if grep -Fxq "REPLAY_KEY_WAITING path=$DROP_B" "$W/m3b.log" \
+       && [ ! -e "$DROP_B" ] \
+       && ! grep -q "$SYN_KEY_HEX" "$W/m3b.log"; then
+      ok "M3b: SSH drop path emits exact REPLAY_KEY_WAITING, accepts replay.key, opens pack, shreds drop without leaking key"
+    else
+      fail "M3b: missing REPLAY_KEY_WAITING or drop leaked ($(cat "$W/m3b.log"))"
+    fi
+  else
+    wait "$DROP_PID" || true
+    fail "M3b: SSH drop path failed ($(cat "$W/m3b.log"))"
+  fi
+
+  # M3c: Invalid format warns without leaking content, then overwritten valid key succeeds.
+  DROP_C="$M_TEST_SHM/drop-c"
+  FAKE_BAD="zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+  (
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      if [ -d "$DROP_C" ]; then
+        printf '%s\n' "$FAKE_BAD" > "$DROP_C/replay.key"
+        sleep 0.5
+        printf '%s\n' "$SYN_KEY_HEX" > "$DROP_C/replay.key"
+        exit 0
+      fi
+      sleep 0.2
+    done
+  ) &
+  DROP_C_PID=$!
+  if (
+    set -Eeuo pipefail
+    log() { printf '[log] %s\n' "$*" >&2; }
+    REASON=
+    die() { REASON=${REASON:-"$*"}; printf 'DIE: %s\n' "$*" >&2; exit 45; }
+    J_DIR=$B
+    M_TMPFS_DIR=$M_TEST_SHM/drop-c-tmp
+    mkdir -p -m 700 "$M_TMPFS_DIR"
+    M_TMP_ROOT= M_DROP_DIR= M_KEY_FILE= M_SEALED_FILE= M_PACK_DIR= M_WORK_DIR=
+    unset REPLAY_KEY_HEX || true
+    REPLAY_KEY_DROP_DIR=$DROP_C
+    REPLAY_KEY_WAIT_S=10
+    REPLAY_KEY_POLL_S=0.2
+    REPLAY_KEY_CONSOLE=$W/no-console
+    REPLAY_PACK_LOCAL=$W/syn.sealed
+    REPLAY_PACK_SHA256=$SYN_PACK_SHA
+    S3_ON=0
+    eval "$(m_extract_funcs)"
+    m_init_tmpfs
+    m_fetch_and_open
+    [ ! -e "$DROP_C" ]
+    [ -s "$M_PACK_DIR/meta.json" ]
+    m_clean
+  ) > "$W/m3c.log" 2>&1; then
+    wait "$DROP_C_PID" || true
+    if grep -q 'REPLAY_KEY_INVALID_FORMAT' "$W/m3c.log" \
+       && ! grep -q "$FAKE_BAD" "$W/m3c.log" \
+       && ! grep -q "$SYN_KEY_HEX" "$W/m3c.log"; then
+      ok "M3c: invalid replay.key warns without leaking content, accepts overwritten valid key"
+    else
+      fail "M3c: warning missing or value leaked ($(cat "$W/m3c.log"))"
+    fi
+  else
+    wait "$DROP_C_PID" || true
+    fail "M3c: invalid-then-valid drop failed ($(cat "$W/m3c.log"))"
+  fi
+
+  # M3d: Timeout shreds drop dir and dies with REPLAY_KEY_TIMEOUT reason (no pack touched).
+  DROP_D="$M_TEST_SHM/drop-d"
+  if (
+    set -Eeuo pipefail
+    log() { printf '[log] %s\n' "$*" >&2; }
+    REASON=
+    die() { REASON=${REASON:-"$*"}; printf 'DIE: %s\n' "$*" >&2; exit 46; }
+    J_DIR=$B
+    M_TMPFS_DIR=$M_TEST_SHM/drop-d-tmp
+    mkdir -p -m 700 "$M_TMPFS_DIR"
+    M_TMP_ROOT= M_DROP_DIR= M_KEY_FILE= M_SEALED_FILE= M_PACK_DIR= M_WORK_DIR=
+    unset REPLAY_KEY_HEX || true
+    REPLAY_KEY_DROP_DIR=$DROP_D
+    REPLAY_KEY_WAIT_S=1
+    REPLAY_KEY_POLL_S=0.2
+    REPLAY_KEY_CONSOLE=$W/no-console
+    REPLAY_PACK_LOCAL=$W/nonexistent.sealed
+    S3_ON=0
+    eval "$(m_extract_funcs)"
+    m_init_tmpfs
+    m_fetch_and_open
+  ) > "$W/m3d.log" 2>&1; then
+    fail "M3d: timeout path must exit non-zero"
+  else
+    if grep -Fxq "REPLAY_KEY_WAITING path=$DROP_D" "$W/m3d.log" \
+       && grep -q 'DIE: REPLAY_KEY_TIMEOUT:' "$W/m3d.log" \
+       && [ ! -e "$DROP_D" ]; then
+      ok "M3d: key drop timeout logs REPLAY_KEY_WAITING, shreds drop dir, exits with REPLAY_KEY_TIMEOUT"
+    else
+      fail "M3d: timeout output or cleanup wrong ($(cat "$W/m3d.log"))"
+    fi
+  fi
+
+  # M3e: Symlink at replay.key is refused and drop dir shredded.
+  DROP_E="$M_TEST_SHM/drop-e"
+  mkdir -p -m 700 "$DROP_E"
+  ln -s "$W/syn.key" "$DROP_E/replay.key"
+  if (
+    set -Eeuo pipefail
+    log() { printf '[log] %s\n' "$*" >&2; }
+    REASON=
+    die() { REASON=${REASON:-"$*"}; printf 'DIE: %s\n' "$*" >&2; exit 47; }
+    J_DIR=$B
+    M_TMPFS_DIR=$M_TEST_SHM/drop-e-tmp
+    mkdir -p -m 700 "$M_TMPFS_DIR"
+    M_TMP_ROOT= M_DROP_DIR= M_KEY_FILE= M_SEALED_FILE= M_PACK_DIR= M_WORK_DIR=
+    unset REPLAY_KEY_HEX || true
+    REPLAY_KEY_DROP_DIR=$DROP_E
+    REPLAY_KEY_WAIT_S=2
+    REPLAY_KEY_POLL_S=0.2
+    REPLAY_KEY_CONSOLE=$W/no-console
+    S3_ON=0
+    eval "$(m_extract_funcs)"
+    m_init_tmpfs
+    m_wait_for_key
+  ) > "$W/m3e.log" 2>&1; then
+    fail "M3e: symlink replay.key must be refused"
+  else
+    if grep -q 'DIE: REPLAY_KEY_INVALID: symlink refused' "$W/m3e.log" && [ ! -e "$DROP_E" ]; then
+      ok "M3e: symlink replay.key refused and drop dir shredded"
+    else
+      fail "M3e: unexpected symlink output ($(cat "$W/m3e.log"))"
+    fi
+  fi
+
+  # M3f: Non-tmpfs drop dir refused.
+  if (
+    set -Eeuo pipefail
+    log() { printf '[log] %s\n' "$*" >&2; }
+    die() { printf 'DIE: %s\n' "$*" >&2; exit 48; }
+    M_TMPFS_DIR=$M_TEST_SHM/drop-f-tmp
+    mkdir -p -m 700 "$M_TMPFS_DIR"
+    M_TMP_ROOT= M_DROP_DIR= M_KEY_FILE= M_SEALED_FILE= M_PACK_DIR= M_WORK_DIR=
+    REPLAY_KEY_DROP_DIR=$W/not-tmpfs/drop
+    REPLAY_KEY_WAIT_S=1
+    eval "$(m_extract_funcs)"
+    m_wait_for_key
+  ) > "$W/m3f.log" 2>&1; then
+    fail "M3f: non-tmpfs drop dir must be refused"
+  else
+    if grep -q 'DIE: Run M requires a writable tmpfs' "$W/m3f.log" && [ ! -e "$W/not-tmpfs/drop" ]; then
+      ok "M3f: non-tmpfs drop dir refused with zero disk writes"
+    else
+      fail "M3f: unexpected non-tmpfs drop output ($(cat "$W/m3f.log"))"
+    fi
+  fi
+
+  # M3h: Run M preflight skips backend refs/BACKEND_IMAGE and checks SURCH_BASELINE_IMAGE instead.
+  mkdir -p "$W/pf-bin" "$W/pf-in/surch/scripts/bench" "$W/pf-in/surch/scripts/matchid" "$W/pf-in/surch/tests/matchid_compat/deces" "$W/pf-in/oracle" "$W/pf-in/engine-bench/campaign" "$W/pf-out" "$W/pf-run"
+  printf '{}\n' > "$W/pf-in/surch/tests/matchid_compat/deces/mapping_real.json"
+  printf 'x\n' > "$W/pf-in/corpus.zst"
+  printf '//\n' > "$W/pf-in/surch/scripts/bench/deces-backend-load.ts"
+  printf '//\n' > "$W/pf-in/surch/scripts/matchid/gen-deces-backend-load.ts"
+  printf '#!/bin/sh\nexit 0\n' > "$W/pf-in/oracle/b1_oracle"; chmod +x "$W/pf-in/oracle/b1_oracle"
+  printf '#!/bin/sh\nexit 0\n' > "$W/pf-in/engine-bench/stack.sh"
+  printf '//\n' > "$W/pf-in/engine-bench/campaign/bulk.mjs"
+  printf '//\n' > "$W/pf-in/engine-bench/campaign/temoins-28M.mjs"
+  for t in jq curl node zstd tsx; do
+    printf '#!/bin/sh\nexit 0\n' > "$W/pf-bin/$t"; chmod +x "$W/pf-bin/$t"
+  done
+  cat > "$W/pf-bin/docker" <<'DF'
+#!/bin/sh
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+  case "$3" in
+    es-ok|surch-ok|base-ok|chown-ok) exit 0 ;;
+    *) exit 1 ;;
+  esac
+fi
+if [ "$1" = "compose" ]; then exit 0; fi
+if [ "$1" = "ps" ]; then exit 0; fi
+exit 0
+DF
+  chmod +x "$W/pf-bin/docker"
+  if PATH="$W/pf-bin:$PATH" bash -c '
+    set -Eeuo pipefail
+    DRY=0 LOCAL=0 ROLE_TAG=j RUN_J_VARIANT=m
+    IN=$2 OUT=$3 RUN=$4 SURCH_REPO=$2/surch ENGINE_BENCH=$2/engine-bench B=$2/engine-bench/campaign
+    MAPPING=$2/surch/tests/matchid_compat/deces/mapping_real.json CORPUS_ZST=$2/corpus.zst
+    ORACLE=$2/oracle/b1_oracle BENCH_REFS_DIR=$2/no-refs
+    ES_IMAGE=es-ok SURCH_IMAGE=surch-ok BACKEND_IMAGE=backend-missing SURCH_BASELINE_IMAGE=base-ok CHOWN_IMAGE=chown-ok
+    ES_NAME=bench-es SURCH_NAME=bench-surch RESTORED_NAME=bench-surch-restored
+    phase() { :; }; log() { printf "%s\n" "$*" >&2; }; die() { printf "DIE: %s\n" "$*" >&2; exit 1; }
+    eval "$(sed -n "/^preflight()/,/^}/p" "$1/run-b.sh")"
+    preflight
+  ' _ "$B" "$W/pf-in" "$W/pf-out" "$W/pf-run" > "$W/m3h-ok.log" 2>&1; then
+    if PATH="$W/pf-bin:$PATH" bash -c '
+      set -Eeuo pipefail
+      DRY=0 LOCAL=0 ROLE_TAG=j RUN_J_VARIANT=m
+      IN=$2 OUT=$3 RUN=$4 SURCH_REPO=$2/surch ENGINE_BENCH=$2/engine-bench B=$2/engine-bench/campaign
+      MAPPING=$2/surch/tests/matchid_compat/deces/mapping_real.json CORPUS_ZST=$2/corpus.zst
+      ORACLE=$2/oracle/b1_oracle BENCH_REFS_DIR=$2/no-refs
+      ES_IMAGE=es-ok SURCH_IMAGE=surch-ok BACKEND_IMAGE=backend-missing SURCH_BASELINE_IMAGE=base-missing CHOWN_IMAGE=chown-ok
+      ES_NAME=bench-es SURCH_NAME=bench-surch RESTORED_NAME=bench-surch-restored
+      phase() { :; }; log() { printf "%s\n" "$*" >&2; }; die() { printf "DIE: %s\n" "$*" >&2; exit 1; }
+      eval "$(sed -n "/^preflight()/,/^}/p" "$1/run-b.sh")"
+      preflight
+    ' _ "$B" "$W/pf-in" "$W/pf-out" "$W/pf-run" > "$W/m3h-bad.log" 2>&1; then
+      fail "M3h: Run M preflight must fail when SURCH_BASELINE_IMAGE is missing"
+    else
+      if grep -q 'DIE: image surch baseline absente' "$W/m3h-bad.log"; then
+        ok "M3h: Run M preflight skips refs/BACKEND_IMAGE and requires SURCH_BASELINE_IMAGE"
+      else
+        fail "M3h: unexpected failure ($(cat "$W/m3h-bad.log"))"
+      fi
+    fi
+  else
+    fail "M3h: Run M preflight unexpectedly failed ($(cat "$W/m3h-ok.log"))"
+  fi
+
+  # M3g: collect.sh reports REPLAY_KEY_TIMEOUT reason in destroy-order-j.md for PARTIAL marker (no data).
+  mkdir -p "$W/bucket-m/results/j" "$W/src-m" "$W/collected-m"
+  printf 'timeout\n' > "$W/src-m/versions.txt"
+  tar --zstd -cf "$W/bucket-m/results/j/m-timeout-run.tar.zst" -C "$W/src-m" .
+  (cd "$W/bucket-m/results/j" && sha256sum m-timeout-run.tar.zst > m-timeout-run.tar.zst.sha256)
+  msha=$(awk '{print $1}' "$W/bucket-m/results/j/m-timeout-run.tar.zst.sha256")
+  mbytes=$(stat -c %s "$W/bucket-m/results/j/m-timeout-run.tar.zst")
+  jq -nc --arg file "m-timeout-run.tar.zst" --arg sha "$msha" --argjson bytes "$mbytes" \
+    '{marker:"PARTIAL", role:"j", runId:"m-timeout-run", at:"2026-12-19T23:00:00Z", host:"bench-engine-2026-12-m",
+      reason:"REPLAY_KEY_TIMEOUT: replay.key did not appear in /dev/shm/replay-drop within 5400s",
+      evidence_complete:false, archive:{file:$file, sha256:$sha, bytes:$bytes}}' > "$W/bucket-m/results/j/PARTIAL.json"
+  if RETRY_BASE_S=1 bash "$B/collect.sh" j --source "local:$W/bucket-m" --once \
+     --since "2026-12-19T22:00:00Z" --expect-host "bench-engine-2026-12-m" \
+     --out "$W/collected-m" > "$W/collect-m.log" 2>&1; then
+    if grep -q 'Marker: PARTIAL' "$W/collected-m/j/destroy-order-j.md" \
+       && grep -q 'REPLAY_KEY_TIMEOUT' "$W/collected-m/j/destroy-order-j.md"; then
+      ok "M3g: collect.sh reports REPLAY_KEY_TIMEOUT reason in destroy-order-j.md"
+    else
+      fail "M3g: collect.sh missing REPLAY_KEY_TIMEOUT in destroy order"
+    fi
+  else
+    fail "M3g: collect.sh failed ($(cat "$W/collect-m.log"))"
+  fi
+else
+  fail "M3: writable tmpfs /dev/shm unavailable for drop-dir tests"
 fi
 
 printf 'run-j.test.sh: %d passed, %d failed\n' "$pass" "$fail"

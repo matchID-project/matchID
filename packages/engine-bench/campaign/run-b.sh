@@ -445,14 +445,21 @@ preflight() {
   [ -s "$ENGINE_BENCH/stack.sh" ] || die "stack.sh absent : $ENGINE_BENCH/stack.sh"
   [ -x "$B/bulk.mjs" ] || [ -s "$B/bulk.mjs" ] || die "bulk.mjs absent du bundle"
   [ -s "$B/temoins-28M.mjs" ] || die "temoins-28M.mjs absent"
-  local ref manquant=0
-  for ref in wikidata.json communes.json disposable-mail.txt userDB.json; do
-    [ -s "$BENCH_REFS_DIR/$ref" ] || { log "référentiel absent : $BENCH_REFS_DIR/$ref (bundle.sh --with-refs)"; manquant=1; }
-  done
-  [ "$manquant" = "0" ] || die "référentiels incomplets : les piles backend répondraient 500 sur toute recherche"
+  if [ "${RUN_J_VARIANT:-j}" != m ]; then
+    local ref manquant=0
+    for ref in wikidata.json communes.json disposable-mail.txt userDB.json; do
+      [ -s "$BENCH_REFS_DIR/$ref" ] || { log "référentiel absent : $BENCH_REFS_DIR/$ref (bundle.sh --with-refs)"; manquant=1; }
+    done
+    [ "$manquant" = "0" ] || die "référentiels incomplets : les piles backend répondraient 500 sur toute recherche"
+  fi
   docker image inspect "$ES_IMAGE" >/dev/null 2>&1 || die "image ES absente : $ES_IMAGE"
   docker image inspect "$SURCH_IMAGE" >/dev/null 2>&1 || die "image surch absente : $SURCH_IMAGE"
-  docker image inspect "$BACKEND_IMAGE" >/dev/null 2>&1 || die "image backend absente : $BACKEND_IMAGE"
+  if [ "${RUN_J_VARIANT:-j}" = m ]; then
+    docker image inspect "${SURCH_BASELINE_IMAGE:-campaign-v1/surch:sha-6f21b85}" >/dev/null 2>&1 \
+      || die "image surch baseline absente : ${SURCH_BASELINE_IMAGE:-campaign-v1/surch:sha-6f21b85}"
+  else
+    docker image inspect "$BACKEND_IMAGE" >/dev/null 2>&1 || die "image backend absente : $BACKEND_IMAGE"
+  fi
   # analysis-b : sur B', `alpine:3` (rôle « a » seul dans le manifeste 17) n'était
   # pas chargée et `docker run` l'a tirée de Docker Hub. L'image utilitaire vient
   # du bundle, jamais du réseau : absente = arrêt nommé (et `--pull=never` plus bas).

@@ -1204,6 +1204,10 @@ write_manifest() {
     --arg matchidBranch "$(git -C "$MATCHID_SRC" rev-parse --abbrev-ref HEAD)" \
     --arg benchSource "worktree packages/engine-bench" \
     --argjson h "$BUILD_H" --argjson i "$BUILD_I" --argjson j "$BUILD_J" --argjson draft "$H_DRAFT" \
+    --arg runJVariant "${RUN_J_VARIANT:-j}" \
+    --arg mBaseTag "${SURCH_BASELINE_TAG:-}" \
+    --arg mBaseDigest "${SURCH_BASELINE_DIGEST:-}" \
+    --arg mBaseConfig "${SURCH_BASELINE_CONFIG:-}" \
     --argjson hMissing "$(printf '%s\n' "${H_MISSING[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')" \
     --arg surchImageCommit "$SURCH_IMAGE_COMMIT" \
     --arg surchHarnessCommit "$SURCH_HARNESS_COMMIT" \
@@ -1246,11 +1250,16 @@ write_manifest() {
     } + (if $reuse == null then {} else {reuse: $reuse} end)
       + (if $h == 1 then {runH:{draft:($draft == 1), missing:$hMissing}} else {} end)
       + (if $i == 1 then {runI:{draft:false, missing:[]}} else {} end)
-      + (if $j == 1 then {runJ:{draft:false, missing:[]}} else {} end)' > "$BUNDLE/manifest.json"
+      + (if $j == 1 then {runJ:{draft:false, missing:[]}} else {} end)
+      + (if $j == 1 and $runJVariant == "m" then {runM:{baselineTag:$mBaseTag, baselineDigest:$mBaseDigest, baselineConfig:$mBaseConfig}} else {} end)' > "$BUNDLE/manifest.json"
   if [ "$BUILD_H" = 1 ] || [ "$BUILD_I" = 1 ] || [ "$BUILD_J" = 1 ]; then
-    jq --slurpfile prev "$REUSE_DIR/manifest.json" --argjson is_i "$BUILD_I" --argjson is_j "$BUILD_J" '
+    jq --slurpfile prev "$REUSE_DIR/manifest.json" --argjson is_i "$BUILD_I" --argjson is_j "$BUILD_J" --arg basePrefix "$S3_BASE_PREFIX" '
       ($prev[0].files | map({key:.path,value:.sha256}) | from_entries) as $base
-      | [.files[] | select($base[.path] != .sha256) | .path] as $delta
+      | (.files | map(.path) | map({key:.,value:true}) | from_entries) as $present
+      | (if ($basePrefix != "" and $prev[0].reuse.s3Layers.basePrefix == $basePrefix)
+         then (($prev[0].runJ.overlay_inputs // $prev[0].runI.overlay_inputs // $prev[0].runH.overlay_inputs // []) | map(select($present[.])))
+         else [] end) as $carried
+      | ([.files[] | select($base[.path] != .sha256) | .path] + $carried | unique | sort) as $delta
       | (if $is_j == 1 then .runJ.overlay_inputs = $delta elif $is_i == 1 then .runI.overlay_inputs = $delta else .runH.overlay_inputs = $delta end)
       | .reuse.reused |= map(select(. != "toolchain.tar.zst"))
       | .reuse.s3Layers.rule = (if $is_j == 1 then "Run J fetches each pinned input from its declared base or overlay layer." elif $is_i == 1 then "Run I fetches each pinned input from its declared base or overlay layer." else "Run H fetches each pinned input from its declared base or overlay layer." end)
@@ -1269,10 +1278,15 @@ write_upload_delta() {
   # objet, clé relative à $S3_PREFIX/ ; le manifeste en dernier (la VM le lit
   # d'abord : il ne doit annoncer que des objets déjà poussés).
   local delta=$BUNDLE/upload-delta.txt gone
-  jq -r --slurpfile prev "$REUSE_DIR/manifest.json" '
-      ($prev[0].files | map({(.path): .sha256}) | add) as $old
-      | .files[] | select($old[.path] != .sha256) | "inputs/" + .path' \
-    "$BUNDLE/manifest.json" > "$delta" || die "liste des objets à pousser impossible"
+  if [ "$BUILD_H" = 1 ] || [ "$BUILD_I" = 1 ] || [ "$BUILD_J" = 1 ]; then
+    jq -r '(.runJ.overlay_inputs // .runI.overlay_inputs // .runH.overlay_inputs // [])[] | "inputs/" + .' \
+      "$BUNDLE/manifest.json" > "$delta" || die "liste des objets à pousser impossible"
+  else
+    jq -r --slurpfile prev "$REUSE_DIR/manifest.json" '
+        ($prev[0].files | map({(.path): .sha256}) | add) as $old
+        | .files[] | select($old[.path] != .sha256) | "inputs/" + .path' \
+      "$BUNDLE/manifest.json" > "$delta" || die "liste des objets à pousser impossible"
+  fi
   jq -e --slurpfile prev "$REUSE_DIR/manifest.json" '.payload.sha256 != $prev[0].payload.sha256' "$BUNDLE/manifest.json" >/dev/null \
     && printf 'toolchain.tar.zst\n' >> "$delta"
   jq -e --slurpfile prev "$REUSE_DIR/manifest.json" '.corpus.sha256 != $prev[0].corpus.sha256' "$BUNDLE/manifest.json" >/dev/null \
@@ -1443,11 +1457,12 @@ write_user_data() {
       fi
       if [ "$role" = h ] || [ "$role" = i ] || [ "$role" = j ]; then
         if [ "$role" = j ] && [ "${RUN_J_VARIANT:-j}" = m ]; then
-          printf '# REPLAY_KEY_HEX is NEVER embedded here; pass it in VM launch env only.\n'
+          printf '# Key is NEVER embedded here; push replay.key to the 0700 tmpfs drop dir logged by REPLAY_KEY_WAITING.\n'
           printf 'export RUN_J_VARIANT=m\n'
           printf 'export REPLAY_PACK_KEY=%q\n' "$REPLAY_PACK_KEY"
           if [ -n "$REPLAY_PACK_SHA256" ]; then printf 'export REPLAY_PACK_SHA256=%q\n' "$REPLAY_PACK_SHA256"; fi
           printf 'export REPLAY_WORKLOADS=%q\n' "$REPLAY_WORKLOADS"
+          if [ -n "${REPLAY_KEY_WAIT_S:-}" ]; then printf 'export REPLAY_KEY_WAIT_S=%q\n' "$REPLAY_KEY_WAIT_S"; fi
           printf 'export SURCH_BASELINE_IMAGE=%q\n' "$SURCH_BASELINE_TAG"
           printf 'export SURCH_BASELINE_COMMIT=%q\n' "$SURCH_BASELINE_COMMIT"
           printf 'export SURCH_BASELINE_DIGEST=%q\n' "$SURCH_BASELINE_DIGEST"
