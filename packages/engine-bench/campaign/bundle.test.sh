@@ -646,6 +646,23 @@ grep -q 'replay-seal.mjs replay-run.mjs replay-report.mjs expected-files-m.txt' 
 ! grep -qE 'export REPLAY_KEY_HEX=' "$BUNDLE_SH" \
   && ok "bundle.sh never exports REPLAY_KEY_HEX into user-data" \
   || fail "bundle.sh must never export REPLAY_KEY_HEX"
+# L5: M_SURCH_CONFIG guard must fire immediately in the *,j,* case block before image collection.
+if RUN_J_VARIANT=m M_SURCH_CONFIG="" BUNDLE="$W2/bundle-m-noconf" timeout 60 "$BUNDLE_SH" \
+   --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/run-m-noconf.log" 2>&1; then
+  fail "L5: bundle.sh Run M must fail immediately when M_SURCH_CONFIG is empty"
+else
+  grep -q 'Run M requires M_SURCH_CONFIG as sha256:' "$W2/run-m-noconf.log" \
+    && ok "L5: bundle.sh Run M rejects empty M_SURCH_CONFIG before image collection" \
+    || fail "L5: unexpected failure for empty M_SURCH_CONFIG ($(cat "$W2/run-m-noconf.log"))"
+fi
+if RUN_J_VARIANT=m M_SURCH_CONFIG="not-a-digest" BUNDLE="$W2/bundle-m-badconf" timeout 60 "$BUNDLE_SH" \
+   --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/run-m-badconf.log" 2>&1; then
+  fail "L5: bundle.sh Run M must fail immediately when M_SURCH_CONFIG is invalid"
+else
+  grep -q 'Run M requires M_SURCH_CONFIG as sha256:' "$W2/run-m-badconf.log" \
+    && ok "L5: bundle.sh Run M rejects invalid M_SURCH_CONFIG before image collection" \
+    || fail "L5: unexpected failure for invalid M_SURCH_CONFIG ($(cat "$W2/run-m-badconf.log"))"
+fi
 grep -q 'SURCH_IMAGE_COMMIT=89f893ac80480e250ccfff5be4c553e35f5efb30' "$BUNDLE_SH" \
   && grep -q 'S3_PREFIX=campaign-v1-j' "$BUNDLE_SH" \
   && grep -q 'H_SURCH_CONFIG=sha256:8f35eed2da7402874619cae941757c6598d0fa5a8e5dd0d010f5fbdcc85b250f' "$BUNDLE_SH" \

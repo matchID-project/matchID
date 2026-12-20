@@ -165,5 +165,26 @@ else
   fail "check-expected failed for Run M"
 fi
 
+# M2: m_init_tmpfs must die when target directory is not a writable tmpfs (no disk fallback).
+mkdir -p "$W/not-tmpfs" "$W/run-m-tmpfs"
+if bash -c '
+  set -Eeuo pipefail
+  die() { echo "DIE: $*" >&2; exit 42; }
+  RUN=$2
+  M_TMPFS_DIR=$3
+  eval "$(sed -n "/^m_init_tmpfs()/,/^}/p" "$1/run-j.sh")"
+  m_init_tmpfs
+' _ "$B" "$W/run-m-tmpfs" "$W/not-tmpfs" > "$W/m2.log" 2>&1; then
+  fail "M2: m_init_tmpfs must refuse non-tmpfs directory"
+else
+  if grep -q 'DIE: Run M requires a writable tmpfs' "$W/m2.log" \
+     && [ -z "$(ls -A "$W/run-m-tmpfs")" ] \
+     && [ -z "$(ls -A "$W/not-tmpfs")" ]; then
+    ok "M2: m_init_tmpfs refuses non-tmpfs directory with zero disk fallback"
+  else
+    fail "M2: unexpected output or files written ($(cat "$W/m2.log"))"
+  fi
+fi
+
 printf 'run-j.test.sh: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

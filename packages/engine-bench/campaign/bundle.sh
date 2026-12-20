@@ -224,6 +224,8 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
       H_SURCH_CONFIG=sha256:5c3b6dd37e3cba187fd2c6a72d45213244dea1e9176655d0fc3228ece1bd11de
     elif [ "$RUN_J_VARIANT" = m ]; then
       [ "${S3_PREFIX_GIVEN:-campaign-v1-m}" = campaign-v1-m ] || die "Unexpected Run M prefix"
+      [[ "$M_SURCH_CONFIG" =~ ^sha256:[0-9a-f]{64}$ ]] \
+        || die "Run M requires M_SURCH_CONFIG as sha256:<64 hex> (linux/amd64 image config for surch 30c85e8)"
       S3_PREFIX=campaign-v1-m
       SURCH_IMAGE_COMMIT=30c85e8fe99483f1e5d67a8ea28703b84826fecf
       SURCH_DIGEST=sha256:17a166264571d839468fa0dd78e08ee2895d79ca57049185bc3f448c411dd63f

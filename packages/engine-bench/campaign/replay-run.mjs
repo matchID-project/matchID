@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 
@@ -25,6 +25,24 @@ const VALID_WORKLOADS = new Set(DEFAULT_WORKLOADS);
 const SCROLL_KEEPALIVE = '1m';
 
 const sha256Hex = (text) => createHash('sha256').update(text).digest('hex');
+
+export function parseJsonSafe(text, context = 'JSON input') {
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      throw new Error(`Invalid JSON in ${context}`);
+    }
+    throw new Error(`Failed to parse ${context}`);
+  }
+}
+
+function formatCliError(err) {
+  if (!err) return 'failed';
+  if (err instanceof SyntaxError) return 'Invalid JSON input';
+  const msg = typeof err.message === 'string' ? err.message : 'failed';
+  return msg.replace(/[\r\n]+/g, ' ').slice(0, 240);
+}
 
 export function scaleOffsetMs(offsetMs, workload) {
   if (!Number.isFinite(offsetMs) || offsetMs < 0) return 0;
@@ -121,7 +139,7 @@ export function createScrollMapper(keepalive = SCROLL_KEEPALIVE) {
     async prepareRequest(req, timeoutMs = 30000) {
       const path = normalizeEndpointPath(req.endpoint);
       if (path === '/_search/scroll') {
-        const parsed = req.body ? JSON.parse(req.body) : {};
+        const parsed = req.body ? parseJsonSafe(req.body, 'scroll request body') : {};
         const token = req.scrollIn || (typeof parsed.scroll_id === 'string' && parsed.scroll_id.startsWith('scroll:')
           ? parsed.scroll_id
           : null);
@@ -248,7 +266,9 @@ async function readNdjsonFile(filePath) {
   const text = await readFile(filePath, 'utf8');
   const trimmed = text.trimEnd();
   if (!trimmed) return [];
-  return trimmed.split('\n').map((line) => JSON.parse(line));
+  const name = basename(filePath);
+  const lines = trimmed.split('\n');
+  return lines.map((line, i) => parseJsonSafe(line, `${name} line ${i + 1}`));
 }
 
 async function sendRequest({ baseUrl, method, endpoint, body, timeoutMs }) {
@@ -539,17 +559,33 @@ export async function runReplay({
   container = null,
   timeoutMs = 30000,
   topK = 20,
+  allowNonstandardInFlight = false,
 }) {
   const absPack = resolve(packDir);
   const absOut = resolve(outFile);
   for (const wl of workloads) {
-    if (!VALID_WORKLOADS.has(wl)) throw new Error(`Unknown workload: ${wl}`);
+    if (!VALID_WORKLOADS.has(wl)) throw new Error('Unknown workload');
   }
 
-  const meta = JSON.parse(await readFile(join(absPack, 'meta.json'), 'utf8'));
+  const meta = parseJsonSafe(await readFile(join(absPack, 'meta.json'), 'utf8'), 'meta.json');
   const bulk = await readNdjsonFile(join(absPack, 'bulk.ndjson'));
   const interactive = await readNdjsonFile(join(absPack, 'interactive.ndjson'));
-  const observedMaxInFlight = Math.min(2, Math.max(1, meta?.bulk?.observedMaxInFlight ?? 2));
+
+  const rawObserved = meta?.bulk?.observedMaxInFlight;
+  let observedMaxInFlight;
+  if (rawObserved === undefined || rawObserved === null) {
+    observedMaxInFlight = 2;
+  } else if (!Number.isSafeInteger(rawObserved) || rawObserved < 1) {
+    throw new Error('Invalid meta.bulk.observedMaxInFlight value');
+  } else if (rawObserved !== 2) {
+    if (!allowNonstandardInFlight) {
+      throw new Error(`Unexpected meta.bulk.observedMaxInFlight (${rawObserved}); expected 2 (pass --allow-nonstandard-inflight to override)`);
+    }
+    process.stderr.write(`replay-run: warning: non-standard observedMaxInFlight=${rawObserved} (expected 2)\n`);
+    observedMaxInFlight = rawObserved;
+  } else {
+    observedMaxInFlight = 2;
+  }
 
   const ws = createWriteStream(absOut, { mode: 0o600 });
   const writeRecord = (rec) => {
@@ -616,12 +652,15 @@ export async function runReplay({
 
       const wallMs = Math.round((performance.now() - originPerf) * 1000) / 1000;
       const scrollPeak = scrollMapper.peakContexts();
-      await cleanupScrollContexts(url, scrollMapper, timeoutMs);
 
+      // Snapshot cgroup/CPU/memory/restart counters BEFORE scroll cleanup so
+      // DELETE /_search/scroll work is excluded from workload CPU and wall time.
       if (pollTimer) clearInterval(pollTimer);
       const afterCg = await readCgroupSnapshot(cgroupDir);
       const afterRestarts = readContainerRestarts(container);
       const afterDmesgOom = readDmesgOomCount();
+
+      await cleanupScrollContexts(url, scrollMapper, timeoutMs);
 
       const cpuUsecDelta = beforeCg.cpuUsec !== null && afterCg.cpuUsec !== null
         ? Math.max(0, afterCg.cpuUsec - beforeCg.cpuUsec)
@@ -660,6 +699,7 @@ export async function runReplay({
         scrollContextsPeak: scrollPeak,
         bulkRequests: bulkRes.requests,
         bulkItems: bulkRes.items,
+        observedMaxInFlight,
         interactiveRequests: intRes.requests,
         errors: bulkRes.errors + intRes.errors,
         timeouts: bulkRes.timeouts + intRes.timeouts,
@@ -685,6 +725,7 @@ function parseCli(argv) {
     container: null,
     timeoutMs: 30000,
     topK: 20,
+    allowNonstandardInFlight: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -706,7 +747,8 @@ function parseCli(argv) {
     else if (a.startsWith('--timeout-ms=')) args.timeoutMs = Number(a.slice(13));
     else if (a === '--top-k' && argv[i + 1]) args.topK = Number(argv[++i]);
     else if (a.startsWith('--top-k=')) args.topK = Number(a.slice(8));
-    else throw new Error(`Unknown argument: ${a}`);
+    else if (a === '--allow-nonstandard-inflight') args.allowNonstandardInFlight = true;
+    else throw new Error('Unknown argument');
   }
   if (!args.packDir || !args.engine || !args.url || !args.outFile) {
     throw new Error('Required: --pack --engine --url --out');
@@ -731,7 +773,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       })),
     }) + '\n');
   } catch (err) {
-    process.stderr.write(`replay-run: ${err?.message || 'failed'}\n`);
+    process.stderr.write(`replay-run: ${formatCliError(err)}\n`);
     process.exitCode = 1;
   }
 }

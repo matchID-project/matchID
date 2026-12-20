@@ -35,6 +35,24 @@ const KEY_HEX_RE = /^[0-9a-f]{64}$/i;
 
 const sha256Hex = (data) => createHash('sha256').update(data).digest('hex');
 
+export function parseJsonSafe(text, context = 'JSON input') {
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      throw new Error(`Invalid JSON in ${context}`);
+    }
+    throw new Error(`Failed to parse ${context}`);
+  }
+}
+
+function formatCliError(err) {
+  if (!err) return 'failed';
+  if (err instanceof SyntaxError) return 'Invalid JSON input';
+  const msg = typeof err.message === 'string' ? err.message : 'failed';
+  return msg.replace(/[\r\n]+/g, ' ').slice(0, 240);
+}
+
 function isInsideDir(candidate, dir) {
   const rel = relative(resolve(dir), resolve(candidate));
   return rel === '' || (!rel.startsWith('..') && rel !== '..');
@@ -324,7 +342,7 @@ export async function openPack({ inFile, keyFile, outDir }) {
     if (decryptError.length > 0) throw decryptError[0];
 
     // Verify meta.json integrity hashes against extracted files.
-    const meta = JSON.parse(await readFile(join(stageDir, 'meta.json'), 'utf8'));
+    const meta = parseJsonSafe(await readFile(join(stageDir, 'meta.json'), 'utf8'), 'meta.json');
     if (!meta || typeof meta !== 'object' || !meta.files) {
       throw new Error('Invalid meta.json in sealed pack');
     }
@@ -373,7 +391,7 @@ function parseCli(argv) {
     else if (a.startsWith('--in=')) args.inFile = a.slice(5);
     else if (a === '--key' && argv[i + 1]) args.keyFile = argv[++i];
     else if (a.startsWith('--key=')) args.keyFile = a.slice(6);
-    else throw new Error(`Unknown argument: ${a}`);
+    else throw new Error('Unknown argument');
   }
   return args;
 }
@@ -399,7 +417,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       throw new Error('Usage: replay-seal.mjs <seal|open> ...');
     }
   } catch (err) {
-    process.stderr.write(`replay-seal: ${err?.message || 'failed'}\n`);
+    process.stderr.write(`replay-seal: ${formatCliError(err)}\n`);
     process.exitCode = 1;
   }
 }

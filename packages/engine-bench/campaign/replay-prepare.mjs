@@ -35,6 +35,55 @@ const isPrivateDir = (stat) =>
 
 const isSafeInt = (v) => Number.isSafeInteger(v) && v >= 0;
 
+const BULK_STAT_KEYS = [
+  'eligible', 'sampled', 'writesOk',
+  'busySkips', 'oversizeDrops', 'engineFailures', 'representationFailures', 'writeErrors', 'lostMarkers',
+];
+const BULK_LOSS_KEYS = [
+  'busySkips', 'oversizeDrops', 'engineFailures', 'representationFailures', 'writeErrors', 'lostMarkers',
+];
+const SEARCH_STAT_KEYS = [
+  'eligible', 'sampled', 'writesOk',
+  'busySkips', 'oversizeDrops', 'engineFailures', 'representationFailures', 'writeErrors',
+  'scrollOverlap', 'scrollInFlight',
+];
+const SEARCH_DROP_KEYS = [
+  'busySkips', 'oversizeDrops', 'representationFailures', 'writeErrors',
+];
+
+export function parseJsonSafe(text, context = 'JSON input') {
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      throw new Error(`Invalid JSON in ${context}`);
+    }
+    throw new Error(`Failed to parse ${context}`);
+  }
+}
+
+function formatCliError(err) {
+  if (!err) return 'failed';
+  if (err instanceof SyntaxError) return 'Invalid JSON input';
+  const msg = typeof err.message === 'string' ? err.message : 'failed';
+  return msg.replace(/[\r\n]+/g, ' ').slice(0, 240);
+}
+
+function readStatBucket(obj, keys, label) {
+  const out = {};
+  for (const key of keys) {
+    const val = obj?.[key];
+    if (val === undefined) {
+      out[key] = 0;
+    } else if (isSafeInt(val)) {
+      out[key] = val;
+    } else {
+      throw new Error(`Invalid ${label} stats counter: ${key}`);
+    }
+  }
+  return out;
+}
+
 function isJsonObject(part) {
   try {
     const val = JSON.parse(part);
@@ -89,7 +138,7 @@ function computeInFlight(batches) {
 }
 
 function replaceScrollIdInBody(body, token) {
-  const parsed = JSON.parse(body);
+  const parsed = parseJsonSafe(body, 'scroll continuation body');
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Invalid scroll continuation body');
   }
@@ -110,7 +159,7 @@ async function loadWindow(dirPath, { allowRelaxedMode = false } = {}) {
   if (!allowRelaxedMode && !isPrivateFile(bindingStat)) {
     throw new Error('.window.json must be owned by current user with mode 0600');
   }
-  const binding = validWindowBinding(JSON.parse(await readFile(bindingPath, 'utf8')), absDir);
+  const binding = validWindowBinding(parseJsonSafe(await readFile(bindingPath, 'utf8'), '.window.json'), absDir);
 
   const records = [];
   const names = (await readdir(absDir)).sort();
@@ -130,8 +179,9 @@ async function loadWindow(dirPath, { allowRelaxedMode = false } = {}) {
     }
     const text = raw.toString('utf8').trimEnd();
     if (!text) continue;
-    for (const line of text.split('\n')) {
-      const entry = JSON.parse(line);
+    const lines = text.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const entry = parseJsonSafe(lines[i], `segment ${name} line ${i + 1}`);
       if (entry.v !== 2 || entry.series !== binding.series || !isSafeInt(entry.recordSeq)) {
         throw new Error('Invalid capture record envelope');
       }
@@ -164,16 +214,43 @@ export async function prepareReplay({
 
   const bulkRaw = [];
   const searchRaw = [];
+  const statsBySeries = new Map();
+  let statsRecords = 0;
   let jobEndRows = null;
   let jobEndSeen = false;
+  const jobSpanBySeries = new Map();
   let windowCount = 0;
+
+  const touchJobSpan = (series, startMs, endMs) => {
+    const existing = jobSpanBySeries.get(series);
+    if (!existing) {
+      jobSpanBySeries.set(series, { minStartMs: startMs, maxEndMs: endMs });
+    } else {
+      if (startMs < existing.minStartMs) existing.minStartMs = startMs;
+      if (endMs > existing.maxEndMs) existing.maxEndMs = endMs;
+    }
+  };
 
   for (const winDir of windows) {
     const { records } = await loadWindow(winDir, { allowRelaxedMode });
     windowCount++;
     for (const rec of records) {
       const { entry, atMs, series } = rec;
-      if (entry.type === 'capture' && entry.jobId === jobSha256) {
+      if (entry.type === 'stats') {
+        const bulkStats = readStatBucket(entry, BULK_STAT_KEYS, 'bulk');
+        const hasSearch = entry.search !== undefined && entry.search !== null;
+        if (hasSearch && (typeof entry.search !== 'object' || Array.isArray(entry.search))) {
+          throw new Error('Invalid search stats object');
+        }
+        const searchStats = hasSearch ? readStatBucket(entry.search, SEARCH_STAT_KEYS, 'search') : null;
+        let list = statsBySeries.get(series);
+        if (!list) {
+          list = [];
+          statsBySeries.set(series, list);
+        }
+        list.push({ recordSeq: entry.recordSeq, atMs, bulk: bulkStats, search: searchStats });
+        statsRecords++;
+      } else if (entry.type === 'capture' && entry.jobId === jobSha256) {
         if (!Number.isSafeInteger(entry.batch) || entry.batch < 0) {
           throw new Error('Invalid bulk batch index');
         }
@@ -186,11 +263,13 @@ export async function prepareReplay({
         if (!isReplayableMsearch(entry.body, entry.items)) {
           throw new Error('Invalid bulk _msearch body');
         }
+        const startMs = atMs - entry.engineMs;
+        touchJobSpan(series, startMs, atMs);
         bulkRaw.push({
           batch: entry.batch,
           items: entry.items,
           atMs,
-          startMs: atMs - entry.engineMs,
+          startMs,
           endMs: atMs,
           engineMs: entry.engineMs,
           attempt: entry.attempt ?? 1,
@@ -203,6 +282,7 @@ export async function prepareReplay({
         if (!Number.isSafeInteger(entry.rows) || entry.rows < 1) {
           throw new Error('Invalid jobEnd row count');
         }
+        touchJobSpan(series, atMs, atMs);
         jobEndSeen = true;
         jobEndRows = entry.rows;
       } else if (entry.type === 'search') {
@@ -229,7 +309,7 @@ export async function prepareReplay({
           if (entry.method !== 'POST' || typeof entry.cursorIn !== 'string' || !SHA256_RE.test(entry.cursorIn)) {
             throw new Error('Invalid scroll continuation record');
           }
-          const parsed = JSON.parse(entry.body);
+          const parsed = parseJsonSafe(entry.body, 'scroll continuation record');
           const expectedDigest = sha256Hex(`${series}\0${parsed?.scroll_id}`);
           if (typeof parsed?.scroll_id !== 'string' || expectedDigest !== entry.cursorIn) {
             throw new Error('Scroll continuation cursorIn digest mismatch');
@@ -256,6 +336,76 @@ export async function prepareReplay({
 
   if (bulkRaw.length === 0) {
     throw new Error('No bulk batches found for the selected job sha256');
+  }
+
+  // Aggregate capture stats (value-free counts) and refuse when bulk losses
+  // occurred for the selected job.
+  const bulkTotals = Object.fromEntries(BULK_STAT_KEYS.map((k) => [k, 0]));
+  const searchTotals = Object.fromEntries(SEARCH_STAT_KEYS.filter((k) => k !== 'scrollInFlight').map((k) => [k, 0]));
+  let scrollInFlightMax = 0;
+  let searchStatsPresent = false;
+  const selectedJobBulkLosses = Object.fromEntries(BULK_LOSS_KEYS.map((k) => [k, 0]));
+
+  for (const [series, snapshots] of statsBySeries.entries()) {
+    snapshots.sort((a, b) => a.recordSeq - b.recordSeq);
+    // Validate monotonicity within each series and accumulate latest totals.
+    for (let i = 1; i < snapshots.length; i++) {
+      const prev = snapshots[i - 1];
+      const cur = snapshots[i];
+      for (const k of BULK_STAT_KEYS) {
+        if (cur.bulk[k] < prev.bulk[k]) {
+          throw new Error(`Non-monotonic bulk capture stats counter: ${k}`);
+        }
+      }
+      if (cur.search && prev.search) {
+        for (const k of SEARCH_STAT_KEYS) {
+          if (k === 'scrollInFlight') continue;
+          if (cur.search[k] < prev.search[k]) {
+            throw new Error(`Non-monotonic search capture stats counter: ${k}`);
+          }
+        }
+      }
+    }
+    const latest = snapshots[snapshots.length - 1];
+    for (const k of BULK_STAT_KEYS) bulkTotals[k] += latest.bulk[k];
+    for (const snap of snapshots) {
+      if (snap.search && snap.search.scrollInFlight > scrollInFlightMax) {
+        scrollInFlightMax = snap.search.scrollInFlight;
+      }
+    }
+    const latestSearch = [...snapshots].reverse().find((s) => s.search !== null)?.search ?? null;
+    if (latestSearch) {
+      searchStatsPresent = true;
+      for (const k of SEARCH_STAT_KEYS) {
+        if (k === 'scrollInFlight') continue;
+        searchTotals[k] += latestSearch[k];
+      }
+    }
+
+    const span = jobSpanBySeries.get(series);
+    if (span) {
+      let before = null;
+      let after = null;
+      for (const snap of snapshots) {
+        if (snap.atMs < span.minStartMs) before = snap;
+        else if (after === null && snap.atMs >= span.maxEndMs) after = snap;
+      }
+      if (after === null) after = snapshots[snapshots.length - 1];
+      if (!before || after.recordSeq > before.recordSeq) {
+        for (const k of BULK_LOSS_KEYS) {
+          selectedJobBulkLosses[k] += after.bulk[k] - (before ? before.bulk[k] : 0);
+        }
+      }
+    }
+  }
+
+  const bulkLossesTotal = BULK_LOSS_KEYS.reduce((s, k) => s + bulkTotals[k], 0);
+  const selectedJobLossesTotal = BULK_LOSS_KEYS.reduce((s, k) => s + selectedJobBulkLosses[k], 0);
+  const searchDropsTotal = SEARCH_DROP_KEYS.reduce((s, k) => s + searchTotals[k], 0);
+
+  if (selectedJobLossesTotal > 0) {
+    const detail = BULK_LOSS_KEYS.map((k) => `${k}=${selectedJobBulkLosses[k]}`).join(', ');
+    throw new Error(`Refusing to prepare replay pack: selected bulk job has capture losses (${detail})`);
   }
 
   // Deduplicate/validate bulk batches in batch order.
@@ -428,6 +578,23 @@ export async function prepareReplay({
       fields: ['idx', 'seq', 'offsetMs', 'engineMs', 'route', 'method', 'endpoint', 'status', 'hits', 'scrollIn?', 'scrollOut?', 'body'],
     },
     windowSpanMs: Math.max(0, Math.round(maxEndMs - originMs)),
+    captureStats: {
+      statsRecords,
+      series: statsBySeries.size,
+      bulk: {
+        ...bulkTotals,
+        lossesTotal: bulkLossesTotal,
+      },
+      selectedJobBulkLosses: {
+        ...selectedJobBulkLosses,
+        lossesTotal: selectedJobLossesTotal,
+      },
+      search: searchStatsPresent ? {
+        ...searchTotals,
+        scrollInFlightMax,
+        dropsTotal: searchDropsTotal,
+      } : null,
+    },
     files: {
       'bulk.ndjson': {
         bytes: bulkBuf.length,
@@ -459,7 +626,7 @@ function parseCli(argv) {
     else if (a === '--out' && argv[i + 1]) args.outDir = argv[++i];
     else if (a.startsWith('--out=')) args.outDir = a.slice(6);
     else if (a === '--allow-incomplete') args.allowIncomplete = true;
-    else throw new Error(`Unknown argument: ${a}`);
+    else throw new Error('Unknown argument');
   }
   return args;
 }
@@ -474,12 +641,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       bulkRows: meta.bulk.rows,
       observedMaxInFlight: meta.bulk.observedMaxInFlight,
       interactiveRequests: meta.interactive.requests,
+      interactiveDrops: meta.captureStats?.search?.dropsTotal ?? null,
       scrollTokens: meta.interactive.scroll.tokens,
       scrollOrphans: meta.interactive.scroll.orphans,
       windowSpanMs: meta.windowSpanMs,
     }) + '\n');
   } catch (err) {
-    process.stderr.write(`replay-prepare: ${err?.message || 'failed'}\n`);
+    process.stderr.write(`replay-prepare: ${formatCliError(err)}\n`);
     process.exitCode = 1;
   }
 }

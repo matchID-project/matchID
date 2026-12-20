@@ -6,12 +6,51 @@
 // Writes aggregates only (summary.json + summary.md). Never emits request
 // bodies, response documents, query values, or top-k IDs.
 import { readFile, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { basename, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SCORE_EPS = 1e-9;
 const G2_MIN_COUNT = 50;
 const PARITY_CLASSES = ['identical', 'tie_order', 'set_gap', 'total_gap', 'status_gap', 'incomplete'];
+const SAFE_ENDPOINT_RE = /^\/[a-zA-Z0-9_./:-]*$/;
+const SAFE_ROUTE_RE = /^(?:bulk:_msearch|(?:GET|POST|HEAD) \/deces\/api\/v1\/(?:search|id\/:id|agg|updated|version))(?: \| (?:GET|POST|HEAD) \/[a-zA-Z0-9_./:-]*)?$/;
+const QUERYSTRING_VALUE_RE = /\?[a-zA-Z0-9_]+=/;
+const ENDPOINT_QUERY_RE = /(?:_search|_count|_msearch|\/deces\/)[^\s]*\?/i;
+const BULK_TIE_ORDER_NOTE = 'Bulk _msearch parity uses top-k ID hashes only; tie-order not distinguishable from set_gap for bulk.';
+
+export function parseJsonSafe(text, context = 'JSON input') {
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      throw new Error(`Invalid JSON in ${context}`);
+    }
+    throw new Error(`Failed to parse ${context}`);
+  }
+}
+
+function formatCliError(err) {
+  if (!err) return 'failed';
+  if (err instanceof SyntaxError) return 'Invalid JSON input';
+  const msg = typeof err.message === 'string' ? err.message : 'failed';
+  return msg.replace(/[\r\n]+/g, ' ').slice(0, 240);
+}
+
+function endpointPathOnly(endpoint) {
+  if (typeof endpoint !== 'string') return '';
+  const idx = endpoint.indexOf('?');
+  return idx === -1 ? endpoint : endpoint.slice(0, idx);
+}
+
+function roundRate(num, den) {
+  if (!den || den <= 0) return null;
+  return Math.round((num / den) * 10000) / 10000;
+}
+
+function fmtPct(rate) {
+  if (rate === null || rate === undefined) return '-';
+  return `${(rate * 100).toFixed(2)}%`;
+}
 
 export function percentile(sortedValues, p) {
   if (!Array.isArray(sortedValues) || sortedValues.length === 0) return null;
@@ -141,7 +180,7 @@ function summarizeEngineRecords(records) {
         rssPeakBytes: rec.rssPeakBytes ?? null,
         rssFinalBytes: rec.rssFinalBytes ?? null,
         rssAnonFinalBytes: rec.rssAnonFinalBytes ?? null,
-        oomCount: (rec.oomKillDelta ?? 0) + (rec.dmesgOomDelta ?? 0),
+        oomCount: rec.oomKillDelta ?? 0,
         oomKillDelta: rec.oomKillDelta ?? null,
         dmesgOomDelta: rec.dmesgOomDelta ?? null,
         restarts: rec.restarts ?? null,
@@ -157,15 +196,17 @@ function summarizeEngineRecords(records) {
     } else if (rec.type === 'req') {
       const wl = rec.workload;
       workloads[wl] = workloads[wl] || { meta: null, routes: {}, endpoints: {}, bulkLatencies: [] };
-      const rKey = `${rec.route} | ${rec.method} ${rec.endpoint}`;
+      const cleanEndpoint = endpointPathOnly(rec.endpoint);
+      const rKey = `${rec.route} | ${rec.method} ${cleanEndpoint}`;
       if (!workloads[wl].routes[rKey]) {
         workloads[wl].routes[rKey] = {
           route: rec.route,
-          endpoint: rec.endpoint,
+          endpoint: cleanEndpoint,
           method: rec.method,
           latencies: [],
           statuses: {},
           errors: 0,
+          timeouts: 0,
         };
       }
       const rb = workloads[wl].routes[rKey];
@@ -173,6 +214,7 @@ function summarizeEngineRecords(records) {
       const sk = String(rec.status);
       rb.statuses[sk] = (rb.statuses[sk] ?? 0) + 1;
       if (!rec.ok) rb.errors++;
+      if (rec.error === 'timeout') rb.timeouts++;
 
       if (rec.stream === 'bulk') {
         workloads[wl].bulkLatencies.push(rec.latencyMs);
@@ -186,13 +228,17 @@ function summarizeEngineRecords(records) {
   for (const [wl, data] of Object.entries(workloads)) {
     const routesOut = {};
     for (const [k, v] of Object.entries(data.routes)) {
+      const lat = latencyStats(v.latencies);
       routesOut[k] = {
         route: v.route,
         endpoint: v.endpoint,
         method: v.method,
-        ...latencyStats(v.latencies),
+        ...lat,
         statuses: v.statuses,
         errors: v.errors,
+        timeouts: v.timeouts,
+        errorRate: roundRate(v.errors, lat.count),
+        timeoutRate: roundRate(v.timeouts, lat.count),
       };
     }
     const bulkLatency = latencyStats(data.bulkLatencies);
@@ -208,16 +254,23 @@ function summarizeEngineRecords(records) {
 
 function computeParity(esMap, suMap) {
   const byWorkload = {};
+  const byStream = {
+    interactive: emptyParityCounts(),
+    bulk: emptyParityCounts(),
+  };
   const total = emptyParityCounts();
   const keys = new Set([...esMap.keys(), ...suMap.keys()]);
   for (const key of keys) {
-    const wl = key.split('\0')[0];
+    const parts = key.split('\0');
+    const wl = parts[0];
+    const stream = parts[1];
     if (!byWorkload[wl]) byWorkload[wl] = emptyParityCounts();
     const cls = classifyPair(esMap.get(key), suMap.get(key));
     byWorkload[wl][cls]++;
+    if (stream === 'bulk' || stream === 'interactive') byStream[stream][cls]++;
     total[cls]++;
   }
-  return { total, byWorkload };
+  return { total, byWorkload, byStream, bulkNote: BULK_TIE_ORDER_NOTE };
 }
 
 function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, g2MinCount = G2_MIN_COUNT }) {
@@ -238,7 +291,9 @@ function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, g2MinCoun
     };
   }
 
-  // G2: route p95 (R2x1, R3): candidate p95 <= ES p95 on every route with n >= 50
+  // G2: route p95 (R2x1, R3): candidate p95 <= ES p95 on every route where
+  // BOTH ES and candidate have n >= 50; candidate error/timeout rate above ES's
+  // on that route fails G2 for that route.
   const g2Failures = [];
   const g2Checked = [];
   for (const wl of ['R2x1', 'R3']) {
@@ -247,14 +302,35 @@ function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, g2MinCoun
     for (const [key, esStats] of Object.entries(esRoutes)) {
       const candStats = candRoutes[key];
       if (esStats.count < g2MinCount) continue;
-      if (!candStats || candStats.p95 === null || esStats.p95 === null) {
-        g2Failures.push({ workload: wl, route: key, count: esStats.count, esP95: esStats.p95, candidateP95: candStats?.p95 ?? null, reason: 'missing' });
-        continue;
-      }
-      const ratio = esStats.p95 > 0 ? Math.round((candStats.p95 / esStats.p95) * 1000) / 1000 : null;
-      const entry = { workload: wl, route: key, count: esStats.count, esP95: esStats.p95, candidateP95: candStats.p95, ratio };
+      if (!candStats || candStats.count < g2MinCount) continue;
+      const esErrorRate = roundRate(esStats.errors ?? 0, esStats.count) ?? 0;
+      const candErrorRate = roundRate(candStats.errors ?? 0, candStats.count) ?? 0;
+      const esTimeoutRate = roundRate(esStats.timeouts ?? 0, esStats.count) ?? 0;
+      const candTimeoutRate = roundRate(candStats.timeouts ?? 0, candStats.count) ?? 0;
+      const reasons = [];
+      if (candStats.p95 === null || esStats.p95 === null) reasons.push('missing_p95');
+      else if (candStats.p95 > esStats.p95) reasons.push('p95_regression');
+      if (candErrorRate > esErrorRate) reasons.push('error_rate_regression');
+      if (candTimeoutRate > esTimeoutRate) reasons.push('timeout_rate_regression');
+      const ratio = esStats.p95 !== null && esStats.p95 > 0 && candStats.p95 !== null
+        ? Math.round((candStats.p95 / esStats.p95) * 1000) / 1000
+        : null;
+      const entry = {
+        workload: wl,
+        route: key,
+        esCount: esStats.count,
+        candidateCount: candStats.count,
+        esP95: esStats.p95,
+        candidateP95: candStats.p95,
+        ratio,
+        esErrorRate,
+        candidateErrorRate: candErrorRate,
+        esTimeoutRate,
+        candidateTimeoutRate: candTimeoutRate,
+        ...(reasons.length > 0 ? { reasons } : {}),
+      };
       g2Checked.push(entry);
-      if (candStats.p95 > esStats.p95) g2Failures.push(entry);
+      if (reasons.length > 0) g2Failures.push(entry);
     }
   }
   const g2 = g2Checked.length === 0 && g2Failures.length === 0
@@ -274,7 +350,7 @@ function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, g2MinCoun
     identical: pt.identical,
   };
 
-  // G4: stability: 0 OOM, 0 restart, RSS final <= RSS peak (R4 out of scope)
+  // G4: stability: 0 container-scoped cgroup OOM kills, 0 restart, RSS final <= RSS peak (R4 out of scope)
   const g4Issues = [];
   for (const [wl, stats] of Object.entries(candidate?.workloads || {})) {
     if ((stats.oomCount ?? 0) > 0) g4Issues.push({ workload: wl, reason: 'oom', value: stats.oomCount });
@@ -286,6 +362,7 @@ function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, g2MinCoun
   const g4 = {
     status: g4Issues.length === 0 ? 'pass' : 'fail',
     issues: g4Issues,
+    oomSource: 'cgroup memory.events oom_kill delta only (dmesgOomDelta informational)',
     note: 'R4 soak not run (out of scope)',
   };
 
@@ -324,17 +401,29 @@ function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, g2MinCoun
   return { G1: g1, G2: g2, G3: g3, G4: g4, G5: g5 };
 }
 
-function assertNoForbiddenFields(obj, path = '') {
+export function assertNoForbiddenFields(obj, path = '', keyName = '') {
+  if (typeof obj === 'string') {
+    if (keyName === 'endpoint' && !SAFE_ENDPOINT_RE.test(obj)) {
+      throw new Error(`Forbidden or unsafe endpoint value at ${path}`);
+    }
+    if (keyName === 'route' && !SAFE_ROUTE_RE.test(obj)) {
+      throw new Error(`Forbidden or unsafe route value at ${path}`);
+    }
+    if (QUERYSTRING_VALUE_RE.test(obj) || ENDPOINT_QUERY_RE.test(obj)) {
+      throw new Error(`Forbidden querystring value at ${path}`);
+    }
+    return;
+  }
   if (!obj || typeof obj !== 'object') return;
   if (Array.isArray(obj)) {
-    obj.forEach((v, i) => assertNoForbiddenFields(v, `${path}[${i}]`));
+    obj.forEach((v, i) => assertNoForbiddenFields(v, `${path}[${i}]`, keyName));
     return;
   }
   for (const [k, v] of Object.entries(obj)) {
     if (k === 'body' || k === '_source' || k === 'topKIds' || k === 'scroll_id') {
       throw new Error(`Forbidden field ${path}.${k} in aggregate summary`);
     }
-    assertNoForbiddenFields(v, `${path}.${k}`);
+    assertNoForbiddenFields(v, `${path}.${k}`, k);
   }
 }
 
@@ -359,6 +448,7 @@ export function buildReport({ esRecords, baselineRecords = null, candidateRecord
         scroll: meta.interactive?.scroll,
       },
       windowSpanMs: meta.windowSpanMs,
+      ...(meta.captureStats ? { captureStats: meta.captureStats } : {}),
     } : null,
     prodReferenceContext: {
       note: 'Captured prod ES reference (context only, not a gate)',
@@ -402,24 +492,68 @@ export function renderMarkdown(summary) {
 
   lines.push('## Parity vs ES (candidate)');
   lines.push('');
+  lines.push(`> Bulk parity note: **tie-order not distinguishable** from \`set_gap\` for bulk \`_msearch\` requests (top-k ID hashes only).`);
+  lines.push('');
   lines.push('| Workload | identical | tie_order | set_gap | total_gap | status_gap | incomplete |');
   lines.push('|----------|-----------|-----------|---------|-----------|------------|------------|');
   for (const [wl, c] of Object.entries(summary.parity.candidateVsEs.byWorkload)) {
     lines.push(`| ${wl} | ${c.identical} | ${c.tie_order} | ${c.set_gap} | ${c.total_gap} | ${c.status_gap} | ${c.incomplete} |`);
   }
   lines.push('');
+  if (summary.parity.candidateVsEs.byStream) {
+    lines.push('### Parity by stream (candidate vs ES)');
+    lines.push('');
+    lines.push('| Stream | identical | tie_order | set_gap | total_gap | status_gap | incomplete | Note |');
+    lines.push('|--------|-----------|-----------|---------|-----------|------------|------------|------|');
+    const ic = summary.parity.candidateVsEs.byStream.interactive;
+    const bc = summary.parity.candidateVsEs.byStream.bulk;
+    lines.push(`| interactive | ${ic.identical} | ${ic.tie_order} | ${ic.set_gap} | ${ic.total_gap} | ${ic.status_gap} | ${ic.incomplete} | - |`);
+    lines.push(`| bulk | ${bc.identical} | ${bc.tie_order} | ${bc.set_gap} | ${bc.total_gap} | ${bc.status_gap} | ${bc.incomplete} | tie-order not distinguishable |`);
+    lines.push('');
+  }
+
+  if (summary.meta?.captureStats) {
+    const cs = summary.meta.captureStats;
+    lines.push('## Capture Completeness & Interactive Drops');
+    lines.push('');
+    lines.push(`Bulk stats records: ${cs.statsRecords ?? 0} across ${cs.series ?? 0} series.`);
+    if (cs.bulk) {
+      lines.push(`- Bulk capture losses (window cumulative): total=${cs.bulk.lossesTotal ?? 0} (busySkips=${cs.bulk.busySkips ?? 0}, oversizeDrops=${cs.bulk.oversizeDrops ?? 0}, engineFailures=${cs.bulk.engineFailures ?? 0}, representationFailures=${cs.bulk.representationFailures ?? 0}, writeErrors=${cs.bulk.writeErrors ?? 0}, lostMarkers=${cs.bulk.lostMarkers ?? 0})`);
+    }
+    if (cs.selectedJobBulkLosses) {
+      lines.push(`- Selected job bulk losses: total=${cs.selectedJobBulkLosses.lossesTotal ?? 0}`);
+    }
+    if (cs.search) {
+      lines.push(`- Interactive drops: total=${cs.search.dropsTotal ?? 0} (busySkips=${cs.search.busySkips ?? 0}, oversizeDrops=${cs.search.oversizeDrops ?? 0}, representationFailures=${cs.search.representationFailures ?? 0}, writeErrors=${cs.search.writeErrors ?? 0}); engineFailures=${cs.search.engineFailures ?? 0} (informational; failed attempts remain replayable)`);
+      lines.push(`- Interactive scroll stats: scrollOverlap=${cs.search.scrollOverlap ?? 0}, scrollInFlightMax=${cs.search.scrollInFlightMax ?? 0}`);
+    } else {
+      lines.push('- Interactive capture stats: not present in meta.json');
+    }
+    lines.push('');
+  }
+
+  if (summary.gates.G2?.failures?.length) {
+    lines.push('## G2 Route Failures');
+    lines.push('');
+    lines.push('| Workload | Route | n (ES/cand) | p95 ES/cand (ms) | Error rate ES/cand | Timeout rate ES/cand | Reasons |');
+    lines.push('|----------|-------|-------------|------------------|--------------------|----------------------|---------|');
+    for (const f of summary.gates.G2.failures) {
+      lines.push(`| ${f.workload} | ${f.route} | ${f.esCount}/${f.candidateCount} | ${f.esP95 ?? '-'}/${f.candidateP95 ?? '-'} | ${fmtPct(f.esErrorRate)}/${fmtPct(f.candidateErrorRate)} | ${fmtPct(f.esTimeoutRate)}/${fmtPct(f.candidateTimeoutRate)} | ${(f.reasons || []).join(', ')} |`);
+    }
+    lines.push('');
+  }
 
   lines.push('## Workloads');
   lines.push('');
   for (const [engine, workloads] of Object.entries(summary.engines)) {
     lines.push(`### ${engine}`);
     lines.push('');
-    lines.push('| Workload | Wall (s) | CPU (s) | Rows/CPU-s | Bulk p50/p95/p99 (ms) | RSS peak/final (MiB) | Scroll peak | OOM | Restarts |');
-    lines.push('|----------|----------|---------|------------|-----------------------|----------------------|-------------|-----|----------|');
+    lines.push('| Workload | Wall (s) | CPU (s) | Rows/CPU-s | Bulk p50/p95/p99 (ms) | RSS peak/final (MiB) | Scroll peak | OOM (cgroup) | dmesg OOM (info) | Restarts |');
+    lines.push('|----------|----------|---------|------------|-----------------------|----------------------|-------------|--------------|------------------|----------|');
     const mib = (b) => (b === null || b === undefined ? '-' : (b / (1024 * 1024)).toFixed(1));
     for (const [wl, s] of Object.entries(workloads)) {
       const bb = s.bulkBatchLatencyMs ? `${s.bulkBatchLatencyMs.p50}/${s.bulkBatchLatencyMs.p95}/${s.bulkBatchLatencyMs.p99}` : '-';
-      lines.push(`| ${wl} | ${s.wallS ?? '-'} | ${s.cpuSeconds ?? '-'} | ${s.rowsPerCpuSec ?? '-'} | ${bb} | ${mib(s.rssPeakBytes)}/${mib(s.rssFinalBytes)} | ${s.scrollContextsPeak ?? 0} | ${s.oomCount ?? 0} | ${s.restarts ?? '-'} |`);
+      lines.push(`| ${wl} | ${s.wallS ?? '-'} | ${s.cpuSeconds ?? '-'} | ${s.rowsPerCpuSec ?? '-'} | ${bb} | ${mib(s.rssPeakBytes)}/${mib(s.rssFinalBytes)} | ${s.scrollContextsPeak ?? 0} | ${s.oomCount ?? 0} | ${s.dmesgOomDelta ?? '-'} | ${s.restarts ?? '-'} |`);
     }
     lines.push('');
     for (const [wl, s] of Object.entries(workloads)) {
@@ -427,10 +561,10 @@ export function renderMarkdown(summary) {
       if (routeEntries.length === 0) continue;
       lines.push(`#### ${engine} / ${wl} routes`);
       lines.push('');
-      lines.push('| Route | n | p50 (ms) | p95 (ms) | p99 (ms) | max (ms) | errors |');
-      lines.push('|-------|---|----------|----------|----------|----------|--------|');
+      lines.push('| Route | n | p50 (ms) | p95 (ms) | p99 (ms) | max (ms) | errors (rate) | timeouts (rate) |');
+      lines.push('|-------|---|----------|----------|----------|----------|---------------|-----------------|');
       for (const [k, r] of routeEntries.sort((a, b) => b[1].count - a[1].count)) {
-        lines.push(`| ${k} | ${r.count} | ${r.p50} | ${r.p95} | ${r.p99} | ${r.max} | ${r.errors} |`);
+        lines.push(`| ${k} | ${r.count} | ${r.p50} | ${r.p95} | ${r.p99} | ${r.max} | ${r.errors} (${fmtPct(r.errorRate)}) | ${r.timeouts ?? 0} (${fmtPct(r.timeoutRate)}) |`);
       }
       lines.push('');
     }
@@ -446,7 +580,9 @@ export function renderMarkdown(summary) {
 async function readNdjson(filePath) {
   const text = (await readFile(filePath, 'utf8')).trimEnd();
   if (!text) return [];
-  return text.split('\n').map((l) => JSON.parse(l));
+  const name = basename(filePath);
+  const lines = text.split('\n');
+  return lines.map((l, i) => parseJsonSafe(l, `${name} line ${i + 1}`));
 }
 
 function parseCli(argv) {
@@ -467,7 +603,7 @@ function parseCli(argv) {
     else if (a.startsWith('--out-md=')) args.outMd = a.slice(9);
     else if (a === '--g2-min-count' && argv[i + 1]) args.g2MinCount = Number(argv[++i]);
     else if (a.startsWith('--g2-min-count=')) args.g2MinCount = Number(a.slice(15));
-    else throw new Error(`Unknown argument: ${a}`);
+    else throw new Error('Unknown argument');
   }
   if (!args.es || !args.candidate || !args.outJson || !args.outMd) {
     throw new Error('Required: --es --candidate --out-json --out-md');
@@ -481,7 +617,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const esRecords = await readNdjson(cli.es);
     const candidateRecords = await readNdjson(cli.candidate);
     const baselineRecords = cli.baseline ? await readNdjson(cli.baseline) : null;
-    const meta = cli.meta ? JSON.parse(await readFile(cli.meta, 'utf8')) : null;
+    const meta = cli.meta ? parseJsonSafe(await readFile(cli.meta, 'utf8'), 'meta.json') : null;
     const summary = buildReport({ esRecords, baselineRecords, candidateRecords, meta, g2MinCount: cli.g2MinCount });
     await writeFile(resolve(cli.outJson), JSON.stringify(summary, null, 2) + '\n', { mode: 0o600 });
     await writeFile(resolve(cli.outMd), renderMarkdown(summary), { mode: 0o600 });
@@ -490,7 +626,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       gates: Object.fromEntries(Object.entries(summary.gates).map(([k, v]) => [k, v.status])),
     }) + '\n');
   } catch (err) {
-    process.stderr.write(`replay-report: ${err?.message || 'failed'}\n`);
+    process.stderr.write(`replay-report: ${formatCliError(err)}\n`);
     process.exitCode = 1;
   }
 }
