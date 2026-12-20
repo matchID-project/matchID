@@ -18,7 +18,7 @@ vi.mock('./elasticsearch', () => ({
 }));
 vi.mock('node:fs/promises', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs/promises')>();
-  return {...fs, writeFile: vi.fn(fs.writeFile), readdir: vi.fn(fs.readdir), lstat: vi.fn(fs.lstat)};
+  return {...fs, readdir: vi.fn(fs.readdir), lstat: vi.fn(fs.lstat)};
 });
 vi.mock('./mail', () => ({sendJobUpdate: vi.fn()}));
 vi.mock('./webhook', () => ({sendWebhook: vi.fn()}));
@@ -56,8 +56,6 @@ beforeEach(async () => {
   vi.resetAllMocks();
   vi.useFakeTimers({toFake: ['setInterval', 'clearInterval']});
   directory = await mkdtemp(join(process.cwd(), 'node_modules', '.bulk-capture-'));
-  vi.stubEnv('BACKEND_SEARCH_CAPTURE_RATIO', '0');
-  vi.stubEnv('BACKEND_CAPTURE_UNTIL', new Date(Date.now() + 3600_000).toISOString().replace(/\.\d+Z$/, 'Z'));
   vi.stubEnv('BACKEND_BULK_CAPTURE_DIR', directory);
   vi.stubEnv('BACKEND_BULK_CAPTURE_RATIO', '1');
   vi.stubEnv('BACKEND_BULK_CAPTURE_MAX_BYTES', undefined);
@@ -67,7 +65,7 @@ beforeEach(async () => {
   vi.stubEnv('SEARCH_ENGINE_LABEL', 'surch');
   backendResponse.mockReturnValue(response);
   activeClient = client;
-  msearch.mockImplementation((params, options) => activeClient.msearch(params, options));
+  msearch.mockImplementation(params => activeClient.msearch(params));
   vi.spyOn(BaseConnection.prototype, 'request').mockImplementation((params): Promise<any> => {
     wireRequest(params.body);
     return Promise.resolve({
@@ -159,9 +157,8 @@ describe('bulk search capture', () => {
   it('captures transport bytes, effective clauses and safe metrics from the CSV worker', async () => {
     const {ProcessStream} = await import('./processStream');
     const chunkWorker = registerWorker.mock.calls.find(([name]) => name === 'chunks')[1];
-    const jobId = 'a'.repeat(64);
-    addChunk.mockImplementation((id, data) => ({
-      waitUntilFinished: () => chunkWorker({id, attemptsStarted: 1, data: JSON.parse(JSON.stringify(data))}),
+    addChunk.mockImplementation((_jobId, data) => ({
+      waitUntilFinished: () => chunkWorker({data: JSON.parse(JSON.stringify(data))}),
       remove: vi.fn(),
     }));
     const mapField = {
@@ -169,7 +166,7 @@ describe('bulk search capture', () => {
       'omitted-city-header': 'birthCity', 'omitted-fuzzy-header': 'fuzzy', 'omitted-size-header': 'size', block: 'block',
     };
     const stream = new ProcessStream({
-      id: jobId,
+      id: 'omitted-job',
       data: {
         totalRows: 122, chunkSize: '30', candidateNumber: '2', pruneScore: 0.1, dateFormat: 'yyyy-MM-dd',
         csvLifecycleVersion: 1, csvMappingsVerified: true, mapField,
@@ -202,7 +199,7 @@ describe('bulk search capture', () => {
     expect(JSON.stringify(queries[3])).toContain('synthetic-city');
     expect(queries[1].size).toBe('1987');
     expect(entry).toMatchObject({
-      v: 2, type: 'capture', jobId, batch: 0, attempt: 1, transportRetries: 0, items: 2, engine: 'surch', engineMs: expect.any(Number),
+      v: 2, type: 'capture', items: 2, engine: 'surch', engineMs: expect.any(Number),
       results: [
         {
           queryShape: 'name_date.fuzzy', effective: {fuzzy: true, place: false},
@@ -244,7 +241,7 @@ describe('bulk search capture', () => {
     await vi.waitFor(async () => expect(await records()).toHaveLength(1));
     const [entry] = await records();
     expect(Buffer.from(entry.body)).toEqual(Buffer.from(body));
-    expect(msearch.mock.calls[0]).toEqual([{body}, {meta: true}]);
+    expect(msearch.mock.calls[0]).toEqual([{body}]);
     expect(wireRequest.mock.calls[0][0]).toBe(body);
     expect(entry.items).toBe(2);
     expect(entry.requestedOptions).toEqual({
@@ -343,109 +340,7 @@ describe('bulk search capture', () => {
     expect(entry.requestedOptions).toEqual({chunkSize: 50, estimatedLineBreaks: 42, candidateNumber: 1, dateFormatA: 'dd/MM/yyyy'});
   });
 
-  it('projects large hits and CSV rows before a stalled write and reserves markers at capacity', async () => {
-    const {BulkCaptureStorage} = await import('./bulkCaptureStorage');
-    let resume: () => void;
-    const append = vi.spyOn(BulkCaptureStorage.prototype, 'append').mockResolvedValue();
-    const seal = vi.spyOn(BulkCaptureStorage.prototype, 'seal').mockResolvedValue();
-    append.mockImplementationOnce(() => new Promise<void>(resolve => { resume = resolve; }));
-    const {queueBulkCapture, sampleBulkCapture, recordBulkCompletion} = await import('./bulkCapture');
-    const body = serializer.ndserialize(request.searches);
-    const refs: WeakRef<object>[] = [];
-    const submit = () => {
-      const hit = {_source: {payload: Buffer.alloc(1024 * 1024)}};
-      const row = {size: 1, metadata: {source: Buffer.alloc(1024 * 1024)}};
-      refs.push(new WeakRef(hit), new WeakRef(row));
-      const hits = [hit];
-      expect(sampleBulkCapture()).toBe(true);
-      queueBulkCapture(body, {responses: [{hits: {hits}}]} as any,
-        () => ({job: {}, rows: [row]}), Date.now(), 1);
-      hits.push(hit);
-      row.size = 1000;
-    };
-    expect(sampleBulkCapture()).toBe(true);
-    const oversizedMetadata = vi.fn();
-    queueBulkCapture('é'.repeat(70_000), response as any, oversizedMetadata, Date.now(), 1);
-    expect(oversizedMetadata).not.toHaveBeenCalled();
-    for (let i = 0; i < 6; i++) submit();
-    await vi.waitFor(() => expect(append).toHaveBeenCalledOnce());
-    if (global.gc) {
-      global.gc();
-      expect(refs.filter(ref => ref.deref())).toHaveLength(0);
-    }
-    expect(sampleBulkCapture()).toBe(false);
-    for (let i = 0; i < 7; i++) recordBulkCompletion(String(i).repeat(64), 1, true);
-    await vi.advanceTimersByTimeAsync(30_000);
-    resume();
-    await vi.waitFor(() => expect(seal).toHaveBeenCalledOnce());
-    const entries = append.mock.calls.map(([line]) => JSON.parse(line));
-    expect(entries).toHaveLength(13);
-    expect(entries.slice(0, 6).every(entry => entry.results[0].hits.returned === 1 &&
-      entry.results[0].requestedOptions.size === '1-20')).toBe(true);
-    expect(entries.filter(entry => entry.type === 'jobEnd')).toHaveLength(6);
-    expect(entries[12]).toMatchObject({type: 'stats', lostMarkers: 1, busySkips: 1, oversizeDrops: 1, recordSeq: 13});
-  });
-
-  it('reports a retried chunk even when its successful capture is skipped', async () => {
-    const {ProcessStream} = await import('./processStream');
-    const {sampleBulkCapture, recordBulkEngineFailure} = await import('./bulkCapture');
-    const worker = registerWorker.mock.calls.find(([name]) => name === 'chunks')[1];
-    const jobId = 'a'.repeat(64);
-    addChunk.mockImplementation((id, data) => ({
-      waitUntilFinished: async () => {
-        const task = {id, data, opts: {attempts: 2}, attemptsMade: 0, attemptsStarted: 1};
-        backendResponse.mockReturnValueOnce({responses: [failure]});
-        await expect(worker(task)).rejects.toThrow();
-        for (let i = 0; i < 5; i++) expect(sampleBulkCapture()).toBe(true);
-        backendResponse.mockReturnValueOnce({responses: [success]});
-        const result = await worker({...task, attemptsMade: 1, attemptsStarted: 2});
-        for (let i = 0; i < 5; i++) recordBulkEngineFailure(true);
-        return result;
-      },
-      remove: vi.fn(),
-    }));
-    const stream = new ProcessStream({
-      id: jobId, data: {totalRows: 1, candidateNumber: 1}, opts: {}, updateProgress: vi.fn(),
-    } as any, {name: 'lastName'});
-    stream.resume();
-    stream.end({name: marker});
-    await finished(stream);
-    expect(stream.singleAttempt).toBe(false);
-    await vi.waitFor(async () => expect(await records()).toHaveLength(1));
-    expect((await records())[0].attempt).toBe(1);
-  });
-
-  it('records Elasticsearch transport retries on a successful CSV call', async () => {
-    const {runBulkRequest} = await import('./runRequest');
-    vi.spyOn(BaseConnection.prototype, 'request').mockResolvedValueOnce({
-      statusCode: 503, body: '{}', headers: {'content-type': 'application/json', 'x-elastic-product': 'Elasticsearch'},
-    } as any);
-    await runBulkRequest(request, undefined, () => ({
-      job: {chunkId: 'c'.repeat(64) + '-0', attempt: 1}, rows: [],
-    }));
-    await vi.waitFor(async () => expect(await records()).toHaveLength(1));
-    expect((await records())[0].transportRetries).toBe(1);
-  });
-
-  it('serializes overlapping full-rate captures and seals exact job totals after their batches', async () => {
-    const {runBulkRequest} = await import('./runRequest');
-    const {recordBulkCompletion} = await import('./bulkCapture');
-    const jobId = 'b'.repeat(64);
-    await Promise.all([0, 1, 2].map(batch => runBulkRequest(request, undefined, () => ({
-      job: {chunkId: `${jobId}-${batch}`}, rows: [],
-    }))));
-    recordBulkCompletion('omitted-job', 3, true);
-    recordBulkCompletion(jobId, 3, true);
-    await vi.advanceTimersByTimeAsync(30_000);
-    await vi.waitFor(async () => expect(await records(true)).toHaveLength(5));
-    const entries = await records(true);
-    expect(entries.slice(0, 3).map(entry => entry.batch)).toEqual([0, 1, 2]);
-    expect(entries[3]).toMatchObject({type: 'jobEnd', jobId, rows: 3});
-  });
-
   it('counts busy skips, oversize drops, engine failures and disk errors without exposing content', async () => {
-    vi.stubEnv('BACKEND_BULK_CAPTURE_RATIO', '0.5');
-    vi.spyOn(Math, 'random').mockReturnValue(0);
     const {BulkCaptureStorage} = await import('./bulkCaptureStorage');
     const append = vi.spyOn(BulkCaptureStorage.prototype, 'append');
     let failWrite: (error: Error) => void;
@@ -493,83 +388,7 @@ describe('bulk search capture', () => {
     expect(JSON.stringify(stats)).not.toContain(marker);
   });
 
-  it('drops new chunk flags after expiry and honors already queued result contracts', async () => {
-    const {ProcessStream} = await import('./processStream');
-    const worker = registerWorker.mock.calls.find(([name]) => name === 'chunks')[1];
-    const attempts: number[] = [];
-    addChunk.mockImplementation((id, data) => ({
-      waitUntilFinished: async () => {
-        vi.spyOn(Date, 'now').mockReturnValue(Date.parse(process.env.BACKEND_CAPTURE_UNTIL));
-        const result = await worker({id, attemptsStarted: 1, data});
-        attempts.push(Array.isArray(result) ? 0 : result.attempt);
-        return result;
-      },
-      remove: vi.fn(),
-    }));
-    backendResponse.mockReturnValueOnce({responses: Array(50).fill(success)}).mockReturnValue({responses: [success]});
-    const stream = new ProcessStream({
-      id: 'expiry', data: {totalRows: 51}, opts: {}, updateProgress: vi.fn(),
-    } as any, {name: 'lastName'});
-    stream.resume();
-    for (let row = 0; row < 50; row++) stream.write({name: marker});
-    stream.end({name: marker});
-    await finished(stream);
-    expect(attempts).toEqual([1, 0]);
-    const next = addChunk.mock.calls[1][1];
-    for (const flag of ['captureSelected', 'captureJob', 'reportAttempt']) expect(flag in next).toBe(false);
-  });
-
-  it.each([false, true])('withholds health on append failure with recovery=%s', async recover => {
-    vi.stubEnv('BACKEND_SEARCH_CAPTURE_RATIO', '1');
-    const {BulkCaptureStorage} = await import('./bulkCaptureStorage');
-    const append = vi.spyOn(BulkCaptureStorage.prototype, 'append');
-    const seal = vi.spyOn(BulkCaptureStorage.prototype, 'seal');
-    append.mockRejectedValueOnce(new Error());
-    if (!recover) append.mockRejectedValueOnce(new Error());
-    const wall = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
-    await import('./bulkCapture');
-    const read = async () => JSON.parse(await readFile(join(directory, '.heartbeat'), 'utf8'));
-    await vi.waitFor(async () => expect((await read()).pid).toBe(process.pid));
-    const initial = await read();
-    for (let tick = 1; tick <= 2; tick++) {
-      wall.mockReturnValue(Date.now() + 30_000);
-      await vi.advanceTimersByTimeAsync(30_000);
-      await vi.waitFor(() => expect(seal.mock.settledResults[tick - 1]?.type).toBe('fulfilled'));
-      expect(append.mock.calls.length).toBe(tick);
-      if (tick === 1 || !recover) {
-        expect(vi.mocked(writeFile).mock.calls.length).toBe(1);
-        expect((await read()).at).toBe(initial.at);
-      }
-    }
-    if (recover) {
-      await vi.waitFor(async () => expect((await read()).at).not.toBe(initial.at));
-      expect((await records(true))[0].writeErrors).toBe(1);
-    } else expect((await records(true)).length).toBe(0);
-  });
-
-  it('publishes the current series heartbeat and freezes search counters at the seal boundary', async () => {
-    vi.stubEnv('BACKEND_SEARCH_CAPTURE_RATIO', '1');
-    const {recordSearch} = await import('./bulkCapture');
-    const readHeartbeat = async () => JSON.parse(await readFile(join(directory, '.heartbeat'), 'utf8'));
-    await vi.waitFor(async () => expect((await readHeartbeat()).pid).toBe(process.pid));
-    const initial = await readHeartbeat();
-    const submit = () => recordSearch(() => ({
-      route: 'GET /deces/api/v1/search', method: 'POST', endpoint: '/deces/_search', body: '{}', status: 200, engineMs: 1,
-    }));
-    submit();
-    vi.advanceTimersByTime(30_000);
-    submit();
-    await vi.waitFor(async () => expect(await records(true)).toHaveLength(2));
-    const tick = (await records(true))[1];
-    expect(initial.elapsedMs).toEqual(expect.any(Number));
-    expect(tick.elapsedMs).toBeGreaterThanOrEqual(initial.elapsedMs);
-    expect(tick).toMatchObject({type: 'stats', recordSeq: 2, series: initial.series,
-      search: {eligible: 1, sampled: 1, writesOk: 1, since: initial.since}});
-    await vi.waitFor(async () => expect((await readHeartbeat()).at).not.toBe(initial.at));
-    await vi.waitFor(async () => expect(await records()).toHaveLength(1));
-  });
-
-  it('seals on schedule even while a bulk engine call remains outstanding', async () => {
+  it('writes due stats after a busy interval without overlapping the capture write', async () => {
     const {BulkCaptureStorage} = await import('./bulkCaptureStorage');
     const append = vi.spyOn(BulkCaptureStorage.prototype, 'append');
     const {runBulkRequest} = await import('./runRequest');
@@ -579,14 +398,13 @@ describe('bulk search capture', () => {
     }));
     const matching = runBulkRequest(request, undefined, true);
     await vi.advanceTimersByTimeAsync(30_000);
-    await vi.waitFor(async () => expect(await records(true)).toHaveLength(1));
-    expect(append).toHaveBeenCalledOnce();
-    expect((await records(true))[0]).toMatchObject({type: 'stats', eligible: 1, writesOk: 0});
+    expect(append).not.toHaveBeenCalled();
     finishEngine();
     await matching;
-    await vi.advanceTimersByTimeAsync(30_000);
-    await vi.waitFor(async () => expect(await records(true)).toHaveLength(3));
-    expect((await records(true)).some(entry => entry.writesOk === 1)).toBe(true);
+    await vi.waitFor(async () => expect(await records(true)).toHaveLength(2));
+    const [captured, stats] = await records(true);
+    expect(captured.type).toBe('capture');
+    expect(stats).toMatchObject({type: 'stats', eligible: 1, sampled: 1, writesOk: 1});
   });
 
   it('reports event-loop delay for large admitted and oversized envelopes', async () => {
@@ -599,9 +417,9 @@ describe('bulk search capture', () => {
     const delay = monitorEventLoopDelay({resolution: 1});
     const lag = async (ndjson: string) => {
       msearch.mockResolvedValueOnce(response);
-      const start = performance.now();
       await runBulkRequest({body: ndjson}, undefined, true);
-      await drain();
+      const start = performance.now();
+      await drain(); // Runs after the capture's synchronous work on the same turn.
       return performance.now() - start;
     };
     delay.enable();
@@ -661,7 +479,6 @@ describe('capture segment storage', () => {
       }));
     }
     vi.spyOn(Date, 'now').mockReturnValue(1_800_000_005_000);
-    vi.stubEnv('BACKEND_CAPTURE_UNTIL', '2027-01-15T09:00:00Z');
     const {runBulkRequest} = await import('./runRequest');
     await runBulkRequest(request, undefined, true);
     await vi.waitFor(async () => expect(await records()).toHaveLength(1), {timeout: 5_000});

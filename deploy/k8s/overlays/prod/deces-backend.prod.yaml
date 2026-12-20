@@ -88,7 +88,7 @@ spec:
               mountPath: /data
       containers:
         - name: deces-backend
-          image: matchid/deces-backend:1.0.0-021e75
+          image: matchid/deces-backend:1.0.0-530ba0
           env:
             - name: APP_DNS
               value: deces.matchid.io
@@ -100,17 +100,8 @@ spec:
               value: "6"
             - name: BACKEND_CHUNK_CONCURRENCY
               value: "3"
-            # Replace at merge with the authorized UTC merge time plus 26 hours.
-            - name: BACKEND_CAPTURE_UNTIL
-              value: "2026-12-20T03:30:00Z"
-            - name: BACKEND_BULK_CAPTURE_DIR
-              value: /var/run/matchid/bulk-capture
             - name: BACKEND_BULK_CAPTURE_RATIO
-              value: "1"
-            - name: BACKEND_SEARCH_CAPTURE_RATIO
-              value: "1"
-            - name: BACKEND_BULK_CAPTURE_ENVELOPE_BYTES
-              value: "262144"
+              value: "0"
           envFrom:
             - secretRef:
                 name: deces-backend-secrets

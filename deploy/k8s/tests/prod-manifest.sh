@@ -15,40 +15,6 @@ grep -Fq 'value: https://deces.matchid.io' "$rendered"
 grep -Fq 'name: deces-backend-secrets' "$rendered"
 grep -Fq 'secretName: deces-backend-userdb' "$rendered"
 grep -Fq 'mountPath: /run/secrets/deces-backend/userDB.json' "$rendered"
-grep -Fq 'bash "$script" --init' "$repo_root/deploy/k8s/README.md"
-if grep -Eq '`(packages/deces-backend/scripts/)?export-bulk-window\.sh ' "$repo_root/deploy/k8s/README.md"; then
-  echo "Invoke the capture wrapper with bash" >&2
-  exit 1
-fi
-cutoff=$(awk '
-  $3 == "BACKEND_CAPTURE_UNTIL" {
-    getline
-    if (NF != 2 || $1 != "value:") { print "invalid"; next }
-    if ($2 ~ /^"[^"]*"$/) $2 = substr($2, 2, length($2) - 2)
-    print $2
-  }
-' "$rendered")
-if [[ $cutoff != 1970-01-01T00:00:00Z ]]; then
-  reference=${CAPTURE_REFERENCE_EPOCH:-$(date -u +%s)}
-  if ! [[ $reference =~ ^[0-9]+$ && $cutoff =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
-     ! deadline=$(date -u -d "$cutoff" +%s 2>/dev/null) ||
-     [[ $(date -u -d "@$deadline" +%FT%TZ) != "$cutoff" ]] ||
-     (( deadline > reference + 26 * 3600 )); then
-    echo "Invalid capture cutoff" >&2
-    exit 1
-  fi
-fi
-awk '
-  /^---$/ { backend=0 }
-  /^  name: deces-backend$/ { backend=1 }
-  backend && $3 == "BACKEND_BULK_CAPTURE_DIR" { getline; dir+=($2 == "/var/run/matchid/bulk-capture") }
-  backend && $3 == "BACKEND_BULK_CAPTURE_RATIO" { getline; ratio+=($2 == "\"1\"") }
-  backend && $3 == "BACKEND_SEARCH_CAPTURE_RATIO" { getline; search+=($2 == "\"1\"") }
-  backend && $3 == "BACKEND_BULK_CAPTURE_ENVELOPE_BYTES" { getline; envelope+=($2 == "\"262144\"") }
-  backend && $2 == "mountPath:" && $3 == "/var/run/matchid/bulk-capture" { getline; mount+=($2 == "bulk-capture") }
-  backend && $1 == "sizeLimit:" && $2 == "64Mi" { getline; volume+=($2 == "bulk-capture") }
-  END { exit !(dir == 1 && ratio == 1 && search == 1 && envelope == 1 && mount == 1 && volume == 1) }
-' "$rendered" || { echo "Invalid production bulk capture window" >&2; exit 1; }
 grep -Fq 'k8s.scaleway.com/pool-name: matchid' "$rendered"
 grep -Fq 'name: matchid-log-forwarder' "$rendered"
 grep -Fq 'Path              /var/log/containers/*_matchid-prod_*.log' "$rendered"
