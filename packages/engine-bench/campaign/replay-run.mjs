@@ -257,6 +257,21 @@ function extractTopK(hitsObj, topK) {
   return { ids, scores };
 }
 
+function canonicalScoreForHash(score) {
+  if (typeof score !== 'number' || !Number.isFinite(score)) return 'null';
+  const v = score === 0 ? 0 : score;
+  return Math.abs(v) >= 1e12 ? v.toExponential(9) : v.toFixed(9);
+}
+
+export function computeTopKHashes(hitsObj, topK) {
+  const tk = extractTopK(hitsObj, topK);
+  const orderedHash = sha256Hex(tk.ids.join('\0'));
+  const multisetEntries = tk.ids.map((id, i) => JSON.stringify([id, canonicalScoreForHash(tk.scores[i])]));
+  multisetEntries.sort();
+  const multisetHash = sha256Hex(multisetEntries.join('\n'));
+  return { orderedHash, multisetHash };
+}
+
 function sleepMs(ms) {
   if (ms <= 0) return Promise.resolve();
   return new Promise((res) => setTimeout(res, ms));
@@ -357,6 +372,7 @@ async function runBulkStream({
       let itemStatuses = null;
       let itemTotals = null;
       let itemTopKHashes = null;
+      let itemTopKMultisetHashes = null;
       let ok = resp.status >= 200 && resp.status < 300;
       if (resp.error === 'timeout') timeouts++;
       if (!ok) errors++;
@@ -368,14 +384,16 @@ async function runBulkStream({
             itemStatuses = [];
             itemTotals = [];
             itemTopKHashes = [];
+            itemTopKMultisetHashes = [];
             for (const item of parsed.responses) {
               const st = typeof item?.status === 'number' ? item.status : (item?.error ? 500 : 200);
               if (st >= 400 || item?.error) ok = false;
               itemStatuses.push(st);
               const tot = extractTotal(item?.hits);
               itemTotals.push(tot);
-              const tk = extractTopK(item?.hits, topK);
-              itemTopKHashes.push(sha256Hex(tk.ids.join('\0')));
+              const { orderedHash, multisetHash } = computeTopKHashes(item?.hits, topK);
+              itemTopKHashes.push(orderedHash);
+              itemTopKMultisetHashes.push(multisetHash);
             }
           }
         } catch {
@@ -400,6 +418,7 @@ async function runBulkStream({
         itemStatuses,
         itemTotals,
         itemTopKHashes,
+        itemTopKMultisetHashes,
         ok,
         error: resp.error,
       });

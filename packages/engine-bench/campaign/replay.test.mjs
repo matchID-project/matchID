@@ -21,6 +21,7 @@ import {
   renderMarkdown,
 } from './replay-report.mjs';
 import {
+  computeTopKHashes,
   createScrollMapper,
   ensureScrollKeepaliveEndpoint,
   parseJsonSafe as runParseJson,
@@ -797,17 +798,21 @@ test('M1/M3/M4/M5/L1/L4 report gates, error rates, bulk tie-order label, interac
   assert.equal(rM1.engines['surch-candidate'].R2x1.dmesgOomDelta, 3);
   const mdM1 = renderMarkdown(rM1);
   // L1 label + M5 interactive drops + M1 informational dmesg column
-  assert.match(mdM1, /tie-order not distinguishable/);
+  assert.match(mdM1, /tie-order aware \(multiset hash\)/);
   assert.match(mdM1, /Interactive drops: total=7/);
   assert.match(mdM1, /dmesg OOM \(info\)/);
 
-  // M3: candidate n < 50 with ES n >= 50 -> route not counted as passing (inconclusive).
+  // M3/R2-1: candidate n < 50 with ES n >= 50 -> G2 fails with insufficient_candidate_count.
   const candTooFew = [
     ...mkReq('R2x1', 20, 10, true, null),
     { type: 'workload_meta', engine: 'surch-candidate', workload: 'R2x1', wallMs: 1000, cpuUsecDelta: 1_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
   ];
   const rM3Count = buildReport({ esRecords: es60, candidateRecords: candTooFew });
-  assert.equal(rM3Count.gates.G2.status, 'inconclusive');
+  assert.equal(rM3Count.gates.G2.status, 'fail');
+  assert.equal(rM3Count.gates.G2.checked, 1);
+  assert.equal(rM3Count.gates.G2.failures[0].esCount, 60);
+  assert.equal(rM3Count.gates.G2.failures[0].candidateCount, 20);
+  assert.ok(rM3Count.gates.G2.failures[0].reasons.includes('insufficient_candidate_count'));
 
   // M3: candidate faster p95 (50 vs 100) but higher error/timeout rate -> G2 fails!
   const candErrors = [
@@ -826,4 +831,277 @@ test('M1/M3/M4/M5/L1/L4 report gates, error rates, bulk tie-order label, interac
   assert.throws(() => assertNoForbiddenFields({ route: 'GET /secret/route' }), /route/);
   assert.throws(() => assertNoForbiddenFields({ note: 'leaked ?lastName=TESTNOM' }), /querystring/);
   assert.doesNotThrow(() => assertNoForbiddenFields(rM1));
+});
+
+test('R2-1 G2 fails with insufficient_candidate_count when ES has n >= 50 and candidate is missing or < 50', () => {
+  const mkReq = (wl, route, n, lat) =>
+    Array.from({ length: n }, (_, i) => ({
+      type: 'req', workload: wl, stream: 'interactive', idx: i,
+      route, endpoint: '/deces/_search', method: 'POST',
+      status: 200, latencyMs: lat, totalValue: 1, totalRelation: 'eq',
+      topKIds: [`d${i}`], topKScores: [1.0], ok: true, error: null,
+    }));
+
+  const es60 = [
+    ...mkReq('R2x1', 'POST /deces/api/v1/search', 60, 100),
+    { type: 'workload_meta', engine: 'es', workload: 'R2x1', wallMs: 5000, cpuUsecDelta: 10_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+  ];
+
+  // Missing route on candidate -> fail with candidateCount=0.
+  const candMissing = [
+    { type: 'workload_meta', engine: 'surch-candidate', workload: 'R2x1', wallMs: 1000, cpuUsecDelta: 1_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+  ];
+  const rMissing = buildReport({ esRecords: es60, candidateRecords: candMissing });
+  assert.equal(rMissing.gates.G2.status, 'fail');
+  assert.equal(rMissing.gates.G2.checked, 1);
+  assert.equal(rMissing.gates.G2.failures[0].esCount, 60);
+  assert.equal(rMissing.gates.G2.failures[0].candidateCount, 0);
+  assert.deepEqual(rMissing.gates.G2.failures[0].reasons, ['insufficient_candidate_count']);
+  assert.match(renderMarkdown(rMissing), /insufficient_candidate_count/);
+
+  // Candidate below 50 on R3 -> fail with insufficient_candidate_count.
+  const esR3 = [
+    ...mkReq('R3', 'POST /deces/api/v1/search', 55, 80),
+    { type: 'workload_meta', engine: 'es', workload: 'R3', wallMs: 5000, cpuUsecDelta: 10_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+  ];
+  const candR3Low = [
+    ...mkReq('R3', 'POST /deces/api/v1/search', 15, 20),
+    { type: 'workload_meta', engine: 'surch-candidate', workload: 'R3', wallMs: 1000, cpuUsecDelta: 1_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+  ];
+  const rLow = buildReport({ esRecords: esR3, candidateRecords: candR3Low });
+  assert.equal(rLow.gates.G2.status, 'fail');
+  assert.equal(rLow.gates.G2.failures[0].workload, 'R3');
+  assert.equal(rLow.gates.G2.failures[0].candidateCount, 15);
+  assert.deepEqual(rLow.gates.G2.failures[0].reasons, ['insufficient_candidate_count']);
+
+  // ES itself below 50 -> still inconclusive.
+  const esSmall = [
+    ...mkReq('R2x1', 'POST /deces/api/v1/search', 20, 100),
+    { type: 'workload_meta', engine: 'es', workload: 'R2x1', wallMs: 1000, cpuUsecDelta: 1_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+  ];
+  const rInconc = buildReport({ esRecords: esSmall, candidateRecords: candMissing });
+  assert.equal(rInconc.gates.G2.status, 'inconclusive');
+});
+
+test('R2-2 bulk parity is tie-order aware via (id, score) multiset hashes end-to-end and keeps outputs hash-only', async () => {
+  // Unit checks on computeTopKHashes.
+  const h1 = computeTopKHashes({ hits: [{ _id: 'a', _score: 1.0 }, { _id: 'b', _score: 1.0 }] }, 20);
+  const h2 = computeTopKHashes({ hits: [{ _id: 'b', _score: 1.0 }, { _id: 'a', _score: 1.0 }] }, 20);
+  assert.notEqual(h1.orderedHash, h2.orderedHash);
+  assert.equal(h1.multisetHash, h2.multisetHash);
+  assert.match(h1.orderedHash, /^[0-9a-f]{64}$/);
+  assert.match(h1.multisetHash, /^[0-9a-f]{64}$/);
+
+  // Null scores reordered -> same multiset hash.
+  const hn1 = computeTopKHashes({ hits: [{ _id: 'a', _score: null }, { _id: 'b', _score: null }] }, 20);
+  const hn2 = computeTopKHashes({ hits: [{ _id: 'b', _score: null }, { _id: 'a', _score: null }] }, 20);
+  assert.notEqual(hn1.orderedHash, hn2.orderedHash);
+  assert.equal(hn1.multisetHash, hn2.multisetHash);
+
+  // -0 vs 0 score normalized identically.
+  const hz1 = computeTopKHashes({ hits: [{ _id: 'a', _score: -0 }] }, 20);
+  const hz2 = computeTopKHashes({ hits: [{ _id: 'a', _score: 0 }] }, 20);
+  assert.equal(hz1.multisetHash, hz2.multisetHash);
+
+  // Different scores swapped -> different multiset hash.
+  const hs1 = computeTopKHashes({ hits: [{ _id: 'a', _score: 2.0 }, { _id: 'b', _score: 1.0 }] }, 20);
+  const hs2 = computeTopKHashes({ hits: [{ _id: 'b', _score: 2.0 }, { _id: 'a', _score: 1.0 }] }, 20);
+  assert.notEqual(hs1.multisetHash, hs2.multisetHash);
+
+  // Score diff > SCORE_EPS (1e-8 > 1e-9) -> different multiset hash.
+  const he1 = computeTopKHashes({ hits: [{ _id: 'a', _score: 1.0 }, { _id: 'b', _score: 1.0 }] }, 20);
+  const he2 = computeTopKHashes({ hits: [{ _id: 'a', _score: 1.0 + 1e-8 }, { _id: 'b', _score: 1.0 }] }, 20);
+  assert.notEqual(he1.multisetHash, he2.multisetHash);
+
+  // Multiset preserves multiplicity.
+  const hm1 = computeTopKHashes({ hits: [{ _id: 'a', _score: 1.0 }, { _id: 'a', _score: 1.0 }, { _id: 'b', _score: 1.0 }] }, 20);
+  const hm2 = computeTopKHashes({ hits: [{ _id: 'a', _score: 1.0 }, { _id: 'b', _score: 1.0 }, { _id: 'b', _score: 1.0 }] }, 20);
+  assert.notEqual(hm1.multisetHash, hm2.multisetHash);
+
+  // Direct classifyPair checks on bulk records.
+  const mkBulk = (st, tot, ord, multi) => ({
+    stream: 'bulk', status: 200,
+    itemStatuses: st, itemTotals: tot,
+    itemTopKHashes: ord, itemTopKMultisetHashes: multi,
+  });
+  assert.equal(classifyPair(
+    mkBulk([200], [{ value: 2, relation: 'eq' }], [h1.orderedHash], [h1.multisetHash]),
+    mkBulk([200], [{ value: 2, relation: 'eq' }], [h1.orderedHash], [h1.multisetHash]),
+  ), 'identical');
+  assert.equal(classifyPair(
+    mkBulk([200], [{ value: 2, relation: 'eq' }], [h1.orderedHash], [h1.multisetHash]),
+    mkBulk([200], [{ value: 2, relation: 'eq' }], [h2.orderedHash], [h2.multisetHash]),
+  ), 'tie_order');
+  assert.equal(classifyPair(
+    mkBulk([200], [{ value: 2, relation: 'eq' }], [hs1.orderedHash], [hs1.multisetHash]),
+    mkBulk([200], [{ value: 2, relation: 'eq' }], [hs2.orderedHash], [hs2.multisetHash]),
+  ), 'set_gap');
+  assert.equal(classifyPair(
+    mkBulk([200], [{ value: 2, relation: 'eq' }], [h1.orderedHash], undefined),
+    mkBulk([200], [{ value: 2, relation: 'eq' }], [h2.orderedHash], undefined),
+  ), 'set_gap');
+  assert.equal(classifyPair(
+    mkBulk([200], [{ value: 2, relation: 'eq' }], [h1.orderedHash], [h1.multisetHash]),
+    mkBulk([200], [{ value: 3, relation: 'eq' }], [h2.orderedHash], [h2.multisetHash]),
+  ), 'total_gap');
+  assert.equal(classifyPair(
+    mkBulk([200], [{ value: 2, relation: 'eq' }], [h1.orderedHash], [h1.multisetHash]),
+    mkBulk([500], [{ value: 2, relation: 'eq' }], [h2.orderedHash], [h2.multisetHash]),
+  ), 'status_gap');
+  // Multi-item batch: tie_order + set_gap -> set_gap.
+  assert.equal(classifyPair(
+    mkBulk([200, 200], [{ value: 2, relation: 'eq' }, { value: 2, relation: 'eq' }], [h1.orderedHash, hs1.orderedHash], [h1.multisetHash, hs1.multisetHash]),
+    mkBulk([200, 200], [{ value: 2, relation: 'eq' }, { value: 2, relation: 'eq' }], [h2.orderedHash, hs2.orderedHash], [h2.multisetHash, hs2.multisetHash]),
+  ), 'set_gap');
+
+  // End-to-end replay-run -> replay-report with mock ES and candidate servers.
+  const root = await makeTempDir('r2-2-');
+  const startMock = (responsesFn) => new Promise((resolveFn) => {
+    const srv = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ responses: responsesFn() }));
+      });
+    });
+    srv.listen(0, '127.0.0.1', () => resolveFn(srv));
+  });
+
+  const esSrv = await startMock(() => [
+    { status: 200, hits: { total: { value: 2, relation: 'eq' }, hits: [{ _id: 'TESTID_ALPHA', _score: 1.5 }, { _id: 'TESTID_BETA', _score: 1.5 }] } },
+    { status: 200, hits: { total: { value: 2, relation: 'eq' }, hits: [{ _id: 'TESTID_GAMMA', _score: 2.0 }, { _id: 'TESTID_DELTA', _score: 1.0 }] } },
+  ]);
+  const candTieSrv = await startMock(() => [
+    { status: 200, hits: { total: { value: 2, relation: 'eq' }, hits: [{ _id: 'TESTID_BETA', _score: 1.5 }, { _id: 'TESTID_ALPHA', _score: 1.5 }] } },
+    { status: 200, hits: { total: { value: 2, relation: 'eq' }, hits: [{ _id: 'TESTID_GAMMA', _score: 2.0 }, { _id: 'TESTID_DELTA', _score: 1.0 }] } },
+  ]);
+  const candScoreGapSrv = await startMock(() => [
+    { status: 200, hits: { total: { value: 2, relation: 'eq' }, hits: [{ _id: 'TESTID_BETA', _score: 1.5 }, { _id: 'TESTID_ALPHA', _score: 1.5 }] } },
+    { status: 200, hits: { total: { value: 2, relation: 'eq' }, hits: [{ _id: 'TESTID_DELTA', _score: 2.0 }, { _id: 'TESTID_GAMMA', _score: 1.0 }] } },
+  ]);
+
+  try {
+    const packDir = join(root, 'pack');
+    await mkdir(packDir, { recursive: true, mode: 0o700 });
+    await writeFile(join(packDir, 'bulk.ndjson'), JSON.stringify({ idx: 0, batch: 0, offsetMs: 0, engineMs: 5, inFlight: 1, items: 2, body: msearchBody(2) }) + '\n', { mode: 0o600 });
+    await writeFile(join(packDir, 'interactive.ndjson'), '', { mode: 0o600 });
+    await writeFile(join(packDir, 'meta.json'), JSON.stringify({ bulk: { observedMaxInFlight: 2 } }), { mode: 0o600 });
+
+    const esOut = join(root, 'es.ndjson');
+    const tieOut = join(root, 'tie.ndjson');
+    const gapOut = join(root, 'gap.ndjson');
+    await runReplay({ packDir, engine: 'es', url: `http://127.0.0.1:${esSrv.address().port}`, outFile: esOut, workloads: ['R1a'] });
+    await runReplay({ packDir, engine: 'surch-candidate', url: `http://127.0.0.1:${candTieSrv.address().port}`, outFile: tieOut, workloads: ['R1a'] });
+    await runReplay({ packDir, engine: 'surch-candidate', url: `http://127.0.0.1:${candScoreGapSrv.address().port}`, outFile: gapOut, workloads: ['R1a'] });
+
+    // Privacy: zero raw IDs or scores in replay-run outputs; hashes only.
+    for (const f of [esOut, tieOut, gapOut]) {
+      const text = await readFile(f, 'utf8');
+      for (const secret of ['TESTID_ALPHA', 'TESTID_BETA', 'TESTID_GAMMA', 'TESTID_DELTA']) {
+        assert.equal(text.includes(secret), false);
+      }
+      const reqRec = text.trimEnd().split('\n').map((l) => JSON.parse(l)).find((r) => r.type === 'req');
+      assert.equal(reqRec.itemTopKHashes.length, 2);
+      assert.equal(reqRec.itemTopKMultisetHashes.length, 2);
+      for (const hx of [...reqRec.itemTopKHashes, ...reqRec.itemTopKMultisetHashes]) {
+        assert.match(hx, /^[0-9a-f]{64}$/);
+      }
+    }
+
+    const load = async (f) => (await readFile(f, 'utf8')).trimEnd().split('\n').map((l) => JSON.parse(l));
+    const esRecs = await load(esOut);
+    const tieRecs = await load(tieOut);
+    const gapRecs = await load(gapOut);
+
+    const tieReport = buildReport({ esRecords: esRecs, candidateRecords: tieRecs });
+    assert.equal(tieReport.parity.candidateVsEs.byStream.bulk.tie_order, 1);
+    assert.equal(tieReport.parity.candidateVsEs.byStream.bulk.set_gap, 0);
+    assert.equal(tieReport.gates.G3.status, 'pass');
+    assert.equal(tieReport.gates.G3.tieOrder, 1);
+    assert.equal(tieReport.gates.G3.setGap, 0);
+
+    const gapReport = buildReport({ esRecords: esRecs, candidateRecords: gapRecs });
+    assert.equal(gapReport.parity.candidateVsEs.byStream.bulk.set_gap, 1);
+    assert.equal(gapReport.gates.G3.status, 'fail');
+    assert.equal(gapReport.gates.G3.setGap, 1);
+  } finally {
+    esSrv.close();
+    candTieSrv.close();
+    candScoreGapSrv.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('R2-3 assertNoForbiddenFields rejects querystrings in object keys without echoing the key', () => {
+  assert.throws(
+    () => assertNoForbiddenFields({ engines: { es: { R2x1: { routes: { 'POST /deces/api/v1/search | POST /deces/_search?scroll=1m&q=TESTNOM': {} } } } } }),
+    (err) => {
+      assert.match(err.message, /querystring.*key/i);
+      assert.equal(err.message.includes('TESTNOM'), false);
+      return true;
+    },
+  );
+  assert.throws(
+    () => assertNoForbiddenFields({ 'foo?lastName=TESTNOM': 1 }),
+    (err) => {
+      assert.match(err.message, /querystring.*key/i);
+      assert.equal(err.message.includes('TESTNOM'), false);
+      return true;
+    },
+  );
+  assert.throws(
+    () => assertNoForbiddenFields({ '/deces/_search?': {} }),
+    /querystring.*key/i,
+  );
+  assert.doesNotThrow(() => assertNoForbiddenFields({ routes: { 'POST /deces/api/v1/search | POST /deces/_search': { count: 1 } } }));
+});
+
+test('R2-4 G5 fails with insufficient_candidate_count when baseline has n >= 50 and candidate is missing or < 50', () => {
+  const mkReq = (wl, n, lat) =>
+    Array.from({ length: n }, (_, i) => ({
+      type: 'req', workload: wl, stream: 'interactive', idx: i,
+      route: 'POST /deces/api/v1/search', endpoint: '/deces/_search', method: 'POST',
+      status: 200, latencyMs: lat, totalValue: 1, totalRelation: 'eq',
+      topKIds: [`d${i}`], topKScores: [1.0], ok: true, error: null,
+    }));
+
+  const esRecords = [
+    ...mkReq('R2x1', 60, 100),
+    { type: 'workload_meta', engine: 'es', workload: 'R2x1', wallMs: 5000, cpuUsecDelta: 10_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+  ];
+  const baseRecords = [
+    ...mkReq('R2x1', 60, 80),
+    { type: 'workload_meta', engine: 'surch-baseline', workload: 'R2x1', wallMs: 4000, cpuUsecDelta: 5_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+  ];
+
+  // Candidate has faster p95 (20ms vs 80ms) but only 20 requests (< 50) -> G5 must fail.
+  const candLow = [
+    ...mkReq('R2x1', 20, 20),
+    { type: 'workload_meta', engine: 'surch-candidate', workload: 'R2x1', wallMs: 2000, cpuUsecDelta: 2_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+  ];
+  const rLow = buildReport({ esRecords, baselineRecords: baseRecords, candidateRecords: candLow });
+  assert.equal(rLow.gates.G5.status, 'fail');
+  assert.equal(rLow.gates.G5.p95Regressions.length, 1);
+  assert.equal(rLow.gates.G5.p95Regressions[0].reason, 'insufficient_candidate_count');
+  assert.equal(rLow.gates.G5.p95Regressions[0].baselineCount, 60);
+  assert.equal(rLow.gates.G5.p95Regressions[0].candidateCount, 20);
+
+  // Candidate missing route completely -> G5 must fail with candidateCount=0.
+  const candMissing = [
+    { type: 'workload_meta', engine: 'surch-candidate', workload: 'R2x1', wallMs: 2000, cpuUsecDelta: 2_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+  ];
+  const rMissing = buildReport({ esRecords, baselineRecords: baseRecords, candidateRecords: candMissing });
+  assert.equal(rMissing.gates.G5.status, 'fail');
+  assert.equal(rMissing.gates.G5.p95Regressions[0].reason, 'insufficient_candidate_count');
+  assert.equal(rMissing.gates.G5.p95Regressions[0].candidateCount, 0);
+
+  // Baseline itself < 50 -> skipped (no G5 p95 regression).
+  const baseSmall = [
+    ...mkReq('R2x1', 20, 80),
+    { type: 'workload_meta', engine: 'surch-baseline', workload: 'R2x1', wallMs: 4000, cpuUsecDelta: 5_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+  ];
+  const rSmall = buildReport({ esRecords, baselineRecords: baseSmall, candidateRecords: candMissing });
+  assert.equal(rSmall.gates.G5.status, 'pass');
+  assert.equal(rSmall.gates.G5.p95Regressions.length, 0);
 });
