@@ -1,0 +1,24 @@
+# expected-files-m.txt — evidence contract for VM M (run-j.sh RUN_J_VARIANT=m, campaign v1).
+# Aggregates and value-free metadata only; never request bodies, documents, or keys.
+versions.txt
+df.txt
+phases.ndjson
+sampler.ndjson
+memoire.json
+caps.json
+manifest-check.json
+image-identity.json
+surch-image.json
+surch-env.json
+surch-index-reopen.json
+cache-vidages.txt
+counts.json
+bulk-es.json
+bulk-surch-baseline.json
+bulk-surch-candidate.json
+m-caps-es.json
+m-caps-surch-baseline.json
+m-caps-surch-candidate.json
+replay-meta.json
+summary.json
+summary.md

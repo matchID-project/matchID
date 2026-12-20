@@ -593,11 +593,11 @@ avec_cale_c env S3_PREFIX=campaign-v1 BUNDLE=$W2/bundle-c-x7 timeout 280 "$BUNDL
   --require=c --user-data=c --base-prefix=campaign-v1 > "$W2/run-c-x7.log" 2>&1
 [ $? -ne 0 ] && grep -q 'un seul préfixe' "$W2/run-c-x7.log" && ok "--base-prefix = S3_PREFIX : refusé" || fail "--base-prefix = S3_PREFIX accepté"
 
-# ---- Run J variants (RUN_J_VARIANT=j|k|l, default j) ------------------------
-log "Run J variants: switch, K and L pins and collectors, J unchanged"
+# ---- Run J variants (RUN_J_VARIANT=j|k|l|m, default j) ----------------------
+log "Run J variants: switch, K, L and M pins and collectors, J unchanged"
 grep -q 'RUN_J_VARIANT=${RUN_J_VARIANT:-j}' "$BUNDLE_SH" \
   && ok "RUN_J_VARIANT defaults to j" || fail "RUN_J_VARIANT default missing"
-grep -q 'RUN_J_VARIANT must be j, k or l' "$BUNDLE_SH" \
+grep -q 'RUN_J_VARIANT must be j, k, l or m' "$BUNDLE_SH" \
   && ok "invalid RUN_J_VARIANT rejected" || fail "RUN_J_VARIANT guard missing"
 grep -q 'SURCH_IMAGE_COMMIT=77f802709d89fd545f2337d7ede675fd15b5c50c' "$BUNDLE_SH" \
   && ok "Run K surch commit 77f8027 pinned" || fail "Run K commit missing"
@@ -625,6 +625,27 @@ grep -q 'collector-l.json' "$BUNDLE_SH" \
   && grep -q 'output:"tmp/bench-cache/campaign-v1/results-l"' "$BUNDLE_SH" \
   && ok "Run L collector (host bench-engine-2026-12-l, output results-l)" \
   || fail "Run L collector missing"
+grep -q 'SURCH_IMAGE_COMMIT=30c85e8fe99483f1e5d67a8ea28703b84826fecf' "$BUNDLE_SH" \
+  && ok "Run M candidate commit 30c85e8 pinned" || fail "Run M commit missing"
+grep -q 'SURCH_DIGEST=sha256:17a166264571d839468fa0dd78e08ee2895d79ca57049185bc3f448c411dd63f' "$BUNDLE_SH" \
+  && ok "Run M candidate digest 17a16626 pinned" || fail "Run M digest missing"
+grep -q 'SURCH_BASELINE_COMMIT=6f21b856f8303b0fe43ea3657022e32629977cb7' "$BUNDLE_SH" \
+  && grep -q 'SURCH_BASELINE_DIGEST=sha256:b5aacb78363de4e66c949b3e6f1591d7b91b16e9751134f16f3f5715b5bb14d9' "$BUNDLE_SH" \
+  && grep -q 'SURCH_BASELINE_CONFIG=sha256:5c3b6dd37e3cba187fd2c6a72d45213244dea1e9176655d0fc3228ece1bd11de' "$BUNDLE_SH" \
+  && ok "Run M baseline pins match Run L (6f21b85)" || fail "Run M baseline pins missing"
+grep -q 'S3_PREFIX=campaign-v1-m' "$BUNDLE_SH" \
+  && ok "Run M S3 prefix campaign-v1-m" || fail "Run M prefix missing"
+grep -q 'collector-m.json' "$BUNDLE_SH" \
+  && grep -q 'host:"bench-engine-2026-12-m"' "$BUNDLE_SH" \
+  && grep -q 'output:"tmp/bench-cache/campaign-v1/results-m"' "$BUNDLE_SH" \
+  && ok "Run M collector (host bench-engine-2026-12-m, output results-m)" \
+  || fail "Run M collector missing"
+grep -q 'replay-seal.mjs replay-run.mjs replay-report.mjs expected-files-m.txt' "$BUNDLE_SH" \
+  && ok "Run M scripts and expected-files-m.txt required in bundle" \
+  || fail "Run M scripts missing in bundle"
+! grep -qE 'export REPLAY_KEY_HEX=' "$BUNDLE_SH" \
+  && ok "bundle.sh never exports REPLAY_KEY_HEX into user-data" \
+  || fail "bundle.sh must never export REPLAY_KEY_HEX"
 grep -q 'SURCH_IMAGE_COMMIT=89f893ac80480e250ccfff5be4c553e35f5efb30' "$BUNDLE_SH" \
   && grep -q 'S3_PREFIX=campaign-v1-j' "$BUNDLE_SH" \
   && grep -q 'H_SURCH_CONFIG=sha256:8f35eed2da7402874619cae941757c6598d0fa5a8e5dd0d010f5fbdcc85b250f' "$BUNDLE_SH" \
