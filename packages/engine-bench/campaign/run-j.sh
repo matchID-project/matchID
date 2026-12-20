@@ -58,11 +58,17 @@ REPLAY_KEY_POLL_S=${REPLAY_KEY_POLL_S:-1}
 REPLAY_KEY_CONSOLE=${REPLAY_KEY_CONSOLE:-/dev/console}
 SURCH_BASELINE_IMAGE=${SURCH_BASELINE_IMAGE:-campaign-v1/surch:sha-6f21b85}
 M_TMP_ROOT=
+M_TMP_DEV_INO=
+M_TMP_UID=
 M_DROP_DIR=
+M_DROP_DEV_INO=
+M_DROP_UID=
 M_KEY_FILE=
 M_SEALED_FILE=
 M_PACK_DIR=
+M_PACK_DEV_INO=
 M_WORK_DIR=
+M_WORK_DEV_INO=
 T_INGEST=${J_INGEST_TIMEOUT_S:-3600}
 J_PARITY_BUDGET_S=${J_PARITY_BUDGET_S:-900}
 J_REQUEST_TIMEOUT_MS=${J_REQUEST_TIMEOUT_MS:-30000}
@@ -106,31 +112,136 @@ j_clean_parity() {
 
 m_shred_file() {
   local f=$1
-  [ -e "$f" ] || [ -L "$f" ] || return 0
-  if [ -f "$f" ] && command -v shred >/dev/null 2>&1; then
+  [ -n "$f" ] || return 0
+  # Never follow symlinks: unlink the link itself, never shred its target.
+  if [ -L "$f" ]; then
+    rm -f -- "$f"
+    return 0
+  fi
+  [ -e "$f" ] || return 0
+  # Never shred non-regular files or hardlinked files (shredding a shared
+  # inode would destroy the other link's content).
+  if [ -f "$f" ] && [ "$(stat -c %h -- "$f" 2>/dev/null || echo 0)" = 1 ] && command -v shred >/dev/null 2>&1; then
     shred -u -z -- "$f" 2>/dev/null || rm -f -- "$f"
   else
     rm -f -- "$f"
   fi
 }
 
+m_drop_dir_ok() {
+  local d=$1 exp_dev_ino=${2:-} exp_uid=${3:-} p
+  [ -n "$d" ] || return 1
+  while [ "${d%/}" != "$d" ] && [ "$d" != "/" ]; do d=${d%/}; done
+  [ "$d" != "/" ] || return 1
+  [ ! -L "$d" ] && [ -d "$d" ] || return 1
+  p=$d
+  while [ "$p" != "/" ] && [ "$p" != "." ]; do
+    [ ! -L "$p" ] || return 1
+    p=$(dirname -- "$p")
+  done
+  [ "$(stat -f -c %T -- "$d" 2>/dev/null || true)" = tmpfs ] || return 1
+  if [ -n "$exp_dev_ino" ]; then
+    [ "$(stat -c '%d:%i' -- "$d" 2>/dev/null || true)" = "$exp_dev_ino" ] || return 1
+  fi
+  if [ -n "$exp_uid" ]; then
+    [ "$(stat -c '%u' -- "$d" 2>/dev/null || true)" = "$exp_uid" ] || return 1
+  fi
+  [ "$(stat -c '%a' -- "$d" 2>/dev/null || true)" = 700 ] || return 1
+  return 0
+}
+
 m_shred_dir() {
-  local d=$1 f
-  [ -n "$d" ] && [ -d "$d" ] || return 0
+  local d=$1 exp_dev_ino=${2:-} exp_uid=${3:-} f
+  [ -n "$d" ] || return 0
+  while [ "${d%/}" != "$d" ] && [ "$d" != "/" ]; do d=${d%/}; done
+  [ "$d" != "/" ] || return 0
+  # If swapped for a symlink, unlink only the symlink; never descend or shred.
+  if [ -L "$d" ]; then
+    log "refusing to descend into symlinked dir during cleanup (unlinking link only): $d"
+    rm -f -- "$d"
+    return 0
+  fi
+  [ -e "$d" ] || return 0
+  if ! m_drop_dir_ok "$d" "$exp_dev_ino" "$exp_uid"; then
+    log "refusing destructive cleanup: directory identity changed for $d"
+    return 0
+  fi
   while IFS= read -r -d '' f; do
     m_shred_file "$f"
-  done < <(find "$d" -type f -print0 2>/dev/null || true)
+  done < <(find -P "$d" -xdev -type f -print0 2>/dev/null || true)
+  find -P "$d" -xdev -type l -delete 2>/dev/null || true
+  if ! m_drop_dir_ok "$d" "$exp_dev_ino" "$exp_uid"; then
+    log "refusing recursive delete: directory identity changed for $d"
+    return 0
+  fi
   rm -rf -- "$d"
+}
+
+m_read_key_fd() {
+  local f=$1 mode=${2:-final}
+  node -e '
+    const fs = require("node:fs");
+    const f = process.argv[1];
+    const mode = process.argv[2];
+    const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+    let fd;
+    try {
+      fd = fs.openSync(f, flags);
+    } catch (e) {
+      if (e && e.code === "ENOENT") process.exit(10);
+      if (e && e.code === "ELOOP") process.exit(11);
+      if (e && (e.code === "EISDIR" || e.code === "ENXIO")) process.exit(12);
+      process.exit(15);
+    }
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) process.exit(12);
+      if (st.nlink !== 1) process.exit(13);
+      if (st.size > 256) process.exit(14);
+      if (mode === "final" && st.size < 64) process.exit(14);
+      const buf = Buffer.alloc(257);
+      let total = 0;
+      while (total < buf.length) {
+        const n = fs.readSync(fd, buf, total, buf.length - total, null);
+        if (n === 0) break;
+        total += n;
+      }
+      if (total > 256) { buf.fill(0); process.exit(14); }
+      const s = buf.subarray(0, total).toString("utf8").replace(/\s+/g, "");
+      buf.fill(0);
+      if (/^[0-9a-fA-F]{64}$/.test(s)) {
+        process.stdout.write(s);
+        process.exit(0);
+      }
+      if (mode === "final") process.exit(16);
+      if (s.length >= 64) process.exit(16);
+      process.exit(17);
+    } finally {
+      try { fs.closeSync(fd); } catch {}
+    }
+  ' "$f" "$mode"
 }
 
 m_clean() {
   unset REPLAY_KEY_HEX || true
-  if [ -n "$M_DROP_DIR" ]; then m_shred_dir "$M_DROP_DIR"; M_DROP_DIR=; fi
+  if [ -n "$M_DROP_DIR" ]; then
+    m_shred_dir "$M_DROP_DIR" "$M_DROP_DEV_INO" "$M_DROP_UID"
+    M_DROP_DIR=; M_DROP_DEV_INO=; M_DROP_UID=
+  fi
   if [ -n "$M_KEY_FILE" ]; then m_shred_file "$M_KEY_FILE"; M_KEY_FILE=; fi
   if [ -n "$M_SEALED_FILE" ]; then m_shred_file "$M_SEALED_FILE"; M_SEALED_FILE=; fi
-  if [ -n "$M_PACK_DIR" ]; then m_shred_dir "$M_PACK_DIR"; M_PACK_DIR=; fi
-  if [ -n "$M_WORK_DIR" ]; then m_shred_dir "$M_WORK_DIR"; M_WORK_DIR=; fi
-  if [ -n "$M_TMP_ROOT" ]; then m_shred_dir "$M_TMP_ROOT"; M_TMP_ROOT=; fi
+  if [ -n "$M_PACK_DIR" ]; then
+    m_shred_dir "$M_PACK_DIR" "$M_PACK_DEV_INO" "$M_TMP_UID"
+    M_PACK_DIR=; M_PACK_DEV_INO=
+  fi
+  if [ -n "$M_WORK_DIR" ]; then
+    m_shred_dir "$M_WORK_DIR" "$M_WORK_DEV_INO" "$M_TMP_UID"
+    M_WORK_DIR=; M_WORK_DEV_INO=
+  fi
+  if [ -n "$M_TMP_ROOT" ]; then
+    m_shred_dir "$M_TMP_ROOT" "$M_TMP_DEV_INO" "$M_TMP_UID"
+    M_TMP_ROOT=; M_TMP_DEV_INO=; M_TMP_UID=
+  fi
 }
 
 j_clean() {
@@ -185,29 +296,50 @@ m_emit_key_waiting() {
 
 m_wait_for_key() {
   local base=${M_TMPFS_DIR:-/dev/shm}
-  local drop_dir=${REPLAY_KEY_DROP_DIR:-$base/replay-drop}
+  local drop_dir=${REPLAY_KEY_DROP_DIR:-}
   local wait_s=${REPLAY_KEY_WAIT_S:-5400}
   local poll_s=${REPLAY_KEY_POLL_S:-1}
-  local drop_user drop_group now deadline run_cap effective_wait_s drop_file raw_file cand warned_bad=0
+  local drop_user drop_group expected_uid now deadline run_cap effective_wait_s drop_file raw_file cand rc warned_bad=0
 
   [[ "$wait_s" =~ ^[1-9][0-9]{0,6}$ ]] || die "REPLAY_KEY_WAIT_S must be a positive integer"
   [[ "$poll_s" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v p="$poll_s" 'BEGIN{exit !(p > 0)}' \
     || die "REPLAY_KEY_POLL_S must be a positive number"
-  [ "$drop_dir" != "/" ] || die "REPLAY_KEY_DROP_DIR must not be /"
-  m_assert_tmpfs_path "$drop_dir"
+  m_assert_tmpfs_path "$base"
 
-  if [ -e "$drop_dir" ] && [ ! -d "$drop_dir" ]; then
-    die "REPLAY_KEY_DROP_DIR exists and is not a directory: $drop_dir"
+  if [ -z "$drop_dir" ]; then
+    drop_dir=$(mktemp -d "$base/replay-drop.XXXXXX")
+    chmod 700 -- "$drop_dir"
+  else
+    while [ "${drop_dir%/}" != "$drop_dir" ] && [ "$drop_dir" != "/" ]; do drop_dir=${drop_dir%/}; done
+    [ "$drop_dir" != "/" ] || die "REPLAY_KEY_DROP_DIR must not be /"
+    m_assert_tmpfs_path "$drop_dir"
+    if [ -L "$drop_dir" ]; then
+      die "REPLAY_KEY_DROP_DIR must not be a symlink: $drop_dir"
+    fi
+    if [ -e "$drop_dir" ] && [ ! -d "$drop_dir" ]; then
+      die "REPLAY_KEY_DROP_DIR exists and is not a directory: $drop_dir"
+    fi
+    mkdir -p -m 700 -- "$drop_dir"
+    chmod 700 -- "$drop_dir"
   fi
-  mkdir -p -m 700 -- "$drop_dir"
-  chmod 700 -- "$drop_dir"
-  M_DROP_DIR=$drop_dir
 
   drop_user=$(m_default_ssh_user)
   if [ "$(id -u)" = 0 ]; then
     id "$drop_user" >/dev/null 2>&1 || die "REPLAY_KEY_DROP_USER does not exist: $drop_user"
     drop_group=$(id -gn "$drop_user" 2>/dev/null || printf '%s' "$drop_user")
     chown "$drop_user:$drop_group" -- "$drop_dir" || die "Failed to chown $drop_dir to $drop_user:$drop_group"
+    chmod 700 -- "$drop_dir"
+    expected_uid=$(id -u "$drop_user")
+  else
+    expected_uid=$(id -u)
+  fi
+
+  M_DROP_DIR=$drop_dir
+  M_DROP_DEV_INO=$(stat -c '%d:%i' -- "$drop_dir" 2>/dev/null || true)
+  M_DROP_UID=$expected_uid
+  if [ -z "$M_DROP_DEV_INO" ] || ! m_drop_dir_ok "$drop_dir" "$M_DROP_DEV_INO" "$M_DROP_UID"; then
+    M_DROP_DIR=; M_DROP_DEV_INO=; M_DROP_UID=
+    die "REPLAY_KEY_INVALID: drop dir failed initial tmpfs/mode/owner verification: $drop_dir"
   fi
 
   now=$(date -u +%s)
@@ -227,40 +359,103 @@ m_wait_for_key() {
   drop_file=$drop_dir/replay.key
   raw_file=$M_TMP_ROOT/replay.key.raw
   while :; do
-    if [ -L "$drop_file" ]; then
-      m_shred_dir "$drop_dir"; M_DROP_DIR=
-      die "REPLAY_KEY_INVALID: symlink refused at $drop_file"
+    if ! m_drop_dir_ok "$drop_dir" "$M_DROP_DEV_INO" "$M_DROP_UID"; then
+      m_shred_dir "$drop_dir" "$M_DROP_DEV_INO" "$M_DROP_UID"
+      M_DROP_DIR=; M_DROP_DEV_INO=; M_DROP_UID=
+      die "REPLAY_KEY_INVALID: drop dir integrity check failed for $drop_dir"
     fi
-    if [ -f "$drop_file" ]; then
-      cand=$(tr -d '[:space:]' < "$drop_file" 2>/dev/null || true)
-      if [[ "$cand" =~ ^[0-9a-fA-F]{64}$ ]]; then
-        if mv -f -- "$drop_file" "$raw_file" 2>/dev/null; then
-          if [ -L "$raw_file" ] || [ ! -f "$raw_file" ]; then
-            m_shred_file "$raw_file"
-            m_shred_dir "$drop_dir"; M_DROP_DIR=
-            die "REPLAY_KEY_INVALID: non-regular replay.key refused"
-          fi
-          cand=$(tr -d '[:space:]' < "$raw_file" 2>/dev/null || true)
-          m_shred_file "$raw_file"
-        else
-          cand=
-        fi
-        if [[ "$cand" =~ ^[0-9a-fA-F]{64}$ ]]; then
-          ( umask 077; printf '%s\n' "$cand" > "$M_KEY_FILE" )
-          chmod 600 "$M_KEY_FILE"
+
+    rc=0
+    cand=$(m_read_key_fd "$drop_file" poll) || rc=$?
+    case "$rc" in
+      0)
+        if ! m_drop_dir_ok "$drop_dir" "$M_DROP_DEV_INO" "$M_DROP_UID"; then
           unset cand
-          m_shred_dir "$drop_dir"; M_DROP_DIR=
-          log "replay.key accepted from tmpfs drop dir and drop dir shredded"
-          return 0
+          m_shred_dir "$drop_dir" "$M_DROP_DEV_INO" "$M_DROP_UID"
+          M_DROP_DIR=; M_DROP_DEV_INO=; M_DROP_UID=
+          die "REPLAY_KEY_INVALID: drop dir changed before key intake for $drop_dir"
         fi
-      elif [ "${#cand}" -ge 64 ] && [ "$warned_bad" = 0 ]; then
-        log "REPLAY_KEY_INVALID_FORMAT: waiting for valid 64-hex replay.key in $drop_dir"
-        warned_bad=1
-      fi
-      unset cand
-    fi
+        unset cand
+        if mv -f -- "$drop_file" "$raw_file" 2>/dev/null; then
+          rc=0
+          cand=$(m_read_key_fd "$raw_file" final) || rc=$?
+          if [ "$rc" = 0 ] && [[ "$cand" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            m_shred_file "$raw_file"
+            ( umask 077; printf '%s\n' "$cand" > "$M_KEY_FILE" )
+            chmod 600 "$M_KEY_FILE"
+            unset cand
+            m_shred_dir "$drop_dir" "$M_DROP_DEV_INO" "$M_DROP_UID"
+            M_DROP_DIR=; M_DROP_DEV_INO=; M_DROP_UID=
+            log "replay.key accepted from tmpfs drop dir and drop dir shredded"
+            return 0
+          fi
+          unset cand
+          case "$rc" in
+            11)
+              rm -f -- "$raw_file"
+              m_shred_dir "$drop_dir" "$M_DROP_DEV_INO" "$M_DROP_UID"
+              M_DROP_DIR=; M_DROP_DEV_INO=; M_DROP_UID=
+              die "REPLAY_KEY_INVALID: symlink refused at $drop_file"
+              ;;
+            12)
+              rm -f -- "$raw_file"
+              m_shred_dir "$drop_dir" "$M_DROP_DEV_INO" "$M_DROP_UID"
+              M_DROP_DIR=; M_DROP_DEV_INO=; M_DROP_UID=
+              die "REPLAY_KEY_INVALID: non-regular replay.key refused"
+              ;;
+            13)
+              rm -f -- "$raw_file"
+              m_shred_dir "$drop_dir" "$M_DROP_DEV_INO" "$M_DROP_UID"
+              M_DROP_DIR=; M_DROP_DEV_INO=; M_DROP_UID=
+              die "REPLAY_KEY_INVALID: hardlinked replay.key refused"
+              ;;
+            14)
+              rm -f -- "$raw_file"
+              m_shred_dir "$drop_dir" "$M_DROP_DEV_INO" "$M_DROP_UID"
+              M_DROP_DIR=; M_DROP_DEV_INO=; M_DROP_UID=
+              die "REPLAY_KEY_INVALID: replay.key wrong size"
+              ;;
+            *)
+              rm -f -- "$raw_file"
+              ;;
+          esac
+        fi
+        ;;
+      11)
+        m_shred_dir "$drop_dir" "$M_DROP_DEV_INO" "$M_DROP_UID"
+        M_DROP_DIR=; M_DROP_DEV_INO=; M_DROP_UID=
+        die "REPLAY_KEY_INVALID: symlink refused at $drop_file"
+        ;;
+      12)
+        m_shred_dir "$drop_dir" "$M_DROP_DEV_INO" "$M_DROP_UID"
+        M_DROP_DIR=; M_DROP_DEV_INO=; M_DROP_UID=
+        die "REPLAY_KEY_INVALID: non-regular replay.key refused at $drop_file"
+        ;;
+      13)
+        m_shred_dir "$drop_dir" "$M_DROP_DEV_INO" "$M_DROP_UID"
+        M_DROP_DIR=; M_DROP_DEV_INO=; M_DROP_UID=
+        die "REPLAY_KEY_INVALID: hardlinked replay.key refused at $drop_file"
+        ;;
+      14)
+        m_shred_dir "$drop_dir" "$M_DROP_DEV_INO" "$M_DROP_UID"
+        M_DROP_DIR=; M_DROP_DEV_INO=; M_DROP_UID=
+        die "REPLAY_KEY_INVALID: replay.key wrong size at $drop_file"
+        ;;
+      16)
+        if [ "$warned_bad" = 0 ]; then
+          log "REPLAY_KEY_INVALID_FORMAT: waiting for valid 64-hex replay.key in $drop_dir"
+          warned_bad=1
+        fi
+        ;;
+      10|17)
+        ;;
+      *)
+        ;;
+    esac
+    unset cand
     if [ "$(date -u +%s)" -ge "$deadline" ]; then
-      m_shred_dir "$drop_dir"; M_DROP_DIR=
+      m_shred_dir "$drop_dir" "$M_DROP_DEV_INO" "$M_DROP_UID"
+      M_DROP_DIR=; M_DROP_DEV_INO=; M_DROP_UID=
       die "REPLAY_KEY_TIMEOUT: replay.key did not appear in $drop_dir within ${effective_wait_s}s"
     fi
     sleep "$poll_s"
@@ -272,11 +467,15 @@ m_init_tmpfs() {
   m_assert_tmpfs_path "$base"
   M_TMP_ROOT=$(mktemp -d "$base/m-replay.XXXXXX")
   chmod 700 "$M_TMP_ROOT"
+  M_TMP_DEV_INO=$(stat -c '%d:%i' -- "$M_TMP_ROOT")
+  M_TMP_UID=$(stat -c '%u' -- "$M_TMP_ROOT")
   M_KEY_FILE=$M_TMP_ROOT/replay.key
   M_SEALED_FILE=$M_TMP_ROOT/pack.sealed
   M_PACK_DIR=$M_TMP_ROOT/pack
   M_WORK_DIR=$M_TMP_ROOT/work
   mkdir -m 700 -p "$M_PACK_DIR" "$M_WORK_DIR"
+  M_PACK_DEV_INO=$(stat -c '%d:%i' -- "$M_PACK_DIR")
+  M_WORK_DEV_INO=$(stat -c '%d:%i' -- "$M_WORK_DIR")
 }
 
 m_fetch_and_open() {
@@ -427,7 +626,7 @@ m_replay_engine() {
 m_run() {
   phase m-replay
   if [ "$DRY" = "1" ]; then
-    log "DRY Run M replay: fetch sealed pack s3://.../$S3_PREFIX/$REPLAY_PACK_KEY, key via 0700 tmpfs drop dir (${REPLAY_KEY_DROP_DIR:-${M_TMPFS_DIR:-/dev/shm}/replay-drop}, REPLAY_KEY_WAITING, wait ${REPLAY_KEY_WAIT_S}s) or REPLAY_KEY_HEX test env -> 0600 tmpfs file, open via replay-seal.mjs"
+    log "DRY Run M replay: fetch sealed pack s3://.../$S3_PREFIX/$REPLAY_PACK_KEY, key via 0700 tmpfs drop dir (${REPLAY_KEY_DROP_DIR:-${M_TMPFS_DIR:-/dev/shm}/replay-drop.XXXXXX}, REPLAY_KEY_WAITING, wait ${REPLAY_KEY_WAIT_S}s) or REPLAY_KEY_HEX test env -> 0600 tmpfs file, open via replay-seal.mjs"
     m_replay_engine es es
     m_replay_engine surch-baseline surch "$SURCH_BASELINE_IMAGE"
     m_replay_engine surch-candidate surch

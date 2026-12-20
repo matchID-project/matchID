@@ -445,7 +445,25 @@ preflight() {
   [ -s "$ENGINE_BENCH/stack.sh" ] || die "stack.sh absent : $ENGINE_BENCH/stack.sh"
   [ -x "$B/bulk.mjs" ] || [ -s "$B/bulk.mjs" ] || die "bulk.mjs absent du bundle"
   [ -s "$B/temoins-28M.mjs" ] || die "temoins-28M.mjs absent"
-  if [ "${RUN_J_VARIANT:-j}" != m ]; then
+  local is_run_m=0 env_variant=${RUN_J_VARIANT:-} manifest_is_m=0 manifest_baseline_tag=
+  if [ -s "$IN/manifest.json" ]; then
+    jq -e 'type == "object"' "$IN/manifest.json" >/dev/null 2>&1 \
+      || die "manifeste invalide : $IN/manifest.json"
+    if jq -e '(.runM | type == "object") and ((.runM.baselineTag // "") != "")' "$IN/manifest.json" >/dev/null 2>&1; then
+      manifest_is_m=1
+      manifest_baseline_tag=$(jq -r '.runM.baselineTag' "$IN/manifest.json")
+    fi
+    if [ "$env_variant" = m ] && [ "$manifest_is_m" != 1 ]; then
+      die "RUN_J_VARIANT=m mais $IN/manifest.json ne déclare pas runM"
+    fi
+    if [ -n "$env_variant" ] && [ "$env_variant" != m ] && [ "$manifest_is_m" = 1 ]; then
+      die "RUN_J_VARIANT=$env_variant mais $IN/manifest.json déclare runM"
+    fi
+    is_run_m=$manifest_is_m
+  elif [ "$env_variant" = m ]; then
+    die "RUN_J_VARIANT=m exige $IN/manifest.json pour vérifier la variante"
+  fi
+  if [ "$is_run_m" != 1 ]; then
     local ref manquant=0
     for ref in wikidata.json communes.json disposable-mail.txt userDB.json; do
       [ -s "$BENCH_REFS_DIR/$ref" ] || { log "référentiel absent : $BENCH_REFS_DIR/$ref (bundle.sh --with-refs)"; manquant=1; }
@@ -454,9 +472,13 @@ preflight() {
   fi
   docker image inspect "$ES_IMAGE" >/dev/null 2>&1 || die "image ES absente : $ES_IMAGE"
   docker image inspect "$SURCH_IMAGE" >/dev/null 2>&1 || die "image surch absente : $SURCH_IMAGE"
-  if [ "${RUN_J_VARIANT:-j}" = m ]; then
-    docker image inspect "${SURCH_BASELINE_IMAGE:-campaign-v1/surch:sha-6f21b85}" >/dev/null 2>&1 \
-      || die "image surch baseline absente : ${SURCH_BASELINE_IMAGE:-campaign-v1/surch:sha-6f21b85}"
+  if [ "$is_run_m" = 1 ]; then
+    local baseline_img=${SURCH_BASELINE_IMAGE:-$manifest_baseline_tag}
+    if [ -n "${SURCH_BASELINE_IMAGE:-}" ] && [ "$SURCH_BASELINE_IMAGE" != "$manifest_baseline_tag" ]; then
+      die "SURCH_BASELINE_IMAGE ($SURCH_BASELINE_IMAGE) ≠ manifeste runM.baselineTag ($manifest_baseline_tag)"
+    fi
+    docker image inspect "$baseline_img" >/dev/null 2>&1 \
+      || die "image surch baseline absente : $baseline_img"
   else
     docker image inspect "$BACKEND_IMAGE" >/dev/null 2>&1 || die "image backend absente : $BACKEND_IMAGE"
   fi

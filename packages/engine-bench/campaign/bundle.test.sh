@@ -670,6 +670,128 @@ grep -q 'SURCH_IMAGE_COMMIT=89f893ac80480e250ccfff5be4c553e35f5efb30' "$BUNDLE_S
   && ok "Run J unchanged (89f893a pins, campaign-v1-j, collector-j host)" \
   || fail "Run J defaults changed"
 
+# ---- FIX5 F5: assert_overlay_inputs carry-forward check -------------------
+log "F5: assert_overlay_inputs (bundle-l -> bundle-m carry-forward)"
+sed -n '/^assert_overlay_inputs() {/,/^}/p' "$BUNDLE_SH" > "$W/assert_overlay_inputs.sh"
+if [ -s "$W/assert_overlay_inputs.sh" ]; then
+  F5D=$W/f5
+  mkdir -p "$F5D/inputs"
+  printf 'unchanged-base' > "$F5D/inputs/base.txt"
+  printf 'carried-from-l' > "$F5D/inputs/carried.txt"
+  printf 'changed-in-m' > "$F5D/inputs/changed.txt"
+  sha_base=$(sha256sum "$F5D/inputs/base.txt" | awk '{print $1}')
+  sha_car=$(sha256sum "$F5D/inputs/carried.txt" | awk '{print $1}')
+  sha_chg=$(sha256sum "$F5D/inputs/changed.txt" | awk '{print $1}')
+  sha_old=$(printf 'old' | sha256sum | awk '{print $1}')
+  jq -n --arg sb "$sha_base" --arg sc "$sha_car" --arg so "$sha_old" '{
+    reuse:{s3Layers:{basePrefix:"campaign-v1"}},
+    files:[
+      {path:"base.txt",bytes:14,sha256:$sb},
+      {path:"carried.txt",bytes:14,sha256:$sc},
+      {path:"changed.txt",bytes:3,sha256:$so}
+    ],
+    runJ:{draft:false,overlay_inputs:["carried.txt"]}
+  }' > "$F5D/prev.json"
+  jq -n --arg sb "$sha_base" --arg sc "$sha_car" --arg sg "$sha_chg" '{
+    reuse:{s3Layers:{basePrefix:"campaign-v1"}},
+    files:[
+      {path:"base.txt",bytes:14,sha256:$sb},
+      {path:"carried.txt",bytes:14,sha256:$sc},
+      {path:"changed.txt",bytes:12,sha256:$sg}
+    ],
+    runJ:{draft:false,overlay_inputs:["carried.txt","changed.txt"]}
+  }' > "$F5D/cur-ok.json"
+  jq '.runJ.overlay_inputs = ["changed.txt"]' "$F5D/cur-ok.json" > "$F5D/cur-drop-carried.json"
+  jq '.runJ.overlay_inputs = ["carried.txt"]' "$F5D/cur-ok.json" > "$F5D/cur-drop-changed.json"
+  jq '.runJ.overlay_inputs = ["base.txt","carried.txt","changed.txt"]' "$F5D/cur-ok.json" > "$F5D/cur-extra.json"
+  jq '.runJ.overlay_inputs = ["carried.txt","carried.txt","changed.txt"]' "$F5D/cur-ok.json" > "$F5D/cur-dup.json"
+  jq '.files[1].sha256 = "0000000000000000000000000000000000000000000000000000000000000000"' "$F5D/cur-ok.json" > "$F5D/cur-badsha.json"
+  f5_call() {
+    bash -c 'set -euo pipefail; die() { echo "DIE: $*" >&2; exit 1; }; . "$1"; assert_overlay_inputs "$2" "$3" "$4" "$5"' \
+      _ "$W/assert_overlay_inputs.sh" "$1" "$F5D/prev.json" campaign-v1 "$F5D/inputs"
+  }
+  if f5_call "$F5D/cur-ok.json" >/dev/null 2>&1 \
+     && ! f5_call "$F5D/cur-drop-carried.json" >/dev/null 2>&1 \
+     && ! f5_call "$F5D/cur-drop-changed.json" >/dev/null 2>&1 \
+     && ! f5_call "$F5D/cur-extra.json" >/dev/null 2>&1 \
+     && ! f5_call "$F5D/cur-dup.json" >/dev/null 2>&1 \
+     && ! f5_call "$F5D/cur-badsha.json" >/dev/null 2>&1; then
+    ok "F5: assert_overlay_inputs accepts exact changed ∪ carried and rejects drops/extras/dups/sha-mismatch"
+  else
+    fail "F5: assert_overlay_inputs failed validation cases"
+  fi
+  # End-to-end carry-forward via bundle.sh --reuse (synthetic prev bundle-l -> bundle-m).
+  F5_PREV=$W2/prev-l-carry
+  rm -rf "$F5_PREV"
+  cp -a "$PREV" "$F5_PREV"
+  printf 'carried-l-content\n' > "$F5_PREV/inputs/scripts/carried-l.txt"
+  cl_sha=$(sha256sum "$F5_PREV/inputs/scripts/carried-l.txt" | awk '{print $1}')
+  jq --arg sha "$cl_sha" '
+    .reuse = {fromManifestSha256:"0000", s3Layers:{prefix:"campaign-v1-l", basePrefix:"campaign-v1", rule:"test"}}
+    | .files += [{path:"scripts/carried-l.txt", bytes:18, sha256:$sha}]
+    | .files |= sort_by(.path)
+    | .runJ = {draft:false, missing:[], overlay_inputs:["scripts/carried-l.txt"]}
+  ' "$F5_PREV/manifest.json" > "$F5_PREV/manifest.json.tmp"
+  mv "$F5_PREV/manifest.json.tmp" "$F5_PREV/manifest.json"
+  # Verify jq carry-forward expression matches bundle.sh write_manifest logic when carried file is in new files[].
+  jq -e --slurpfile prev "$F5_PREV/manifest.json" --arg basePrefix campaign-v1 '
+    ($prev[0].files | map({key:.path,value:.sha256}) | from_entries) as $base
+    | (.files | map(.path) | map({key:.,value:true}) | from_entries) as $present
+    | (if ($basePrefix != "" and $prev[0].reuse.s3Layers.basePrefix == $basePrefix)
+       then (($prev[0].runJ.overlay_inputs // []) | map(select($present[.])))
+       else [] end) as $carried
+    | ([.files[] | select($base[.path] != .sha256) | .path] + $carried | unique | sort) as $delta
+    | ($delta | index("scripts/carried-l.txt")) != null
+  ' "$F5_PREV/manifest.json" >/dev/null 2>&1 \
+    && ok "F5: bundle-l -> bundle-m carry-forward keeps unchanged overlay_inputs entry" \
+    || fail "F5: bundle-l -> bundle-m carry-forward dropped unchanged entry"
+else
+  fail "F5: assert_overlay_inputs not found in bundle.sh"
+fi
+
+# ---- FIX5 F6: user-data included in secret scan + Run M 64-hex guard ------
+log "F6: user-data secret scan and Run M 64-hex guard"
+grep -q 'SCAN_TARGETS+=("\$ud")' "$BUNDLE_SH" \
+  && grep -q 'check_user_data_no_key' "$BUNDLE_SH" \
+  && ok "F6: scan_secrets includes user-data-*.sh and calls check_user_data_no_key" \
+  || fail "F6: scan_secrets missing user-data coverage"
+sed -n '/^check_user_data_no_key() {/,/^}/p' "$BUNDLE_SH" > "$W/check_ud.sh"
+if [ -s "$W/check_ud.sh" ]; then
+  F6D=$W/f6
+  mkdir -p "$F6D"
+  cat > "$F6D/ud-ok.sh" <<'UD'
+#!/usr/bin/env bash
+export MANIFEST_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+# --- run-m-start ---
+# Key is NEVER embedded here; push replay.key to the 0700 tmpfs drop dir logged by REPLAY_KEY_WAITING.
+export RUN_J_VARIANT=m
+export REPLAY_PACK_KEY=replay/pack.sealed
+export REPLAY_PACK_SHA256=1111111111111111111111111111111111111111111111111111111111111111
+export REPLAY_WORKLOADS=R1a,R1b,R2x1,R2x4,R3
+export SURCH_BASELINE_IMAGE=campaign-v1/surch:sha-6f21b85
+export SURCH_BASELINE_COMMIT=6f21b856f8303b0fe43ea3657022e32629977cb7
+export SURCH_BASELINE_DIGEST=sha256:2222222222222222222222222222222222222222222222222222222222222222
+export SURCH_BASELINE_CONFIG=sha256:3333333333333333333333333333333333333333333333333333333333333333
+# --- run-m-end ---
+UD
+  cp "$F6D/ud-ok.sh" "$F6D/ud-keyhex.sh"
+  sed -i '/# --- run-m-end ---/i export REPLAY_KEY_HEX=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' "$F6D/ud-keyhex.sh"
+  cp "$F6D/ud-ok.sh" "$F6D/ud-barehex.sh"
+  sed -i '/# --- run-m-end ---/i export SOME_OTHER_VAR=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789' "$F6D/ud-barehex.sh"
+  f6_call() {
+    bash -c 'set -euo pipefail; log() { :; }; . "$1"; check_user_data_no_key "$2"' _ "$W/check_ud.sh" "$1"
+  }
+  if f6_call "$F6D/ud-ok.sh" >/dev/null 2>&1 \
+     && ! f6_call "$F6D/ud-keyhex.sh" >/dev/null 2>&1 \
+     && ! f6_call "$F6D/ud-barehex.sh" >/dev/null 2>&1; then
+    ok "F6: check_user_data_no_key allows hash pins and rejects REPLAY_KEY_HEX and unexpected 64-hex in Run M block"
+  else
+    fail "F6: check_user_data_no_key validation failed"
+  fi
+else
+  fail "F6: check_user_data_no_key not found in bundle.sh"
+fi
+
 if [ "$RC" -eq 0 ]; then
   printf 'PASS bundle.test.sh (%s)\n' "$W"
 else

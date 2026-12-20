@@ -1265,10 +1265,44 @@ write_manifest() {
       | .reuse.s3Layers.rule = (if $is_j == 1 then "Run J fetches each pinned input from its declared base or overlay layer." elif $is_i == 1 then "Run I fetches each pinned input from its declared base or overlay layer." else "Run H fetches each pinned input from its declared base or overlay layer." end)
     ' "$BUNDLE/manifest.json" > "$BUNDLE/manifest.json.part"
     mv "$BUNDLE/manifest.json.part" "$BUNDLE/manifest.json"
+    assert_overlay_inputs "$BUNDLE/manifest.json" "$REUSE_DIR/manifest.json" "$S3_BASE_PREFIX" "$BUNDLE/inputs"
   fi
   chmod 644 "$BUNDLE/manifest.json"
   jq -r '"manifeste : \(.totals.files) fichiers, \(.totals.bytes) octets, \(.images | map(select(.missing != true)) | length) image(s), corpus \(.corpus.sha256)"' \
     "$BUNDLE/manifest.json" >&2
+}
+
+assert_overlay_inputs() {
+  local manifest=${1:?} prev_manifest=${2:?} base_prefix=${3-} inputs_dir=${4-}
+  jq -e --slurpfile prev "$prev_manifest" --arg basePrefix "$base_prefix" '
+    ($prev[0].files | map({(.path): .sha256}) | add // {}) as $old
+    | (.files | map({(.path): .sha256}) | add // {}) as $cur
+    | (.files | map({(.path): true}) | add // {}) as $present
+    | ([.files[] | select($old[.path] != .sha256) | .path]) as $changed
+    | (if ($basePrefix != "" and $prev[0].reuse.s3Layers.basePrefix == $basePrefix)
+       then (($prev[0].runJ.overlay_inputs // $prev[0].runI.overlay_inputs // $prev[0].runH.overlay_inputs // []) | map(select($present[.])))
+       else [] end) as $carried
+    | (($changed + $carried) | unique | sort) as $expected
+    | (.runJ.overlay_inputs // .runI.overlay_inputs // .runH.overlay_inputs // []) as $raw
+    | ($raw | unique | sort) as $actual
+    | ($actual == ($raw | sort))
+      and ($actual == $expected)
+      and all($actual[]; $present[.] == true and ($cur[.] | type == "string") and ($cur[.] | length == 64))
+  ' "$manifest" >/dev/null \
+    || die "overlay_inputs incohérent avec changed ∪ carried (ou doublon/entrée absente de files[])"
+  if [ -n "$inputs_dir" ]; then
+    local p exp_sha got_sha
+    while IFS=$'\t' read -r p exp_sha; do
+      [ -n "$p" ] || continue
+      [ -f "$inputs_dir/$p" ] || die "overlay_inputs référence un fichier absent : $p"
+      got_sha=$(sha256sum "$inputs_dir/$p" | awk '{print $1}')
+      [ "$got_sha" = "$exp_sha" ] || die "overlay_inputs empreinte divergente pour $p"
+    done < <(jq -r '
+      (.files | map({(.path): .sha256}) | add // {}) as $cur
+      | (.runJ.overlay_inputs // .runI.overlay_inputs // .runH.overlay_inputs // [])[]
+      | [., $cur[.]] | @tsv
+    ' "$manifest")
+  fi
 }
 
 # ---- 10. poussée S3 (facultative) ------------------------------------------
@@ -1279,6 +1313,7 @@ write_upload_delta() {
   # d'abord : il ne doit annoncer que des objets déjà poussés).
   local delta=$BUNDLE/upload-delta.txt gone
   if [ "$BUILD_H" = 1 ] || [ "$BUILD_I" = 1 ] || [ "$BUILD_J" = 1 ]; then
+    assert_overlay_inputs "$BUNDLE/manifest.json" "$REUSE_DIR/manifest.json" "$S3_BASE_PREFIX" "$BUNDLE/inputs"
     jq -r '(.runJ.overlay_inputs // .runI.overlay_inputs // .runH.overlay_inputs // [])[] | "inputs/" + .' \
       "$BUNDLE/manifest.json" > "$delta" || die "liste des objets à pousser impossible"
   else
@@ -1457,6 +1492,7 @@ write_user_data() {
       fi
       if [ "$role" = h ] || [ "$role" = i ] || [ "$role" = j ]; then
         if [ "$role" = j ] && [ "${RUN_J_VARIANT:-j}" = m ]; then
+          printf '# --- run-m-start ---\n'
           printf '# Key is NEVER embedded here; push replay.key to the 0700 tmpfs drop dir logged by REPLAY_KEY_WAITING.\n'
           printf 'export RUN_J_VARIANT=m\n'
           printf 'export REPLAY_PACK_KEY=%q\n' "$REPLAY_PACK_KEY"
@@ -1467,6 +1503,7 @@ write_user_data() {
           printf 'export SURCH_BASELINE_COMMIT=%q\n' "$SURCH_BASELINE_COMMIT"
           printf 'export SURCH_BASELINE_DIGEST=%q\n' "$SURCH_BASELINE_DIGEST"
           printf 'export SURCH_BASELINE_CONFIG=%q\n' "$SURCH_BASELINE_CONFIG"
+          printf '# --- run-m-end ---\n'
         fi
         printf '\nwrite_h_verifier() {\nbase64 -d <<\x27VERIFIER\x27 | zstd -dqc\n'
         zstd -qc "$B/manifest-verify.mjs" | base64
@@ -1475,6 +1512,7 @@ write_user_data() {
       printf '\n# ---- corps de bootstrap.sh ----\n'
       sed '1{/^#!/d}' "$B/bootstrap.sh"
     } > "$body.part" || die "écriture de $body impossible"
+    check_user_data_no_key "$body.part" || die "matériel de clé interdit dans $body"
     mv "$body.part" "$body"
     chmod 644 "$body"
     sha "$body" > "$body.sha256"
@@ -1532,14 +1570,44 @@ scan_secret_values() {
   return "$rc"
 }
 
+check_user_data_no_key() {
+  local ud=$1
+  [ -f "$ud" ] || return 0
+  if grep -qE 'REPLAY_KEY_HEX=[0-9a-fA-F]{64}' "$ud"; then
+    log "CLÉ REPLAY_KEY_HEX TROUVÉE DANS $ud"
+    return 1
+  fi
+  local block
+  if grep -q '^# --- run-m-start ---$' "$ud"; then
+    block=$(sed -n '/^# --- run-m-start ---$/,/^# --- run-m-end ---$/p' "$ud")
+  elif grep -q '^export RUN_J_VARIANT=m$' "$ud"; then
+    block=$(sed -n '/^export RUN_J_VARIANT=m$/,/^write_h_verifier()/p' "$ud")
+  else
+    return 0
+  fi
+  if printf '%s\n' "$block" \
+    | grep -vE '^export (REPLAY_PACK_SHA256=[0-9a-f]{64}|SURCH_BASELINE_DIGEST=sha256:[0-9a-f]{64}|SURCH_BASELINE_CONFIG=sha256:[0-9a-f]{64})$' \
+    | grep -qE '(^|[^0-9a-fA-F])[0-9a-fA-F]{64}([^0-9a-fA-F]|$)'; then
+    log "VALEUR 64-HEX INATTENDUE DANS LE BLOC RUN M DE $ud"
+    return 1
+  fi
+  return 0
+}
+
 scan_secrets() {
-  log "scan de secrets : valeurs vivantes puis motif de noms, clé privée, .env"
-  local rc=0 hits
+  log "scan de secrets : valeurs vivantes puis motif de noms, clé privée, .env, user-data"
+  local rc=0 hits ud
   # bundle 17 : `inputs/refs/` (référentiels hors git, --with-refs) est scanné
   # comme le reste ; il n'existait pas dans la liste.
   SCAN_TARGETS=("$BUNDLE/inputs/scripts" "$BUNDLE/inputs/surch" "$BUNDLE/inputs/fixtures"
                 "$BUNDLE/inputs/compose" "$BUNDLE/manifest.json")
   [ -d "$BUNDLE/inputs/refs" ] && SCAN_TARGETS+=("$BUNDLE/inputs/refs")
+  for ud in "$BUNDLE"/user-data-*.sh; do
+    if [ -f "$ud" ]; then
+      SCAN_TARGETS+=("$ud")
+      check_user_data_no_key "$ud" || rc=1
+    fi
+  done
   scan_secret_values || rc=1
   # Seuls les fichiers texte sont scannés : les tarballs binaires donneraient
   # des correspondances sans signification.
