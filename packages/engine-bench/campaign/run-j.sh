@@ -113,19 +113,82 @@ j_clean_parity() {
 m_shred_file() {
   local f=$1
   [ -n "$f" ] || return 0
-  # Never follow symlinks: unlink the link itself, never shred its target.
-  if [ -L "$f" ]; then
-    rm -f -- "$f"
-    return 0
-  fi
-  [ -e "$f" ] || return 0
-  # Never shred non-regular files or hardlinked files (shredding a shared
-  # inode would destroy the other link's content).
-  if [ -f "$f" ] && [ "$(stat -c %h -- "$f" 2>/dev/null || echo 0)" = 1 ] && command -v shred >/dev/null 2>&1; then
-    shred -u -z -- "$f" 2>/dev/null || rm -f -- "$f"
-  else
-    rm -f -- "$f"
-  fi
+  node -e '
+    const fs = require("node:fs");
+    const target = process.argv[1];
+    const O_RDWR = fs.constants.O_RDWR;
+    const O_NOFOLLOW = fs.constants.O_NOFOLLOW;
+    const O_NONBLOCK = fs.constants.O_NONBLOCK;
+    const CHUNK = 65536;
+
+    function sameEntry(p, st) {
+      let lst;
+      try {
+        lst = fs.lstatSync(p, { bigint: true });
+      } catch {
+        return false;
+      }
+      return !lst.isSymbolicLink() && lst.dev === st.dev && lst.ino === st.ino;
+    }
+
+    function overwriteFd(fd, size) {
+      if (size <= 0n) {
+        try { fs.fsyncSync(fd); } catch {}
+        return;
+      }
+      const zeros = Buffer.alloc(Number(size < BigInt(CHUNK) ? size : BigInt(CHUNK)));
+      let pos = 0n;
+      while (pos < size) {
+        const rem = size - pos;
+        const len = Number(rem < BigInt(zeros.length) ? rem : BigInt(zeros.length));
+        const off = pos <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(pos) : pos;
+        const w = fs.writeSync(fd, zeros, 0, len, off);
+        if (w <= 0) break;
+        pos += BigInt(w);
+      }
+      try { fs.fsyncSync(fd); } catch {}
+    }
+
+    let fd;
+    try {
+      fd = fs.openSync(target, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
+    } catch (e) {
+      const code = e && e.code;
+      if (code === "ENOENT") process.exit(0);
+      if (code === "ELOOP") {
+        try {
+          const lst = fs.lstatSync(target, { bigint: true });
+          if (lst.isSymbolicLink()) fs.unlinkSync(target);
+        } catch {}
+        process.exit(0);
+      }
+      if (code === "EISDIR") process.exit(0);
+      if (code === "ENXIO" || code === "EOPNOTSUPP" || code === "EACCES" || code === "EPERM") {
+        try {
+          const lst = fs.lstatSync(target, { bigint: true });
+          if (!lst.isSymbolicLink() && !lst.isDirectory()) fs.unlinkSync(target);
+        } catch {}
+        process.exit(0);
+      }
+      process.exit(0);
+    }
+
+    let st;
+    try {
+      st = fs.fstatSync(fd, { bigint: true });
+      if (st.isFile() && st.nlink === 1n) {
+        overwriteFd(fd, st.size);
+      }
+    } catch {
+      process.exit(0);
+    } finally {
+      try { fs.closeSync(fd); } catch {}
+    }
+
+    if (sameEntry(target, st)) {
+      try { fs.unlinkSync(target); } catch {}
+    }
+  ' "$f" || true
 }
 
 m_drop_dir_ok() {
@@ -151,30 +214,225 @@ m_drop_dir_ok() {
 }
 
 m_shred_dir() {
-  local d=$1 exp_dev_ino=${2:-} exp_uid=${3:-} f
+  local d=$1 exp_dev_ino=${2:-} exp_uid=${3:-} msg line
   [ -n "$d" ] || return 0
   while [ "${d%/}" != "$d" ] && [ "$d" != "/" ]; do d=${d%/}; done
   [ "$d" != "/" ] || return 0
-  # If swapped for a symlink, unlink only the symlink; never descend or shred.
-  if [ -L "$d" ]; then
-    log "refusing to descend into symlinked dir during cleanup (unlinking link only): $d"
-    rm -f -- "$d"
-    return 0
+  msg=$(node -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const { execFileSync } = require("node:child_process");
+    const rootPath = process.argv[1];
+    const expDevIno = process.argv[2] || "";
+    const expUid = process.argv[3] || "";
+    const O_RDONLY = fs.constants.O_RDONLY;
+    const O_RDWR = fs.constants.O_RDWR;
+    const O_NOFOLLOW = fs.constants.O_NOFOLLOW;
+    const O_NONBLOCK = fs.constants.O_NONBLOCK;
+    const O_DIRECTORY = fs.constants.O_DIRECTORY;
+    const CHUNK = 65536;
+
+    function noParentSymlinks(target) {
+      let p = target;
+      while (p !== "/" && p !== ".") {
+        let lst;
+        try {
+          lst = fs.lstatSync(p, { bigint: true });
+        } catch {
+          return false;
+        }
+        if (lst.isSymbolicLink()) return false;
+        const parent = path.dirname(p);
+        if (parent === p) break;
+        p = parent;
+      }
+      return true;
+    }
+
+    function sameEntry(p, st) {
+      let lst;
+      try {
+        lst = fs.lstatSync(p, { bigint: true });
+      } catch {
+        return false;
+      }
+      return !lst.isSymbolicLink() && lst.dev === st.dev && lst.ino === st.ino;
+    }
+
+    function overwriteFd(fd, size) {
+      if (size <= 0n) {
+        try { fs.fsyncSync(fd); } catch {}
+        return;
+      }
+      const zeros = Buffer.alloc(Number(size < BigInt(CHUNK) ? size : BigInt(CHUNK)));
+      let pos = 0n;
+      while (pos < size) {
+        const rem = size - pos;
+        const len = Number(rem < BigInt(zeros.length) ? rem : BigInt(zeros.length));
+        const off = pos <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(pos) : pos;
+        const w = fs.writeSync(fd, zeros, 0, len, off);
+        if (w <= 0) break;
+        pos += BigInt(w);
+      }
+      try { fs.fsyncSync(fd); } catch {}
+    }
+
+    function isTmpfsFd(fd) {
+      try {
+        const out = execFileSync("stat", ["-f", "-c", "%T", "/proc/self/fd/3"], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore", fd],
+        }).trim();
+        return out === "tmpfs";
+      } catch {
+        return false;
+      }
+    }
+
+    function shredAndUnlinkEntry(entryPath, rootDev) {
+      let fd;
+      try {
+        fd = fs.openSync(entryPath, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
+      } catch (e) {
+        const code = e && e.code;
+        if (code === "ENOENT") return;
+        if (code === "ELOOP") {
+          try {
+            const lst = fs.lstatSync(entryPath, { bigint: true });
+            if (lst.isSymbolicLink()) fs.unlinkSync(entryPath);
+          } catch {}
+          return;
+        }
+        if (code === "EISDIR") {
+          let subFd;
+          let subSt;
+          try {
+            subFd = fs.openSync(entryPath, O_RDONLY | O_NOFOLLOW | O_DIRECTORY);
+            subSt = fs.fstatSync(subFd, { bigint: true });
+          } catch {
+            if (subFd !== undefined) {
+              try { fs.closeSync(subFd); } catch {}
+            }
+            return;
+          }
+          try {
+            if (subSt.dev !== rootDev) return;
+            walkDirFd(subFd, rootDev);
+          } finally {
+            try { fs.closeSync(subFd); } catch {}
+          }
+          try {
+            const lst = fs.lstatSync(entryPath, { bigint: true });
+            if (!lst.isSymbolicLink() && lst.isDirectory() && lst.dev === subSt.dev && lst.ino === subSt.ino) {
+              fs.rmdirSync(entryPath);
+            }
+          } catch {}
+          return;
+        }
+        if (code === "ENXIO" || code === "EOPNOTSUPP" || code === "EACCES" || code === "EPERM") {
+          try {
+            const lst = fs.lstatSync(entryPath, { bigint: true });
+            if (!lst.isSymbolicLink() && !lst.isDirectory() && lst.dev === rootDev) {
+              fs.unlinkSync(entryPath);
+            }
+          } catch {}
+          return;
+        }
+        return;
+      }
+
+      let st;
+      try {
+        st = fs.fstatSync(fd, { bigint: true });
+        if (st.dev === rootDev && st.isFile() && st.nlink === 1n) {
+          overwriteFd(fd, st.size);
+        }
+      } catch {
+        return;
+      } finally {
+        try { fs.closeSync(fd); } catch {}
+      }
+
+      if (st.dev === rootDev && sameEntry(entryPath, st)) {
+        try { fs.unlinkSync(entryPath); } catch {}
+      }
+    }
+
+    function walkDirFd(dirFd, rootDev) {
+      const procDir = "/proc/self/fd/" + dirFd;
+      let entries;
+      try {
+        entries = fs.readdirSync(procDir);
+      } catch {
+        return;
+      }
+      for (const name of entries) {
+        if (name === "." || name === "..") continue;
+        shredAndUnlinkEntry(procDir + "/" + name, rootDev);
+      }
+    }
+
+    // Open root directory without following symlinks on the final component.
+    let rootFd;
+    try {
+      rootFd = fs.openSync(rootPath, O_RDONLY | O_NOFOLLOW | O_DIRECTORY);
+    } catch (e) {
+      const code = e && e.code;
+      if (code === "ENOENT") process.exit(0);
+      if (code === "ELOOP" || code === "ENOTDIR") {
+        let isSym = false;
+        try {
+          isSym = fs.lstatSync(rootPath, { bigint: true }).isSymbolicLink();
+        } catch {}
+        if (isSym) {
+          console.log("refusing to descend into symlinked dir during cleanup (unlinking link only): " + rootPath);
+          try { fs.unlinkSync(rootPath); } catch {}
+          process.exit(0);
+        }
+      }
+      console.log("refusing destructive cleanup: directory identity changed for " + rootPath);
+      process.exit(0);
+    }
+
+    let rootSt;
+    try {
+      rootSt = fs.fstatSync(rootFd, { bigint: true });
+      const mode = Number(rootSt.mode & 0o777n);
+      const devIno = rootSt.dev.toString() + ":" + rootSt.ino.toString();
+      const ok =
+        rootSt.isDirectory() &&
+        noParentSymlinks(rootPath) &&
+        isTmpfsFd(rootFd) &&
+        mode === 0o700 &&
+        (expDevIno === "" || devIno === expDevIno) &&
+        (expUid === "" || rootSt.uid.toString() === expUid);
+      if (!ok) {
+        console.log("refusing destructive cleanup: directory identity changed for " + rootPath);
+        process.exit(0);
+      }
+      walkDirFd(rootFd, rootSt.dev);
+    } finally {
+      try { fs.closeSync(rootFd); } catch {}
+    }
+
+    if (noParentSymlinks(rootPath)) {
+      try {
+        const lst = fs.lstatSync(rootPath, { bigint: true });
+        if (!lst.isSymbolicLink() && lst.isDirectory() && lst.dev === rootSt.dev && lst.ino === rootSt.ino) {
+          fs.rmdirSync(rootPath);
+        } else {
+          console.log("refusing recursive delete: directory identity changed for " + rootPath);
+        }
+      } catch {}
+    } else {
+      console.log("refusing recursive delete: directory identity changed for " + rootPath);
+    }
+  ' "$d" "$exp_dev_ino" "$exp_uid" 2>/dev/null || true)
+  if [ -n "$msg" ]; then
+    while IFS= read -r line; do
+      [ -n "$line" ] && log "$line"
+    done <<< "$msg"
   fi
-  [ -e "$d" ] || return 0
-  if ! m_drop_dir_ok "$d" "$exp_dev_ino" "$exp_uid"; then
-    log "refusing destructive cleanup: directory identity changed for $d"
-    return 0
-  fi
-  while IFS= read -r -d '' f; do
-    m_shred_file "$f"
-  done < <(find -P "$d" -xdev -type f -print0 2>/dev/null || true)
-  find -P "$d" -xdev -type l -delete 2>/dev/null || true
-  if ! m_drop_dir_ok "$d" "$exp_dev_ino" "$exp_uid"; then
-    log "refusing recursive delete: directory identity changed for $d"
-    return 0
-  fi
-  rm -rf -- "$d"
 }
 
 m_read_key_fd() {

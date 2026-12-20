@@ -456,8 +456,8 @@ preflight() {
     if [ "$env_variant" = m ] && [ "$manifest_is_m" != 1 ]; then
       die "RUN_J_VARIANT=m mais $IN/manifest.json ne déclare pas runM"
     fi
-    if [ -n "$env_variant" ] && [ "$env_variant" != m ] && [ "$manifest_is_m" = 1 ]; then
-      die "RUN_J_VARIANT=$env_variant mais $IN/manifest.json déclare runM"
+    if [ "$manifest_is_m" = 1 ] && [ "$env_variant" != m ]; then
+      die "RUN_J_VARIANT=${env_variant:-<unset>} mais $IN/manifest.json déclare runM"
     fi
     is_run_m=$manifest_is_m
   elif [ "$env_variant" = m ]; then

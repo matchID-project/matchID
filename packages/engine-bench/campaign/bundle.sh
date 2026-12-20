@@ -1577,6 +1577,12 @@ check_user_data_no_key() {
     log "CLÉ REPLAY_KEY_HEX TROUVÉE DANS $ud"
     return 1
   fi
+  local allow_re='^export (MANIFEST_SHA256=[0-9a-f]{64}|TOOLCHAIN_SHA256=[0-9a-f]{64}|REPLAY_PACK_SHA256=[0-9a-f]{64}|SURCH_BASELINE_DIGEST=sha256:[0-9a-f]{64}|SURCH_BASELINE_CONFIG=sha256:[0-9a-f]{64})$'
+  if grep -vE "$allow_re" "$ud" \
+    | grep -qE '(^|[^0-9a-fA-F])[0-9a-fA-F]{64}([^0-9a-fA-F]|$)'; then
+    log "VALEUR 64-HEX INATTENDUE DANS $ud"
+    return 1
+  fi
   local block
   if grep -q '^# --- run-m-start ---$' "$ud"; then
     block=$(sed -n '/^# --- run-m-start ---$/,/^# --- run-m-end ---$/p' "$ud")

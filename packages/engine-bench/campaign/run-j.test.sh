@@ -491,7 +491,9 @@ DF
     ' _ "$B" "$in_dir" "$W/pf-out" "$W/pf-run"
   }
   if run_pf m m base-ok > "$W/m3h-ok.log" 2>&1 \
-     && run_pf m __UNSET__ __UNSET__ > "$W/m3h-nomenv.log" 2>&1 \
+     && run_pf m m __UNSET__ > "$W/m3h-nobase.log" 2>&1 \
+     && ! run_pf m __UNSET__ __UNSET__ > "$W/m3h-nomenv.log" 2>&1 \
+     && grep -q 'RUN_J_VARIANT=<unset> mais .* déclare runM' "$W/m3h-nomenv.log" \
      && ! run_pf m m base-missing > "$W/m3h-badbase.log" 2>&1 \
      && grep -q 'DIE: SURCH_BASELINE_IMAGE' "$W/m3h-badbase.log" \
      && ! run_pf non-m m base-ok > "$W/m3h-nonm.log" 2>&1 \
@@ -500,9 +502,9 @@ DF
      && grep -q 'déclare runM' "$W/m3h-mismatch.log" \
      && ! run_pf absent m base-ok > "$W/m3h-noman.log" 2>&1 \
      && grep -q 'exige .*manifest.json' "$W/m3h-noman.log"; then
-    ok "M3h (F4): preflight derives Run M from manifest.json and dies on env/manifest/baseline mismatch"
+    ok "M3h (F4/O1): preflight derives Run M from manifest.json and dies when RUN_J_VARIANT is unset/mismatched or baseline differs"
   else
-    fail "M3h (F4): preflight check failed (ok=$(cat "$W/m3h-ok.log") nomenv=$(cat "$W/m3h-nomenv.log") badbase=$(cat "$W/m3h-badbase.log") nonm=$(cat "$W/m3h-nonm.log") mismatch=$(cat "$W/m3h-mismatch.log") noman=$(cat "$W/m3h-noman.log"))"
+    fail "M3h (F4/O1): preflight check failed (ok=$(cat "$W/m3h-ok.log") nobase=$(cat "$W/m3h-nobase.log") nomenv=$(cat "$W/m3h-nomenv.log") badbase=$(cat "$W/m3h-badbase.log") nonm=$(cat "$W/m3h-nonm.log") mismatch=$(cat "$W/m3h-mismatch.log") noman=$(cat "$W/m3h-noman.log"))"
   fi
 
   # M4a (F1): default drop dir uses randomized mktemp -d (replay-drop.XXXXXX) on tmpfs, mode 0700.
@@ -634,7 +636,7 @@ DF
     fail "M4c (F1): drop dir inode swap must be refused"
   else
     wait "$DSWAP_PID" || true
-    if grep -q 'DIE: REPLAY_KEY_INVALID: drop dir integrity check failed' "$W/m4c.log" \
+    if grep -qE 'DIE: REPLAY_KEY_INVALID: drop dir (integrity check failed|changed before key intake)' "$W/m4c.log" \
        && [ "$(cat "$DROP_DSWAP/keep.txt" 2>/dev/null || true)" = "KEEP_ME" ]; then
       ok "M4c (F1/F3): drop dir inode swap refused and replacement dir left untouched"
     else
@@ -831,6 +833,133 @@ DF
     ok "M4j (F3): m_shred_dir unlinks symlink only and refuses changed dev:ino dir"
   else
     fail "M4j (F3): m_shred_dir touched target disk or wrong-inode dir"
+  fi
+
+  # M4k (N1): descriptor-based m_shred_file zeroes a regular nlink=1 file via fd and unlinks it;
+  # under a sustained file<->symlink flip race, an outside target is NEVER zeroed or altered.
+  M4K_DIR="$M_TEST_SHM/m4k"
+  mkdir -p -m 700 "$M4K_DIR"
+  M4K_TARGET="$W/m4k-outside-target.bin"
+  node -e 'const fs = require("node:fs"); fs.writeFileSync(process.argv[1], Buffer.alloc(4096, 0x41));' "$M4K_TARGET"
+  M4K_TARGET_SHA=$(sha256sum "$M4K_TARGET" | awk '{print $1}')
+  # Part 1: verify regular nlink=1 file is actually zeroed through its fd before unlink.
+  M4K_REG="$M4K_DIR/regular.bin"
+  node -e 'const fs = require("node:fs"); fs.writeFileSync(process.argv[1], Buffer.alloc(4096, 0x5a));' "$M4K_REG"
+  if node -e '
+    const fs = require("node:fs");
+    const { execFileSync } = require("node:child_process");
+    const f = process.argv[1];
+    const fn = process.argv[2];
+    const keepFd = fs.openSync(f, "r");
+    execFileSync("bash", ["-c", "set -euo pipefail; eval \"$1\"; m_shred_file \"$2\"", "_", fn, f]);
+    const buf = Buffer.alloc(4096);
+    const n = fs.readSync(keepFd, buf, 0, 4096, 0);
+    fs.closeSync(keepFd);
+    if (n !== 4096) process.exit(2);
+    for (let i = 0; i < 4096; i++) {
+      if (buf[i] !== 0) process.exit(3);
+    }
+    if (fs.existsSync(f)) process.exit(4);
+  ' "$M4K_REG" "$(sed -n '/^m_shred_file()/,/^}/p' "$B/run-j.sh")" > "$W/m4k-reg.log" 2>&1; then
+    # Part 2: hammer file<->symlink flip while running m_shred_file 150 times.
+    M4K_VICTIM="$M4K_DIR/victim"
+    M4K_STOP="$M4K_DIR/stop"
+    node -e '
+      const fs = require("node:fs");
+      const victim = process.argv[1];
+      const target = process.argv[2];
+      const stop = process.argv[3];
+      const tmpReg = victim + ".reg";
+      const tmpSym = victim + ".sym";
+      const data = Buffer.alloc(4096, 0x42);
+      while (!fs.existsSync(stop)) {
+        try { fs.writeFileSync(tmpReg, data); fs.renameSync(tmpReg, victim); } catch {}
+        try { try { fs.unlinkSync(tmpSym); } catch {} fs.symlinkSync(target, tmpSym); fs.renameSync(tmpSym, victim); } catch {}
+      }
+      try { fs.unlinkSync(tmpReg); } catch {}
+      try { fs.unlinkSync(tmpSym); } catch {}
+    ' "$M4K_VICTIM" "$M4K_TARGET" "$M4K_STOP" &
+    M4K_FLIP_PID=$!
+    (
+      set -Eeuo pipefail
+      log() { :; }
+      eval "$(m_extract_funcs)"
+      for _ in $(seq 1 150); do
+        m_shred_file "$M4K_VICTIM"
+      done
+    )
+    : > "$M4K_STOP"
+    wait "$M4K_FLIP_PID" || true
+    if [ "$(sha256sum "$M4K_TARGET" | awk '{print $1}')" = "$M4K_TARGET_SHA" ]; then
+      ok "M4k (N1): m_shred_file zeroes regular nlink=1 file via fd and never zeroes outside target under file<->symlink race"
+    else
+      fail "M4k (N1): outside target was modified during m_shred_file race!"
+    fi
+  else
+    fail "M4k (N1): regular file fd-overwrite/unlink check failed (rc=$?, $(cat "$W/m4k-reg.log"))"
+  fi
+
+  # M4l (N1): descriptor-based m_shred_dir never zeroes outside targets under file<->symlink race
+  # and removes regular files, subdirs, symlinks, hardlinks (preserving sibling), and FIFOs cleanly.
+  M4L_TARGET="$W/m4l-outside-target.bin"
+  node -e 'const fs = require("node:fs"); fs.writeFileSync(process.argv[1], Buffer.alloc(4096, 0x43));' "$M4L_TARGET"
+  M4L_TARGET_SHA=$(sha256sum "$M4L_TARGET" | awk '{print $1}')
+  M4L_HL_OUTSIDE="$M_TEST_SHM/m4l-hl-outside.txt"
+  printf 'KEEP_HARDLINK_SIBLING' > "$M4L_HL_OUTSIDE"
+  M4L_OK=1
+  M4L_FAIL_REASON=""
+  for i in $(seq 1 30); do
+    M4L_D="$M_TEST_SHM/m4l-dir-$i"
+    mkdir -m 700 "$M4L_D"
+    mkdir -m 700 "$M4L_D/sub"
+    printf 'secret-data-%d' "$i" > "$M4L_D/sub/file.txt"
+    ln -s "$M4L_TARGET" "$M4L_D/sub/sym"
+    ln "$M4L_HL_OUTSIDE" "$M4L_D/hl"
+    mkfifo "$M4L_D/pipe"
+    M4L_DI=$(stat -c '%d:%i' "$M4L_D")
+    M4L_UID=$(stat -c '%u' "$M4L_D")
+    M4L_STOP="$M_TEST_SHM/m4l-stop-$i"
+    node -e '
+      const fs = require("node:fs");
+      const victim = process.argv[1];
+      const target = process.argv[2];
+      const stop = process.argv[3];
+      const tmpReg = victim + ".tmp_r";
+      const tmpSym = victim + ".tmp_s";
+      const data = Buffer.alloc(1024, 0x44);
+      while (!fs.existsSync(stop)) {
+        try { fs.writeFileSync(tmpReg, data); fs.renameSync(tmpReg, victim); } catch {}
+        try { try { fs.unlinkSync(tmpSym); } catch {} fs.symlinkSync(target, tmpSym); fs.renameSync(tmpSym, victim); } catch {}
+      }
+    ' "$M4L_D/race" "$M4L_TARGET" "$M4L_STOP" &
+    M4L_FP=$!
+    (
+      set -Eeuo pipefail
+      log() { :; }
+      eval "$(m_extract_funcs)"
+      m_shred_dir "$M4L_D" "$M4L_DI" "$M4L_UID"
+    )
+    : > "$M4L_STOP"
+    wait "$M4L_FP" || true
+    rm -f "$M4L_STOP"
+    if [ "$(sha256sum "$M4L_TARGET" | awk '{print $1}')" != "$M4L_TARGET_SHA" ]; then
+      M4L_OK=0; M4L_FAIL_REASON="outside target modified at iter $i"
+      break
+    fi
+    if [ "$(cat "$M4L_HL_OUTSIDE")" != "KEEP_HARDLINK_SIBLING" ]; then
+      M4L_OK=0; M4L_FAIL_REASON="hardlink sibling modified at iter $i"
+      break
+    fi
+    if [ -e "$M4L_D/sub/file.txt" ] || [ -L "$M4L_D/sub/sym" ] || [ -e "$M4L_D/hl" ] || [ -e "$M4L_D/pipe" ]; then
+      M4L_OK=0; M4L_FAIL_REASON="entry left behind at iter $i: $(ls -la "$M4L_D" "$M4L_D/sub" 2>&1)"
+      break
+    fi
+    rm -rf "$M4L_D"
+  done
+  if [ "$M4L_OK" = 1 ]; then
+    ok "M4l (N1): m_shred_dir survives 30 file<->symlink race iterations without touching outside target or hardlink sibling"
+  else
+    fail "M4l (N1): m_shred_dir race test failed ($M4L_FAIL_REASON)"
   fi
 
   # M3g: collect.sh reports REPLAY_KEY_TIMEOUT reason in destroy-order-j.md for PARTIAL marker (no data).
