@@ -1139,5 +1139,145 @@ if [ -d /dev/shm ] && [ -w /dev/shm ]; then
   fi
 fi
 
+# M5i (F2): m_g1_slot polls sync/ABORT.json during replay and between R1b/ABBA passes
+if (
+  set -Eeuo pipefail
+  SYNC_DIR="$W/fake-sync-f2"
+  JDIR="$W/fake-jdir-f2"
+  mkdir -p "$SYNC_DIR/sync" "$JDIR" "$W/f2-run" "$W/f2-out" "$W/f2-work"
+  cat > "$JDIR/replay-run.mjs" <<'EOF'
+import fs from "node:fs";
+const args = process.argv.slice(2);
+const outIdx = args.indexOf("--out");
+const outFile = outIdx >= 0 ? args[outIdx + 1] : "";
+const engIdx = args.indexOf("--engine");
+const eng = engIdx >= 0 ? args[engIdx + 1] : "";
+const wlIdx = args.indexOf("--workloads");
+const wl = wlIdx >= 0 ? args[wlIdx + 1] : "";
+const callsFile = process.env.F2_CALLS_FILE;
+fs.appendFileSync(callsFile, wl + ":" + eng + "\n");
+if (outFile) fs.writeFileSync(outFile, JSON.stringify({ engine: eng, wl }) + "\n");
+const mode = process.env.F2_ABORT_MODE || "";
+if (mode === "between-r1b" && eng === "es") {
+  fs.writeFileSync(process.env.F2_SYNC_DIR + "/sync/ABORT.json", JSON.stringify({ marker: "ABORT", reason: "m-es died" }));
+} else if (mode === "during-abba" && wl === "G5_abba" && eng === "surch-baseline") {
+  fs.writeFileSync(process.env.F2_SYNC_DIR + "/sync/ABORT.json", JSON.stringify({ marker: "ABORT", reason: "mid-abba abort" }));
+  setTimeout(() => process.exit(0), 5000);
+} else {
+  process.exit(0);
+}
+EOF
+  run_g1_case() {
+    local mode=$1
+    rm -rf "$SYNC_DIR/sync/ABORT.json" "$W/f2-out-$mode" "$W/f2-work-$mode" "$W/f2-calls-$mode" "$W/f2-clean-$mode"
+    mkdir -p "$W/f2-out-$mode" "$W/f2-work-$mode"
+    : > "$W/f2-calls-$mode"
+    (
+      set -Eeuo pipefail
+      DRY=0; S3_ON=0; J_MARKER=DONE; REASON=; M_SLOT=m-g1; M_ABORT_POLL_S=0.1; M_ABBA_SWITCH_S=0
+      M_SYNC_LOCAL_DIR=$SYNC_DIR; J_DIR=$JDIR; OUT=$W/f2-out-$mode; RUN=$W/f2-run
+      M_WORK_DIR=$W/f2-work-$mode; M_PACK_DIR=$W/f2-work-$mode; M_SALT_FILE=$W/f2-work-$mode/salt
+      : > "$M_SALT_FILE"
+      M_TMP_ROOT=$W/f2-work-$mode; M_ABORT_WATCH_PID=
+      SURCH_BASELINE_IMAGE=base; SURCH_PORT=9201; RESTORED_PORT=9202; SURCH_VOLUME=vol; J_REQUEST_TIMEOUT_MS=1000
+      F2_CALLS_FILE=$W/f2-calls-$mode; F2_SYNC_DIR=$SYNC_DIR; F2_ABORT_MODE=$mode
+      export F2_CALLS_FILE F2_SYNC_DIR F2_ABORT_MODE
+      CLEAN_MARK=$W/f2-clean-$mode
+      log() { :; }; phase() { :; }; die() { echo "die: $*" >&2; exit 1; }
+      stop_all_engines() { :; }; drop_caches() { DROP_APPLIED=true; }
+      stop_engine() { :; }; es_cleanup_s3_keystore() { :; }; g_cgroup() { :; }
+      j_read_cgroup_mem() { echo '{"oom_kill":0,"docker_oom_killed":false}'; }
+      docker() { echo 0; }
+      m_init_tmpfs() { :; }; m_fetch_and_open() { :; }
+      m_clean() { echo cleaned > "$CLEAN_MARK"; }
+      m_verify_value_free_ndjson() { :; }
+      m_start_serving_engine() {
+        M_LAST_STATUS=ready; M_LAST_NAME=${4:-bench-$1}; M_LAST_URL=http://127.0.0.1:9999
+        M_LAST_RESTORE_S=1; M_LAST_COUNT=100
+      }
+      eval "$(awk '/^m_sync_put\(\) \{/,/^\}/; /^m_sync_get\(\) \{/,/^\}/; /^m_sync_check_abort\(\) \{/,/^\}/; /^m_start_abort_watcher\(\) \{/,/^\}/; /^m_stop_abort_watcher\(\) \{/,/^\}/; /^m_run_replay_with_abort\(\) \{/,/^\}/; /^m_workload_plan_seconds\(\) \{/,/^\}/; /^m_check_serving_budget\(\) \{/,/^\}/; /^m_export_hashes_zst\(\) \{/,/^\}/; /^m_g1_slot\(\) \{/,/^\}/' "$B/run-j.sh")"
+      m_g1_slot
+      printf '%s|%s\n' "$J_MARKER" "$REASON" > "$W/f2-res-$mode"
+    )
+  }
+  # 2a: ABORT between R1b engines stops before surch-candidate, surch-baseline and ABBA
+  run_g1_case between-r1b
+  [ "$(cat "$W/f2-calls-between-r1b")" = "R1b:es" ]
+  [[ "$(cat "$W/f2-res-between-r1b")" == "PARTIAL|abort: m-es died" ]]
+  [ -s "$W/f2-clean-between-r1b" ]
+  # 2b: ABORT during ABBA pass 2 kills the running pass and skips passes 3 and 4
+  run_g1_case during-abba
+  calls_2b=$(wc -l < "$W/f2-calls-during-abba")
+  [ "$calls_2b" -eq 5 ]
+  [[ "$(cat "$W/f2-res-during-abba")" == "PARTIAL|abort: mid-abba abort" ]]
+  [ -s "$W/f2-clean-during-abba" ]
+  # 2c: No ABORT runs all 3 R1b + all 4 ABBA passes
+  run_g1_case none
+  calls_2c=$(wc -l < "$W/f2-calls-none")
+  [ "$calls_2c" -eq 7 ]
+  [[ "$(cat "$W/f2-res-none")" == "DONE|" ]]
+  [ -s "$W/f2-out-none/per-req-hashes-abba-p3-surch-baseline.ndjson.zst" ]
+  [ -s "$W/f2-out-none/per-req-hashes-abba-p4-surch-candidate.ndjson.zst" ]
+) > "$W/m5i.log" 2>&1; then
+  ok "M5i (F2): m_g1_slot polls sync/ABORT.json between R1b engines, during ABBA, and cleans up"
+else
+  fail "M5i (F2): m_g1_slot ABORT polling failed ($(cat "$W/m5i.log"))"
+fi
+
+# M5j (F3): m_sync_wait_go rejects slots excluded from GO.json and missing .slots
+if (
+  set -Eeuo pipefail
+  SYNC_DIR="$W/fake-sync-f3"
+  mkdir -p "$SYNC_DIR/sync" "$W/sync-run-f3"
+  RUN="$W/sync-run-f3"
+  log() { :; }; die() { echo "die: $*" >&2; exit 1; }
+  M_SYNC_LOCAL_DIR=$SYNC_DIR M_SYNC_POLL_S=0.1 M_SYNC_WAIT_MAX_S=2
+  eval "$(awk '/^m_sync_put\(\) \{/,/^\}/; /^m_sync_get\(\) \{/,/^\}/; /^m_sync_check_abort\(\) \{/,/^\}/; /^m_sync_wait_go\(\) \{/,/^\}/' "$B/run-j.sh")"
+  now=$(date -u +%s)
+  # Excluded replica m-cand-b in fallback GO.json
+  jq -nc --argjson e "$now" '{marker:"GO", startEpoch:$e, slots:["m-es","m-cand-a","m-base"]}' > "$SYNC_DIR/sync/GO.json"
+  J_MARKER=DONE; REASON=
+  rc=0; m_sync_wait_go m-cand-b || rc=$?
+  [ "$rc" -eq 2 ] && [ "$J_MARKER" = PARTIAL ] && [[ "$REASON" == *"excluded from GO.json"* ]]
+  [ ! -e "$RUN/.go.json" ]
+  # Included slot m-cand-a succeeds
+  J_MARKER=DONE; REASON=
+  m_sync_wait_go m-cand-a
+  [ "$J_MARKER" = DONE ]
+  # Malformed GO.json missing .slots fails closed
+  jq -nc --argjson e "$now" '{marker:"GO", startEpoch:$e}' > "$SYNC_DIR/sync/GO.json"
+  J_MARKER=DONE; REASON=
+  rc=0; m_sync_wait_go m-es || rc=$?
+  [ "$rc" -eq 2 ] && [ "$J_MARKER" = PARTIAL ]
+) > "$W/m5j.log" 2>&1; then
+  ok "M5j (F3): m_sync_wait_go enforces GO.json slots list (rejects excluded slot and missing slots)"
+else
+  fail "M5j (F3): GO.json slots check failed ($(cat "$W/m5j.log"))"
+fi
+
+# M5k (F4): RUN_J_VARIANT=m defaults J_PACK_RESERVE_S=300 (j stays 900) and m_check_serving_budget fails fast
+if (
+  set -Eeuo pipefail
+  j_res=$(RUN_J_VARIANT=j bash -c 'eval "$(awk "/^if \[ \"\\\$RUN_J_VARIANT\" = m \]; then/,/^fi/" "$1")"; printf "%s" "$J_PACK_RESERVE_S"' _ "$B/run-j.sh")
+  m_res=$(RUN_J_VARIANT=m bash -c 'eval "$(awk "/^if \[ \"\\\$RUN_J_VARIANT\" = m \]; then/,/^fi/" "$1")"; printf "%s" "$J_PACK_RESERVE_S"' _ "$B/run-j.sh")
+  [ "$j_res" = 900 ] && [ "$m_res" = 300 ]
+  log() { :; }; die() { echo "die: $*" >&2; exit 1; }
+  eval "$(awk '/^m_workload_plan_seconds\(\) \{/,/^\}/; /^m_check_serving_budget\(\) \{/,/^\}/' "$B/run-j.sh")"
+  [ "$(m_workload_plan_seconds warmup,S1,S2)" = 960 ]
+  [ "$(m_workload_plan_seconds R1b,G5_abba)" = 930 ]
+  now=$(date -u +%s)
+  # Enough for restore(150) + warmup(60) + S1(300) + S2(600) + pack_reserve(300) = 1410s
+  J_PACK_RESERVE_S=300 RUN_DEADLINE_EPOCH=$(( now + 1800 )) m_check_serving_budget m-es warmup,S1,S2 150
+  # Insufficient (only 1200s total -> 900s usable < 1110s required) -> fails fast
+  ! (J_PACK_RESERVE_S=300 RUN_DEADLINE_EPOCH=$(( now + 1200 )) m_check_serving_budget m-es warmup,S1,S2 150) 2>/dev/null
+  # Insufficient for m-g1 (restore 390 + R1b 630 + ABBA 300 = 1320s, pack_reserve 300 -> need 1620s)
+  J_PACK_RESERVE_S=300 RUN_DEADLINE_EPOCH=$(( now + 1800 )) m_check_serving_budget m-g1 R1b,G5_abba 390
+  ! (J_PACK_RESERVE_S=300 RUN_DEADLINE_EPOCH=$(( now + 1500 )) m_check_serving_budget m-g1 R1b,G5_abba 390) 2>/dev/null
+) > "$W/m5k.log" 2>&1; then
+  ok "M5k (F4): J_PACK_RESERVE_S default (m=300, j=900) and m_check_serving_budget preflight"
+else
+  fail "M5k (F4): budget preflight check failed ($(cat "$W/m5k.log"))"
+fi
+
 printf 'run-j.test.sh: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

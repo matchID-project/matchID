@@ -158,6 +158,23 @@ RUN_MAX_I=${RUN_MAX_I:-9000}
 RUN_MAX_J=${RUN_MAX_J:-9600}
 RUN_MAX_M=${RUN_MAX_M:-2400}
 RUN_MAX_BUILD_M=${RUN_MAX_BUILD_M:-3600}
+# Run M fleet explicit budget plan (seconds; derived from REDESIGN.md §2 and AMEND2.md).
+M_SERVE_BOOT_MARGIN_S=${M_SERVE_BOOT_MARGIN_S:-300}
+M_G1_BOOT_MARGIN_S=${M_G1_BOOT_MARGIN_S:-300}
+M_SERVE_PACK_RESERVE_S=${M_SERVE_PACK_RESERVE_S:-300}
+M_SERVE_RESTORE_S=${M_SERVE_RESTORE_S:-150}
+M_G1_RESTORE_S=${M_G1_RESTORE_S:-390}
+M_WARMUP_S=${M_WARMUP_S:-60}
+M_S1_S=${M_S1_S:-300}
+M_S2_S=${M_S2_S:-600}
+M_R1B_S=${M_R1B_S:-630}
+M_ABBA_S=${M_ABBA_S:-300}
+M_SYNC_WAIT_MAX_S=${M_SYNC_WAIT_MAX_S:-300}
+M_SERVE_MARGIN_S=${M_SERVE_MARGIN_S:-300}
+M_BUILD_BOOT_MARGIN_S=${M_BUILD_BOOT_MARGIN_S:-600}
+M_BUILD_INGEST_SNAP_S=${M_BUILD_INGEST_SNAP_S:-1500}
+M_BUILD_PACK_RESERVE_S=${M_BUILD_PACK_RESERVE_S:-600}
+M_BUILD_MARGIN_S=${M_BUILD_MARGIN_S:-300}
 # Runs K, L and M reuse the Run J harness with their own image, prefix and collector.
 RUN_J_VARIANT=${RUN_J_VARIANT:-j}
 REPLAY_PACK_KEY=${REPLAY_PACK_KEY:-replay/pack.sealed}
@@ -248,6 +265,7 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
     if [ "$RUN_J_VARIANT" = m ]; then
       [[ "$RUN_MAX_M" =~ ^[1-9][0-9]{0,5}$ ]] && [ "$RUN_MAX_M" -le 43200 ] || die "Run M timer exceeds 43200 seconds"
       [[ "$RUN_MAX_BUILD_M" =~ ^[1-9][0-9]{0,5}$ ]] && [ "$RUN_MAX_BUILD_M" -le 43200 ] || die "Run M build timer exceeds 43200 seconds"
+      m_fleet_budget_check
     else
       [ "$(stat -c %a -- "$G_BODIES_FILE" 2>/dev/null)" = 600 ] || die "Run J requires the Run G bodies in a mode-600 file"
       node "$B/h-legs.mjs" check-g "$G_BODIES_FILE" || die "Invalid Run G bodies"
@@ -1530,6 +1548,79 @@ write_user_data() {
   log "user-data : user-data-$first.sh contrôlé par --dry-run (BENCH_ROOT jetable)"
 }
 
+m_fleet_workload_seconds() {
+  local wl_csv=$1 total=0 w
+  IFS=',' read -ra _wls <<< "$wl_csv"
+  for w in "${_wls[@]}"; do
+    case "$w" in
+      warmup) total=$(( total + ${M_WARMUP_S:-60} )) ;;
+      S1) total=$(( total + ${M_S1_S:-300} )) ;;
+      S2) total=$(( total + ${M_S2_S:-600} )) ;;
+      R1b) total=$(( total + ${M_R1B_S:-630} )) ;;
+      G5_abba) total=$(( total + ${M_ABBA_S:-300} )) ;;
+      "") ;;
+      *) die "Run M fleet: unknown workload '$w' in '$wl_csv'" ;;
+    esac
+  done
+  printf '%s\n' "$total"
+}
+
+m_fleet_slot_budget() {
+  local role_mode=$1 workloads=$2 sync_barrier=$3 run_max_s=$4
+  local boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s
+  local usable_s required_replay_s required_total_s surplus_s
+  case "$role_mode" in
+    build)
+      boot_margin_s=${M_BUILD_BOOT_MARGIN_S:-600}
+      pack_reserve_s=${M_BUILD_PACK_RESERVE_S:-600}
+      restore_s=0
+      barrier_s=0
+      workload_s=${M_BUILD_INGEST_SNAP_S:-1500}
+      margin_s=${M_BUILD_MARGIN_S:-300}
+      ;;
+    g1)
+      boot_margin_s=${M_G1_BOOT_MARGIN_S:-${M_SERVE_BOOT_MARGIN_S:-300}}
+      pack_reserve_s=${M_SERVE_PACK_RESERVE_S:-300}
+      restore_s=${M_G1_RESTORE_S:-390}
+      barrier_s=0
+      workload_s=$(m_fleet_workload_seconds "$workloads")
+      margin_s=${M_SERVE_MARGIN_S:-300}
+      ;;
+    serve)
+      boot_margin_s=${M_SERVE_BOOT_MARGIN_S:-300}
+      pack_reserve_s=${M_SERVE_PACK_RESERVE_S:-300}
+      restore_s=${M_SERVE_RESTORE_S:-150}
+      if [ "$sync_barrier" = 1 ]; then barrier_s=${M_SYNC_WAIT_MAX_S:-300}; else barrier_s=0; fi
+      workload_s=$(m_fleet_workload_seconds "$workloads")
+      margin_s=${M_SERVE_MARGIN_S:-300}
+      ;;
+    *) die "Run M fleet: unknown role_mode '$role_mode'" ;;
+  esac
+  for _v in "$boot_margin_s" "$pack_reserve_s" "$restore_s" "$barrier_s" "$workload_s" "$margin_s" "$run_max_s"; do
+    [[ "$_v" =~ ^[0-9]+$ ]] || die "Run M fleet budget values must be non-negative integers (got '$_v')"
+  done
+  usable_s=$(( run_max_s - boot_margin_s - pack_reserve_s ))
+  required_replay_s=$(( restore_s + barrier_s + workload_s + margin_s ))
+  required_total_s=$(( boot_margin_s + required_replay_s + pack_reserve_s ))
+  surplus_s=$(( run_max_s - required_total_s ))
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+    "$boot_margin_s" "$pack_reserve_s" "$restore_s" "$barrier_s" "$workload_s" "$margin_s" \
+    "$usable_s" "$required_replay_s" "$required_total_s" "$surplus_s"
+}
+
+m_fleet_budget_check() {
+  local slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max
+  local boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s usable_s required_replay_s required_total_s surplus_s
+  while IFS='|' read -r slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max; do
+    [ -n "$slot" ] || continue
+    IFS='|' read -r boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s usable_s required_replay_s required_total_s surplus_s \
+      < <(m_fleet_slot_budget "$role_mode" "$workloads" "$sync_barrier" "$run_max")
+    if [ "$usable_s" -lt "$required_replay_s" ] || [ "$surplus_s" -lt 0 ]; then
+      die "Run M fleet budget insufficient for $slot ($role_mode): RUN_MAX=${run_max}s < required=${required_total_s}s (boot=${boot_margin_s}s + restore=${restore_s}s + barrier=${barrier_s}s + workloads=${workload_s}s + margin=${margin_s}s + pack_reserve=${pack_reserve_s}s; usable=${usable_s}s < required_replay=${required_replay_s}s)"
+    fi
+  done < <(m_fleet_slot_specs)
+}
+
 m_fleet_slot_specs() {
   # Format: slot|stage|flavor|disk_gb|role_mode|engine|snap_subdir|needs_corpus|engine_filter|source|sync_barrier|workloads|run_max
   cat <<EOF
@@ -1547,9 +1638,13 @@ EOF
 write_m_fleet_user_data() {
   local manifest_sha=$1
   local slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max
+  local boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s usable_s required_replay_s required_total_s surplus_s
   local body
+  m_fleet_budget_check
   while IFS='|' read -r slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max; do
     [ -n "$slot" ] || continue
+    IFS='|' read -r boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s usable_s required_replay_s required_total_s surplus_s \
+      < <(m_fleet_slot_budget "$role_mode" "$workloads" "$sync_barrier" "$run_max")
     body=$BUNDLE/user-data-$slot.sh
     {
       printf '#!/usr/bin/env bash\n'
@@ -1574,6 +1669,8 @@ write_m_fleet_user_data() {
       printf '# --- run-m-start ---\n'
       printf '# Key is NEVER embedded here; push replay.key to the 0700 tmpfs drop dir logged by REPLAY_KEY_WAITING.\n'
       printf 'export RUN_J_VARIANT=m\n'
+      printf 'export C_BOOT_MARGIN_S=%s\n' "$boot_margin_s"
+      printf 'export J_PACK_RESERVE_S=%s\n' "$pack_reserve_s"
       printf 'export M_SLOT=%q\n' "$slot"
       printf 'export M_ROLE_MODE=%q\n' "$role_mode"
       printf 'export M_ENGINE=%q\n' "$engine"
@@ -1584,6 +1681,16 @@ write_m_fleet_user_data() {
         printf 'export REPLAY_PACK_KEY=%q\n' "$REPLAY_PACK_KEY"
         if [ -n "$REPLAY_PACK_SHA256" ]; then printf 'export REPLAY_PACK_SHA256=%q\n' "$REPLAY_PACK_SHA256"; fi
         printf 'export REPLAY_WORKLOADS=%q\n' "$workloads"
+        if [ "$role_mode" = g1 ]; then
+          printf 'export M_G1_RESTORE_S=%s\n' "$restore_s"
+          printf 'export M_R1B_S=%s\n' "${M_R1B_S:-630}"
+          printf 'export M_ABBA_S=%s\n' "${M_ABBA_S:-300}"
+        else
+          printf 'export M_SERVE_RESTORE_S=%s\n' "$restore_s"
+          printf 'export M_WARMUP_S=%s\n' "${M_WARMUP_S:-60}"
+          printf 'export M_S1_S=%s\n' "${M_S1_S:-300}"
+          printf 'export M_S2_S=%s\n' "${M_S2_S:-600}"
+        fi
         if [ -n "${REPLAY_KEY_WAIT_S:-}" ]; then printf 'export REPLAY_KEY_WAIT_S=%q\n' "$REPLAY_KEY_WAIT_S"; fi
       fi
       printf 'export SURCH_BASELINE_IMAGE=%q\n' "$SURCH_BASELINE_TAG"
@@ -1610,9 +1717,12 @@ write_m_fleet_user_data() {
 write_m_fleet_collector() {
   local ndjson=$BENCH_CACHE/campaign-v1/m-fleet-slots.jsonl
   local slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max ud_sha
+  local boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s usable_s required_replay_s required_total_s surplus_s
   : > "$ndjson"
   while IFS='|' read -r slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max; do
     [ -n "$slot" ] || continue
+    IFS='|' read -r boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s usable_s required_replay_s required_total_s surplus_s \
+      < <(m_fleet_slot_budget "$role_mode" "$workloads" "$sync_barrier" "$run_max")
     ud_sha=$(cat "$BUNDLE/user-data-$slot.sh.sha256" 2>/dev/null || echo "")
     jq -nc \
       --arg slot "$slot" --arg host "bench-engine-2026-12-$slot" \
@@ -1621,6 +1731,11 @@ write_m_fleet_collector() {
       --argjson needs_corpus "$needs_corpus" --arg engine_filter "$engine_filter" \
       --arg source "$source" --argjson sync_barrier "$sync_barrier" \
       --arg workloads "$workloads" --argjson run_max_s "$run_max" \
+      --argjson boot_margin_s "$boot_margin_s" --argjson pack_reserve_s "$pack_reserve_s" \
+      --argjson restore_s "$restore_s" --argjson barrier_s "$barrier_s" \
+      --argjson workload_s "$workload_s" --argjson margin_s "$margin_s" \
+      --argjson usable_replay_s "$usable_s" --argjson required_replay_s "$required_replay_s" \
+      --argjson required_total_s "$required_total_s" --argjson surplus_s "$surplus_s" \
       --arg user_data "user-data-$slot.sh" --arg user_data_sha256 "$ud_sha" \
       '{slot:$slot, host:$host, stage:$stage, flavor:$flavor, disk_gb:$disk_gb, disk_type:"sbs_5k",
         zone:"fr-par-1", role_mode:$role_mode, engine:$engine,
@@ -1628,10 +1743,22 @@ write_m_fleet_collector() {
         needs_corpus:($needs_corpus == 1), engine_filter:$engine_filter,
         source:$source, sync_barrier:($sync_barrier == 1),
         workloads:(if $workloads == "" then [] else ($workloads | split(",")) end),
-        run_max_s:$run_max_s, no_marker_before_t0_s:($run_max_s + 1500),
+        run_max_s:$run_max_s, boot_margin_s:$boot_margin_s, pack_reserve_s:$pack_reserve_s,
+        budget:{restore_s:$restore_s, barrier_s:$barrier_s, workload_s:$workload_s, margin_s:$margin_s,
+          usable_replay_s:$usable_replay_s, required_replay_s:$required_replay_s,
+          required_total_s:$required_total_s, surplus_s:$surplus_s},
+        no_marker_before_t0_s:($run_max_s + 1500),
         user_data:$user_data, user_data_sha256:$user_data_sha256}' >> "$ndjson"
   done < <(m_fleet_slot_specs)
-  jq -s --arg prefix "$S3_PREFIX" --argjson run_max_s "$RUN_MAX_M" --argjson run_max_build_s "$RUN_MAX_BUILD_M" '
+  jq -s --arg prefix "$S3_PREFIX" --argjson run_max_s "$RUN_MAX_M" --argjson run_max_build_s "$RUN_MAX_BUILD_M" \
+    --argjson serve_boot_margin_s "${M_SERVE_BOOT_MARGIN_S:-300}" \
+    --argjson g1_boot_margin_s "${M_G1_BOOT_MARGIN_S:-300}" \
+    --argjson serve_pack_reserve_s "${M_SERVE_PACK_RESERVE_S:-300}" \
+    --argjson serve_margin_s "${M_SERVE_MARGIN_S:-300}" \
+    --argjson build_boot_margin_s "${M_BUILD_BOOT_MARGIN_S:-600}" \
+    --argjson build_pack_reserve_s "${M_BUILD_PACK_RESERVE_S:-600}" \
+    --argjson build_margin_s "${M_BUILD_MARGIN_S:-300}" \
+    --argjson sync_wait_max_s "${M_SYNC_WAIT_MAX_S:-300}" '
     {
       schema: "campaign-v1/collector-m-fleet",
       role: "j",
@@ -1641,11 +1768,21 @@ write_m_fleet_collector() {
       zone: "fr-par-1",
       fallback_zones: ["fr-par-2", "fr-par-3"],
       interval_s: 15,
-      sync_wait_max_s: 300,
+      sync_wait_max_s: $sync_wait_max_s,
       replica_fallback_s: 180,
       go_lead_s: 15,
       run_max_s: $run_max_s,
       run_max_build_s: $run_max_build_s,
+      budget: {
+        formula: "usable_replay_s = run_max_s - boot_margin_s - pack_reserve_s >= restore_s + barrier_s + workload_s + margin_s",
+        serve_boot_margin_s: $serve_boot_margin_s,
+        g1_boot_margin_s: $g1_boot_margin_s,
+        serve_pack_reserve_s: $serve_pack_reserve_s,
+        serve_margin_s: $serve_margin_s,
+        build_boot_margin_s: $build_boot_margin_s,
+        build_pack_reserve_s: $build_pack_reserve_s,
+        build_margin_s: $build_margin_s
+      },
       serving_caps: {cpus: 3.5, memory: "10g", es_heap: "3g", stop_timeout_s: 10},
       stages: {
         "0": {flavor: "PRO2-L", disk_gb: 150, slots: [.[] | select(.stage == 0) | .slot]},
