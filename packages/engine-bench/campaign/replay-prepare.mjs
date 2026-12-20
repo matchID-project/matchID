@@ -9,7 +9,22 @@
 //           - interactive.ndjson (all captured interactive requests; scroll_id
 //                                 replaced by symbolic tokens scroll:<n>)
 //           - meta.json          (value-free counts, shapes, route counts,
-//                                 offset spans, sha256s; zero query values)
+//                                 offset spans, sha256s, slice windows;
+//                                 zero query values)
+//
+// Optional slicing (--slice-x1-s/--slice-x4-s/--warmup-s) picks, from the
+// captured offsets only:
+//   - S1: the busiest --slice-x1-s window overlapping the selected bulk job,
+//     replayed at x1 with the concurrent bulk slice (inFlight from capture);
+//   - S2: --slice-x4-s of interactive capture NOT overlapping S1 nor the
+//     bulk job, replayed at x4;
+//   - warmup: the --warmup-s tail immediately preceding S1;
+//   - G5_abba: the busiest 4 x 60 s interactive sub-slices inside S2.
+// Boundary-crossing scroll continuations are pruned per slice so every slice
+// replays with scrollOrphans=0. Slices are offset windows recorded in
+// meta.json (meta.slices); bulk.ndjson/interactive.ndjson keep every record
+// so R1b_full still replays the whole job. The sealed pack file set is
+// unchanged (bulk.ndjson, interactive.ndjson, meta.json).
 //
 // Never prints query values, request bodies, or scroll IDs to stdout/stderr.
 import { createHash } from 'node:crypto';
@@ -24,6 +39,8 @@ const ROUTE_RE = /^(GET|POST|HEAD) \/deces\/api\/v1\/(search|id\/:id|agg|updated
 const ENDPOINT_RE = /^\/[a-zA-Z0-9_./-]+(?:\?[^\s#]+)?$/;
 const MAX_SEGMENT_BYTES = 1024 * 1024;
 const BATCH_MAX_ITEMS = 50;
+const ABBA_PASS_S = 60;
+const ABBA_PASSES = 4;
 
 const sha256Hex = (data) => createHash('sha256').update(data).digest('hex');
 
@@ -91,6 +108,274 @@ function isJsonObject(part) {
   } catch {
     return false;
   }
+}
+
+// --- Slice selection (REDESIGN.md section 5 lot 1) -------------------------
+//
+// All slice geometry is computed from value-free offsets only. A slice is an
+// offset window [startMs, endMs) over the shared pack origin; membership is
+// decided at run time by replay-run.mjs from meta.slices, so the pack files
+// themselves are unchanged. interactiveLines/bulkLines are sorted by
+// offsetMs, so window counts use binary search (O(log n) per candidate).
+
+function lowerBoundOffset(lines, value) {
+  let lo = 0;
+  let hi = lines.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (lines[mid].offsetMs < value) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function countInWindow(lines, startMs, endMs) {
+  return lowerBoundOffset(lines, endMs) - lowerBoundOffset(lines, startMs);
+}
+
+// Busiest window of length winMs whose [start, end) intersects the bulk job
+// span [bulkStartMs, bulkEndMs). Candidates start every stepMs; ties broken
+// by earliest start. Returns null when no candidate overlaps the bulk span.
+export function pickBusiestBulkOverlappingWindow({
+  interactiveLines,
+  winMs,
+  stepMs = 1000,
+  bulkStartMs,
+  bulkEndMs,
+  exclude = [],
+}) {
+  if (!(winMs > 0) || !(stepMs > 0)) throw new Error('Invalid slice window/step');
+  if (!(bulkEndMs > bulkStartMs)) return null;
+  const excluded = (s, e) => exclude.some((x) => s < x.endMs && e > x.startMs);
+  let best = null;
+  // Candidate starts: from bulkStartMs - winMs (window ending at bulk start)
+  // to bulkEndMs (window starting at bulk end), stepped.
+  const firstStart = Math.max(0, bulkStartMs - winMs + stepMs);
+  for (let s = firstStart; s <= bulkEndMs; s += stepMs) {
+    const e = s + winMs;
+    if (e <= bulkStartMs || s >= bulkEndMs) continue; // must overlap bulk span
+    if (excluded(s, e)) continue;
+    const n = countInWindow(interactiveLines, s, e);
+    if (best === null || n > best.count) {
+      best = { startMs: s, endMs: e, count: n };
+    }
+  }
+  return best;
+}
+
+// Busiest window of length winMs over the interactive offset span that does
+// NOT overlap any excluded window.
+export function pickBusiestExcludingWindow({
+  interactiveLines,
+  winMs,
+  stepMs = 1000,
+  spanStartMs,
+  spanEndMs,
+  exclude = [],
+}) {
+  if (!(winMs > 0) || !(stepMs > 0)) throw new Error('Invalid slice window/step');
+  const excluded = (s, e) => exclude.some((x) => s < x.endMs && e > x.startMs);
+  let best = null;
+  for (let s = Math.max(0, spanStartMs); s + winMs <= spanEndMs; s += stepMs) {
+    const e = s + winMs;
+    if (excluded(s, e)) continue;
+    const n = countInWindow(interactiveLines, s, e);
+    if (best === null || n > best.count) {
+      best = { startMs: s, endMs: e, count: n };
+    }
+  }
+  return best;
+}
+
+// Prune scroll continuations whose opener (scrollOut token issuance) lies
+// outside the slice window, so the slice replays with zero orphan scrolls.
+// Returns { kept: [...], pruned: n } — kept records keep their original idx.
+// Iterates to a fixed point: pruning a continuation can orphan a later
+// continuation that consumed its scrollOut token.
+export function pruneSliceScrollOrphans(interactiveLines, startMs, endMs) {
+  let current = interactiveLines.filter((l) => l.offsetMs >= startMs && l.offsetMs < endMs);
+  let pruned = 0;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const opened = new Set();
+    for (const l of current) {
+      if (l.scrollOut) opened.add(l.scrollOut);
+    }
+    const next = [];
+    for (const l of current) {
+      if (l.scrollIn && !opened.has(l.scrollIn)) {
+        pruned++;
+        changed = true;
+        continue;
+      }
+      next.push(l);
+    }
+    current = next;
+  }
+  return { kept: current, pruned };
+}
+
+// Build the slice table for meta.json. Pure function of the pack lines.
+//
+// S1: busiest slice-x1 window overlapping the selected bulk job, replayed at
+//     x1 with the concurrent bulk slice at fixed inFlight=1 (REDESIGN.md
+//     section 3: "concurrent bulk slice (inFlight=1, ~66 batches / 3,300
+//     rows)"). bulkObservedMaxInFlight keeps the captured value for context.
+// warmup: warmup-s tail immediately preceding S1 (JVM JIT + cache warm-up).
+// S2: busiest slice-x4 window of interactive capture non-overlapping with
+//     S1 and warmup (S1+S2 have 0 duplicate queries), replayed at x4.
+// G5_abba: the busiest 4 x 60 s interactive window (240 s of capture, played
+//     at x4 -> 60 s wall per pass), replayed 4 times on m-g1 with engines
+//     alternating candidate/baseline/baseline/candidate (ABBA).
+export function computeSlices({
+  bulkLines,
+  interactiveLines,
+  sliceX1S = 0,
+  sliceX4S = 0,
+  warmupS = 0,
+}) {
+  const slices = {};
+  if (!(sliceX1S > 0) && !(sliceX4S > 0) && !(warmupS > 0)) return slices;
+
+  const bulkStartMs = bulkLines.length > 0 ? bulkLines[0].offsetMs : 0;
+  const bulkEndMs = bulkLines.length > 0
+    ? bulkLines.reduce((m, l) => Math.max(m, l.offsetMs + (l.engineMs ?? 0)), bulkLines[0].offsetMs)
+    : 0;
+  const intStartMs = interactiveLines.length > 0 ? interactiveLines[0].offsetMs : 0;
+  const intEndMs = interactiveLines.length > 0
+    ? interactiveLines.reduce((m, l) => Math.max(m, l.offsetMs), 0)
+    : 0;
+
+  const sliceSummary = (lines, startMs, endMs) => {
+    const { kept, pruned } = pruneSliceScrollOrphans(interactiveLines, startMs, endMs);
+    return { kept, pruned };
+  };
+
+  // S1: busiest slice-x1 window overlapping the bulk job.
+  if (sliceX1S > 0 && bulkEndMs > bulkStartMs) {
+    const winMs = sliceX1S * 1000;
+    const pick = pickBusiestBulkOverlappingWindow({
+      interactiveLines,
+      winMs,
+      bulkStartMs,
+      bulkEndMs,
+    });
+    if (pick) {
+      const { kept, pruned } = sliceSummary(interactiveLines, pick.startMs, pick.endMs);
+      const bulkInSlice = bulkLines.filter((l) => l.offsetMs >= pick.startMs && l.offsetMs < pick.endMs);
+      slices.S1 = {
+        startMs: pick.startMs,
+        endMs: pick.endMs,
+        durationMs: pick.endMs - pick.startMs,
+        rate: 'x1',
+        interactiveRequests: kept.length,
+        prunedScrollContinuations: pruned,
+        scrollOrphans: 0,
+        bulkBatches: bulkInSlice.length,
+        bulkRows: bulkInSlice.reduce((s, l) => s + (l.items ?? 0), 0),
+        bulkInFlight: 1,
+        bulkObservedMaxInFlight: bulkInSlice.length > 0
+          ? Math.max(...bulkInSlice.map((l) => l.inFlight ?? 1))
+          : null,
+      };
+    }
+  }
+
+  // warmup: warmup-s tail immediately preceding S1 (or the bulk start).
+  if (warmupS > 0) {
+    const anchor = slices.S1 ? slices.S1.startMs : bulkStartMs;
+    const winMs = warmupS * 1000;
+    const startMs = Math.max(0, anchor - winMs);
+    if (anchor > startMs) {
+      const { kept, pruned } = sliceSummary(interactiveLines, startMs, anchor);
+      slices.warmup = {
+        startMs,
+        endMs: anchor,
+        durationMs: anchor - startMs,
+        rate: 'x1',
+        interactiveRequests: kept.length,
+        prunedScrollContinuations: pruned,
+        scrollOrphans: 0,
+        bulkBatches: 0,
+        bulkRows: 0,
+      };
+    }
+  }
+
+  // Windows that S2 must not overlap (0 duplicate queries with S1/warmup).
+  const syncExcluded = [];
+  if (slices.S1) syncExcluded.push({ startMs: slices.S1.startMs, endMs: slices.S1.endMs });
+  if (slices.warmup) syncExcluded.push({ startMs: slices.warmup.startMs, endMs: slices.warmup.endMs });
+
+  // S2: busiest slice-x4 window non-overlapping with S1 and warmup.
+  if (sliceX4S > 0 && intEndMs > intStartMs) {
+    const winMs = sliceX4S * 1000;
+    const pick = pickBusiestExcludingWindow({
+      interactiveLines,
+      winMs,
+      spanStartMs: intStartMs,
+      spanEndMs: intEndMs,
+      exclude: syncExcluded,
+    });
+    if (pick) {
+      const { kept, pruned } = sliceSummary(interactiveLines, pick.startMs, pick.endMs);
+      slices.S2 = {
+        startMs: pick.startMs,
+        endMs: pick.endMs,
+        durationMs: pick.endMs - pick.startMs,
+        rate: 'x4',
+        interactiveRequests: kept.length,
+        prunedScrollContinuations: pruned,
+        scrollOrphans: 0,
+        bulkBatches: 0,
+        bulkRows: 0,
+      };
+    }
+  }
+
+  // G5_abba: busiest 4 x 60 s interactive window (240 s capture at x4 = 60 s
+  // wall per pass), replayed 4 times on m-g1 with ABBA engine order. The same
+  // window is played on every pass so same-VM candidate-vs-baseline deltas
+  // carry zero inter-VM noise.
+  if (sliceX4S > 0 && intEndMs > intStartMs) {
+    const winMs = ABBA_PASSES * ABBA_PASS_S * 1000;
+    const pick = pickBusiestExcludingWindow({
+      interactiveLines,
+      winMs,
+      spanStartMs: intStartMs,
+      spanEndMs: intEndMs,
+      exclude: [],
+    });
+    if (pick) {
+      const { kept, pruned } = sliceSummary(interactiveLines, pick.startMs, pick.endMs);
+      const passes = [];
+      for (let p = 1; p <= ABBA_PASSES; p++) {
+        passes.push({
+          pass: p,
+          startMs: pick.startMs,
+          endMs: pick.endMs,
+          interactiveRequests: kept.length,
+          prunedScrollContinuations: pruned,
+          scrollOrphans: 0,
+        });
+      }
+      slices.G5_abba = {
+        startMs: pick.startMs,
+        endMs: pick.endMs,
+        durationMs: pick.endMs - pick.startMs,
+        rate: 'x4',
+        wallMsPerPass: ABBA_PASS_S * 1000,
+        order: ['candidate', 'baseline', 'baseline', 'candidate'],
+        interactiveRequests: kept.length,
+        prunedScrollContinuations: pruned,
+        scrollOrphans: 0,
+        passes,
+      };
+    }
+  }
+
+  return slices;
 }
 
 export function isReplayableMsearch(body, expectedItems) {
@@ -201,9 +486,17 @@ export async function prepareReplay({
   outDir,
   allowIncomplete = false,
   allowRelaxedMode = false,
+  sliceX1S = 0,
+  sliceX4S = 0,
+  warmupS = 0,
 }) {
   if (!Array.isArray(windows) || windows.length === 0) {
     throw new Error('At least one --window directory is required');
+  }
+  for (const [name, v] of [['--slice-x1-s', sliceX1S], ['--slice-x4-s', sliceX4S], ['--warmup-s', warmupS]]) {
+    if (!Number.isSafeInteger(v) || v < 0) {
+      throw new Error(`Invalid ${name}: expected non-negative integer seconds`);
+    }
   }
   if (!SHA256_RE.test(jobSha256)) {
     throw new Error('--job must be a 64-character lowercase hex sha256');
@@ -546,6 +839,14 @@ export async function prepareReplay({
     ? interactiveLines.reduce((m, l) => Math.max(m, l.offsetMs), 0)
     : null;
 
+  const slices = computeSlices({
+    bulkLines,
+    interactiveLines,
+    sliceX1S,
+    sliceX4S,
+    warmupS,
+  });
+
   const meta = {
     schema: 'campaign-v1/replay-pack-meta',
     version: 1,
@@ -578,6 +879,16 @@ export async function prepareReplay({
       fields: ['idx', 'seq', 'offsetMs', 'engineMs', 'route', 'method', 'endpoint', 'status', 'hits', 'scrollIn?', 'scrollOut?', 'body'],
     },
     windowSpanMs: Math.max(0, Math.round(maxEndMs - originMs)),
+    ...(Object.keys(slices).length > 0
+      ? {
+          slices,
+          sliceParams: {
+            sliceX1S,
+            sliceX4S,
+            warmupS,
+          },
+        }
+      : {}),
     captureStats: {
       statsRecords,
       series: statsBySeries.size,
@@ -616,7 +927,15 @@ export async function prepareReplay({
 }
 
 function parseCli(argv) {
-  const args = { windows: [], jobSha256: '', outDir: '', allowIncomplete: false };
+  const args = {
+    windows: [],
+    jobSha256: '',
+    outDir: '',
+    allowIncomplete: false,
+    sliceX1S: 0,
+    sliceX4S: 0,
+    warmupS: 0,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--window' && argv[i + 1]) args.windows.push(argv[++i]);
@@ -626,6 +945,12 @@ function parseCli(argv) {
     else if (a === '--out' && argv[i + 1]) args.outDir = argv[++i];
     else if (a.startsWith('--out=')) args.outDir = a.slice(6);
     else if (a === '--allow-incomplete') args.allowIncomplete = true;
+    else if (a === '--slice-x1-s' && argv[i + 1]) args.sliceX1S = Number(argv[++i]);
+    else if (a.startsWith('--slice-x1-s=')) args.sliceX1S = Number(a.slice(13));
+    else if (a === '--slice-x4-s' && argv[i + 1]) args.sliceX4S = Number(argv[++i]);
+    else if (a.startsWith('--slice-x4-s=')) args.sliceX4S = Number(a.slice(13));
+    else if (a === '--warmup-s' && argv[i + 1]) args.warmupS = Number(argv[++i]);
+    else if (a.startsWith('--warmup-s=')) args.warmupS = Number(a.slice(11));
     else throw new Error('Unknown argument');
   }
   return args;
@@ -645,6 +970,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       scrollTokens: meta.interactive.scroll.tokens,
       scrollOrphans: meta.interactive.scroll.orphans,
       windowSpanMs: meta.windowSpanMs,
+      slices: meta.slices ? Object.fromEntries(
+        Object.entries(meta.slices).map(([k, v]) => [k, {
+          startMs: v.startMs,
+          endMs: v.endMs,
+          interactiveRequests: v.interactiveRequests ?? v.passes?.reduce((s, p) => s + p.interactiveRequests, 0) ?? 0,
+        }]),
+      ) : null,
     }) + '\n');
   } catch (err) {
     process.stderr.write(`replay-prepare: ${formatCliError(err)}\n`);

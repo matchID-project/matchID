@@ -3,27 +3,46 @@
 // single engine (ES, surch-baseline, or surch-candidate) and record value-free
 // per-request metrics + cgroup CPU/memory/scroll stats.
 //
-// Workloads:
+// Workloads (legacy single-VM):
 //   R1a  bulk alone, original pacing, concurrency from meta.bulk.observedMaxInFlight (1..3)
 //   R1b  bulk alone, 3 in-flight saturation (no pacing delay)
 //   R2x1 interactive alone, open loop at original inter-arrival (x1)
 //   R2x4 interactive alone, open loop at 4x rate (offsets / 4)
 //   R3   R1a + R2x1 concurrently with shared original relative offsets
 //
+// Workloads (REDESIGN.md multi-VM fleet, selected by meta.slices):
+//   warmup    interactive slice immediately before S1, x1 (JVM JIT + cache)
+//   S1        busiest bulk-overlapping slice-x1 window at x1, with the
+//             concurrent bulk slice at captured inFlight (default 1)
+//   S2        non-overlapping slice-x4 window at x4, real scroll=1m keepalive
+//   G5_abba   4 x 60 s busiest sub-slices of S2 at x4, one pass per invocation
+//             (--abba-pass N selects the pass; the engine alternates
+//             candidate/baseline/baseline/candidate across passes)
+//   R1b_full  all bulk batches at 3 in-flight saturation (isolated m-g1)
+//
 // Privacy: NEVER writes request bodies, query values, response documents,
-// _source, or live scroll IDs to any output.
-import { createHash } from 'node:crypto';
+// _source, raw top-k IDs, or live scroll IDs to any output. Interactive
+// records emit salted keyed SHA-256 topKOrderedHash/topKMultisetHash (salt
+// from --parity-salt-file, derived from the pack key as
+// HMAC-SHA256(packKey, "parity-salt")) so zero _ids leave the VM while
+// off-VM identical/tie_order/set_gap classification still works.
+import { createHash, createHmac } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { createWriteStream } from 'node:fs';
+import { createWriteStream, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 
-const DEFAULT_WORKLOADS = ['R1a', 'R1b', 'R2x1', 'R2x4', 'R3'];
-const VALID_WORKLOADS = new Set(DEFAULT_WORKLOADS);
+const LEGACY_WORKLOADS = ['R1a', 'R1b', 'R2x1', 'R2x4', 'R3'];
+const FLEET_WORKLOADS = ['warmup', 'S1', 'S2', 'G5_abba', 'R1b_full'];
+const DEFAULT_WORKLOADS = [...LEGACY_WORKLOADS];
+const VALID_WORKLOADS = new Set([...LEGACY_WORKLOADS, ...FLEET_WORKLOADS]);
 const R1B_IN_FLIGHT = 3;
+const S1_BULK_IN_FLIGHT = 1;
 const SCROLL_KEEPALIVE = '1m';
+const PARITY_SALT_LABEL = 'parity-salt';
+const HEX_64_RE = /^[0-9a-f]{64}$/;
 
 const sha256Hex = (text) => createHash('sha256').update(text).digest('hex');
 
@@ -47,8 +66,46 @@ function formatCliError(err) {
 
 export function scaleOffsetMs(offsetMs, workload) {
   if (!Number.isFinite(offsetMs) || offsetMs < 0) return 0;
-  if (workload === 'R2x4') return offsetMs / 4;
+  if (workload === 'R2x4' || workload === 'S2' || workload === 'G5_abba') return offsetMs / 4;
   return offsetMs;
+}
+
+// Filter pack lines to a slice window [startMs, endMs) and re-base offsets to
+// the slice start so pacing starts at 0. Returns [] when the slice is absent.
+export function sliceLines(lines, slice) {
+  if (!slice || typeof slice.startMs !== 'number' || typeof slice.endMs !== 'number') return [];
+  return lines
+    .filter((l) => l.offsetMs >= slice.startMs && l.offsetMs < slice.endMs)
+    .map((l) => ({ ...l, offsetMs: Math.max(0, l.offsetMs - slice.startMs) }));
+}
+
+// Apply the same scroll-orphan pruning as replay-prepare.mjs so a slice never
+// replays a continuation whose opener lies outside the slice window.
+export function pruneScrollOrphans(lines) {
+  const opened = new Set();
+  for (const l of lines) {
+    if (l.scrollOut) opened.add(l.scrollOut);
+  }
+  let changed = true;
+  let current = lines;
+  while (changed) {
+    changed = false;
+    const next = [];
+    const stillOpened = new Set();
+    for (const l of current) {
+      if (l.scrollIn && !opened.has(l.scrollIn)) {
+        changed = true;
+        continue;
+      }
+      next.push(l);
+      if (l.scrollOut) stillOpened.add(l.scrollOut);
+    }
+    current = next;
+    for (const t of [...opened]) {
+      if (!stillOpened.has(t)) opened.delete(t);
+    }
+  }
+  return current;
 }
 
 export function normalizeEndpointPath(endpoint) {
@@ -273,6 +330,72 @@ export function computeTopKHashes(hitsObj, topK) {
   return { orderedHash, multisetHash };
 }
 
+// Derive the parity salt from the pack key: HMAC-SHA256(packKey, "parity-salt").
+// The pack key is 32 raw bytes (64 hex chars in the key file).
+export function deriveParitySalt(packKeyHex) {
+  if (typeof packKeyHex !== 'string' || !HEX_64_RE.test(packKeyHex)) {
+    throw new Error('Invalid pack key for parity salt derivation');
+  }
+  const key = Buffer.from(packKeyHex, 'hex');
+  try {
+    return createHmac('sha256', key).update(PARITY_SALT_LABEL, 'utf8').digest('hex');
+  } finally {
+    key.fill(0);
+  }
+}
+
+// Keyed (salted) top-K hashes: HMAC-SHA256(salt, <canonical payload>) so raw
+// _ids never leave the VM and off-VM parity classification still works.
+// Without a salt this degrades to the legacy unkeyed SHA-256 scheme.
+export function computeKeyedTopKHashes(hitsObj, topK, saltHex = null) {
+  const tk = extractTopK(hitsObj, topK);
+  const orderedPayload = tk.ids.join('\0');
+  const multisetEntries = tk.ids.map((id, i) => JSON.stringify([id, canonicalScoreForHash(tk.scores[i])]));
+  multisetEntries.sort();
+  const multisetPayload = multisetEntries.join('\n');
+  if (typeof saltHex === 'string' && HEX_64_RE.test(saltHex)) {
+    const salt = Buffer.from(saltHex, 'hex');
+    try {
+      const orderedHash = createHmac('sha256', salt).update(orderedPayload, 'utf8').digest('hex');
+      const multisetHash = createHmac('sha256', salt).update(multisetPayload, 'utf8').digest('hex');
+      return { orderedHash, multisetHash, keyed: true };
+    } finally {
+      salt.fill(0);
+    }
+  }
+  return {
+    orderedHash: sha256Hex(orderedPayload),
+    multisetHash: sha256Hex(multisetPayload),
+    keyed: false,
+  };
+}
+
+// Read /proc/stat steal ticks (field 9 of the aggregate "cpu" line) and total
+// ticks, mirroring sampler.sh. Returns null when unavailable (non-Linux).
+export function readProcStatSteal(procStatPath = '/proc/stat') {
+  let text;
+  try {
+    text = readFileSync(procStatPath, 'utf8');
+  } catch {
+    return null;
+  }
+  const line = text.split('\n').find((l) => l.startsWith('cpu '));
+  if (!line) return null;
+  const fields = line.trim().split(/\s+/).slice(1).map(Number);
+  if (fields.length < 8 || fields.some((n) => !Number.isFinite(n))) return null;
+  const total = fields.reduce((s, n) => s + n, 0);
+  const steal = fields[7]; // user nice system idle iowait irq softirq steal
+  return { stealTicks: steal, totalTicks: total };
+}
+
+export function stealPctBetween(before, after) {
+  if (!before || !after) return null;
+  const dSteal = after.stealTicks - before.stealTicks;
+  const dTotal = after.totalTicks - before.totalTicks;
+  if (dTotal <= 0 || dSteal < 0) return 0;
+  return Math.round((100 * dSteal / dTotal) * 100) / 100;
+}
+
 function sleepMs(ms) {
   if (ms <= 0) return Promise.resolve();
   return new Promise((res) => setTimeout(res, ms));
@@ -342,6 +465,7 @@ async function runBulkStream({
   originPerf,
   timeoutMs,
   topK,
+  paritySalt,
   writeRecord,
 }) {
   if (batches.length === 0) return { requests: 0, items: 0, errors: 0, timeouts: 0 };
@@ -392,7 +516,7 @@ async function runBulkStream({
               itemStatuses.push(st);
               const tot = extractTotal(item?.hits);
               itemTotals.push(tot);
-              const { orderedHash, multisetHash } = computeTopKHashes(item?.hits, topK);
+              const { orderedHash, multisetHash } = computeKeyedTopKHashes(item?.hits, topK, paritySalt);
               itemTopKHashes.push(orderedHash);
               itemTopKMultisetHashes.push(multisetHash);
             }
@@ -440,6 +564,8 @@ async function runInteractiveStream({
   originPerf,
   timeoutMs,
   topK,
+  paritySalt,
+  abbaPass = null,
   writeRecord,
 }) {
   if (requests.length === 0) return { requests: 0, errors: 0, timeouts: 0, scrollMissing: 0 };
@@ -474,10 +600,11 @@ async function runInteractiveStream({
           latencyMs: 0,
           totalValue: null,
           totalRelation: null,
-          topKIds: [],
-          topKScores: [],
+          topKOrderedHash: null,
+          topKMultisetHash: null,
           ok: false,
           error: 'missing_scroll_context',
+          ...(abbaPass !== null ? { abbaPass } : {}),
         });
         return;
       }
@@ -495,8 +622,8 @@ async function runInteractiveStream({
 
       let totalValue = null;
       let totalRelation = null;
-      let topKIds = [];
-      let topKScores = [];
+      let topKOrderedHash = null;
+      let topKMultisetHash = null;
       let issuedScrollId = null;
 
       if (resp.text) {
@@ -508,29 +635,39 @@ async function runInteractiveStream({
           if (Array.isArray(parsed?.responses)) {
             let sum = 0;
             let allOk = true;
+            const itemOrdered = [];
+            const itemMultiset = [];
             for (const item of parsed.responses) {
               const t = extractTotal(item?.hits);
               if (t.value === null) allOk = false;
               else sum += t.value;
+              const h = computeKeyedTopKHashes(item?.hits, topK, paritySalt);
+              itemOrdered.push(h.orderedHash);
+              itemMultiset.push(h.multisetHash);
             }
             if (allOk) {
               totalValue = sum;
               totalRelation = 'eq';
             }
+            topKOrderedHash = itemOrdered;
+            topKMultisetHash = itemMultiset;
           } else if (typeof parsed?.found === 'boolean') {
             totalValue = parsed.found ? 1 : 0;
             totalRelation = 'eq';
-            if (parsed.found && parsed._id) {
-              topKIds = [String(parsed._id)];
-              topKScores = [null];
+            if (parsed.found && parsed._id !== undefined && parsed._id !== null) {
+              const h = computeKeyedTopKHashes(
+                { hits: [{ _id: String(parsed._id), _score: null }] }, 1, paritySalt,
+              );
+              topKOrderedHash = h.orderedHash;
+              topKMultisetHash = h.multisetHash;
             }
           } else if (parsed?.hits) {
             const t = extractTotal(parsed.hits);
             totalValue = t.value;
             totalRelation = t.relation;
-            const tk = extractTopK(parsed.hits, topK);
-            topKIds = tk.ids;
-            topKScores = tk.scores;
+            const h = computeKeyedTopKHashes(parsed.hits, topK, paritySalt);
+            topKOrderedHash = h.orderedHash;
+            topKMultisetHash = h.multisetHash;
           } else if (typeof parsed?.count === 'number') {
             totalValue = parsed.count;
             totalRelation = 'eq';
@@ -557,10 +694,11 @@ async function runInteractiveStream({
         latencyMs: Math.round(resp.latencyMs * 1000) / 1000,
         totalValue,
         totalRelation,
-        topKIds,
-        topKScores,
+        topKOrderedHash,
+        topKMultisetHash,
         ok,
         error: resp.error,
+        ...(abbaPass !== null ? { abbaPass } : {}),
       });
     })();
     inflight.push(p);
@@ -579,11 +717,29 @@ export async function runReplay({
   container = null,
   timeoutMs = 30000,
   topK = 20,
+  paritySaltFile = null,
+  packKeyFile = null,
+  abbaPass = null,
+  procStatPath = '/proc/stat',
 }) {
   const absPack = resolve(packDir);
   const absOut = resolve(outFile);
   for (const wl of workloads) {
     if (!VALID_WORKLOADS.has(wl)) throw new Error('Unknown workload');
+  }
+
+  // Parity salt: explicit file wins; otherwise derive from the pack key file
+  // (HMAC-SHA256(packKey, "parity-salt")); otherwise null (legacy unkeyed).
+  let paritySalt = null;
+  if (paritySaltFile) {
+    const text = (await readFile(resolve(paritySaltFile), 'utf8')).trim();
+    if (!HEX_64_RE.test(text)) {
+      throw new Error('Invalid --parity-salt-file: expected 64 lowercase hex chars');
+    }
+    paritySalt = text;
+  } else if (packKeyFile) {
+    const text = (await readFile(resolve(packKeyFile), 'utf8')).trim();
+    paritySalt = deriveParitySalt(text);
   }
 
   const meta = parseJsonSafe(await readFile(join(absPack, 'meta.json'), 'utf8'), 'meta.json');
@@ -600,6 +756,38 @@ export async function runReplay({
   }
   const observedMaxInFlight = rawObserved;
 
+  const slices = meta?.slices ?? {};
+  const needsSlices = workloads.some((w) => FLEET_WORKLOADS.includes(w) && w !== 'R1b_full');
+  if (needsSlices && Object.keys(slices).length === 0) {
+    throw new Error('Fleet workloads require meta.slices (run replay-prepare with --slice-x1-s/--slice-x4-s/--warmup-s)');
+  }
+
+  // Resolve per-workload line sets.
+  const effectiveAbbaPass = abbaPass === null ? 1 : abbaPass;
+  const resolveInteractive = (wl) => {
+    if (wl === 'warmup') return pruneScrollOrphans(sliceLines(interactive, slices.warmup));
+    if (wl === 'S1') return pruneScrollOrphans(sliceLines(interactive, slices.S1));
+    if (wl === 'S2') return pruneScrollOrphans(sliceLines(interactive, slices.S2));
+    if (wl === 'G5_abba') {
+      const passes = slices.G5_abba?.passes ?? [];
+      const idx = effectiveAbbaPass - 1;
+      if (idx < 0 || idx >= passes.length) {
+        throw new Error(`Invalid --abba-pass ${effectiveAbbaPass}: G5_abba has ${passes.length} pass(es)`);
+      }
+      const p = passes[idx];
+      return pruneScrollOrphans(sliceLines(interactive, { startMs: p.startMs, endMs: p.endMs }));
+    }
+    return interactive;
+  };
+  const resolveBulk = (wl) => {
+    if (wl === 'S1') {
+      const s = slices.S1;
+      if (!s) return [];
+      return sliceLines(bulk, s);
+    }
+    return bulk;
+  };
+
   const ws = createWriteStream(absOut, { mode: 0o600 });
   const writeRecord = (rec) => {
     ws.write(JSON.stringify(rec) + '\n');
@@ -612,6 +800,7 @@ export async function runReplay({
       const beforeCg = await readCgroupSnapshot(cgroupDir);
       const beforeRestarts = readContainerRestarts(container);
       const beforeDmesgOom = readDmesgOomCount();
+      const beforeSteal = readProcStatSteal(procStatPath);
 
       let sampledMemPeak = beforeCg.memPeak ?? beforeCg.memCurrent ?? null;
       const pollTimer = cgroupDir
@@ -632,31 +821,59 @@ export async function runReplay({
         bulkRes = await runBulkStream({
           workload, batches: bulk, baseUrl: url,
           maxInFlight: observedMaxInFlight, paced: true, alignToOrigin: false,
-          originPerf, timeoutMs, topK, writeRecord,
+          originPerf, timeoutMs, topK, paritySalt, writeRecord,
         });
-      } else if (workload === 'R1b') {
+      } else if (workload === 'R1b' || workload === 'R1b_full') {
         bulkRes = await runBulkStream({
           workload, batches: bulk, baseUrl: url,
           maxInFlight: R1B_IN_FLIGHT, paced: false, alignToOrigin: false,
-          originPerf, timeoutMs, topK, writeRecord,
+          originPerf, timeoutMs, topK, paritySalt, writeRecord,
         });
       } else if (workload === 'R2x1' || workload === 'R2x4') {
         intRes = await runInteractiveStream({
           workload, requests: interactive, baseUrl: url,
           scrollMapper, alignToOrigin: false,
-          originPerf, timeoutMs, topK, writeRecord,
+          originPerf, timeoutMs, topK, paritySalt, writeRecord,
         });
       } else if (workload === 'R3') {
         const [br, ir] = await Promise.all([
           runBulkStream({
             workload, batches: bulk, baseUrl: url,
             maxInFlight: observedMaxInFlight, paced: true, alignToOrigin: true,
-            originPerf, timeoutMs, topK, writeRecord,
+            originPerf, timeoutMs, topK, paritySalt, writeRecord,
           }),
           runInteractiveStream({
             workload, requests: interactive, baseUrl: url,
             scrollMapper, alignToOrigin: true,
-            originPerf, timeoutMs, topK, writeRecord,
+            originPerf, timeoutMs, topK, paritySalt, writeRecord,
+          }),
+        ]);
+        bulkRes = br;
+        intRes = ir;
+      } else if (workload === 'warmup' || workload === 'S2' || workload === 'G5_abba') {
+        intRes = await runInteractiveStream({
+          workload, requests: resolveInteractive(workload), baseUrl: url,
+          scrollMapper, alignToOrigin: false,
+          originPerf, timeoutMs, topK, paritySalt,
+          abbaPass: workload === 'G5_abba' ? effectiveAbbaPass : null,
+          writeRecord,
+        });
+      } else if (workload === 'S1') {
+        const s1Bulk = resolveBulk('S1');
+        const s1Interactive = resolveInteractive('S1');
+        // REDESIGN.md section 3: S1 replays the concurrent bulk slice at
+        // fixed inFlight=1 (prod pace), not the captured max in-flight.
+        const s1InFlight = S1_BULK_IN_FLIGHT;
+        const [br, ir] = await Promise.all([
+          runBulkStream({
+            workload, batches: s1Bulk, baseUrl: url,
+            maxInFlight: s1InFlight, paced: true, alignToOrigin: true,
+            originPerf, timeoutMs, topK, paritySalt, writeRecord,
+          }),
+          runInteractiveStream({
+            workload, requests: s1Interactive, baseUrl: url,
+            scrollMapper, alignToOrigin: true,
+            originPerf, timeoutMs, topK, paritySalt, writeRecord,
           }),
         ]);
         bulkRes = br;
@@ -666,12 +883,13 @@ export async function runReplay({
       const wallMs = Math.round((performance.now() - originPerf) * 1000) / 1000;
       const scrollPeak = scrollMapper.peakContexts();
 
-      // Snapshot cgroup/CPU/memory/restart counters BEFORE scroll cleanup so
-      // DELETE /_search/scroll work is excluded from workload CPU and wall time.
+      // Snapshot cgroup/CPU/memory/restart/steal counters BEFORE scroll cleanup
+      // so DELETE /_search/scroll work is excluded from workload CPU and wall time.
       if (pollTimer) clearInterval(pollTimer);
       const afterCg = await readCgroupSnapshot(cgroupDir);
       const afterRestarts = readContainerRestarts(container);
       const afterDmesgOom = readDmesgOomCount();
+      const afterSteal = readProcStatSteal(procStatPath);
 
       await cleanupScrollContexts(url, scrollMapper, timeoutMs);
 
@@ -687,6 +905,7 @@ export async function runReplay({
       const restartsDelta = beforeRestarts !== null && afterRestarts !== null
         ? Math.max(0, afterRestarts - beforeRestarts)
         : null;
+      const stealPct = stealPctBetween(beforeSteal, afterSteal);
 
       let rssPeakBytes = afterCg.memPeak ?? sampledMemPeak ?? afterCg.memCurrent ?? null;
       if (sampledMemPeak !== null && (rssPeakBytes === null || sampledMemPeak > rssPeakBytes)) {
@@ -703,6 +922,7 @@ export async function runReplay({
         workload,
         wallMs,
         cpuUsecDelta,
+        stealPct,
         rssPeakBytes,
         rssFinalBytes,
         rssAnonFinalBytes: afterCg.memAnon ?? null,
@@ -717,6 +937,8 @@ export async function runReplay({
         errors: bulkRes.errors + intRes.errors,
         timeouts: bulkRes.timeouts + intRes.timeouts,
         scrollMissing: intRes.scrollMissing,
+        ...(workload === 'G5_abba' ? { abbaPass: effectiveAbbaPass } : {}),
+        parityKeyed: paritySalt !== null,
       };
       writeRecord(wlMeta);
       workloadSummaries.push(wlMeta);
@@ -738,6 +960,10 @@ function parseCli(argv) {
     container: null,
     timeoutMs: 30000,
     topK: 20,
+    paritySaltFile: null,
+    packKeyFile: null,
+    abbaPass: null,
+    procStatPath: '/proc/stat',
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -759,10 +985,21 @@ function parseCli(argv) {
     else if (a.startsWith('--timeout-ms=')) args.timeoutMs = Number(a.slice(13));
     else if (a === '--top-k' && argv[i + 1]) args.topK = Number(argv[++i]);
     else if (a.startsWith('--top-k=')) args.topK = Number(a.slice(8));
+    else if (a === '--parity-salt-file' && argv[i + 1]) args.paritySaltFile = argv[++i];
+    else if (a.startsWith('--parity-salt-file=')) args.paritySaltFile = a.slice(19);
+    else if (a === '--pack-key-file' && argv[i + 1]) args.packKeyFile = argv[++i];
+    else if (a.startsWith('--pack-key-file=')) args.packKeyFile = a.slice(16);
+    else if (a === '--abba-pass' && argv[i + 1]) args.abbaPass = Number(argv[++i]);
+    else if (a.startsWith('--abba-pass=')) args.abbaPass = Number(a.slice(12));
+    else if (a === '--proc-stat' && argv[i + 1]) args.procStatPath = argv[++i];
+    else if (a.startsWith('--proc-stat=')) args.procStatPath = a.slice(12);
     else throw new Error('Unknown argument');
   }
   if (!args.packDir || !args.engine || !args.url || !args.outFile) {
     throw new Error('Required: --pack --engine --url --out');
+  }
+  if (args.abbaPass !== null && (!Number.isSafeInteger(args.abbaPass) || args.abbaPass < 1)) {
+    throw new Error('Invalid --abba-pass: expected positive integer');
   }
   return args;
 }

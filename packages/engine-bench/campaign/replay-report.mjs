@@ -1,7 +1,20 @@
 #!/usr/bin/env node
 // replay-report.mjs — Aggregate Run M replay results across engines (ES,
 // surch-baseline 6f21b85, surch-candidate 30c85e8), compute parity vs ES and
-// evaluate gates G1..G5 from replay-plan.md.
+// evaluate gates G1..G5 from replay-plan.md / REDESIGN.md.
+//
+// Single-VM legacy mode: --es --baseline --candidate (workloads R1a/R1b/R2x1/
+// R2x4/R3). Multi-VM fleet mode (REDESIGN.md section 5 lot 3): additionally
+// --candidate-replica (m-cand-b), --g1-es/--g1-candidate/--g1-baseline
+// (m-g1 R1b_full), --abba-candidate/--abba-baseline (m-g1 G5_abba passes).
+//
+// Interactive parity is classified via salted keyed topKOrderedHash /
+// topKMultisetHash (never raw IDs): ordered hash equal -> identical; multiset
+// hash equal -> tie_order; else set_gap. Legacy topKIds records still
+// classify the old way. G1 runs on R1b_full (m-g1) when provided, else R1b.
+// G2 is judged on S1 (routes with n < 50 report n/a, never pass); G2s
+// (indicative) on S2. G5 combines cross-VM candidate-vs-baseline with the
+// replica noise floor delta_vm and per-workload stealPct, plus same-VM ABBA.
 //
 // Writes aggregates only (summary.json + summary.md). Never emits request
 // bodies, response documents, query values, or top-k IDs.
@@ -12,12 +25,15 @@ import { fileURLToPath } from 'node:url';
 const SCORE_EPS = 1e-9;
 const G2_MIN_COUNT = 50;
 const R1B_IN_FLIGHT = 3;
+const G5_CPU_THRESHOLD_PCT = 5;
+const G5_P95_THRESHOLD_PCT = 10;
 const PARITY_CLASSES = ['identical', 'tie_order', 'set_gap', 'total_gap', 'status_gap', 'incomplete'];
 const SAFE_ENDPOINT_RE = /^\/[a-zA-Z0-9_./:-]*$/;
 const SAFE_ROUTE_RE = /^(?:bulk:_msearch|(?:GET|POST|HEAD) \/deces\/api\/v1\/(?:search|id\/:id|agg|updated|version))(?: \| (?:GET|POST|HEAD) \/[a-zA-Z0-9_./:-]*)?$/;
 const QUERYSTRING_VALUE_RE = /\?[a-zA-Z0-9_]+=/;
 const ENDPOINT_QUERY_RE = /(?:_search|_count|_msearch|\/deces\/)[^\s]*\?/i;
 const BULK_TIE_ORDER_NOTE = 'Bulk _msearch parity compares ordered top-k ID hashes, order-independent (id, score) multiset hashes, totals, and statuses (hashes only, no IDs or scores stored).';
+const INTERACTIVE_HASH_NOTE = 'Interactive parity compares salted keyed SHA-256 topKOrderedHash/topKMultisetHash (HMAC with salt derived from the pack key); zero raw _ids leave any VM.';
 
 export function parseJsonSafe(text, context = 'JSON input') {
   try {
@@ -121,6 +137,24 @@ function isTieOrderOnly(esIds, esScores, suIds, suScores) {
   return true;
 }
 
+function hashesEqual(a, b) {
+  // Hashes may be single strings or arrays (msearch responses).
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b)) return false;
+    if (a.length !== b.length) return false;
+    return a.every((v, i) => v === b[i]);
+  }
+  return typeof a === 'string' && a.length > 0 && a === b;
+}
+
+function hasInteractiveHashes(rec) {
+  if (!rec) return false;
+  const o = rec.topKOrderedHash;
+  const m = rec.topKMultisetHash;
+  const present = (v) => (typeof v === 'string' && v.length > 0) || (Array.isArray(v) && v.length > 0);
+  return present(o) || present(m);
+}
+
 export function classifyPair(esRec, suRec) {
   if (!esRec || !suRec) return 'incomplete';
   if (esRec.status !== suRec.status) return 'status_gap';
@@ -166,6 +200,16 @@ export function classifyPair(esRec, suRec) {
   if (esRec.totalValue !== suRec.totalValue || esRec.totalRelation !== suRec.totalRelation) {
     return 'total_gap';
   }
+
+  // Hash-based interactive parity (multi-VM fleet): keyed hashes only.
+  if (hasInteractiveHashes(esRec) || hasInteractiveHashes(suRec)) {
+    if (!hasInteractiveHashes(esRec) || !hasInteractiveHashes(suRec)) return 'incomplete';
+    if (hashesEqual(esRec.topKOrderedHash, suRec.topKOrderedHash)) return 'identical';
+    if (hashesEqual(esRec.topKMultisetHash, suRec.topKMultisetHash)) return 'tie_order';
+    return 'set_gap';
+  }
+
+  // Legacy raw-ID interactive parity (single-VM packs).
   const esIds = Array.isArray(esRec.topKIds) ? esRec.topKIds : [];
   const suIds = Array.isArray(suRec.topKIds) ? suRec.topKIds : [];
   if (sameIdOrder(esIds, suIds)) return 'identical';
@@ -176,7 +220,6 @@ export function classifyPair(esRec, suRec) {
 function emptyParityCounts() {
   return Object.fromEntries(PARITY_CLASSES.map((c) => [c, 0]));
 }
-
 function summarizeEngineRecords(records) {
   const workloads = {};
   const byKey = new Map();
@@ -196,6 +239,7 @@ function summarizeEngineRecords(records) {
         wallMs: rec.wallMs ?? null,
         wallS: rec.wallMs !== null && rec.wallMs !== undefined ? Math.round((rec.wallMs / 1000) * 1000) / 1000 : null,
         cpuSeconds,
+        stealPct: rec.stealPct ?? null,
         rssPeakBytes: rec.rssPeakBytes ?? null,
         rssFinalBytes: rec.rssFinalBytes ?? null,
         rssAnonFinalBytes: rec.rssAnonFinalBytes ?? null,
@@ -212,6 +256,8 @@ function summarizeEngineRecords(records) {
         errors: rec.errors ?? 0,
         timeouts: rec.timeouts ?? 0,
         scrollMissing: rec.scrollMissing ?? 0,
+        abbaPass: rec.abbaPass ?? null,
+        parityKeyed: rec.parityKeyed ?? null,
       };
     } else if (rec.type === 'req') {
       const wl = rec.workload;
@@ -302,6 +348,8 @@ function resolveR1aInFlight({ meta, es, candidate }) {
     ?? es?.workloads?.R1a?.observedMaxInFlight
     ?? candidate?.workloads?.R1b?.observedMaxInFlight
     ?? es?.workloads?.R1b?.observedMaxInFlight
+    ?? candidate?.workloads?.R1b_full?.observedMaxInFlight
+    ?? es?.workloads?.R1b_full?.observedMaxInFlight
     ?? null;
   if (Number.isSafeInteger(recVal) && recVal >= 1 && recVal <= 3) {
     return { value: recVal, source: 'workload_meta.observedMaxInFlight (from pack meta)' };
@@ -309,75 +357,71 @@ function resolveR1aInFlight({ meta, es, candidate }) {
   return { value: null, source: null };
 }
 
-function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, meta = null, g2MinCount = G2_MIN_COUNT }) {
-  // G1: matching throughput (R1b): rows per CPU-s Surch >= 2.0 x ES
-  const r1a = resolveR1aInFlight({ meta, es, candidate });
-  const r1bEs = es?.workloads?.R1b?.rowsPerCpuSec ?? null;
-  const r1bCand = candidate?.workloads?.R1b?.rowsPerCpuSec ?? null;
-  let g1;
-  if (r1bEs === null || r1bCand === null || r1bEs <= 0) {
-    g1 = {
-      status: 'inconclusive',
-      reason: 'missing_r1b_rows_per_cpu_s',
-      esRowsPerCpuSec: r1bEs,
-      candidateRowsPerCpuSec: r1bCand,
-      ratio: null,
-      r1aInFlight: r1a.value,
-      r1aInFlightSource: r1a.source,
-      r1bInFlight: R1B_IN_FLIGHT,
-    };
-  } else {
-    const ratio = Math.round((r1bCand / r1bEs) * 1000) / 1000;
-    g1 = {
-      status: ratio >= 2.0 ? 'pass' : 'fail',
-      esRowsPerCpuSec: r1bEs,
-      candidateRowsPerCpuSec: r1bCand,
-      ratio,
-      threshold: 2.0,
-      r1aInFlight: r1a.value,
-      r1aInFlightSource: r1a.source,
-      r1bInFlight: R1B_IN_FLIGHT,
-    };
+// Pick the workload name that carries bulk saturation rows for G1: R1b_full
+// on m-g1 (fleet mode) when present, else legacy R1b.
+function pickG1Workload(...engines) {
+  for (const e of engines) {
+    if (e?.workloads?.R1b_full) return 'R1b_full';
   }
+  for (const e of engines) {
+    if (e?.workloads?.R1b) return 'R1b';
+  }
+  return 'R1b_full';
+}
 
-  // G2: route p95 (R2x1, R3): when ES has n >= 50 on a route, candidate must
-  // also have n >= 50 (else fails with insufficient_candidate_count), p95 <= ES
-  // p95, and error/timeout rates <= ES rates.
-  const g2Failures = [];
-  const g2Checked = [];
-  for (const wl of ['R2x1', 'R3']) {
+// Evaluate one G2-style route-p95 gate over a set of workloads. Routes with
+// ES n < minCount are reported as n/a (never pass, never fail). When
+// indicative is true (G2s on S2), failures are recorded but the gate status
+// is 'indicative' instead of fail.
+function evaluateRouteP95Gate({
+  name,
+  workloads: wlList,
+  es,
+  candidate,
+  minCount,
+  indicative = false,
+}) {
+  const checked = [];
+  const failures = [];
+  const notApplicable = [];
+  for (const wl of wlList) {
     const esRoutes = es?.workloads?.[wl]?.routes || {};
     const candRoutes = candidate?.workloads?.[wl]?.routes || {};
     for (const [key, esStats] of Object.entries(esRoutes)) {
+      if (esStats.count < minCount) {
+        notApplicable.push({
+          workload: wl,
+          route: key,
+          esCount: esStats.count,
+          candidateCount: candRoutes[key]?.count ?? 0,
+          status: 'n/a',
+          reason: `es_count_below_${minCount}`,
+        });
+        continue;
+      }
       const candStats = candRoutes[key];
-      if (esStats.count < g2MinCount) continue;
-      if (!candStats || candStats.count < g2MinCount) {
-        const esErrorRate = roundRate(esStats.errors ?? 0, esStats.count) ?? 0;
-        const candCount = candStats?.count ?? 0;
-        const candErrorRate = candStats ? (roundRate(candStats.errors ?? 0, candStats.count) ?? 0) : null;
-        const esTimeoutRate = roundRate(esStats.timeouts ?? 0, esStats.count) ?? 0;
-        const candTimeoutRate = candStats ? (roundRate(candStats.timeouts ?? 0, candStats.count) ?? 0) : null;
+      const esErrorRate = roundRate(esStats.errors ?? 0, esStats.count) ?? 0;
+      const esTimeoutRate = roundRate(esStats.timeouts ?? 0, esStats.count) ?? 0;
+      if (!candStats || candStats.count < minCount) {
         const entry = {
           workload: wl,
           route: key,
           esCount: esStats.count,
-          candidateCount: candCount,
+          candidateCount: candStats?.count ?? 0,
           esP95: esStats.p95,
           candidateP95: candStats?.p95 ?? null,
           ratio: null,
           esErrorRate,
-          candidateErrorRate: candErrorRate,
+          candidateErrorRate: candStats ? (roundRate(candStats.errors ?? 0, candStats.count) ?? 0) : null,
           esTimeoutRate,
-          candidateTimeoutRate: candTimeoutRate,
+          candidateTimeoutRate: candStats ? (roundRate(candStats.timeouts ?? 0, candStats.count) ?? 0) : null,
           reasons: ['insufficient_candidate_count'],
         };
-        g2Checked.push(entry);
-        g2Failures.push(entry);
+        checked.push(entry);
+        failures.push(entry);
         continue;
       }
-      const esErrorRate = roundRate(esStats.errors ?? 0, esStats.count) ?? 0;
       const candErrorRate = roundRate(candStats.errors ?? 0, candStats.count) ?? 0;
-      const esTimeoutRate = roundRate(esStats.timeouts ?? 0, esStats.count) ?? 0;
       const candTimeoutRate = roundRate(candStats.timeouts ?? 0, candStats.count) ?? 0;
       const reasons = [];
       if (candStats.p95 === null || esStats.p95 === null) reasons.push('missing_p95');
@@ -401,15 +445,294 @@ function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, meta = nu
         candidateTimeoutRate: candTimeoutRate,
         ...(reasons.length > 0 ? { reasons } : {}),
       };
-      g2Checked.push(entry);
-      if (reasons.length > 0) g2Failures.push(entry);
+      checked.push(entry);
+      if (reasons.length > 0) failures.push(entry);
     }
   }
-  const g2 = g2Checked.length === 0 && g2Failures.length === 0
-    ? { status: 'inconclusive', reason: `no_route_with_n_gte_${g2MinCount}`, checked: 0, failures: [] }
-    : { status: g2Failures.length === 0 ? 'pass' : 'fail', minCount: g2MinCount, checked: g2Checked.length, failures: g2Failures };
+  let status;
+  if (checked.length === 0) {
+    status = 'inconclusive';
+  } else if (failures.length === 0) {
+    status = 'pass';
+  } else {
+    status = indicative ? 'indicative_fail' : 'fail';
+  }
+  return {
+    status,
+    minCount,
+    indicative,
+    checked: checked.length,
+    notApplicable: notApplicable.length,
+    notApplicableRoutes: notApplicable,
+    failures,
+    ...(checked.length === 0 ? { reason: `no_route_with_n_gte_${minCount}` } : {}),
+  };
+}
 
-  // G3: parity: 0 total gap, 0 unexplained set gap, status parity
+// Cross-VM G5: candidate vs baseline on the sync fleet, with the replica
+// noise floor delta_vm = |cand_a - cand_b| / mean(cand_a, cand_b) measured
+// directly, plus per-workload stealPct. A regression only counts when it
+// exceeds both the threshold and the measured inter-VM noise floor.
+function evaluateG5CrossVm({ candidate, replica, baseline, workloads: wlList, minCount }) {
+  const cpuRegressions = [];
+  const p95Regressions = [];
+  const noiseFloor = {};
+  const steal = {};
+
+  for (const wl of wlList) {
+    const candWl = candidate?.workloads?.[wl];
+    const repWl = replica?.workloads?.[wl];
+    const baseWl = baseline?.workloads?.[wl];
+    if (!baseWl) continue;
+
+    // Inter-VM noise floor from the identical replica pair (cand-a vs cand-b).
+    if (candWl && repWl) {
+      const pair = {};
+      if (candWl.cpuSeconds !== null && repWl.cpuSeconds !== null
+        && candWl.cpuSeconds > 0 && repWl.cpuSeconds > 0) {
+        const mean = (candWl.cpuSeconds + repWl.cpuSeconds) / 2;
+        pair.cpuDeltaPct = Math.round((Math.abs(candWl.cpuSeconds - repWl.cpuSeconds) / mean) * 10000) / 100;
+      }
+      for (const [key, cRoute] of Object.entries(candWl.routes || {})) {
+        const rRoute = repWl.routes?.[key];
+        if (!rRoute || cRoute.count < minCount || rRoute.count < minCount) continue;
+        if (cRoute.p95 === null || rRoute.p95 === null) continue;
+        const mean = (cRoute.p95 + rRoute.p95) / 2;
+        if (mean <= 0) continue;
+        const d = Math.round((Math.abs(cRoute.p95 - rRoute.p95) / mean) * 10000) / 100;
+        pair[`p95:${key}`] = d;
+      }
+      if (Object.keys(pair).length > 0) noiseFloor[wl] = pair;
+    }
+    if (candWl?.stealPct !== null && candWl?.stealPct !== undefined) {
+      steal[wl] = { candidate: candWl.stealPct, replica: repWl?.stealPct ?? null, baseline: baseWl?.stealPct ?? null };
+    }
+
+    if (!candWl) {
+      cpuRegressions.push({
+        workload: wl,
+        baselineCpuS: baseWl.cpuSeconds ?? null,
+        candidateCpuS: null,
+        deltaPct: null,
+        reason: 'missing_candidate_workload',
+      });
+      p95Regressions.push({
+        workload: wl,
+        route: null,
+        baselineCount: null,
+        candidateCount: 0,
+        baselineP95: null,
+        candidateP95: null,
+        deltaPct: null,
+        reason: 'missing_candidate_workload',
+      });
+      continue;
+    }
+
+    // CPU: candidate vs baseline, normalized by CPU-s; noise floor from replica.
+    if (baseWl.cpuSeconds !== null && candWl.cpuSeconds !== null && baseWl.cpuSeconds > 0) {
+      const pct = Math.round(((candWl.cpuSeconds - baseWl.cpuSeconds) / baseWl.cpuSeconds) * 10000) / 100;
+      const floor = noiseFloor[wl]?.cpuDeltaPct ?? 0;
+      if (pct > G5_CPU_THRESHOLD_PCT && pct > floor) {
+        cpuRegressions.push({
+          workload: wl,
+          baselineCpuS: baseWl.cpuSeconds,
+          candidateCpuS: candWl.cpuSeconds,
+          deltaPct: pct,
+          noiseFloorPct: floor,
+        });
+      }
+    }
+
+    for (const [key, baseRoute] of Object.entries(baseWl.routes || {})) {
+      if (baseRoute.count < minCount) continue;
+      const candRoute = candWl.routes?.[key];
+      if (!candRoute || candRoute.count < minCount) {
+        p95Regressions.push({
+          workload: wl,
+          route: key,
+          baselineCount: baseRoute.count,
+          candidateCount: candRoute?.count ?? 0,
+          baselineP95: baseRoute.p95,
+          candidateP95: candRoute?.p95 ?? null,
+          deltaPct: null,
+          reason: 'insufficient_candidate_count',
+        });
+        continue;
+      }
+      if (baseRoute.p95 !== null && candRoute.p95 !== null && baseRoute.p95 > 0) {
+        const pct = Math.round(((candRoute.p95 - baseRoute.p95) / baseRoute.p95) * 10000) / 100;
+        const floor = noiseFloor[wl]?.[`p95:${key}`] ?? 0;
+        if (pct > G5_P95_THRESHOLD_PCT && pct > floor) {
+          p95Regressions.push({
+            workload: wl,
+            route: key,
+            baselineP95: baseRoute.p95,
+            candidateP95: candRoute.p95,
+            deltaPct: pct,
+            noiseFloorPct: floor,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    cpuRegressions,
+    p95Regressions,
+    noiseFloor,
+    steal,
+    status: cpuRegressions.length === 0 && p95Regressions.length === 0 ? 'pass' : 'fail',
+    cpuThresholdPct: G5_CPU_THRESHOLD_PCT,
+    p95ThresholdPct: G5_P95_THRESHOLD_PCT,
+  };
+}
+
+// Same-VM ABBA G5 confirmation on m-g1: 4 passes over the identical window
+// with engines alternating candidate/baseline/baseline/candidate. Passes are
+// matched by abbaPass number; candidate passes are 1 and 4, baseline 2 and 3.
+// Zero inter-VM noise by construction (same VM, same window).
+function evaluateG5Abba({ abbaCandidate, abbaBaseline, minCount }) {
+  if (!abbaCandidate && !abbaBaseline) {
+    return { status: 'skipped', reason: 'no_abba_inputs' };
+  }
+  const candPasses = abbaCandidate?.workloads?.G5_abba ? [abbaCandidate.workloads.G5_abba] : [];
+  const basePasses = abbaBaseline?.workloads?.G5_abba ? [abbaBaseline.workloads.G5_abba] : [];
+  // Multiple passes arrive as separate G5_abba workload_meta records merged
+  // under one key only if the runner wrote them with distinct workload names;
+  // replay-run writes one G5_abba meta per invocation with abbaPass set, and
+  // summarizeEngineRecords keys by workload — so collect per-pass records
+  // from the raw byKey maps instead. Callers pass pre-merged per-pass
+  // summaries via abbaCandidatePasses/abbaBaselinePasses when available.
+  const candList = abbaCandidate?.abbaPasses ?? candPasses;
+  const baseList = abbaBaseline?.abbaPasses ?? basePasses;
+
+  const cpuRegressions = [];
+  const p95Regressions = [];
+  const n = Math.max(candList.length, baseList.length);
+  for (let i = 0; i < n; i++) {
+    const c = candList[i];
+    const b = baseList[i];
+    const passNo = c?.abbaPass ?? b?.abbaPass ?? i + 1;
+    if (!c || !b) {
+      cpuRegressions.push({ pass: passNo, reason: 'missing_abba_pass', candidate: !!c, baseline: !!b });
+      continue;
+    }
+    if (b.cpuSeconds !== null && c.cpuSeconds !== null && b.cpuSeconds > 0) {
+      const pct = Math.round(((c.cpuSeconds - b.cpuSeconds) / b.cpuSeconds) * 10000) / 100;
+      if (pct > G5_CPU_THRESHOLD_PCT) {
+        cpuRegressions.push({ pass: passNo, baselineCpuS: b.cpuSeconds, candidateCpuS: c.cpuSeconds, deltaPct: pct });
+      }
+    }
+    for (const [key, bRoute] of Object.entries(b.routes || {})) {
+      if (bRoute.count < minCount) continue;
+      const cRoute = c.routes?.[key];
+      if (!cRoute || cRoute.count < minCount) {
+        p95Regressions.push({
+          pass: passNo, route: key, baselineCount: bRoute.count,
+          candidateCount: cRoute?.count ?? 0, reason: 'insufficient_candidate_count',
+        });
+        continue;
+      }
+      if (bRoute.p95 !== null && cRoute.p95 !== null && bRoute.p95 > 0) {
+        const pct = Math.round(((cRoute.p95 - bRoute.p95) / bRoute.p95) * 10000) / 100;
+        if (pct > G5_P95_THRESHOLD_PCT) {
+          p95Regressions.push({ pass: passNo, route: key, baselineP95: bRoute.p95, candidateP95: cRoute.p95, deltaPct: pct });
+        }
+      }
+    }
+  }
+  return {
+    status: cpuRegressions.length === 0 && p95Regressions.length === 0 ? 'pass' : 'fail',
+    sameVm: true,
+    cpuThresholdPct: G5_CPU_THRESHOLD_PCT,
+    p95ThresholdPct: G5_P95_THRESHOLD_PCT,
+    cpuRegressions,
+    p95Regressions,
+  };
+}
+
+function evaluateGates({
+  es,
+  baseline,
+  candidate,
+  replica = null,
+  g1Es = null,
+  g1Candidate = null,
+  g1Baseline = null,
+  abbaCandidate = null,
+  abbaBaseline = null,
+  parityCandidateVsEs,
+  meta = null,
+  g2MinCount = G2_MIN_COUNT,
+}) {
+  const fleetMode = !!(meta?.slices && Object.keys(meta.slices).length > 0);
+
+  // G1: matching throughput: rows per CPU-s Surch >= 2.0 x ES, judged on
+  // R1b_full (m-g1, isolated, zero inter-VM noise) in fleet mode, else R1b.
+  const r1a = resolveR1aInFlight({ meta, es: g1Es ?? es, candidate: g1Candidate ?? candidate });
+  const g1Wl = pickG1Workload(g1Es, g1Candidate, es, candidate);
+  const g1EsSrc = g1Es ?? es;
+  const g1CandSrc = g1Candidate ?? candidate;
+  const r1bEs = g1EsSrc?.workloads?.[g1Wl]?.rowsPerCpuSec ?? null;
+  const r1bCand = g1CandSrc?.workloads?.[g1Wl]?.rowsPerCpuSec ?? null;
+  let g1;
+  if (r1bEs === null || r1bCand === null || r1bEs <= 0) {
+    g1 = {
+      status: 'inconclusive',
+      reason: 'missing_r1b_rows_per_cpu_s',
+      workload: g1Wl,
+      esRowsPerCpuSec: r1bEs,
+      candidateRowsPerCpuSec: r1bCand,
+      ratio: null,
+      r1aInFlight: r1a.value,
+      r1aInFlightSource: r1a.source,
+      r1bInFlight: R1B_IN_FLIGHT,
+    };
+  } else {
+    const ratio = Math.round((r1bCand / r1bEs) * 1000) / 1000;
+    g1 = {
+      status: ratio >= 2.0 ? 'pass' : 'fail',
+      workload: g1Wl,
+      esRowsPerCpuSec: r1bEs,
+      candidateRowsPerCpuSec: r1bCand,
+      ratio,
+      threshold: 2.0,
+      r1aInFlight: r1a.value,
+      r1aInFlightSource: r1a.source,
+      r1bInFlight: R1B_IN_FLIGHT,
+    };
+  }
+
+  // G2: route p95 on S1 (fleet) or R2x1+R3 (legacy). Routes with ES n < 50
+  // report n/a (never pass). G2s: indicative saturation gate on S2.
+  const g2Workloads = fleetMode
+    ? ['S1']
+    : ['R2x1', 'R3'].filter((wl) => es?.workloads?.[wl] || candidate?.workloads?.[wl]);
+  const g2 = evaluateRouteP95Gate({
+    name: 'G2',
+    workloads: g2Workloads,
+    es,
+    candidate,
+    minCount: g2MinCount,
+    indicative: false,
+  });
+  let g2s = null;
+  if (fleetMode && (es?.workloads?.S2 || candidate?.workloads?.S2)) {
+    g2s = evaluateRouteP95Gate({
+      name: 'G2s',
+      workloads: ['S2'],
+      es,
+      candidate,
+      minCount: g2MinCount,
+      indicative: true,
+    });
+  }
+
+  // G3: parity: 0 total gap, 0 unexplained set gap, status parity. Fleet
+  // mode covers all S1+S2 interactive requests plus all R1b_full bulk
+  // batches via keyed hashes (parity computed by the caller over the
+  // merged record sets).
   const pt = parityCandidateVsEs?.total ?? emptyParityCounts();
   const g3Ok = pt.total_gap === 0 && pt.set_gap === 0 && pt.status_gap === 0 && pt.incomplete === 0;
   const g3 = {
@@ -420,15 +743,22 @@ function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, meta = nu
     incomplete: pt.incomplete,
     tieOrder: pt.tie_order,
     identical: pt.identical,
+    keyedHashes: fleetMode,
+    note: fleetMode ? INTERACTIVE_HASH_NOTE : BULK_TIE_ORDER_NOTE,
   };
 
-  // G4: stability: 0 container-scoped cgroup OOM kills, 0 restart, RSS final <= RSS peak (R4 out of scope)
+  // G4: stability: 0 container-scoped cgroup OOM kills, 0 restarts,
+  // RSS final <= RSS peak, across candidate, replica and m-g1 engines.
   const g4Issues = [];
-  for (const [wl, stats] of Object.entries(candidate?.workloads || {})) {
-    if ((stats.oomCount ?? 0) > 0) g4Issues.push({ workload: wl, reason: 'oom', value: stats.oomCount });
-    if ((stats.restarts ?? 0) > 0) g4Issues.push({ workload: wl, reason: 'restart', value: stats.restarts });
-    if (stats.rssFinalBytes !== null && stats.rssPeakBytes !== null && stats.rssFinalBytes > stats.rssPeakBytes) {
-      g4Issues.push({ workload: wl, reason: 'rss_final_gt_peak', rssFinalBytes: stats.rssFinalBytes, rssPeakBytes: stats.rssPeakBytes });
+  const g4Engines = { candidate, replica, 'g1-candidate': g1Candidate, 'g1-baseline': g1Baseline };
+  for (const [label, eng] of Object.entries(g4Engines)) {
+    if (!eng) continue;
+    for (const [wl, stats] of Object.entries(eng.workloads || {})) {
+      if ((stats.oomCount ?? 0) > 0) g4Issues.push({ engine: label, workload: wl, reason: 'oom', value: stats.oomCount });
+      if ((stats.restarts ?? 0) > 0) g4Issues.push({ engine: label, workload: wl, reason: 'restart', value: stats.restarts });
+      if (stats.rssFinalBytes !== null && stats.rssPeakBytes !== null && stats.rssFinalBytes > stats.rssPeakBytes) {
+        g4Issues.push({ engine: label, workload: wl, reason: 'rss_final_gt_peak', rssFinalBytes: stats.rssFinalBytes, rssPeakBytes: stats.rssPeakBytes });
+      }
     }
   }
   const g4 = {
@@ -438,71 +768,37 @@ function evaluateGates({ es, baseline, candidate, parityCandidateVsEs, meta = nu
     note: 'R4 soak not run (out of scope)',
   };
 
-  // G5: non-regression candidate 30c85e8 vs baseline 6f21b85: CPU <= +5%, route p95 <= +10%
+  // G5: non-regression candidate 30c85e8 vs baseline 6f21b85: CPU <= +5%,
+  // route p95 <= +10%. Dual proof: (1) cross-VM on the sync fleet with
+  // replica noise floor delta_vm and stealPct; (2) same-VM ABBA on m-g1.
   let g5;
-  if (!baseline) {
+  if (!baseline && !abbaCandidate && !abbaBaseline) {
     g5 = { status: 'skipped', reason: 'no_baseline_provided' };
   } else {
-    const cpuRegressions = [];
-    const p95Regressions = [];
-    for (const [wl, baseWl] of Object.entries(baseline.workloads || {})) {
-      const candWl = candidate?.workloads?.[wl];
-      if (!candWl) {
-        cpuRegressions.push({
-          workload: wl,
-          baselineCpuS: baseWl.cpuSeconds ?? null,
-          candidateCpuS: null,
-          deltaPct: null,
-          reason: 'missing_candidate_workload',
-        });
-        p95Regressions.push({
-          workload: wl,
-          route: null,
-          baselineCount: null,
-          candidateCount: 0,
-          baselineP95: null,
-          candidateP95: null,
-          deltaPct: null,
-          reason: 'missing_candidate_workload',
-        });
-        continue;
-      }
-      if (baseWl.cpuSeconds !== null && candWl.cpuSeconds !== null && baseWl.cpuSeconds > 0) {
-        const pct = Math.round(((candWl.cpuSeconds - baseWl.cpuSeconds) / baseWl.cpuSeconds) * 10000) / 100;
-        if (pct > 5.0) cpuRegressions.push({ workload: wl, baselineCpuS: baseWl.cpuSeconds, candidateCpuS: candWl.cpuSeconds, deltaPct: pct });
-      }
-      for (const [key, baseRoute] of Object.entries(baseWl.routes || {})) {
-        const candRoute = candWl.routes?.[key];
-        if (baseRoute.count < g2MinCount) continue;
-        if (!candRoute || candRoute.count < g2MinCount) {
-          p95Regressions.push({
-            workload: wl,
-            route: key,
-            baselineCount: baseRoute.count,
-            candidateCount: candRoute?.count ?? 0,
-            baselineP95: baseRoute.p95,
-            candidateP95: candRoute?.p95 ?? null,
-            deltaPct: null,
-            reason: 'insufficient_candidate_count',
-          });
-          continue;
-        }
-        if (baseRoute.p95 !== null && candRoute.p95 !== null && baseRoute.p95 > 0) {
-          const pct = Math.round(((candRoute.p95 - baseRoute.p95) / baseRoute.p95) * 10000) / 100;
-          if (pct > 10.0) p95Regressions.push({ workload: wl, route: key, baselineP95: baseRoute.p95, candidateP95: candRoute.p95, deltaPct: pct });
-        }
-      }
-    }
+    const g5WlList = fleetMode
+      ? ['S1', 'S2'].filter((wl) => baseline?.workloads?.[wl] || candidate?.workloads?.[wl])
+      : Object.keys(baseline?.workloads || {});
+    const crossVm = baseline
+      ? evaluateG5CrossVm({ candidate, replica, baseline, workloads: g5WlList, minCount: g2MinCount })
+      : { status: 'skipped', reason: 'no_baseline_provided', cpuRegressions: [], p95Regressions: [], noiseFloor: {}, steal: {} };
+    const abba = evaluateG5Abba({ abbaCandidate, abbaBaseline, minCount: g2MinCount });
+    const parts = [crossVm, abba].filter((p) => p.status !== 'skipped');
+    const failed = parts.some((p) => p.status === 'fail' || p.status === 'indicative_fail');
     g5 = {
-      status: cpuRegressions.length === 0 && p95Regressions.length === 0 ? 'pass' : 'fail',
-      cpuThresholdPct: 5,
-      p95ThresholdPct: 10,
-      cpuRegressions,
-      p95Regressions,
+      status: parts.length === 0 ? 'skipped' : (failed ? 'fail' : 'pass'),
+      crossVm,
+      abba,
+      cpuThresholdPct: G5_CPU_THRESHOLD_PCT,
+      p95ThresholdPct: G5_P95_THRESHOLD_PCT,
+      // Backward-compatible top-level arrays (cross-VM view).
+      cpuRegressions: crossVm.cpuRegressions ?? [],
+      p95Regressions: crossVm.p95Regressions ?? [],
     };
   }
 
-  return { G1: g1, G2: g2, G3: g3, G4: g4, G5: g5 };
+  const gates = { G1: g1, G2: g2, G3: g3, G4: g4, G5: g5 };
+  if (g2s) gates.G2s = g2s;
+  return gates;
 }
 
 export function assertNoForbiddenFields(obj, path = '', keyName = '') {
@@ -524,7 +820,7 @@ export function assertNoForbiddenFields(obj, path = '', keyName = '') {
     return;
   }
   for (const [k, v] of Object.entries(obj)) {
-    if (k === 'body' || k === '_source' || k === 'topKIds' || k === 'scroll_id') {
+    if (k === 'body' || k === '_source' || k === 'topKIds' || k === 'topKScores' || k === 'scroll_id') {
       throw new Error(`Forbidden field ${path}.${k} in aggregate summary`);
     }
     if (QUERYSTRING_VALUE_RE.test(k) || ENDPOINT_QUERY_RE.test(k)) {
@@ -534,17 +830,99 @@ export function assertNoForbiddenFields(obj, path = '', keyName = '') {
   }
 }
 
-export function buildReport({ esRecords, baselineRecords = null, candidateRecords, meta = null, g2MinCount = G2_MIN_COUNT }) {
+// Merge per-pass G5_abba workload_meta + req records into per-pass summaries.
+// replay-run writes one G5_abba workload per invocation with abbaPass set;
+// summarizeEngineRecords keys workloads by name, so passes must be split by
+// the abbaPass field on the raw records before summarizing.
+function splitAbbaPasses(records) {
+  if (!records) return null;
+  const byPass = new Map();
+  for (const rec of records) {
+    if (rec.type === 'workload_meta' && rec.workload === 'G5_abba') {
+      const p = rec.abbaPass ?? 1;
+      if (!byPass.has(p)) byPass.set(p, []);
+      byPass.get(p).push(rec);
+    } else if (rec.type === 'req' && rec.workload === 'G5_abba') {
+      // req records carry no abbaPass; attribute by order of appearance is
+      // unsafe, so replay-run stamps abbaPass on req records too.
+      const p = rec.abbaPass ?? 1;
+      if (!byPass.has(p)) byPass.set(p, []);
+      byPass.get(p).push(rec);
+    }
+  }
+  if (byPass.size === 0) return null;
+  const passes = [];
+  for (const p of [...byPass.keys()].sort((a, b) => a - b)) {
+    const summary = summarizeEngineRecords(byPass.get(p));
+    const wl = summary.workloads.G5_abba;
+    if (wl) passes.push({ ...wl, abbaPass: p });
+  }
+  return passes.length > 0 ? passes : null;
+}
+
+export function buildReport({
+  esRecords,
+  baselineRecords = null,
+  candidateRecords,
+  replicaRecords = null,
+  g1EsRecords = null,
+  g1CandidateRecords = null,
+  g1BaselineRecords = null,
+  abbaCandidateRecords = null,
+  abbaBaselineRecords = null,
+  meta = null,
+  g2MinCount = G2_MIN_COUNT,
+}) {
   const es = summarizeEngineRecords(esRecords);
   const candidate = summarizeEngineRecords(candidateRecords);
   const baseline = baselineRecords ? summarizeEngineRecords(baselineRecords) : null;
+  const replica = replicaRecords ? summarizeEngineRecords(replicaRecords) : null;
+  const g1Es = g1EsRecords ? summarizeEngineRecords(g1EsRecords) : null;
+  const g1Candidate = g1CandidateRecords ? summarizeEngineRecords(g1CandidateRecords) : null;
+  const g1Baseline = g1BaselineRecords ? summarizeEngineRecords(g1BaselineRecords) : null;
 
-  const parityCandidateVsEs = computeParity(es.byKey, candidate.byKey);
-  const parityBaselineVsEs = baseline ? computeParity(es.byKey, baseline.byKey) : null;
-  const gates = evaluateGates({ es, baseline, candidate, parityCandidateVsEs, meta, g2MinCount });
+  // ABBA passes: split raw records per pass, then summarize each pass.
+  const abbaCandPasses = splitAbbaPasses(abbaCandidateRecords);
+  const abbaBasePasses = splitAbbaPasses(abbaBaselineRecords);
+  const abbaCandidate = abbaCandPasses ? { abbaPasses: abbaCandPasses } : null;
+  const abbaBaseline = abbaBasePasses ? { abbaPasses: abbaBasePasses } : null;
+
+  // Parity vs ES: fleet mode merges the sync-VM records (S1+S2 interactive)
+  // with the m-g1 R1b_full bulk records so G3 covers all interactive
+  // requests plus all 200 bulk batches.
+  const fleetMode = !!(meta?.slices && Object.keys(meta.slices).length > 0);
+  const esParityRecords = fleetMode && g1EsRecords
+    ? [...esRecords, ...g1EsRecords]
+    : esRecords;
+  const candParityRecords = fleetMode && g1CandidateRecords
+    ? [...candidateRecords, ...g1CandidateRecords]
+    : candidateRecords;
+  const esParity = summarizeEngineRecords(esParityRecords);
+  const candParity = summarizeEngineRecords(candParityRecords);
+
+  const parityCandidateVsEs = computeParity(esParity.byKey, candParity.byKey);
+  const parityBaselineVsEs = baseline ? computeParity(esParity.byKey, summarizeEngineRecords(
+    fleetMode && g1BaselineRecords ? [...baselineRecords, ...g1BaselineRecords] : baselineRecords,
+  ).byKey) : null;
+
+  const gates = evaluateGates({
+    es,
+    baseline,
+    candidate,
+    replica,
+    g1Es,
+    g1Candidate,
+    g1Baseline,
+    abbaCandidate,
+    abbaBaseline,
+    parityCandidateVsEs,
+    meta,
+    g2MinCount,
+  });
 
   const summary = {
     schema: 'campaign-v1/m-replay-summary',
+    mode: fleetMode ? 'fleet' : 'single-vm',
     meta: meta ? {
       windows: meta.windows,
       jobSha256: meta.jobSha256,
@@ -555,6 +933,7 @@ export function buildReport({ esRecords, baselineRecords = null, candidateRecord
         scroll: meta.interactive?.scroll,
       },
       windowSpanMs: meta.windowSpanMs,
+      ...(meta.slices ? { slices: meta.slices, sliceParams: meta.sliceParams } : {}),
       ...(meta.captureStats ? { captureStats: meta.captureStats } : {}),
     } : null,
     prodReferenceContext: {
@@ -571,6 +950,12 @@ export function buildReport({ esRecords, baselineRecords = null, candidateRecord
       es: es.workloads,
       ...(baseline ? { 'surch-baseline': baseline.workloads } : {}),
       'surch-candidate': candidate.workloads,
+      ...(replica ? { 'surch-candidate-replica': replica.workloads } : {}),
+      ...(g1Es ? { 'g1-es': g1Es.workloads } : {}),
+      ...(g1Candidate ? { 'g1-surch-candidate': g1Candidate.workloads } : {}),
+      ...(g1Baseline ? { 'g1-surch-baseline': g1Baseline.workloads } : {}),
+      ...(abbaCandPasses ? { 'g1-abba-candidate': Object.fromEntries(abbaCandPasses.map((p) => [`G5_abba#${p.abbaPass}`, p])) } : {}),
+      ...(abbaBasePasses ? { 'g1-abba-baseline': Object.fromEntries(abbaBasePasses.map((p) => [`G5_abba#${p.abbaPass}`, p])) } : {}),
     },
   };
 
@@ -582,6 +967,10 @@ export function renderMarkdown(summary) {
   const lines = [];
   lines.push('# Run M Replay Summary');
   lines.push('');
+  if (summary.mode === 'fleet') {
+    lines.push('Mode: **multi-VM fleet** (REDESIGN.md). Interactive parity via salted keyed top-K hashes; zero raw _ids leave any VM.');
+    lines.push('');
+  }
   lines.push('## Gates');
   lines.push('');
   lines.push('| Gate | Status | Details |');
@@ -589,23 +978,58 @@ export function renderMarkdown(summary) {
   for (const [name, g] of Object.entries(summary.gates)) {
     let details = '';
     if (name === 'G1') {
-      const base = g.ratio !== null ? `ratio=${g.ratio}x (cand=${g.candidateRowsPerCpuSec}, es=${g.esRowsPerCpuSec} rows/CPU-s)` : g.reason;
+      const base = g.ratio !== null ? `ratio=${g.ratio}x (cand=${g.candidateRowsPerCpuSec}, es=${g.esRowsPerCpuSec} rows/CPU-s on ${g.workload ?? 'R1b'})` : g.reason;
       const r1aTxt = g.r1aInFlight !== null && g.r1aInFlight !== undefined
         ? `R1a in-flight=${g.r1aInFlight} (${g.r1aInFlightSource || 'pack meta'})`
         : 'R1a in-flight=unknown';
       details = `${base}; ${r1aTxt}; R1b in-flight=${g.r1bInFlight ?? R1B_IN_FLIGHT}`;
     }
-    else if (name === 'G2') details = g.status === 'inconclusive' ? g.reason : `checked=${g.checked}, failures=${g.failures.length}`;
-    else if (name === 'G3') details = `identical=${g.identical}, tie_order=${g.tieOrder}, set_gap=${g.setGap}, total_gap=${g.totalGap}, status_gap=${g.statusGap}, incomplete=${g.incomplete}`;
+    else if (name === 'G2' || name === 'G2s') {
+      if (g.status === 'inconclusive') details = g.reason;
+      else details = `checked=${g.checked}, n/a=${g.notApplicable ?? 0}, failures=${g.failures.length}${g.indicative ? ' (indicative)' : ''}`;
+    }
+    else if (name === 'G3') details = `identical=${g.identical}, tie_order=${g.tieOrder}, set_gap=${g.setGap}, total_gap=${g.totalGap}, status_gap=${g.statusGap}, incomplete=${g.incomplete}${g.keyedHashes ? ' (keyed hashes)' : ''}`;
     else if (name === 'G4') details = g.issues.length === 0 ? `0 OOM, 0 restarts (${g.note})` : `${g.issues.length} issue(s) (${g.note})`;
-    else if (name === 'G5') details = g.status === 'skipped' ? g.reason : `cpuReg=${g.cpuRegressions.length}, p95Reg=${g.p95Regressions.length}`;
+    else if (name === 'G5') {
+      if (g.status === 'skipped') details = g.reason;
+      else {
+        const cv = g.crossVm ?? {};
+        const ab = g.abba ?? {};
+        const parts = [];
+        if (cv.status && cv.status !== 'skipped') {
+          parts.push(`cross-VM: cpuReg=${(cv.cpuRegressions ?? []).length}, p95Reg=${(cv.p95Regressions ?? []).length}`);
+        }
+        if (ab.status && ab.status !== 'skipped') {
+          parts.push(`same-VM ABBA: cpuReg=${(ab.cpuRegressions ?? []).length}, p95Reg=${(ab.p95Regressions ?? []).length}`);
+        }
+        details = parts.join('; ') || g.status;
+      }
+    }
     lines.push(`| ${name} | **${g.status.toUpperCase()}** | ${details} |`);
   }
   lines.push('');
 
+  // G2/G2s n/a routes (n < 50 -> n/a, never pass).
+  for (const gateName of ['G2', 'G2s']) {
+    const g = summary.gates[gateName];
+    if (g?.notApplicableRoutes?.length) {
+      lines.push(`## ${gateName} routes below n=${g.minCount} (n/a, never pass)`);
+      lines.push('');
+      lines.push('| Workload | Route | n (ES/cand) |');
+      lines.push('|----------|-------|-------------|');
+      for (const r of g.notApplicableRoutes) {
+        lines.push(`| ${r.workload} | ${r.route} | ${r.esCount}/${r.candidateCount} |`);
+      }
+      lines.push('');
+    }
+  }
+
   lines.push('## Parity vs ES (candidate)');
   lines.push('');
   lines.push(`> Bulk parity note: compares ordered top-k ID hashes, order-independent \`(id, score)\` multiset hashes, totals, and statuses (hashes only).`);
+  if (summary.mode === 'fleet') {
+    lines.push('> Interactive parity note: compares salted keyed SHA-256 topKOrderedHash/topKMultisetHash (HMAC with salt derived from the pack key); zero raw _ids leave any VM.');
+  }
   lines.push('');
   lines.push('| Workload | identical | tie_order | set_gap | total_gap | status_gap | incomplete |');
   lines.push('|----------|-----------|-----------|---------|-----------|------------|------------|');
@@ -645,15 +1069,80 @@ export function renderMarkdown(summary) {
     lines.push('');
   }
 
-  if (summary.gates.G2?.failures?.length) {
-    lines.push('## G2 Route Failures');
-    lines.push('');
-    lines.push('| Workload | Route | n (ES/cand) | p95 ES/cand (ms) | Error rate ES/cand | Timeout rate ES/cand | Reasons |');
-    lines.push('|----------|-------|-------------|------------------|--------------------|----------------------|---------|');
-    for (const f of summary.gates.G2.failures) {
-      lines.push(`| ${f.workload} | ${f.route} | ${f.esCount}/${f.candidateCount} | ${f.esP95 ?? '-'}/${f.candidateP95 ?? '-'} | ${fmtPct(f.esErrorRate)}/${fmtPct(f.candidateErrorRate)} | ${fmtPct(f.esTimeoutRate)}/${fmtPct(f.candidateTimeoutRate)} | ${(f.reasons || []).join(', ')} |`);
+  for (const gateName of ['G2', 'G2s']) {
+    const failures = summary.gates[gateName]?.failures ?? [];
+    if (failures.length) {
+      lines.push(`## ${gateName} Route Failures`);
+      lines.push('');
+      lines.push('| Workload | Route | n (ES/cand) | p95 ES/cand (ms) | Error rate ES/cand | Timeout rate ES/cand | Reasons |');
+      lines.push('|----------|-------|-------------|------------------|--------------------|----------------------|---------|');
+      for (const f of failures) {
+        lines.push(`| ${f.workload} | ${f.route} | ${f.esCount}/${f.candidateCount} | ${f.esP95 ?? '-'}/${f.candidateP95 ?? '-'} | ${fmtPct(f.esErrorRate)}/${fmtPct(f.candidateErrorRate)} | ${fmtPct(f.esTimeoutRate)}/${fmtPct(f.candidateTimeoutRate)} | ${(f.reasons || []).join(', ')} |`);
+      }
+      lines.push('');
     }
-    lines.push('');
+  }
+
+  // G5 detail: replica noise floor + steal.
+  const g5 = summary.gates.G5;
+  if (g5 && g5.status !== 'skipped') {
+    const cv = g5.crossVm;
+    if (cv && cv.status !== 'skipped') {
+      lines.push('## G5 cross-VM detail (candidate vs baseline, replica noise floor)');
+      lines.push('');
+      const nfEntries = Object.entries(cv.noiseFloor ?? {});
+      if (nfEntries.length > 0) {
+        lines.push('| Workload | Metric | delta_vm (replica \|a-b\|/mean, %) |');
+        lines.push('|----------|--------|----------------------------------|');
+        for (const [wl, pair] of nfEntries) {
+          for (const [metric, val] of Object.entries(pair)) {
+            lines.push(`| ${wl} | ${metric} | ${val} |`);
+          }
+        }
+        lines.push('');
+      }
+      const stealEntries = Object.entries(cv.steal ?? {});
+      if (stealEntries.length > 0) {
+        lines.push('| Workload | stealPct candidate | stealPct replica | stealPct baseline |');
+        lines.push('|----------|--------------------|-------------------|-------------------|');
+        for (const [wl, s] of stealEntries) {
+          lines.push(`| ${wl} | ${s.candidate ?? '-'} | ${s.replica ?? '-'} | ${s.baseline ?? '-'} |`);
+        }
+        lines.push('');
+      }
+      const regs = [...(cv.cpuRegressions ?? []), ...(cv.p95Regressions ?? [])];
+      if (regs.length > 0) {
+        lines.push('| Workload | Route | Baseline | Candidate | Delta % | Noise floor % |');
+        lines.push('|----------|-------|----------|-----------|---------|---------------|');
+        for (const r of cv.cpuRegressions ?? []) {
+          lines.push(`| ${r.workload} | (cpu) | ${r.baselineCpuS ?? '-'} | ${r.candidateCpuS ?? '-'} | ${r.deltaPct ?? '-'} | ${r.noiseFloorPct ?? '-'} |`);
+        }
+        for (const r of cv.p95Regressions ?? []) {
+          lines.push(`| ${r.workload} | ${r.route ?? '-'} | ${r.baselineP95 ?? '-'} | ${r.candidateP95 ?? '-'} | ${r.deltaPct ?? '-'} | ${r.noiseFloorPct ?? '-'} |`);
+        }
+        lines.push('');
+      }
+    }
+    const ab = g5.abba;
+    if (ab && ab.status !== 'skipped') {
+      lines.push('## G5 same-VM ABBA detail (m-g1, zero inter-VM noise)');
+      lines.push('');
+      const regs = [...(ab.cpuRegressions ?? []), ...(ab.p95Regressions ?? [])];
+      if (regs.length === 0) {
+        lines.push('No regression beyond thresholds on any ABBA pass.');
+        lines.push('');
+      } else {
+        lines.push('| Pass | Route | Baseline | Candidate | Delta % |');
+        lines.push('|------|-------|----------|-----------|---------|');
+        for (const r of ab.cpuRegressions ?? []) {
+          lines.push(`| ${r.pass ?? '-'} | (cpu) | ${r.baselineCpuS ?? '-'} | ${r.candidateCpuS ?? '-'} | ${r.deltaPct ?? '-'} |`);
+        }
+        for (const r of ab.p95Regressions ?? []) {
+          lines.push(`| ${r.pass ?? '-'} | ${r.route ?? '-'} | ${r.baselineP95 ?? '-'} | ${r.candidateP95 ?? '-'} | ${r.deltaPct ?? '-'} |`);
+        }
+        lines.push('');
+      }
+    }
   }
 
   lines.push('## Workloads');
@@ -661,12 +1150,12 @@ export function renderMarkdown(summary) {
   for (const [engine, workloads] of Object.entries(summary.engines)) {
     lines.push(`### ${engine}`);
     lines.push('');
-    lines.push('| Workload | Wall (s) | CPU (s) | Rows/CPU-s | Bulk p50/p95/p99 (ms) | RSS peak/final (MiB) | Scroll peak | OOM (cgroup) | dmesg OOM (info) | Restarts |');
-    lines.push('|----------|----------|---------|------------|-----------------------|----------------------|-------------|--------------|------------------|----------|');
+    lines.push('| Workload | Wall (s) | CPU (s) | steal % | Rows/CPU-s | Bulk p50/p95/p99 (ms) | RSS peak/final (MiB) | Scroll peak | OOM (cgroup) | dmesg OOM (info) | Restarts |');
+    lines.push('|----------|----------|---------|---------|------------|-----------------------|----------------------|-------------|--------------|------------------|----------|');
     const mib = (b) => (b === null || b === undefined ? '-' : (b / (1024 * 1024)).toFixed(1));
     for (const [wl, s] of Object.entries(workloads)) {
       const bb = s.bulkBatchLatencyMs ? `${s.bulkBatchLatencyMs.p50}/${s.bulkBatchLatencyMs.p95}/${s.bulkBatchLatencyMs.p99}` : '-';
-      lines.push(`| ${wl} | ${s.wallS ?? '-'} | ${s.cpuSeconds ?? '-'} | ${s.rowsPerCpuSec ?? '-'} | ${bb} | ${mib(s.rssPeakBytes)}/${mib(s.rssFinalBytes)} | ${s.scrollContextsPeak ?? 0} | ${s.oomCount ?? 0} | ${s.dmesgOomDelta ?? '-'} | ${s.restarts ?? '-'} |`);
+      lines.push(`| ${wl} | ${s.wallS ?? '-'} | ${s.cpuSeconds ?? '-'} | ${s.stealPct ?? '-'} | ${s.rowsPerCpuSec ?? '-'} | ${bb} | ${mib(s.rssPeakBytes)}/${mib(s.rssFinalBytes)} | ${s.scrollContextsPeak ?? 0} | ${s.oomCount ?? 0} | ${s.dmesgOomDelta ?? '-'} | ${s.restarts ?? '-'} |`);
     }
     lines.push('');
     for (const [wl, s] of Object.entries(workloads)) {
@@ -699,7 +1188,21 @@ async function readNdjson(filePath) {
 }
 
 function parseCli(argv) {
-  const args = { es: '', baseline: '', candidate: '', meta: '', outJson: '', outMd: '', g2MinCount: G2_MIN_COUNT };
+  const args = {
+    es: '',
+    baseline: '',
+    candidate: '',
+    candidateReplica: '',
+    g1Es: '',
+    g1Candidate: '',
+    g1Baseline: '',
+    abbaCandidate: '',
+    abbaBaseline: '',
+    meta: '',
+    outJson: '',
+    outMd: '',
+    g2MinCount: G2_MIN_COUNT,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--es' && argv[i + 1]) args.es = argv[++i];
@@ -708,6 +1211,18 @@ function parseCli(argv) {
     else if (a.startsWith('--baseline=')) args.baseline = a.slice(11);
     else if (a === '--candidate' && argv[i + 1]) args.candidate = argv[++i];
     else if (a.startsWith('--candidate=')) args.candidate = a.slice(12);
+    else if (a === '--candidate-replica' && argv[i + 1]) args.candidateReplica = argv[++i];
+    else if (a.startsWith('--candidate-replica=')) args.candidateReplica = a.slice(20);
+    else if (a === '--g1-es' && argv[i + 1]) args.g1Es = argv[++i];
+    else if (a.startsWith('--g1-es=')) args.g1Es = a.slice(8);
+    else if (a === '--g1-candidate' && argv[i + 1]) args.g1Candidate = argv[++i];
+    else if (a.startsWith('--g1-candidate=')) args.g1Candidate = a.slice(15);
+    else if (a === '--g1-baseline' && argv[i + 1]) args.g1Baseline = argv[++i];
+    else if (a.startsWith('--g1-baseline=')) args.g1Baseline = a.slice(14);
+    else if (a === '--abba-candidate' && argv[i + 1]) args.abbaCandidate = argv[++i];
+    else if (a.startsWith('--abba-candidate=')) args.abbaCandidate = a.slice(17);
+    else if (a === '--abba-baseline' && argv[i + 1]) args.abbaBaseline = argv[++i];
+    else if (a.startsWith('--abba-baseline=')) args.abbaBaseline = a.slice(16);
     else if (a === '--meta' && argv[i + 1]) args.meta = argv[++i];
     else if (a.startsWith('--meta=')) args.meta = a.slice(7);
     else if (a === '--out-json' && argv[i + 1]) args.outJson = argv[++i];
@@ -730,12 +1245,31 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const esRecords = await readNdjson(cli.es);
     const candidateRecords = await readNdjson(cli.candidate);
     const baselineRecords = cli.baseline ? await readNdjson(cli.baseline) : null;
+    const replicaRecords = cli.candidateReplica ? await readNdjson(cli.candidateReplica) : null;
+    const g1EsRecords = cli.g1Es ? await readNdjson(cli.g1Es) : null;
+    const g1CandidateRecords = cli.g1Candidate ? await readNdjson(cli.g1Candidate) : null;
+    const g1BaselineRecords = cli.g1Baseline ? await readNdjson(cli.g1Baseline) : null;
+    const abbaCandidateRecords = cli.abbaCandidate ? await readNdjson(cli.abbaCandidate) : null;
+    const abbaBaselineRecords = cli.abbaBaseline ? await readNdjson(cli.abbaBaseline) : null;
     const meta = cli.meta ? parseJsonSafe(await readFile(cli.meta, 'utf8'), 'meta.json') : null;
-    const summary = buildReport({ esRecords, baselineRecords, candidateRecords, meta, g2MinCount: cli.g2MinCount });
+    const summary = buildReport({
+      esRecords,
+      baselineRecords,
+      candidateRecords,
+      replicaRecords,
+      g1EsRecords,
+      g1CandidateRecords,
+      g1BaselineRecords,
+      abbaCandidateRecords,
+      abbaBaselineRecords,
+      meta,
+      g2MinCount: cli.g2MinCount,
+    });
     await writeFile(resolve(cli.outJson), JSON.stringify(summary, null, 2) + '\n', { mode: 0o600 });
     await writeFile(resolve(cli.outMd), renderMarkdown(summary), { mode: 0o600 });
     process.stdout.write(JSON.stringify({
       ok: true,
+      mode: summary.mode,
       gates: Object.fromEntries(Object.entries(summary.gates).map(([k, v]) => [k, v.status])),
     }) + '\n');
   } catch (err) {
