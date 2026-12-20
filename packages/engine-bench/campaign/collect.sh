@@ -57,6 +57,7 @@ UNTIL=
 ONCE=0
 SOURCE=
 VM=
+SLOT=
 SINCE=
 EXPECT_HOST=
 T0=
@@ -85,6 +86,7 @@ die_auth() { log "FAIL: $*"; exit 4; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --slot) SLOT=${2:?}; shift 2 ;;
     --until) UNTIL=${2:?}; shift 2 ;;
     --interval) INTERVAL=${2:?}; shift 2 ;;
     --source) SOURCE=${2:?}; shift 2 ;;
@@ -99,8 +101,12 @@ while [ $# -gt 0 ]; do
     *) VM=$1; shift ;;
   esac
 done
-[ -n "$VM" ] || die "usage : collect.sh <vm> --until <iso8601> --since <iso8601> --expect-host <motif> [--interval 300] [--source local:<dir>] [--once]"
+[ -n "$VM" ] || die "usage : collect.sh <vm> [--slot <slot>] --until <iso8601> --since <iso8601> --expect-host <motif> [--interval 300] [--source local:<dir>] [--once]"
 case "$VM" in a|b|c|d|e|g|h|i|j) ;; *) die "vm doit valoir a, b, c, d, e, g, h, i ou j (reçu : $VM)" ;; esac
+if [ -n "$SLOT" ]; then
+  [[ "$SLOT" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "--slot invalide : $SLOT"
+fi
+RESULT_SUB=${SLOT:-$VM}
 # Sans ce défaut, `collect.sh c` listait campaign-v1/results/c/ (vide pour
 # toujours) et finissait par un ordre NONE alors que les preuves étaient sous
 # campaign-v1-c/results/c/.
@@ -111,7 +117,13 @@ case "$VM" in
   g) S3_PREFIX=${S3_PREFIX_GIVEN:-campaign-v1-g} ;;
   h) S3_PREFIX=${S3_PREFIX_GIVEN:-campaign-v1-h} ;;
   i) S3_PREFIX=${S3_PREFIX_GIVEN:-campaign-v1-i} ;;
-  j) S3_PREFIX=${S3_PREFIX_GIVEN:-campaign-v1-j} ;;
+  j)
+    if [ -n "$SLOT" ]; then
+      S3_PREFIX=${S3_PREFIX_GIVEN:-campaign-v1-m}
+    else
+      S3_PREFIX=${S3_PREFIX_GIVEN:-campaign-v1-j}
+    fi
+    ;;
   *) S3_PREFIX=${S3_PREFIX_GIVEN:-campaign-v1} ;;
 esac
 # Minuteur de couche 3 du rôle (bootstrap.sh : a 25200 s, b 27000 s, c 18900 s).
@@ -122,7 +134,13 @@ case "$VM" in
   g) ROLE_RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_G:-21600}} ;;
   h) ROLE_RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_H:-12000}} ;;
   i) ROLE_RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_I:-9000}} ;;
-  j) ROLE_RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_J:-9600}} ;;
+  j)
+    case "$SLOT" in
+      m-build-*) ROLE_RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_BUILD_M:-3600}} ;;
+      m-*) ROLE_RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_M:-2400}} ;;
+      *) ROLE_RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_J:-9600}} ;;
+    esac
+    ;;
   *) ROLE_RUN_MAX_S=${RUN_MAX_S:-25200} ;;
 esac
 SAFE_AFTER_T0_S=$(( ROLE_RUN_MAX_S + STOP_PACK_S + PUSH_RETRY_S + COLLECT_MARGIN_S ))
@@ -130,8 +148,14 @@ ZONE=${BENCH_ZONE:-fr-par-2}
 if [ "$VM" = h ] || [ "$VM" = i ] || [ "$VM" = j ]; then ZONE=${BENCH_ZONE:-fr-par-1}; fi
 [[ "$ZONE" =~ ^fr-par-[123]$ ]] || die "zone invalide"
 
-mkdir -p "$OUT/$VM"
-ORDER=$OUT/$VM/destroy-order-$VM.md
+FLAVOR=BASIC3-X4C-16G
+DISK_GB=100
+case "$SLOT" in
+  m-build-*) FLAVOR=PRO2-L; DISK_GB=150 ;;
+esac
+
+mkdir -p "$OUT/$RESULT_SUB"
+ORDER=$OUT/$RESULT_SUB/destroy-order-$RESULT_SUB.md
 
 # ---- source : bucket S3 ou dossier local -----------------------------------
 S5CMD=
@@ -156,15 +180,15 @@ setup_source() {
   case "$SOURCE" in
     local:*)
       LOCAL_ROOT=${SOURCE#local:}
-      [ -d "$LOCAL_ROOT/results/$VM" ] || die "source locale sans results/$VM : $LOCAL_ROOT"
-      log "source locale : $LOCAL_ROOT/results/$VM"
+      [ -d "$LOCAL_ROOT/results/$RESULT_SUB" ] || die "source locale sans results/$RESULT_SUB : $LOCAL_ROOT"
+      log "source locale : $LOCAL_ROOT/results/$RESULT_SUB"
       ;;
     ''|s3*)
       [ -n "${BENCH_S3_BUCKET:-}" ] || die "BENCH_S3_BUCKET absent (secret S3 non fourni ; B13)"
       S3_BUCKET=$BENCH_S3_BUCKET
       S5CMD=$(command -v s5cmd || true)
       [ -n "$S5CMD" ] || die "s5cmd absent du PATH"
-      log "source S3 : s3://$S3_BUCKET/$S3_PREFIX/results/$VM/"
+      log "source S3 : s3://$S3_BUCKET/$S3_PREFIX/results/$RESULT_SUB/"
       ;;
     *) die "source non reconnue : $SOURCE (attendu local:<dir> ou s3)" ;;
   esac
@@ -181,14 +205,14 @@ list_remote() {
   # déposée dans `$OUT/$VM/.s5cmd-fatal`, que `try_collect` relit dans le
   # shell principal avant de décider quoi que ce soit.
   if [ -n "${LOCAL_ROOT:-}" ]; then
-    ls -1 "$LOCAL_ROOT/results/$VM" 2>/dev/null || true
+    ls -1 "$LOCAL_ROOT/results/$RESULT_SUB" 2>/dev/null || true
     return 0
   fi
-  local errfile=$OUT/$VM/.s5cmd-list.err fatal=$OUT/$VM/.s5cmd-fatal rc=0
-  mkdir -p "$OUT/$VM"
+  local errfile=$OUT/$RESULT_SUB/.s5cmd-list.err fatal=$OUT/$RESULT_SUB/.s5cmd-fatal rc=0
+  mkdir -p "$OUT/$RESULT_SUB"
   rm -f "$fatal"
-  timeout 120 "$S5CMD" --endpoint-url "$S3_ENDPOINT" ls "s3://$S3_BUCKET/$S3_PREFIX/results/$VM/" \
-    > "$OUT/$VM/.s5cmd-list.out" 2> "$errfile" || rc=$?
+  timeout 120 "$S5CMD" --endpoint-url "$S3_ENDPOINT" ls "s3://$S3_BUCKET/$S3_PREFIX/results/$RESULT_SUB/" \
+    > "$OUT/$RESULT_SUB/.s5cmd-list.out" 2> "$errfile" || rc=$?
   if [ "$rc" -ne 0 ]; then
     case "$rc" in
       4|5|15)
@@ -203,24 +227,24 @@ list_remote() {
     # Bucket vide : s5cmd sort en erreur sans qu'aucun objet n'existe. On le
     # dit et on continue d'attendre.
     if grep -qiE 'no object found|not found' "$errfile" 2>/dev/null; then
-      rm -f "$OUT/$VM/.s5cmd-list.out"
+      rm -f "$OUT/$RESULT_SUB/.s5cmd-list.out"
       return 0
     fi
     log "AVERTISSEMENT listage S3 : s5cmd exit $rc (voir $errfile), on réessaie"
     return 0
   fi
-  awk '{name = $NF; sub(/^.*\//, "", name); if (name != "") print name}' "$OUT/$VM/.s5cmd-list.out"
-  rm -f "$OUT/$VM/.s5cmd-list.out"
+  awk '{name = $NF; sub(/^.*\//, "", name); if (name != "") print name}' "$OUT/$RESULT_SUB/.s5cmd-list.out"
+  rm -f "$OUT/$RESULT_SUB/.s5cmd-list.out"
 }
 
 fetch() {
   # fetch <nom-distant> <chemin-local>
   local name=$1 dest=$2
   if [ -n "${LOCAL_ROOT:-}" ]; then
-    cp -f "$LOCAL_ROOT/results/$VM/$name" "$dest"
+    cp -f "$LOCAL_ROOT/results/$RESULT_SUB/$name" "$dest"
   else
     timeout 1800 "$S5CMD" --endpoint-url "$S3_ENDPOINT" cp \
-      "s3://$S3_BUCKET/$S3_PREFIX/results/$VM/$name" "$dest" >/dev/null
+      "s3://$S3_BUCKET/$S3_PREFIX/results/$RESULT_SUB/$name" "$dest" >/dev/null
   fi
 }
 
@@ -252,7 +276,7 @@ write_order() {
   local at
   at=$(date -u +%FT%TZ)
   {
-    printf '# Destruction order — VM %s\n\n' "$VM"
+    printf '# Destruction order — VM %s\n\n' "$RESULT_SUB"
     printf -- '- Issued (UTC): %s\n' "$at"
     printf -- '- Marker: %s\n' "$marker"
     printf -- '- Evidence complete: %s\n' "$complete"
@@ -262,7 +286,7 @@ write_order() {
     else
       printf -- '- Evidence: none\n'
     fi
-    printf -- '- Collected under: %s\n\n' "$OUT/$VM"
+    printf -- '- Collected under: %s\n\n' "$OUT/$RESULT_SUB"
     if [ -n "$notes" ]; then
       printf 'Notes:\n\n%s\n\n' "$notes"
     fi
@@ -270,15 +294,15 @@ write_order() {
       printf 'Marker payload:\n\n```json\n%s\n```\n\n' "$(cat "$marker_file")"
     fi
     printf '## Channel (revue R10, plan §8)\n\n'
-    printf '1. matchid sends this order to the k8s session ("destroy VM %s, order attached").\n' "$VM"
+    printf '1. matchid sends this order to the k8s session ("destroy VM %s, order attached").\n' "$RESULT_SUB"
     printf '2. k8s runs the §8 deletion below and returns the receipt: command time, empty listings,\n'
     printf '   server / volume / IPv4 identifiers.\n'
     printf '3. swarm checks the delay: receipt within 30 min of the order (plan l.194-197).\n'
     printf '   No receipt in 30 min is a campaign incident, not a VM left to layer 4.\n\n'
     printf '## Resources to destroy (plan §8, plan §4 layer 4)\n\n'
     printf '| Resource | Name | Action |\n|---|---|---|\n'
-    printf '| server | `bench-engine-2026-12-%s` | delete with volumes and IP (BASIC3-X4C-16G, %s) |\n' "$VM" "$ZONE"
-    printf '| volume | 100 GB sbs_5k of the server | deleted with the server (`with-volumes=all`) |\n'
+    printf '| server | `bench-engine-2026-12-%s` | delete with volumes and IP (%s, %s) |\n' "$RESULT_SUB" "$FLAVOR" "$ZONE"
+    printf '| volume | %s GB sbs_5k of the server | deleted with the server (`with-volumes=all`) |\n' "$DISK_GB"
     printf '| IPv4 | flexible IP of the server | deleted with the server (`with-ip=true`) |\n\n'
     printf 'Then, empty listings in project `tests`, zone `%s`:\n\n' "$ZONE"
     printf '```bash\n'
@@ -331,10 +355,10 @@ try_collect() {
   listing=$(list_remote)
   # Refus d'accès au bucket : `list_remote` tourne dans une sous-couche (voir
   # plus haut), donc c'est ici que l'erreur devient fatale — AVANT tout ordre.
-  if [ -s "$OUT/$VM/.s5cmd-fatal" ]; then
-    die_auth "$(cat "$OUT/$VM/.s5cmd-fatal")"
+  if [ -s "$OUT/$RESULT_SUB/.s5cmd-fatal" ]; then
+    die_auth "$(cat "$OUT/$RESULT_SUB/.s5cmd-fatal")"
   fi
-  [ -n "$listing" ] || { log "rien dans results/$VM/ pour l'instant"; return 2; }
+  [ -n "$listing" ] || { log "rien dans results/$RESULT_SUB/ pour l'instant"; return 2; }
   marker=
   # DONE.json l'emporte : il dit que la campagne est allée au bout. PARTIAL.json
   # n'est qu'un repli quand la VM s'est arrêtée avant la fin.
@@ -346,7 +370,8 @@ try_collect() {
   done
   if [ -z "$marker" ]; then
     case "$listing" in
-      *BOOT.json*) log "VM $VM encore en démarrage (BOOT.json seul, pas de marqueur)" ;;
+      *READY.json*) log "VM $RESULT_SUB prête (READY.json présent, attente marqueur final)" ;;
+      *BOOT.json*) log "VM $RESULT_SUB encore en démarrage (BOOT.json seul, pas de marqueur)" ;;
       *) log "pas encore de marqueur (DONE.json / PARTIAL.json) et pas de BOOT.json" ;;
     esac
     return 2
@@ -358,9 +383,9 @@ try_collect() {
   if [ -z "$SINCE" ] || [ -z "$EXPECT_HOST" ]; then
     die "marqueur $marker présent, mais --since et --expect-host sont obligatoires pour écrire un ordre autre que NONE (aucun ordre écrit)"
   fi
-  fetch_retry "$marker" "$OUT/$VM/$marker" || return 2
-  if ! marker_is_fresh "$OUT/$VM/$marker"; then
-    rm -f "$OUT/$VM/$marker"
+  fetch_retry "$marker" "$OUT/$RESULT_SUB/$marker" || return 2
+  if ! marker_is_fresh "$OUT/$RESULT_SUB/$marker"; then
+    rm -f "$OUT/$RESULT_SUB/$marker"
     log "marqueur de passe antérieure : on garde la boucle ouverte"
     return 2
   fi
@@ -370,7 +395,7 @@ try_collect() {
     select((.file | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._-]*\\.tar\\.zst$")) and
            (.sha256 | type == "string" and test("^[0-9a-f]{64}$")) and
            (.bytes | type == "number" and . > 0 and floor == .)) |
-    [.file, .sha256, (.bytes | tostring)] | @tsv' "$OUT/$VM/$marker" 2>/dev/null) \
+    [.file, .sha256, (.bytes | tostring)] | @tsv' "$OUT/$RESULT_SUB/$marker" 2>/dev/null) \
     || { log "Invalid archive metadata in $marker; will retry"; return 2; }
   IFS=$'\t' read -r name expected bytes <<< "$archive_fields"
   if ! printf '%s\n' "$listing" | grep -qxF "$name" ||
@@ -380,7 +405,7 @@ try_collect() {
   fi
   log "tarball désigné par le marqueur : $name ($marker)"
   run_id=${name%.tar.zst}
-  tarball=$OUT/$VM/$name
+  tarball=$OUT/$RESULT_SUB/$name
   sha_file=$tarball.sha256
   log "marqueur $marker, run $run_id : téléchargement"
   fetch_retry "$name.sha256" "$sha_file.part" || return 2
@@ -403,18 +428,18 @@ try_collect() {
   mv -f "$sha_file.part" "$sha_file"
   log "sha256 vérifié : $actual"
 
-  rm -rf "$OUT/$VM/$run_id"
-  mkdir -p "$OUT/$VM/$run_id"
-  if ! timeout 900 tar -xf "$tarball" -C "$OUT/$VM/$run_id"; then
+  rm -rf "$OUT/$RESULT_SUB/$run_id"
+  mkdir -p "$OUT/$RESULT_SUB/$run_id"
+  if ! timeout 900 tar -xf "$tarball" -C "$OUT/$RESULT_SUB/$run_id"; then
     log "extraction impossible : l'ordre est écrit quand même (revue R10)"
     notes=$(printf -- '- sha256 verified: %s\n- Extraction FAILED: the tree is incomplete, the tarball is intact.\n' "$actual")
-    write_order "$(printf '%s' "$marker" | sed 's/\.json$//')" "$OUT/$VM/$marker" "$run_id" "$tarball" "$actual" no "$notes"
+    write_order "$(printf '%s' "$marker" | sed 's/\.json$//')" "$OUT/$RESULT_SUB/$marker" "$run_id" "$tarball" "$actual" no "$notes"
     return 0
   fi
   complete=yes
   [ "$marker" = "PARTIAL.json" ] && complete=no
-  notes=$(printf -- '- sha256 verified: %s\n- Extracted to: %s\n' "$actual" "$OUT/$VM/$run_id")
-  write_order "$(printf '%s' "$marker" | sed 's/\.json$//')" "$OUT/$VM/$marker" "$run_id" "$tarball" "$actual" "$complete" "$notes"
+  notes=$(printf -- '- sha256 verified: %s\n- Extracted to: %s\n' "$actual" "$OUT/$RESULT_SUB/$run_id")
+  write_order "$(printf '%s' "$marker" | sed 's/\.json$//')" "$OUT/$RESULT_SUB/$marker" "$run_id" "$tarball" "$actual" "$complete" "$notes"
   return 0
 }
 
@@ -454,7 +479,7 @@ finish_without_marker() {
   fi
   local notes listing hb=0
   listing=$(list_remote)
-  notes=$(printf -- '- No complete marker, sidecar and archive set in results/%s/.\n' "$VM")
+  notes=$(printf -- '- No complete marker, sidecar and archive set in results/%s/.\n' "$RESULT_SUB")
   case "$listing" in
     *BOOT.json*)
       notes="$notes- BOOT.json is present: the VM booted. It may still be measuring, or stuck.\n"
@@ -464,9 +489,9 @@ finish_without_marker() {
       ;;
   esac
   if printf '%s\n' "$listing" | grep -qxF HEARTBEAT.json; then
-    if fetch_retry HEARTBEAT.json "$OUT/$VM/HEARTBEAT.json"; then
+    if fetch_retry HEARTBEAT.json "$OUT/$RESULT_SUB/HEARTBEAT.json"; then
       hb=1
-      notes="$notes- Last heartbeat: phase $(jq -r '.phase // "?"' "$OUT/$VM/HEARTBEAT.json" 2>/dev/null) at $(jq -r '.at // "?"' "$OUT/$VM/HEARTBEAT.json" 2>/dev/null) (budget left $(jq -r '.budget_left_s // "?"' "$OUT/$VM/HEARTBEAT.json" 2>/dev/null)s).\n"
+      notes="$notes- Last heartbeat: phase $(jq -r '.phase // "?"' "$OUT/$RESULT_SUB/HEARTBEAT.json" 2>/dev/null) at $(jq -r '.at // "?"' "$OUT/$RESULT_SUB/HEARTBEAT.json" 2>/dev/null) (budget left $(jq -r '.budget_left_s // "?"' "$OUT/$RESULT_SUB/HEARTBEAT.json" 2>/dev/null)s).\n"
     fi
   fi
   [ "$hb" = "1" ] || notes="$notes- No heartbeat object: the runner never reached its first phase.\n"
@@ -477,7 +502,7 @@ while :; do
   try_collect
   rc=$?
   if [ "$rc" -eq 0 ]; then
-    log "collecte terminée pour la VM $VM"
+    log "collecte terminée pour la VM $RESULT_SUB"
     exit 0
   fi
   if [ "$ONCE" = "1" ]; then

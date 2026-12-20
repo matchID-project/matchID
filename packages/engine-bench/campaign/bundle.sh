@@ -156,12 +156,13 @@ H_EXTRA_BODIES_FILE=${H_EXTRA_BODIES_FILE:-}
 RUN_MAX_H=${RUN_MAX_H:-12000}
 RUN_MAX_I=${RUN_MAX_I:-9000}
 RUN_MAX_J=${RUN_MAX_J:-9600}
-RUN_MAX_M=${RUN_MAX_M:-28800}
+RUN_MAX_M=${RUN_MAX_M:-2400}
+RUN_MAX_BUILD_M=${RUN_MAX_BUILD_M:-3600}
 # Runs K, L and M reuse the Run J harness with their own image, prefix and collector.
 RUN_J_VARIANT=${RUN_J_VARIANT:-j}
 REPLAY_PACK_KEY=${REPLAY_PACK_KEY:-replay/pack.sealed}
 REPLAY_PACK_SHA256=${REPLAY_PACK_SHA256:-}
-REPLAY_WORKLOADS=${REPLAY_WORKLOADS:-R1a,R1b,R2x1,R2x4,R3}
+REPLAY_WORKLOADS=${REPLAY_WORKLOADS:-warmup,S1,S2}
 M_SURCH_CONFIG=${M_SURCH_CONFIG:-}
 # VM D : échantillon de requêtes réelles (données personnelles : préfixe privé du
 # bucket seulement, jamais dans le dépôt).
@@ -246,6 +247,7 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
     SURCH_TAG=campaign-v1/surch:sha-${SURCH_IMAGE_COMMIT:0:7}
     if [ "$RUN_J_VARIANT" = m ]; then
       [[ "$RUN_MAX_M" =~ ^[1-9][0-9]{0,5}$ ]] && [ "$RUN_MAX_M" -le 43200 ] || die "Run M timer exceeds 43200 seconds"
+      [[ "$RUN_MAX_BUILD_M" =~ ^[1-9][0-9]{0,5}$ ]] && [ "$RUN_MAX_BUILD_M" -le 43200 ] || die "Run M build timer exceeds 43200 seconds"
     else
       [ "$(stat -c %a -- "$G_BODIES_FILE" 2>/dev/null)" = 600 ] || die "Run J requires the Run G bodies in a mode-600 file"
       node "$B/h-legs.mjs" check-g "$G_BODIES_FILE" || die "Invalid Run G bodies"
@@ -1519,10 +1521,139 @@ write_user_data() {
     log "user-data $role : $body ($(stat -c %s "$body") octets, sha256 $(sha "$body"))"
   done
   [ -n "${PAYLOAD_SHA:-}" ] || log "AVERTISSEMENT TOOLCHAIN_SHA256 vide (--skip-toolchain) : user-data incomplet pour une vraie VM"
+  if [ "$BUILD_J" = 1 ] && [ "${RUN_J_VARIANT:-j}" = m ]; then
+    write_m_fleet_user_data "$manifest_sha"
+  fi
   # Contrôle immédiat : le user-data régénéré doit au moins se décrire.
   BENCH_ROOT=$BENCH_CACHE/campaign-v1/userdata-dry VM_ROLE=$first bash "$BUNDLE/user-data-$first.sh" --dry-run >/dev/null \
     || die "user-data-$first.sh ne passe pas --dry-run"
   log "user-data : user-data-$first.sh contrôlé par --dry-run (BENCH_ROOT jetable)"
+}
+
+m_fleet_slot_specs() {
+  # Format: slot|stage|flavor|disk_gb|role_mode|engine|snap_subdir|needs_corpus|engine_filter|source|sync_barrier|workloads|run_max
+  cat <<EOF
+m-build-es|0|PRO2-L|150|build|es|m-es|1|es|ingest|0||$RUN_MAX_BUILD_M
+m-build-cand|0|PRO2-L|150|build|surch-candidate|m-surch-30c85e8|1|surch-candidate|ingest|0||$RUN_MAX_BUILD_M
+m-build-base|0|PRO2-L|150|build|surch-baseline|m-surch-6f21b85|1|surch-baseline|ingest|0||$RUN_MAX_BUILD_M
+m-es|1|BASIC3-X4C-16G|100|serve|es|m-es|0|es|snapshot|1|warmup,S1,S2|$RUN_MAX_M
+m-cand-a|1|BASIC3-X4C-16G|100|serve|surch-candidate|m-surch-30c85e8|0|surch-candidate|snapshot|1|warmup,S1,S2|$RUN_MAX_M
+m-cand-b|1|BASIC3-X4C-16G|100|serve|surch-candidate|m-surch-30c85e8|0|surch-candidate|snapshot|1|warmup,S1,S2|$RUN_MAX_M
+m-base|1|BASIC3-X4C-16G|100|serve|surch-baseline|m-surch-6f21b85|0|surch-baseline|snapshot|1|warmup,S1,S2|$RUN_MAX_M
+m-g1|1|BASIC3-X4C-16G|100|g1|all||0|all|snapshot|0|R1b,G5_abba|$RUN_MAX_M
+EOF
+}
+
+write_m_fleet_user_data() {
+  local manifest_sha=$1
+  local slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max
+  local body
+  while IFS='|' read -r slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max; do
+    [ -n "$slot" ] || continue
+    body=$BUNDLE/user-data-$slot.sh
+    {
+      printf '#!/usr/bin/env bash\n'
+      printf '# user-data de la VM %s (stage %s, %s, %s GB sbs_5k) — campaign v1, généré par bundle.sh le %s\n' \
+        "$slot" "$stage" "$flavor" "$disk_gb" "$(date -u +%FT%TZ)"
+      printf '# Aucune valeur de secret ici : /etc/bench/s3.env est livré séparément (mode 600).\n'
+      printf 'export VM_ROLE=j\n'
+      printf 'export VM_SLOT=%s\n' "$slot"
+      printf 'export VM_NEEDS_CORPUS_ZST=%s\n' "$needs_corpus"
+      printf 'export VM_ENGINE_FILTER=%s\n' "$engine_filter"
+      printf 'export MANIFEST_SHA256=%s\n' "$manifest_sha"
+      printf 'export TOOLCHAIN_SHA256=%s\n' "${PAYLOAD_SHA:-}"
+      printf 'export S3_PREFIX=%s\n' "$S3_PREFIX"
+      if [ -n "$S3_BASE_PREFIX" ]; then
+        printf 'export S3_BASE_PREFIX=%s\n' "$S3_BASE_PREFIX"
+        printf 'export TOOLCHAIN_KEY=%s/toolchain.tar.zst\n' "$(layer_of_payload)"
+        printf 'export CORPUS_KEY=%s/corpus/deces-28M.ndjson.zst\n' "$(layer_of_corpus)"
+      fi
+      printf 'export S3_ENDPOINT=%s\n' "$S3_ENDPOINT"
+      printf 'export S3_REGION=%s\n' "$S3_REGION"
+      printf 'export RUN_MAX_S=%s\n' "$run_max"
+      printf '# --- run-m-start ---\n'
+      printf '# Key is NEVER embedded here; push replay.key to the 0700 tmpfs drop dir logged by REPLAY_KEY_WAITING.\n'
+      printf 'export RUN_J_VARIANT=m\n'
+      printf 'export M_SLOT=%q\n' "$slot"
+      printf 'export M_ROLE_MODE=%q\n' "$role_mode"
+      printf 'export M_ENGINE=%q\n' "$engine"
+      printf 'export M_SOURCE=%q\n' "$source"
+      printf 'export M_SYNC_BARRIER=%q\n' "$sync_barrier"
+      if [ -n "$snap_subdir" ]; then printf 'export M_SNAP_SUBDIR=%q\n' "$snap_subdir"; fi
+      if [ "$role_mode" != build ]; then
+        printf 'export REPLAY_PACK_KEY=%q\n' "$REPLAY_PACK_KEY"
+        if [ -n "$REPLAY_PACK_SHA256" ]; then printf 'export REPLAY_PACK_SHA256=%q\n' "$REPLAY_PACK_SHA256"; fi
+        printf 'export REPLAY_WORKLOADS=%q\n' "$workloads"
+        if [ -n "${REPLAY_KEY_WAIT_S:-}" ]; then printf 'export REPLAY_KEY_WAIT_S=%q\n' "$REPLAY_KEY_WAIT_S"; fi
+      fi
+      printf 'export SURCH_BASELINE_IMAGE=%q\n' "$SURCH_BASELINE_TAG"
+      printf 'export SURCH_BASELINE_COMMIT=%q\n' "$SURCH_BASELINE_COMMIT"
+      printf 'export SURCH_BASELINE_DIGEST=%q\n' "$SURCH_BASELINE_DIGEST"
+      printf 'export SURCH_BASELINE_CONFIG=%q\n' "$SURCH_BASELINE_CONFIG"
+      printf '# --- run-m-end ---\n'
+      printf '\nwrite_h_verifier() {\nbase64 -d <<\x27VERIFIER\x27 | zstd -dqc\n'
+      zstd -qc "$B/manifest-verify.mjs" | base64
+      printf 'VERIFIER\n}\n'
+      printf '\n# ---- corps de bootstrap.sh ----\n'
+      sed '1{/^#!/d}' "$B/bootstrap.sh"
+    } > "$body.part" || die "écriture de $body impossible"
+    check_user_data_no_key "$body.part" || die "matériel de clé interdit dans $body"
+    mv "$body.part" "$body"
+    chmod 644 "$body"
+    sha "$body" > "$body.sha256"
+    BENCH_ROOT=$BENCH_CACHE/campaign-v1/userdata-dry-"$slot" VM_ROLE=j VM_SLOT="$slot" \
+      bash "$body" --dry-run >/dev/null || die "user-data-$slot.sh ne passe pas --dry-run"
+    log "user-data $slot : $body ($(stat -c %s "$body") octets, sha256 $(sha "$body"))"
+  done < <(m_fleet_slot_specs)
+}
+
+write_m_fleet_collector() {
+  local ndjson=$BENCH_CACHE/campaign-v1/m-fleet-slots.jsonl
+  local slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max ud_sha
+  : > "$ndjson"
+  while IFS='|' read -r slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max; do
+    [ -n "$slot" ] || continue
+    ud_sha=$(cat "$BUNDLE/user-data-$slot.sh.sha256" 2>/dev/null || echo "")
+    jq -nc \
+      --arg slot "$slot" --arg host "bench-engine-2026-12-$slot" \
+      --argjson stage "$stage" --arg flavor "$flavor" --argjson disk_gb "$disk_gb" \
+      --arg role_mode "$role_mode" --arg engine "$engine" --arg snap_subdir "$snap_subdir" \
+      --argjson needs_corpus "$needs_corpus" --arg engine_filter "$engine_filter" \
+      --arg source "$source" --argjson sync_barrier "$sync_barrier" \
+      --arg workloads "$workloads" --argjson run_max_s "$run_max" \
+      --arg user_data "user-data-$slot.sh" --arg user_data_sha256 "$ud_sha" \
+      '{slot:$slot, host:$host, stage:$stage, flavor:$flavor, disk_gb:$disk_gb, disk_type:"sbs_5k",
+        zone:"fr-par-1", role_mode:$role_mode, engine:$engine,
+        snap_subdir:(if $snap_subdir == "" then null else $snap_subdir end),
+        needs_corpus:($needs_corpus == 1), engine_filter:$engine_filter,
+        source:$source, sync_barrier:($sync_barrier == 1),
+        workloads:(if $workloads == "" then [] else ($workloads | split(",")) end),
+        run_max_s:$run_max_s, no_marker_before_t0_s:($run_max_s + 1500),
+        user_data:$user_data, user_data_sha256:$user_data_sha256}' >> "$ndjson"
+  done < <(m_fleet_slot_specs)
+  jq -s --arg prefix "$S3_PREFIX" --argjson run_max_s "$RUN_MAX_M" --argjson run_max_build_s "$RUN_MAX_BUILD_M" '
+    {
+      schema: "campaign-v1/collector-m-fleet",
+      role: "j",
+      variant: "m",
+      prefix: $prefix,
+      output: "tmp/bench-cache/campaign-v1/results-m",
+      zone: "fr-par-1",
+      fallback_zones: ["fr-par-2", "fr-par-3"],
+      interval_s: 15,
+      sync_wait_max_s: 300,
+      replica_fallback_s: 180,
+      go_lead_s: 15,
+      run_max_s: $run_max_s,
+      run_max_build_s: $run_max_build_s,
+      serving_caps: {cpus: 3.5, memory: "10g", es_heap: "3g", stop_timeout_s: 10},
+      stages: {
+        "0": {flavor: "PRO2-L", disk_gb: 150, slots: [.[] | select(.stage == 0) | .slot]},
+        "1": {flavor: "BASIC3-X4C-16G", disk_gb: 100, slots: [.[] | select(.stage == 1) | .slot]}
+      },
+      slots: .
+    }' "$ndjson" > "$BUNDLE/collector-m-fleet.json"
+  rm -f "$ndjson"
 }
 
 # ---- 11. scan de secrets ---------------------------------------------------
@@ -1692,9 +1823,10 @@ if [ "$BUILD_J" = 1 ]; then
   elif [ "$RUN_J_VARIANT" = m ]; then
     jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_M" '{
       role:"j", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-m",
-      host:"bench-engine-2026-12-m", zone:"fr-par-1", interval_s:120, run_max_s:$budget,
+      host:"bench-engine-2026-12-m", zone:"fr-par-1", interval_s:15, run_max_s:$budget,
       no_marker_before_t0_s:($budget+1500)
     }' > "$BUNDLE/collector-m.json"
+    write_m_fleet_collector
   else
     jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_J" '{
       role:"j", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-j",

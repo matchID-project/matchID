@@ -86,7 +86,15 @@ S3_BASE_PREFIX=${S3_BASE_PREFIX:-}
 TOOLCHAIN_KEY=${TOOLCHAIN_KEY:-$S3_PREFIX/toolchain.tar.zst}
 CORPUS_KEY=${CORPUS_KEY:-$S3_PREFIX/corpus/deces-28M.ndjson.zst}
 VM_ROLE=${VM_ROLE:-}
+VM_SLOT=${VM_SLOT:-}
+if [ -n "$VM_SLOT" ]; then
+  [[ "$VM_SLOT" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { printf '[bootstrap] VM_SLOT invalide (%s)\n' "$VM_SLOT" >&2; exit 2; }
+fi
+VM_NEEDS_CORPUS_ZST=${VM_NEEDS_CORPUS_ZST:-1}
+VM_ENGINE_FILTER=${VM_ENGINE_FILTER:-}
+M_SNAP_SUBDIR=${M_SNAP_SUBDIR:-}
 is_hi_role() { [ "${1:-$VM_ROLE}" = h ] || [ "${1:-$VM_ROLE}" = i ] || [ "${1:-$VM_ROLE}" = j ]; }
+slot_or_role() { printf '%s\n' "${VM_SLOT:-${VM_ROLE:-?}}"; }
 if is_hi_role; then STOP_SCRIPT=$TRUSTED/stop.sh; fi
 # Empreintes attendues, fournies par le user-data (revue R4). `ALLOW_UNPINNED=1`
 # n'existe que pour rejouer le chemin en local (L1) sans user-data : il est
@@ -266,13 +274,8 @@ step_layout() {
   # Identifiant de passe, écrit une fois : il nomme les objets S3 de ce boot
   # (`snap/<role>-<run-id>`, `results/<role>/<run-id>.tar.zst`), donc deux
   # passes ne peuvent plus se recouvrir dans le même bucket (revue W1-06).
-  RUN_ID=${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-${VM_ROLE:-x}}
-  # `export` : sans lui le runner (`step_run` lance `setsid bash run-*.sh`)
-  # générait SON PROPRE identifiant, donc `snap/<role>-<run-id>` et la clé
-  # d'archive ne portaient plus l'identifiant utilisé par la vérification
-  # d'état hérité ci-dessus, et deux passes d'un même boot divergeaient.
-  # `VM_ROLE` est exporté pour la même raison (défaut `a` côté runner sinon).
-  export RUN_ID VM_ROLE
+  RUN_ID=${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-${VM_SLOT:-${VM_ROLE:-x}}}
+  export RUN_ID VM_ROLE VM_SLOT VM_NEEDS_CORPUS_ZST VM_ENGINE_FILTER M_SNAP_SUBDIR
   # TMPDIR et XDG_RUNTIME_DIR dans /srv/bench/run : le scope systemd de
   # fair-ab.sh lit XDG_RUNTIME_DIR pour son verrou, et les dépaquetages
   # temporaires des scripts ne doivent pas atterrir dans le répertoire mondial.
@@ -285,6 +288,10 @@ BENCH_IN=$IN
 BENCH_OUT=$OUT
 BENCH_RUN=$RUN
 VM_ROLE=${VM_ROLE:-}
+VM_SLOT=${VM_SLOT:-}
+VM_NEEDS_CORPUS_ZST=${VM_NEEDS_CORPUS_ZST:-1}
+VM_ENGINE_FILTER=${VM_ENGINE_FILTER:-}
+M_SNAP_SUBDIR=${M_SNAP_SUBDIR:-}
 HOME=${HOME:-/root}
 TMPDIR=$RUN
 XDG_RUNTIME_DIR=$RUN
@@ -369,8 +376,10 @@ RUN=$ROOT/run
 # emballe/allège un autre arbre que celui que stop.sh vient de décrire dès que
 # `BENCH_ROOT` n'est pas le défaut. Même raison pour `VM_ROLE` et `RUN_ID`.
 export BENCH_ROOT=$ROOT BENCH_IN=$IN BENCH_OUT=$OUT BENCH_RUN=$RUN
-export VM_ROLE RUN_ID=${RUN_ID:-}
+export VM_ROLE VM_SLOT=${VM_SLOT:-} RUN_ID=${RUN_ID:-}
 ROLE=${VM_ROLE:-}
+SLOT=${VM_SLOT:-$ROLE}
+RESULT_SUB=${SLOT:-$ROLE}
 S3_ENDPOINT=${S3_ENDPOINT:-https://s3.fr-par.scw.cloud}
 S3_REGION=${S3_REGION:-fr-par}
 S3_PREFIX=${S3_PREFIX:-campaign-v1}
@@ -439,7 +448,7 @@ esac
 # jamais : `bash <script>` partout.
 if [ "$ROLE" != h ] && [ "$ROLE" != i ] && [ "$ROLE" != j ] && [ -s "$IN/scripts/pack.sh" ]; then
   chmod 755 "$IN"/scripts/*.sh 2>/dev/null || true
-  if REASON="$REASON" timeout 900 bash "$IN/scripts/pack.sh" --role "$ROLE" --partial --push --reason "$REASON"; then
+  if REASON="$REASON" timeout 900 bash "$IN/scripts/pack.sh" --role "$ROLE" ${VM_SLOT:+--slot "$VM_SLOT"} --partial --push --reason "$REASON"; then
     PACK_OK=1
   else
     log "pack.sh a échoué (voir $OUT/pack)"
@@ -447,7 +456,7 @@ if [ "$ROLE" != h ] && [ "$ROLE" != i ] && [ "$ROLE" != j ] && [ -s "$IN/scripts
 else
   log "emballage intégré (tar des sorties, puis poussée curl)"
   mkdir -p "$OUT/pack"
-  ARCH=$OUT/pack/results-$ROLE.tar.zst
+  ARCH=$OUT/pack/results-$RESULT_SUB.tar.zst
   # Mêmes exclusions que pack.sh (revue W1-17) : sans elles, le repli
   # embarquait le corpus de 15 Go et les morceaux du feeder.
   if timeout 900 tar --zstd -cf "$ARCH" \
@@ -455,11 +464,11 @@ else
       -C "$OUT" . 2>/dev/null; then
     ( cd "$OUT/pack" && sha256sum "$(basename "$ARCH")" > "$(basename "$ARCH").sha256" ) 2>/dev/null || true
     SHA=$(awk '{print $1}' "$ARCH.sha256" 2>/dev/null || true)
-    jq -nc --arg role "$ROLE" --arg at "$(date -u +%FT%TZ)" --arg reason "$REASON" \
+    jq -nc --arg role "$ROLE" --arg slot "$RESULT_SUB" --arg at "$(date -u +%FT%TZ)" --arg reason "$REASON" \
       --arg host "$(hostname -s 2>/dev/null || echo vm)" --arg run_id "$RUN_ID" \
       --arg file "$(basename "$ARCH")" --arg sha "${SHA:-unknown}" \
       --argjson bytes "$(stat -c %s "$ARCH" 2>/dev/null || echo 0)" \
-      '{marker:"PARTIAL", role:$role, at:$at, host:$host, runId:$run_id, reason:$reason, fallback:true,
+      '{marker:"PARTIAL", role:$role, slot:$slot, at:$at, host:$host, runId:$run_id, reason:$reason, fallback:true,
         archive:{file:$file, sha256:$sha, bytes:$bytes}}' > "$OUT/pack/PARTIAL.json" 2>/dev/null || true
     CURLRC=$RUN/curlrc
     if [ -s "$S3_ENV_FILE" ]; then
@@ -469,7 +478,7 @@ else
         printf 'user = "%s:%s"\naws-sigv4 = "aws:amz:%s:s3"\n' \
           "${BENCH_S3_ACCESS_KEY:-}" "${BENCH_S3_SECRET_KEY:-}" "$S3_REGION" > "$CURLRC" ) 2>/dev/null || true
       if [ -n "${BENCH_S3_BUCKET:-}" ] && [ -s "$CURLRC" ]; then
-        base="${S3_ENDPOINT%/}/$BENCH_S3_BUCKET/$S3_PREFIX/results/$ROLE"
+        base="${S3_ENDPOINT%/}/$BENCH_S3_BUCKET/$S3_PREFIX/results/$RESULT_SUB"
         ok=0
         for f in "$ARCH" "$ARCH.sha256" "$OUT/pack/PARTIAL.json"; do
           [ -s "$f" ] || continue
@@ -601,16 +610,30 @@ stale_bucket_preflight() {
   # Chaque passe porte maintenant son identifiant (`RUN_ID`, écrit par l'étape
   # `layout`) dans ses clés ; ici on refuse de démarrer si la place est déjà
   # occupée. `ALLOW_STALE_BUCKET=1` sert aux répétitions assumées.
-  local role=${VM_ROLE:-} sub body
+  local role=${VM_ROLE:-} slot=${VM_SLOT:-} res_sub snap_sub body
+  local -a subs=()
   case "$role" in
     a|b|c|d|e|g|h|i|j) ;;
     *) die "VM_ROLE invalide ('${role}') : les clés S3 en dépendent, rien ne démarre" ;;
   esac
+  if [ -n "$slot" ]; then
+    [[ "$slot" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "VM_SLOT invalide ('${slot}') : les clés S3 en dépendent"
+    res_sub=$slot
+    subs=("results/$res_sub")
+    if [ -n "${M_SNAP_SUBDIR:-}" ]; then
+      snap_sub=$M_SNAP_SUBDIR
+      subs+=("snap/$snap_sub")
+    fi
+  else
+    res_sub=$role
+    subs=("results/$res_sub" "snap/$role")
+  fi
   if [ "${ALLOW_STALE_BUCKET:-0}" = "1" ]; then
-    log "AVERTISSEMENT état de bucket non vérifié (ALLOW_STALE_BUCKET=1) : $S3_PREFIX/results/$role/, $S3_PREFIX/snap/$role/"
+    log "AVERTISSEMENT état de bucket non vérifié (ALLOW_STALE_BUCKET=1) : ${subs[*]}"
     return 0
   fi
-  for sub in "results/$role" "snap/$role"; do
+  local sub
+  for sub in "${subs[@]}"; do
     body=$RUN/.ls-stale.xml
     timeout 120 curl -fsS -K "$CURL_CONFIG" -o "$body" \
       "$(s3_url "?list-type=2&prefix=$S3_PREFIX/$sub/&max-keys=3")" \
@@ -708,8 +731,10 @@ h_verify_inputs() {
   # This function is embedded by the user-data generator. It never reads
   # executable code from the input tree.
   write_h_verifier > "$verifier" || die "Embedded verifier unavailable"
+  local -a mv_flags=(--strict-tree --require-images="$VM_ROLE")
+  if [ "${VM_NEEDS_CORPUS_ZST:-1}" != "1" ]; then mv_flags+=(--no-corpus); fi
   timeout 3600 "$TRUSTED/toolchain/node/bin/node" "$verifier" "$tree" "$tree/manifest.json" \
-    --strict-tree --require-images="$VM_ROLE" --json "$OUT/manifest-check.json" > "$OUT/manifest-check.txt" \
+    "${mv_flags[@]}" --json "$OUT/manifest-check.json" > "$OUT/manifest-check.txt" \
     || die "Run ${VM_ROLE^^} input verification failed"
   rm -f -- "$verifier"
   chmod 755 "$tree"/scripts/*.sh "$tree"/surch/deploy/bench-local/*.sh "$tree"/oracle/*
@@ -751,8 +776,12 @@ h_inputs() {
     timeout 3600 "$TRUSTED/toolchain/bin/s5cmd" --endpoint-url "$S3_ENDPOINT" run "$commands.batch" >/dev/null
   ) || die "Run H input download failed"
   rm -f -- "$commands" "$commands.batch"
-  mkdir -p "$stage/corpus"
-  s3_get "$CORPUS_KEY" "$stage/corpus/deces-28M.ndjson.zst" 3600 || die "Run H corpus download failed"
+  if [ "${VM_NEEDS_CORPUS_ZST:-1}" = "1" ]; then
+    mkdir -p "$stage/corpus"
+    s3_get "$CORPUS_KEY" "$stage/corpus/deces-28M.ndjson.zst" 3600 || die "Run H corpus download failed"
+  else
+    log "corpus : sauté (VM_NEEDS_CORPUS_ZST=${VM_NEEDS_CORPUS_ZST:-0}, restauration par snapshot)"
+  fi
   h_verify_inputs "$stage"
   rm -rf -- "$IN"
   mv -T -- "$stage" "$IN"
@@ -849,16 +878,42 @@ step_inputs() {
 }
 
 heartbeat() {
-  local marker=$1 file=$RUN/$1.json
-  jq -n --arg marker "$marker" --arg role "${VM_ROLE:-?}" --arg at "$(date -u +%FT%TZ)" \
+  local marker=$1 file=$RUN/$1.json sub
+  sub=$(slot_or_role)
+  jq -n --arg marker "$marker" --arg role "${VM_ROLE:-?}" --arg slot "$sub" --arg at "$(date -u +%FT%TZ)" \
     --arg host "$(hostname -s 2>/dev/null || echo vm)" \
     --arg manifest "$(sha256sum "$IN/manifest.json" 2>/dev/null | cut -d' ' -f1 || echo unknown)" \
     --arg phase "$(cat "$OUT/phase" 2>/dev/null || echo boot)" \
-    '{marker:$marker, role:$role, at:$at, host:$host, manifest_sha256:$manifest, phase:$phase}' \
+    '{marker:$marker, role:$role, slot:$slot, at:$at, host:$host, manifest_sha256:$manifest, phase:$phase}' \
     > "$file" 2>/dev/null || return 0
-  s3_put "$file" "$S3_PREFIX/results/$(printf '%s' "${VM_ROLE:-?}")/$marker.json" \
-    && log "battement $marker poussé dans results/${VM_ROLE:-?}/" \
+  s3_put "$file" "$S3_PREFIX/results/$sub/$marker.json" \
+    && log "battement $marker poussé dans results/$sub/" \
     || log "AVERTISSEMENT battement $marker non poussé"
+}
+
+image_matches_filter() {
+  # Returns 0 if jq filter selects the image for VM_ENGINE_FILTER.
+  local filter=${VM_ENGINE_FILTER:-}
+  [ -z "$filter" ] || [ "$filter" = all ]
+}
+
+image_filter_jq() {
+  cat <<'JQ'
+  def matches_engine($filter; $surch_tag; $base_tag; $es_tag):
+    if ($filter == "" or $filter == "all") then true
+    else
+      ($filter | split(",") | map(gsub("^\\s+|\\s+$"; ""))) as $fs |
+      .tag as $t |
+      any($fs[]; . as $f |
+        if $f == "all" then true
+        elif $f == "es" then ($t == $es_tag or ($t | test("(^|/)es:|elasticsearch")))
+        elif $f == "surch-candidate" or $f == "candidate" then ($t == $surch_tag or $t == "alpine:3")
+        elif $f == "surch-baseline" or $f == "baseline" then ($t == $base_tag or $t == "alpine:3")
+        elif $f == "alpine" then ($t == "alpine:3")
+        else ($t == $f)
+        end)
+    end;
+JQ
 }
 
 step_images() {
@@ -866,8 +921,9 @@ step_images() {
     image_identity
     return
   fi
-  log "images : docker load, seulement les fichiers que le manifeste nomme pour le rôle ${VM_ROLE:-?}"
-  local file tarfile n=0
+  log "images : docker load, seulement les fichiers que le manifeste nomme pour le rôle ${VM_ROLE:-?} (filtre=${VM_ENGINE_FILTER:-all})"
+  local file tarfile n=0 jq_defs
+  jq_defs=$(image_filter_jq)
   # Revue W1-11 : charger `$IN/images/*.tar` fait entrer tout ce qui traîne
   # dans le préfixe, y compris des archives d'une passe antérieure portant la
   # même étiquette. L'ordre du glob décidait alors de l'image exécutée. On
@@ -879,10 +935,14 @@ step_images() {
     [ -s "$tarfile" ] || die "image annoncée par le manifeste mais absente : $tarfile"
     timeout 900 docker load -i "$tarfile" >/dev/null || die "docker load en échec : $tarfile"
     n=$((n + 1))
-  done < <(jq -r --arg role "${VM_ROLE:-?}" '
+  done < <(jq -r --arg role "${VM_ROLE:-?}" --arg filter "${VM_ENGINE_FILTER:-}" "$jq_defs"'
+      (.surch.tag // "") as $surch_tag |
+      (.runM.baselineTag // "") as $base_tag |
+      (.es.tag // "campaign-v1/es:8.6.1") as $es_tag |
       .images[]? | select((.roles // []) as $r | (($r | length) == 0) or ($r | index($role)))
+      | select(matches_engine($filter; $surch_tag; $base_tag; $es_tag))
       | select(.missing != true) | .file // empty' "$IN/manifest.json")
-  [ "$n" -gt 0 ] || die "le manifeste ne nomme aucune image pour le rôle ${VM_ROLE:-?} (W1-11)"
+  [ "$n" -gt 0 ] || die "le manifeste ne nomme aucune image pour le rôle ${VM_ROLE:-?} (filtre=${VM_ENGINE_FILTER:-all}) (W1-11)"
   log "images chargées : $n"
   image_identity
 }
@@ -973,8 +1033,12 @@ image_identity() {
         file:$file, roles:$roles}' \
       >> "$ndjson"
     log "image $tag : $verdict"
-  done < <(jq -r --arg role "${VM_ROLE:-?}" \
-             '.images[]? | select((.roles // []) as $r | (($r | length) == 0) or ($r | index($role)))
+  done < <(jq -r --arg role "${VM_ROLE:-?}" --arg filter "${VM_ENGINE_FILTER:-}" "$(image_filter_jq)"'
+             (.surch.tag // "") as $surch_tag |
+             (.runM.baselineTag // "") as $base_tag |
+             (.es.tag // "campaign-v1/es:8.6.1") as $es_tag |
+             .images[]? | select((.roles // []) as $r | (($r | length) == 0) or ($r | index($role)))
+              | select(matches_engine($filter; $surch_tag; $base_tag; $es_tag))
               | [.ref, (.tag // "-"), (.id // "-"), (.archive.manifest_digest // "-"),
                  (.archive.config_digest // "-"), ((.archive.diff_ids // []) | tojson), (.file // "-"),
                  ((.roles // []) | join(","))] | @tsv' \

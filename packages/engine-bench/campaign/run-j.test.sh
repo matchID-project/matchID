@@ -135,7 +135,8 @@ if BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m" BENCH_RUN="$W/run-m" RUN_J_VARIANT=m 
   if grep -q 'phase replay-es' "$W/dry-m.log" \
      && grep -q 'phase replay-surch-baseline' "$W/dry-m.log" \
      && grep -q 'phase replay-surch-candidate' "$W/dry-m.log" \
-     && grep -q 'R1a,R1b,R2x1,R2x4,R3' "$W/dry-m.log" \
+     && grep -q 'warmup,S1,S2' "$W/dry-m.log" \
+     && grep -q '\-\-cpus=3.5 --memory=10g (ES heap 3g)' "$W/dry-m.log" \
      && grep -q 'REPLAY_KEY_WAITING' "$W/dry-m.log" \
      && grep -q 'REPLAY_KEY_HEX' "$W/dry-m.log" \
      && grep -q 'shred' "$W/dry-m.log" \
@@ -987,6 +988,155 @@ DF
   fi
 else
   fail "M3: writable tmpfs /dev/shm unavailable for drop-dir tests"
+fi
+
+# ---- 7. Run M Fleet tests (REDESIGN.md lots 5, AMEND2.md, SURCH-NOTES.md) ----
+# M5a: builder slot dry-runs (m-build-es, m-build-cand, m-build-base)
+m5a_ok=1
+for spec in "m-build-es|es|m-es" "m-build-cand|surch-candidate|m-surch-30c85e8" "m-build-base|surch-baseline|m-surch-6f21b85"; do
+  IFS='|' read -r slot eng sub <<< "$spec"
+  if ! BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m-$slot" BENCH_RUN="$W/run-m-$slot" \
+       RUN_J_VARIANT=m M_SLOT="$slot" VM_SLOT="$slot" M_ROLE_MODE=build M_ENGINE="$eng" M_SNAP_SUBDIR="$sub" \
+       bash "$B/run-j.sh" --dry-run > "$W/dry-$slot.log" 2>&1; then
+    m5a_ok=0; break
+  fi
+  if ! grep -q "DRY m_build_one_engine: slot=$slot engine=$eng" "$W/dry-$slot.log" \
+     || ! grep -q "snap/$sub" "$W/dry-$slot.log" \
+     || ! grep -q "snap/parts/$slot.json" "$W/dry-$slot.log"; then
+    m5a_ok=0; break
+  fi
+done
+[ "$m5a_ok" = 1 ] && ok "M5a: builder slot dry-runs (m-build-es, m-build-cand, m-build-base)" \
+  || fail "M5a: builder slot dry-run failed"
+
+# M5b: serving slot dry-runs (m-es, m-cand-a, m-cand-b, m-base) with prod caps 3.5 / 10g / 3g / stop_t=10
+m5b_ok=1
+for spec in "m-es|es" "m-cand-a|surch-candidate" "m-cand-b|surch-candidate" "m-base|surch-baseline"; do
+  IFS='|' read -r slot eng <<< "$spec"
+  if ! BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m-$slot" BENCH_RUN="$W/run-m-$slot" \
+       RUN_J_VARIANT=m M_SLOT="$slot" VM_SLOT="$slot" M_ROLE_MODE=serve M_ENGINE="$eng" M_SOURCE=snapshot M_SYNC_BARRIER=1 \
+       bash "$B/run-j.sh" --dry-run > "$W/dry-$slot.log" 2>&1; then
+    m5b_ok=0; break
+  fi
+  if ! grep -q "caps=(cpus=3.5 mem=10g es_heap=3g stop_t=10)" "$W/dry-$slot.log" \
+     || ! grep -q "sync_barrier=1" "$W/dry-$slot.log" \
+     || ! grep -q "workloads=warmup,S1,S2" "$W/dry-$slot.log"; then
+    m5b_ok=0; break
+  fi
+done
+[ "$m5b_ok" = 1 ] && ok "M5b: serving slot dry-runs (3.5 CPU / 10g / 3g heap / stop_t=10 / barrier=1)" \
+  || fail "M5b: serving slot dry-run failed"
+
+# M5c: m-g1 dry-run (R1b sequential + G5_abba with both surch containers running, no docker stop between passes)
+if BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m-g1" BENCH_RUN="$W/run-m-g1" \
+   RUN_J_VARIANT=m M_SLOT=m-g1 VM_SLOT=m-g1 M_ROLE_MODE=g1 M_SOURCE=snapshot M_SYNC_BARRIER=0 \
+   bash "$B/run-j.sh" --dry-run > "$W/dry-m-g1.log" 2>&1 \
+   && grep -q 'both surch containers kept running' "$W/dry-m-g1.log" \
+   && grep -q 'docker stop -t 10' "$W/dry-m-g1.log"; then
+  ok "M5c: m-g1 dry-run (R1b + G5_abba keeping both surch containers running)"
+else
+  fail "M5c: m-g1 dry-run failed ($(cat "$W/dry-m-g1.log" 2>/dev/null || true))"
+fi
+
+# M5d: ES S3 repo config (https Scaleway & http fake-S3) and no secret in argv
+if (
+  set -Eeuo pipefail
+  S3_BUCKET=test-bucket; S3_REGION=fr-par; S3_SNAP_PATH=snap/m-es
+  eval "$(awk '/^es_s3_repo_body\(\) \{/,/^\}/' "$B/run-b.sh")"
+  S3_ENDPOINT=https://s3.fr-par.scw.cloud
+  r_https=$(es_s3_repo_body false snap/m-es)
+  jq -e '.type == "s3" and .settings.protocol == "https" and .settings.endpoint == "s3.fr-par.scw.cloud" and .settings.path_style_access == true and .settings.base_path == "snap/m-es" and .settings.readonly == false' <<< "$r_https" >/dev/null
+  S3_ENDPOINT=http://127.0.0.1:19000
+  r_http=$(es_s3_repo_body true snap/m-es)
+  jq -e '.settings.protocol == "http" and .settings.endpoint == "127.0.0.1:19000" and .settings.readonly == true' <<< "$r_http" >/dev/null
+) > "$W/m5d.log" 2>&1 \
+  && grep -q 'bin/elasticsearch-keystore add --stdin --force s3.client.default.access_key' "$B/run-b.sh" \
+  && grep -q 'bin/elasticsearch-keystore add --stdin --force s3.client.default.secret_key' "$B/run-b.sh"; then
+  ok "M5d: es_s3_repo_body (https/http, path_style_access) and stdin keystore injection"
+else
+  fail "M5d: es_s3_repo_body check failed ($(cat "$W/m5d.log"))"
+fi
+
+# M5e: SURCH_MEMORY_LIMIT_BYTES stripped per SURCH-NOTES.md P1
+if (
+  set -Eeuo pipefail
+  SURCH_MANIFEST_ENV=(SURCH_IDMAP_DISK=1 SURCH_MEMORY_LIMIT_BYTES=123456 SURCH_PREFIX_DISK=1)
+  eval "$(awk '/^m_surch_strip_memory_limit_env\(\) \{/,/^\}/' "$B/run-j.sh")"
+  m_surch_strip_memory_limit_env
+  joined="${SURCH_MANIFEST_ENV[*]}"
+  [[ "$joined" != *SURCH_MEMORY_LIMIT_BYTES* ]] && [[ "$joined" == *SURCH_IDMAP_DISK=1* ]]
+) > "$W/m5e.log" 2>&1; then
+  ok "M5e: SURCH_MEMORY_LIMIT_BYTES stripped (SURCH-NOTES.md P1)"
+else
+  fail "M5e: SURCH_MEMORY_LIMIT_BYTES strip failed ($(cat "$W/m5e.log"))"
+fi
+
+# M5f: value-free ndjson verifier rejects raw topKIds/topKScores/_source and accepts keyed hashes
+if (
+  set -Eeuo pipefail
+  eval "$(awk '/^m_verify_value_free_ndjson\(\) \{/,/^\}/' "$B/run-j.sh")"
+  printf '{"seq":1,"topKOrderedHash":"abc","topKMultisetHash":"def","status":200}\n' > "$W/clean-hash.ndjson"
+  m_verify_value_free_ndjson "$W/clean-hash.ndjson"
+  printf '{"seq":1,"topKIds":["id1"]}\n' > "$W/bad-ids.ndjson"
+  ! m_verify_value_free_ndjson "$W/bad-ids.ndjson" 2>/dev/null
+  printf '{"seq":1,"_source":{"NOM":"SECRET"}}\n' > "$W/bad-src.ndjson"
+  ! m_verify_value_free_ndjson "$W/bad-src.ndjson" 2>/dev/null
+) > "$W/m5f.log" 2>&1; then
+  ok "M5f: m_verify_value_free_ndjson accepts keyed hashes and rejects raw topKIds/_source"
+else
+  fail "M5f: m_verify_value_free_ndjson check failed ($(cat "$W/m5f.log"))"
+fi
+
+# M5g: READY/GO/ABORT sync barrier round trip on local fake store
+if (
+  set -Eeuo pipefail
+  SYNC_DIR="$W/fake-sync"
+  mkdir -p "$SYNC_DIR/results/m-es" "$SYNC_DIR/sync"
+  RUN="$W/sync-run"; mkdir -p "$RUN"
+  log() { :; }; die() { echo "die: $*" >&2; exit 1; }
+  M_SYNC_LOCAL_DIR=$SYNC_DIR M_SYNC_POLL_S=0.1 M_SYNC_WAIT_MAX_S=5 J_MARKER=DONE REASON=
+  eval "$(awk '/^m_sync_put\(\) \{/,/^\}/; /^m_sync_get\(\) \{/,/^\}/; /^m_sync_check_abort\(\) \{/,/^\}/; /^m_sync_post_ready\(\) \{/,/^\}/; /^m_sync_wait_go\(\) \{/,/^\}/' "$B/run-j.sh")"
+  m_sync_post_ready m-es 12.3 10000
+  [ -s "$SYNC_DIR/results/m-es/READY.json" ]
+  jq -e '.marker == "READY" and .slot == "m-es" and .count == 10000' "$SYNC_DIR/results/m-es/READY.json" >/dev/null
+  now=$(date -u +%s)
+  jq -nc --argjson e "$now" '{marker:"GO", startEpoch:$e, slots:["m-es"]}' > "$SYNC_DIR/sync/GO.json"
+  m_sync_wait_go m-es
+  jq -nc '{marker:"ABORT", reason:"test abort"}' > "$SYNC_DIR/sync/ABORT.json"
+  m_sync_check_abort
+  [ "$J_MARKER" = PARTIAL ] && [[ "$REASON" == "abort: test abort" ]]
+) > "$W/m5g.log" 2>&1; then
+  ok "M5g: READY -> GO -> ABORT sync barrier round trip"
+else
+  fail "M5g: sync barrier check failed ($(cat "$W/m5g.log"))"
+fi
+
+# M5h: m_fetch_and_open derives 64-hex parity salt (mode 0600) and m_clean shreds it
+if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+  if (
+    set -Eeuo pipefail
+    log() { :; }; die() { echo "die: $*" >&2; exit 1; }
+    M_TMPFS_DIR=$M_TEST_SHM/m5h
+    mkdir -p -m 700 "$M_TMPFS_DIR"
+    M_TMP_ROOT= M_TMP_DEV_INO= M_TMP_UID= M_DROP_DIR= M_DROP_DEV_INO= M_DROP_UID= M_KEY_FILE= M_SEALED_FILE= M_PACK_DIR= M_PACK_DEV_INO= M_WORK_DIR= M_WORK_DEV_INO= M_SALT_FILE= M_ABORT_WATCH_PID=
+    REPLAY_KEY_HEX=$SYN_KEY_HEX REPLAY_PACK_LOCAL=$W/syn.sealed REPLAY_PACK_SHA256=$SYN_PACK_SHA J_DIR=$B S3_ON=0
+    eval "$(m_extract_funcs)"
+    m_init_tmpfs
+    m_fetch_and_open
+    [ -n "$M_SALT_FILE" ] && [ -s "$M_SALT_FILE" ]
+    [ "$(stat -c %a "$M_SALT_FILE")" = 600 ]
+    salt_val=$(tr -d '[:space:]' < "$M_SALT_FILE")
+    [[ "$salt_val" =~ ^[0-9a-f]{64}$ ]]
+    expected_salt=$(node -e 'const c=require("node:crypto");process.stdout.write(c.createHmac("sha256",Buffer.from(process.argv[1],"hex")).update("parity-salt").digest("hex"));' "$SYN_KEY_HEX")
+    [ "$salt_val" = "$expected_salt" ]
+    salt_path=$M_SALT_FILE
+    m_clean
+    [ ! -e "$salt_path" ]
+  ) > "$W/m5h.log" 2>&1; then
+    ok "M5h: parity salt derived via HMAC-SHA256(packKey, 'parity-salt') mode 0600 and shredded by m_clean"
+  else
+    fail "M5h: parity salt test failed ($(cat "$W/m5h.log"))"
+  fi
 fi
 
 printf 'run-j.test.sh: %d passed, %d failed\n' "$pass" "$fail"

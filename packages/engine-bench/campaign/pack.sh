@@ -43,6 +43,7 @@ S3_REGION=${S3_REGION:-fr-par}
 # pas au bucket. Le chemin est inscrit dans secret-scan.json.
 QUARANTINE=${BENCH_QUARANTINE:-$(dirname -- "${BENCH_OUT:-/srv/bench/out}")/quarantine}
 ROLE=${VM_ROLE:-}
+SLOT=${VM_SLOT:-}
 MARKER=DONE
 PUSH=1
 REASON=${REASON:-}
@@ -56,6 +57,7 @@ die() { log "FAIL: $*"; exit 1; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --role) ROLE=${2:?}; shift 2 ;;
+    --slot) SLOT=${2:?}; shift 2 ;;
     --partial) MARKER=PARTIAL; shift ;;
     --no-push) PUSH=0; shift ;;
     --push) PUSH=1; shift ;;
@@ -70,12 +72,16 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$ROLE" ] || die "--role a|b est obligatoire"
+if [ -n "$SLOT" ]; then
+  [[ "$SLOT" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "--slot invalide : $SLOT"
+fi
+RESULT_SUB=${SLOT:-$ROLE}
 [ -d "$OUT" ] || die "sorties absentes : $OUT"
 
 PACK=$OUT/pack
 mkdir -p "$PACK"
 HOST=$(hostname -s 2>/dev/null || echo vm)
-RUN_ID=${RUN_ID:-${ROLE}-${HOST}-$(date -u +%Y%m%dT%H%M%SZ)}
+RUN_ID=${RUN_ID:-${RESULT_SUB}-${HOST}-$(date -u +%Y%m%dT%H%M%SZ)}
 ARCHIVE=$PACK/$RUN_ID.tar.zst
 
 # W1-16 : le journal cloud-init n'était jamais emballé, donc un PARTIAL
@@ -243,12 +249,12 @@ SECRET_SCAN=null
 if [ "$MARKER" = "DONE" ] && [ "$SECRET_SCAN" = "null" ]; then EVIDENCE_COMPLETE=true; else EVIDENCE_COMPLETE=false; fi
 
 jq -n \
-  --arg marker "$MARKER" --arg role "$ROLE" --arg runId "$RUN_ID" \
+  --arg marker "$MARKER" --arg role "$ROLE" --arg slot "$RESULT_SUB" --arg runId "$RUN_ID" \
   --arg at "$(date -u +%FT%TZ)" --arg host "$HOST" --arg reason "$REASON" \
   --arg archive "$(basename "$ARCHIVE")" --arg sha256 "$SHA" --argjson bytes "$BYTES" \
   --arg lastPhase "$LAST_PHASE" --argjson phases "$PHASES" --argjson samplerLines "$SAMPLER_LINES" \
   --argjson caps "$CAPS" --argjson secretScan "$SECRET_SCAN" --argjson complete "$EVIDENCE_COMPLETE" \
-  '{marker:$marker, role:$role, runId:$runId, at:$at, host:$host, reason:$reason,
+  '{marker:$marker, role:$role, slot:$slot, runId:$runId, at:$at, host:$host, reason:$reason,
     evidence_complete:$complete,
     archive:{file:$archive, sha256:$sha256, bytes:$bytes},
     phases:{recorded:$phases, last:$lastPhase}, samplerLines:$samplerLines, caps:$caps,
@@ -270,7 +276,7 @@ fi
 [ -n "${BENCH_S3_BUCKET:-}" ] || die "BENCH_S3_BUCKET absent : impossible de pousser (B13)"
 S5=$(command -v s5cmd || true)
 [ -n "$S5" ] || die "s5cmd absent du PATH"
-DEST="s3://$BENCH_S3_BUCKET/$S3_PREFIX/results/$ROLE"
+DEST="s3://$BENCH_S3_BUCKET/$S3_PREFIX/results/$RESULT_SUB"
 
 s5_push() {
   # W1-09 : trois tentatives avec attente croissante ; s5cmd a ses propres

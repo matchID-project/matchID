@@ -438,13 +438,6 @@ preflight() {
   [ -n "$tsx" ] || missing="$missing tsx"
   [ -z "$missing" ] || die "outils manquants :$missing"
   [ -s "$MAPPING" ] || die "mapping absent : $MAPPING"
-  [ -s "$CORPUS_ZST" ] || die "corpus absent : $CORPUS_ZST"
-  [ -s "$SURCH_REPO/scripts/bench/deces-backend-load.ts" ] || die "rejeu de charge absent du bundle"
-  [ -f "$SURCH_REPO/scripts/matchid/gen-deces-backend-load.ts" ] || die "générateur de corpus de charge absent"
-  [ -x "$ORACLE" ] || die "oracle absent ou non exécutable : $ORACLE"
-  [ -s "$ENGINE_BENCH/stack.sh" ] || die "stack.sh absent : $ENGINE_BENCH/stack.sh"
-  [ -x "$B/bulk.mjs" ] || [ -s "$B/bulk.mjs" ] || die "bulk.mjs absent du bundle"
-  [ -s "$B/temoins-28M.mjs" ] || die "temoins-28M.mjs absent"
   local is_run_m=0 env_variant=${RUN_J_VARIANT:-} manifest_is_m=0 manifest_baseline_tag=
   if [ -s "$IN/manifest.json" ]; then
     jq -e 'type == "object"' "$IN/manifest.json" >/dev/null 2>&1 \
@@ -463,6 +456,15 @@ preflight() {
   elif [ "$env_variant" = m ]; then
     die "RUN_J_VARIANT=m exige $IN/manifest.json pour vérifier la variante"
   fi
+  if [ "$is_run_m" != 1 ] || [ "${VM_NEEDS_CORPUS_ZST:-1}" = 1 ]; then
+    [ -s "$CORPUS_ZST" ] || die "corpus absent : $CORPUS_ZST"
+  fi
+  [ -s "$SURCH_REPO/scripts/bench/deces-backend-load.ts" ] || die "rejeu de charge absent du bundle"
+  [ -f "$SURCH_REPO/scripts/matchid/gen-deces-backend-load.ts" ] || die "générateur de corpus de charge absent"
+  [ -x "$ORACLE" ] || die "oracle absent ou non exécutable : $ORACLE"
+  [ -s "$ENGINE_BENCH/stack.sh" ] || die "stack.sh absent : $ENGINE_BENCH/stack.sh"
+  [ -x "$B/bulk.mjs" ] || [ -s "$B/bulk.mjs" ] || die "bulk.mjs absent du bundle"
+  [ -s "$B/temoins-28M.mjs" ] || die "temoins-28M.mjs absent"
   if [ "$is_run_m" != 1 ]; then
     local ref manquant=0
     for ref in wikidata.json communes.json disposable-mail.txt userDB.json; do
@@ -470,22 +472,46 @@ preflight() {
     done
     [ "$manquant" = "0" ] || die "référentiels incomplets : les piles backend répondraient 500 sur toute recherche"
   fi
-  docker image inspect "$ES_IMAGE" >/dev/null 2>&1 || die "image ES absente : $ES_IMAGE"
-  docker image inspect "$SURCH_IMAGE" >/dev/null 2>&1 || die "image surch absente : $SURCH_IMAGE"
   if [ "$is_run_m" = 1 ]; then
     local baseline_img=${SURCH_BASELINE_IMAGE:-$manifest_baseline_tag}
     if [ -n "${SURCH_BASELINE_IMAGE:-}" ] && [ "$SURCH_BASELINE_IMAGE" != "$manifest_baseline_tag" ]; then
       die "SURCH_BASELINE_IMAGE ($SURCH_BASELINE_IMAGE) ≠ manifeste runM.baselineTag ($manifest_baseline_tag)"
     fi
-    docker image inspect "$baseline_img" >/dev/null 2>&1 \
-      || die "image surch baseline absente : $baseline_img"
+    local eng_sel=${M_ENGINE:-${VM_ENGINE_FILTER:-all}}
+    case "$eng_sel" in
+      es)
+        docker image inspect "$ES_IMAGE" >/dev/null 2>&1 || die "image ES absente : $ES_IMAGE"
+        ;;
+      surch-candidate|candidate)
+        docker image inspect "$SURCH_IMAGE" >/dev/null 2>&1 || die "image surch absente : $SURCH_IMAGE"
+        docker image inspect "$CHOWN_IMAGE" >/dev/null 2>&1 || die "image utilitaire absente : $CHOWN_IMAGE (elle doit venir du bundle, rôle $ROLE_TAG)"
+        ;;
+      surch-baseline|baseline)
+        docker image inspect "$baseline_img" >/dev/null 2>&1 || die "image surch baseline absente : $baseline_img"
+        docker image inspect "$CHOWN_IMAGE" >/dev/null 2>&1 || die "image utilitaire absente : $CHOWN_IMAGE (elle doit venir du bundle, rôle $ROLE_TAG)"
+        ;;
+      ''|all)
+        docker image inspect "$ES_IMAGE" >/dev/null 2>&1 || die "image ES absente : $ES_IMAGE"
+        docker image inspect "$SURCH_IMAGE" >/dev/null 2>&1 || die "image surch absente : $SURCH_IMAGE"
+        docker image inspect "$baseline_img" >/dev/null 2>&1 || die "image surch baseline absente : $baseline_img"
+        docker image inspect "$CHOWN_IMAGE" >/dev/null 2>&1 || die "image utilitaire absente : $CHOWN_IMAGE (elle doit venir du bundle, rôle $ROLE_TAG)"
+        ;;
+      *)
+        docker image inspect "$ES_IMAGE" >/dev/null 2>&1 || die "image ES absente : $ES_IMAGE"
+        docker image inspect "$SURCH_IMAGE" >/dev/null 2>&1 || die "image surch absente : $SURCH_IMAGE"
+        docker image inspect "$baseline_img" >/dev/null 2>&1 || die "image surch baseline absente : $baseline_img"
+        docker image inspect "$CHOWN_IMAGE" >/dev/null 2>&1 || die "image utilitaire absente : $CHOWN_IMAGE (elle doit venir du bundle, rôle $ROLE_TAG)"
+        ;;
+    esac
   else
+    docker image inspect "$ES_IMAGE" >/dev/null 2>&1 || die "image ES absente : $ES_IMAGE"
+    docker image inspect "$SURCH_IMAGE" >/dev/null 2>&1 || die "image surch absente : $SURCH_IMAGE"
     docker image inspect "$BACKEND_IMAGE" >/dev/null 2>&1 || die "image backend absente : $BACKEND_IMAGE"
+    # analysis-b : sur B', `alpine:3` (rôle « a » seul dans le manifeste 17) n'était
+    # pas chargée et `docker run` l'a tirée de Docker Hub. L'image utilitaire vient
+    # du bundle, jamais du réseau : absente = arrêt nommé (et `--pull=never` plus bas).
+    docker image inspect "$CHOWN_IMAGE" >/dev/null 2>&1 || die "image utilitaire absente : $CHOWN_IMAGE (elle doit venir du bundle, rôle $ROLE_TAG)"
   fi
-  # analysis-b : sur B', `alpine:3` (rôle « a » seul dans le manifeste 17) n'était
-  # pas chargée et `docker run` l'a tirée de Docker Hub. L'image utilitaire vient
-  # du bundle, jamais du réseau : absente = arrêt nommé (et `--pull=never` plus bas).
-  docker image inspect "$CHOWN_IMAGE" >/dev/null 2>&1 || die "image utilitaire absente : $CHOWN_IMAGE (elle doit venir du bundle, rôle $ROLE_TAG)"
   docker compose version >/dev/null 2>&1 || die "plugin docker compose absent"
   # Rien d'une autre session ne doit tourner : deux moteurs mesurés par deux
   # clients, ou deux piles externes du même côté, fausseraient tout.
@@ -550,10 +576,15 @@ es_docker_run() {
   local mem=$1 heap=$2
   shift 2
   local -a limits=(--cpuset-cpus "$CPUSET_ES")
+  local -a extra_mounts=()
   if [ "$#" -gt 0 ]; then limits=("$@"); fi
+  if [ -n "${ES_CONFIG_VOLUME:-}" ]; then
+    extra_mounts+=(-v "$ES_CONFIG_VOLUME:/usr/share/elasticsearch/config")
+  fi
   run docker rm -f "$ES_NAME" >/dev/null 2>&1 || true
   run docker run -d --name "$ES_NAME" --network "$NET" \
     "${limits[@]}" --memory "$mem" --memory-swap "$mem" \
+    "${extra_mounts[@]}" \
     -v "$ES_VOLUME:/usr/share/elasticsearch/data" \
     -e cluster.name=campaign-v1-b -e discovery.type=single-node \
     -e xpack.security.enabled=false -e xpack.ml.enabled=false \
@@ -1218,8 +1249,176 @@ oracle_run() {
 
 # ---- S3 : snapshot et restauration -----------------------------------------
 s3_repo_body() {
-  jq -nc --arg b "$S3_BUCKET" --arg e "$S3_ENDPOINT" --arg r "$S3_REGION" --arg p "$S3_SNAP_PATH" --argjson ro "$1" \
+  local ro=$1 path=${2:-$S3_SNAP_PATH}
+  jq -nc --arg b "$S3_BUCKET" --arg e "$S3_ENDPOINT" --arg r "$S3_REGION" --arg p "$path" --argjson ro "$ro" \
     '{type:"s3",settings:{bucket:$b,endpoint:$e,region:$r,base_path:$p,readonly:$ro}}'
+}
+
+# ES 8.6.1 built-in repository-s3 config (matches deploy/k8s/overlays/prod/elasticsearch.prod.yaml
+# and packages/deces-infra/Makefile:51-160).
+es_s3_repo_body() {
+  local ro=$1 path=${2:-$S3_SNAP_PATH}
+  local proto=https ep=${S3_ENDPOINT}
+  case "$ep" in
+    http://*) proto=http; ep=${ep#http://} ;;
+    https://*) proto=https; ep=${ep#https://} ;;
+  esac
+  ep=${ep%%/*}
+  jq -nc --arg b "$S3_BUCKET" --arg e "$ep" --arg proto "$proto" --arg r "$S3_REGION" --arg p "$path" --argjson ro "$ro" \
+    '{type:"s3",settings:{bucket:$b,client:"default",region:$r,endpoint:$e,base_path:$p,path_style_access:true,protocol:$proto,readonly:$ro}}'
+}
+
+es_prepare_s3_keystore() {
+  local vol=${1:-${ES_CONFIG_VOLUME:-${ES_NAME}-config}}
+  local envfile=${S3_ENV_FILE:-/etc/bench/s3.env}
+  local tmp_env=$RUN/.es-s3-creds.env
+  if [ "$DRY" = "1" ]; then
+    log "DRY es_prepare_s3_keystore: volume=$vol (fresh elasticsearch.keystore + s3.client.default.{access_key,secret_key} via --stdin --force)"
+    return 0
+  fi
+  [ -s "$envfile" ] || die "es_prepare_s3_keystore: S3 env file absent: $envfile"
+  ( umask 077
+    # shellcheck disable=SC1090
+    . "$envfile"
+    [ -n "${BENCH_S3_ACCESS_KEY:-}" ] && [ -n "${BENCH_S3_SECRET_KEY:-}" ] \
+      || exit 1
+    printf 'STORAGE_ACCESS_KEY=%s\nSTORAGE_SECRET_KEY=%s\n' \
+      "$BENCH_S3_ACCESS_KEY" "$BENCH_S3_SECRET_KEY" > "$tmp_env"
+  ) || die "es_prepare_s3_keystore: S3 credentials absent from $envfile"
+  chmod 600 "$tmp_env"
+  run docker volume create "$vol" >/dev/null
+  local rc=0
+  timeout 120 docker run --rm --pull=never --user 0:0 \
+    --env-file "$tmp_env" \
+    -v "$vol:/elastic-config" \
+    --entrypoint sh "$ES_IMAGE" -c '
+      set -eu
+      cp -R /usr/share/elasticsearch/config/. /elastic-config/
+      rm -f /elastic-config/elasticsearch.keystore
+      ES_PATH_CONF=/elastic-config bin/elasticsearch-keystore create
+      printf "%s\n" "$STORAGE_ACCESS_KEY" | ES_PATH_CONF=/elastic-config bin/elasticsearch-keystore add --stdin --force s3.client.default.access_key
+      printf "%s\n" "$STORAGE_SECRET_KEY" | ES_PATH_CONF=/elastic-config bin/elasticsearch-keystore add --stdin --force s3.client.default.secret_key
+      chown -R 1000:0 /elastic-config
+      chmod 660 /elastic-config/elasticsearch.keystore
+    ' >/dev/null || rc=$?
+  rm -f -- "$tmp_env"
+  [ "$rc" -eq 0 ] || die "es_prepare_s3_keystore failed (rc=$rc)"
+  ES_CONFIG_VOLUME=$vol
+  log "ES S3 keystore prepared in volume $vol (keys injected via stdin, env file removed)"
+}
+
+es_cleanup_s3_keystore() {
+  local vol=${1:-${ES_CONFIG_VOLUME:-}}
+  if [ -n "$vol" ] && [ "$DRY" != "1" ]; then
+    docker volume rm -f "$vol" >/dev/null 2>&1 || true
+    [ "$vol" = "${ES_CONFIG_VOLUME:-}" ] && ES_CONFIG_VOLUME=
+  fi
+}
+
+snapshot_es() {
+  local repo=${ES_SNAP_REPO:-campaigndepot}
+  local snap=${1:-$SNAP_NAME}
+  local path=${2:-$S3_SNAP_PATH}
+  phase es-snapshot
+  if [ "$DRY" = "1" ]; then log "DRY snapshot ES vers s3://…/$path (repo=$repo, snap=$snap)"; return 0; fi
+  [ "$S3_ON" = "1" ] || { log "snapshot ES sauté : S3 désactivé"; return 0; }
+  printf '%s' "$(es_s3_repo_body false "$path")" > "$RUN/.es-s3repo.json"
+  local reg_ok=0 try
+  for try in $(seq 1 15); do
+    if timeout 60 curl -fsS -XPUT "$ES_URL/_snapshot/$repo" -H 'content-type: application/json' \
+        --data-binary @"$RUN/.es-s3repo.json" | grep -q '"acknowledged":true'; then
+      reg_ok=1; break
+    fi
+    sleep 2
+  done
+  rm -f "$RUN/.es-s3repo.json"
+  [ "$reg_ok" = 1 ] || die "ES : dépôt de snapshot refusé ($repo)"
+  # Freeze index as in deces-infra/Makefile elasticsearch-freeze
+  timeout 60 curl -fsS -XPUT "$ES_URL/$INDEX/_settings" -H 'content-type: application/json' \
+    -d '{"index":{"blocks.write":true}}' | grep -q '"acknowledged":true' \
+    || die "ES : freeze de l'index $INDEX en échec"
+  local del_status
+  del_status=$(timeout 60 curl -s -o /dev/null -w '%{http_code}' -XDELETE "$ES_URL/_snapshot/$repo/$snap" || echo 000)
+  if [ "$del_status" != "200" ] && [ "$del_status" != "404" ]; then
+    die "ES : suppression de l'ancien snapshot $snap en échec (HTTP $del_status)"
+  fi
+  local t0 t1 deadline state body
+  t0=$(now_ms)
+  timeout 120 curl -fsS -XPUT "$ES_URL/_snapshot/$repo/$snap" -H 'content-type: application/json' \
+    -d "{\"indices\":\"$INDEX\",\"ignore_unavailable\":true,\"include_global_state\":false}" \
+    | grep -q '"accepted":true' || die "ES : création du snapshot $snap refusée"
+  deadline=$(( $(date -u +%s) + T_SNAP ))
+  while :; do
+    body=$(timeout 60 curl -fsS "$ES_URL/_snapshot/$repo/$snap" 2>/dev/null || echo '{}')
+    state=$(jq -r '.snapshots[0].state // empty' <<< "$body" 2>/dev/null || echo "")
+    if [ "$state" = "SUCCESS" ]; then
+      printf '%s\n' "$body" > "$OUT/snapshot.json"
+      break
+    fi
+    case "$state" in
+      FAILED|PARTIAL|INCOMPATIBLE) die "ES : snapshot $snap terminé en $state" ;;
+    esac
+    if [ "$(date -u +%s)" -ge "$deadline" ]; then
+      die "ES : snapshot $snap timeout après ${T_SNAP}s (state=${state:-unknown})"
+    fi
+    sleep 2
+  done
+  t1=$(now_ms)
+  local bytes
+  bytes=$(jq '[.snapshots[].stats.total.size_in_bytes // 0] | add // 0' "$OUT/snapshot.json" 2>/dev/null || echo 0)
+  jq -nc --argjson ms "$(( t1 - t0 ))" --argjson bytes "${bytes:-0}" --arg index "$INDEX" \
+    --arg name "$snap" --arg base "$path" --arg repo "$repo" \
+    '{engine:"es", repo:$repo, index:$index, snapshot:$name, base_path:$base, bytes:$bytes,
+      wall_s:((($ms / 1000) * 10 | round) / 10), snapshot_ms:$ms}' \
+    > "$OUT/snapshot-timing.json"
+  log "snapshot ES : $(( (t1 - t0) / 1000 ))s, ${bytes:-?} octets"
+}
+
+restore_es() {
+  local repo=${ES_SNAP_REPO:-campaigndepot}
+  local snap=${1:-$SNAP_NAME}
+  local path=${2:-$S3_SNAP_PATH}
+  phase es-restore
+  if [ "$DRY" = "1" ]; then log "DRY restauration ES depuis s3://…/$path (repo=$repo, snap=$snap)"; return 0; fi
+  [ "$S3_ON" = "1" ] || die "restauration ES impossible : S3 désactivé"
+  printf '%s' "$(es_s3_repo_body true "$path")" > "$RUN/.es-s3repo.json"
+  local reg_ok=0 try
+  for try in $(seq 1 15); do
+    if timeout 60 curl -fsS -XPUT "$ES_URL/_snapshot/$repo" -H 'content-type: application/json' \
+        --data-binary @"$RUN/.es-s3repo.json" | grep -q '"acknowledged":true'; then
+      reg_ok=1; break
+    fi
+    sleep 2
+  done
+  rm -f "$RUN/.es-s3repo.json"
+  [ "$reg_ok" = 1 ] || die "ES : dépôt de snapshot (lecture) refusé ($repo)"
+  local del_status
+  del_status=$(timeout 60 curl -s -o /dev/null -w '%{http_code}' -XDELETE "$ES_URL/$INDEX" || echo 000)
+  if [ "$del_status" != "200" ] && [ "$del_status" != "404" ]; then
+    log "ES : DELETE /$INDEX HTTP $del_status (poursuite)"
+  fi
+  local r0 t_restore probe_start first_ms t_total count
+  r0=$(now_ms)
+  timeout "$T_RESTORE" curl -fsS -XPOST "$ES_URL/_snapshot/$repo/$snap/_restore?wait_for_completion=true" \
+    -H 'content-type: application/json' \
+    -d "{\"indices\":\"$INDEX\",\"ignore_unavailable\":true,\"include_global_state\":false}" \
+    > "$OUT/restore.json" || die "ES : restauration de $snap en échec"
+  t_restore=$(( $(now_ms) - r0 ))
+  timeout 120 curl -fsS "$ES_URL/_cluster/health/$INDEX?wait_for_status=yellow&timeout=60s" >/dev/null || true
+  probe_start=$(now_ms)
+  timeout 600 curl -fsS -XPOST "$ES_URL/$INDEX/_search" -H 'content-type: application/json' \
+    -d '{"query":{"match":{"NOM":"MARTIN"}},"size":1}' > /dev/null || die "ES : première requête sur l'index restauré en échec"
+  first_ms=$(( $(now_ms) - probe_start ))
+  t_total=$(( t_restore + first_ms ))
+  count=$(count_of "$ES_URL" "$INDEX")
+  jq -nc --arg index "$INDEX" --arg count "$count" --argjson expected "$EXPECT_COUNT" \
+    --argjson wall_ms "$t_restore" --argjson first_ms "$first_ms" --argjson total_ms "$t_total" \
+    '{schema:"bench.restore.v1", engine:"es", index:$index, count:($count|tonumber?), expected:$expected,
+      wall_s:((($wall_ms/1000)*10|round)/10), first_query_ms:$first_ms, total_s:((($total_ms/1000)*10|round)/10)}' \
+    > "$OUT/restore-timing.json"
+  jq -nc --arg engine "es" --arg when restore --arg count "$count" --argjson expected "$EXPECT_COUNT" \
+    '{engine:$engine, when:$when, count:($count|tonumber?), expected:$expected}' >> "$OUT/counts.jsonl"
+  log "restauration ES : $(( t_restore / 1000 ))s, _count=$count, première requête à $(( first_ms / 1000 ))s"
 }
 
 snapshot_surch() {
@@ -1666,7 +1865,8 @@ finalize() {
     marker=PARTIAL
     PACK_RC=1
   fi
-  local run_id="${ROLE_TAG:-b}-$(hostname -s 2>/dev/null || echo vm)-$(date -u +%Y%m%dT%H%M%SZ)"
+  local result_sub=${VM_SLOT:-${ROLE_TAG:-b}}
+  local run_id="${result_sub}-$(hostname -s 2>/dev/null || echo vm)-$(date -u +%Y%m%dT%H%M%SZ)"
   local pack=$OUT/pack
   local archive=$pack/$run_id.tar.zst
   mkdir -p "$pack"
@@ -1686,17 +1886,17 @@ finalize() {
     log "archive : $bytes octets, sha256 $sha"
     local reason=${REASON:-"run completed"}
     [ "$marker" = PARTIAL ] && [ -z "${REASON:-}" ] && reason="stopped before completion (deadline, missing file or stop.sh)"
-    jq -n --arg marker "$marker" --arg role "${ROLE_TAG:-b}" --arg runId "$run_id" --arg at "$(date -u +%FT%TZ)" \
+    jq -n --arg marker "$marker" --arg role "${ROLE_TAG:-b}" --arg slot "$result_sub" --arg runId "$run_id" --arg at "$(date -u +%FT%TZ)" \
       --arg host "$(hostname -s 2>/dev/null || echo vm)" --arg reason "$reason" \
       --arg archive "$(basename "$archive")" --arg sha256 "$sha" --argjson bytes "$bytes" \
       --arg lastPhase "$(tr -d '\r\n' < "$OUT/phase" 2>/dev/null || echo unknown)" \
       --argjson missing "${manquants:-0}" --arg scale "${SCALE_LABEL:-auto}" --argjson expectCount "$EXPECT_COUNT" \
-      '{marker:$marker, role:$role, runId:$runId, at:$at, host:$host, reason:$reason,
+      '{marker:$marker, role:$role, slot:$slot, runId:$runId, at:$at, host:$host, reason:$reason,
         archive:{file:$archive, sha256:$sha256, bytes:$bytes}, lastPhase:$lastPhase,
         expectedFiles:{missing:$missing}, scale:$scale, expectCount:$expectCount}' \
       > "$pack/$marker.json"
     if [ "$PUSH" = "1" ] && [ "$S3_ON" = "1" ]; then
-      local s5 dest="s3://$S3_BUCKET/$S3_PREFIX/results/${ROLE_TAG:-b}"
+      local s5 dest="s3://$S3_BUCKET/$S3_PREFIX/results/$result_sub"
       s5=$(command -v s5cmd || true)
       [ -n "$s5" ] || die "s5cmd absent du PATH : impossible de pousser"
       timeout 1800 "$s5" --endpoint-url "$S3_ENDPOINT" cp "$archive" "$dest/$(basename "$archive")" >/dev/null \

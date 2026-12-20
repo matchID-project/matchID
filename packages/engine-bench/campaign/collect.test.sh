@@ -380,6 +380,185 @@ grep -q 'ls s3://bucket-de-test/campaign-v1/results/b/' "$S5LOG" && ok "VM B : p
 grep -q '^| server | `bench-engine-2026-12-c`' "$W/cas9/results/c/destroy-order-c.md" 2>/dev/null \
   && ok "ordre NONE de la VM C : serveur bench-engine-2026-12-c" || fail "ordre C : $(grep server "$W/cas9/results/c/destroy-order-c.md" 2>/dev/null)"
 
+# ---- cas 10 : Run M Fleet (lot 6) — collect.sh --slot + supervise-m.sh multi-slot e2e ----
+log "cas 10 : collect.sh --slot et supervise-m.sh (stage 0 merge, stage 1 SSH key push, READY->GO, late replica fallback, ABORT, batched destroy order)"
+
+make_slot_done() {
+  local root=$1 slot=$2 marker=${3:-DONE} host=${4:-bench-engine-2026-12-$2} extra_file=${5:-} extra_body=${6:-}
+  local sdir="$W/mk-$slot-$$" rdir="$root/results/$slot"
+  mkdir -p "$sdir" "$rdir"
+  printf 'ok\n' > "$sdir/versions.txt"
+  if [ -n "$extra_file" ]; then printf '%s\n' "$extra_body" > "$sdir/$extra_file"; fi
+  local arc="run-$slot.tar.zst"
+  tar --zstd -cf "$rdir/$arc" -C "$sdir" .
+  (cd "$rdir" && sha256sum "$arc" > "$arc.sha256")
+  local sha bytes
+  sha=$(awk '{print $1}' "$rdir/$arc.sha256")
+  bytes=$(stat -c %s "$rdir/$arc")
+  jq -nc --arg m "$marker" --arg s "$slot" --arg f "$arc" --arg sha "$sha" --argjson b "$bytes" --arg h "$host" \
+    '{marker:$m, role:"j", slot:$s, runId:("run-"+$s), at:"2026-12-20T12:00:00Z", host:$h, reason:"ok", evidence_complete:($m=="DONE"), archive:{file:$f, sha256:$sha, bytes:$b}}' \
+    > "$rdir/$marker.json"
+  rm -rf "$sdir"
+}
+
+# 10a. collect.sh --slot collects m-build-es with PRO2-L / 150 GB destroy order
+FS10="$W/fake-s3-fleet"
+make_slot_done "$FS10" m-build-es DONE
+if RETRY_BASE_S=0 bash "$B/collect.sh" j --slot m-build-es --source "local:$FS10" --once \
+   --since "2026-12-20T11:00:00Z" --expect-host "bench-engine-2026-12-m-build-es" --out "$W/c10a" > "$W/c10a.log" 2>&1 \
+   && grep -q 'bench-engine-2026-12-m-build-es' "$W/c10a/m-build-es/destroy-order-m-build-es.md" \
+   && grep -q 'PRO2-L' "$W/c10a/m-build-es/destroy-order-m-build-es.md" \
+   && grep -q '150 GB sbs_5k' "$W/c10a/m-build-es/destroy-order-m-build-es.md"; then
+  ok "cas 10a : collect.sh --slot m-build-es collecte et écrit PRO2-L / 150 GB"
+else
+  fail "cas 10a : collect.sh --slot m-build-es ($(cat "$W/c10a.log"))"
+fi
+
+# 10b. supervise-m.sh Stage 0 merges 3 builder snap-manifest parts + batched destroy order
+mkdir -p "$FS10/snap/parts"
+for spec in "m-build-es|es|m-es" "m-build-cand|surch-candidate|m-surch-30c85e8" "m-build-base|surch-baseline|m-surch-6f21b85"; do
+  IFS='|' read -r slot eng sub <<< "$spec"
+  [ "$slot" != m-build-es ] && make_slot_done "$FS10" "$slot" DONE
+  jq -nc --arg s "$slot" --arg e "$eng" --arg sub "$sub" \
+    '{schema:"campaign-v1/snap-manifest-part", slot:$s, engine:$e, snap_subdir:$sub, snap_name:("snap-"+$sub), base_path:("snap/"+$sub), image:"img", docs:10000, bytes:1234, snapshot_wall_s:1.2, ok:true, indexing:{engine:$e, docs:10000, wall_s:2.0, docs_per_s:5000}}' \
+    > "$FS10/snap/parts/$slot.json"
+done
+if bash "$B/supervise-m.sh" --stage=0 --source "local:$FS10" --out "$W/sup0" \
+   --since "2026-12-20T11:00:00Z" --poll-s=0 --max-wait-s=15 > "$W/sup0.log" 2>&1 \
+   && jq -e '.schema == "campaign-v1/snap-manifest" and (.builders | length == 3) and (.indexing | length == 3)' "$FS10/snap/snap-manifest.json" >/dev/null \
+   && grep -q 'bench-engine-2026-12-m-build-es' "$W/sup0/destroy-order-m-fleet.md" \
+   && grep -q 'bench-engine-2026-12-m-build-cand' "$W/sup0/destroy-order-m-fleet.md" \
+   && grep -q 'bench-engine-2026-12-m-build-base' "$W/sup0/destroy-order-m-fleet.md"; then
+  ok "cas 10b : supervise-m.sh stage 0 fusionne snap-manifest.json et écrit l'ordre groupé"
+else
+  fail "cas 10b : supervise-m.sh stage 0 ($(cat "$W/sup0.log"))"
+fi
+
+# 10c. supervise-m.sh Stage 1: parallel SSH key push via stdin + atomic rename + READY->GO + local report + batched destroy order
+FS10C="$W/fake-s3-s1"
+mkdir -p "$FS10C/results" "$FS10C/sync" "$W/drops" "$W/sup1"
+KEY10="$W/test-replay.key"
+printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n' > "$KEY10"
+chmod 600 "$KEY10"
+HOSTS10="$W/hosts.json"
+jq -nc '{
+  "m-es":{"ip":"10.0.0.1","user":"ubuntu","host":"bench-engine-2026-12-m-es"},
+  "m-cand-a":{"ip":"10.0.0.2","user":"ubuntu","host":"bench-engine-2026-12-m-cand-a"},
+  "m-cand-b":{"ip":"10.0.0.3","user":"ubuntu","host":"bench-engine-2026-12-m-cand-b"},
+  "m-base":{"ip":"10.0.0.4","user":"ubuntu","host":"bench-engine-2026-12-m-base"},
+  "m-g1":{"ip":"10.0.0.5","user":"ubuntu","host":"bench-engine-2026-12-m-g1"}
+}' > "$HOSTS10"
+for s in m-es m-cand-a m-cand-b m-base m-g1; do
+  mkdir -p -m 700 "$W/drops/replay-drop.$s"
+done
+# Fake SSH: checks key is NOT in argv, returns REPLAY_KEY_WAITING on journalctl call, receives stdin on drop call.
+FAKE_SSH="$W/fake-ssh.sh"
+cat > "$FAKE_SSH" <<EOF
+#!/usr/bin/env bash
+set -eu
+for a in "\$@"; do
+  case "\$a" in *0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef*) echo "KEY IN ARGV" >&2; exit 99 ;; esac
+done
+target="" cmd=""
+for a in "\$@"; do cmd="\$a"; done
+for a in "\$@"; do case "\$a" in ubuntu@*) target="\$a" ;; esac; done
+case "\$target" in
+  ubuntu@10.0.0.1) s=m-es ;; ubuntu@10.0.0.2) s=m-cand-a ;; ubuntu@10.0.0.3) s=m-cand-b ;;
+  ubuntu@10.0.0.4) s=m-base ;; ubuntu@10.0.0.5) s=m-g1 ;; *) exit 2 ;;
+esac
+case "\$cmd" in
+  journalctl*) printf 'REPLAY_KEY_WAITING path=%s/replay-drop.%s\n' "$W/drops" "\$s" ;;
+  *) bash -c "\$cmd" ;;
+esac
+EOF
+chmod +x "$FAKE_SSH"
+FAKE_REP="$W/fake-report.sh"
+cat > "$FAKE_REP" <<EOF
+#!/usr/bin/env bash
+set -eu
+out_json="" out_md=""
+while [ \$# -gt 0 ]; do
+  case "\$1" in --out-json) out_json=\$2; shift 2 ;; --out-md) out_md=\$2; shift 2 ;; *) shift ;; esac
+done
+printf '{"ok":true,"args":true}\n' > "\$out_json"
+printf '# Report\n' > "\$out_md"
+EOF
+chmod +x "$FAKE_REP"
+
+for s in m-es m-cand-a m-cand-b m-base; do
+  mkdir -p "$FS10C/results/$s"
+  jq -nc --arg s "$s" '{marker:"READY", slot:$s}' > "$FS10C/results/$s/READY.json"
+  make_slot_done "$FS10C" "$s" DONE "bench-engine-2026-12-$s" "per-req-hashes.ndjson" '{"seq":1,"status":200}'
+done
+make_slot_done "$FS10C" m-g1 DONE
+
+if SUPERVISE_ALLOW_DROP_PREFIX="$W/drops" SUPERVISE_SSH_CMD="$FAKE_SSH" SUPERVISE_REPORT_CMD="$FAKE_REP" \
+   bash "$B/supervise-m.sh" --stage=1 --source "local:$FS10C" --out "$W/sup1" \
+   --hosts-file "$HOSTS10" --key-file "$KEY10" \
+   --since "2026-12-20T11:00:00Z" --poll-s=0 --go-lead-s=0 --max-wait-s=15 > "$W/sup1.log" 2>&1 \
+   && [ -s "$FS10C/sync/GO.json" ] \
+   && jq -e '(.slots | length == 4) and .marker == "GO"' "$FS10C/sync/GO.json" >/dev/null \
+   && [ -s "$W/sup1/summary.json" ] && [ -s "$W/sup1/summary.md" ] \
+   && [ -s "$W/sup1/destroy-order-m-fleet.md" ] \
+   && ! grep -q '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' "$W/sup1.log"; then
+  keys_ok=1
+  for s in m-es m-cand-a m-cand-b m-base m-g1; do
+    [ "$(stat -c %a "$W/drops/replay-drop.$s/replay.key" 2>/dev/null)" = 600 ] || keys_ok=0
+    [ "$(tr -d '[:space:]' < "$W/drops/replay-drop.$s/replay.key" 2>/dev/null)" = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" ] || keys_ok=0
+  done
+  [ "$keys_ok" = 1 ] \
+    && ok "cas 10c : supervise-m.sh stage 1 SSH stdin push (0600, no argv/log leak), READY->GO, report et ordre groupé" \
+    || fail "cas 10c : key files missing or wrong mode"
+else
+  fail "cas 10c : supervise-m.sh stage 1 ($(cat "$W/sup1.log"))"
+fi
+
+# 10d. supervise-m.sh late replica fallback (only m-cand-b missing -> GO released for 3 sync VMs)
+FS10D="$W/fake-s3-fallback"
+mkdir -p "$FS10D/results" "$FS10D/sync" "$W/sup1d"
+for s in m-es m-cand-a m-base; do
+  mkdir -p "$FS10D/results/$s"
+  jq -nc --arg s "$s" '{marker:"READY", slot:$s}' > "$FS10D/results/$s/READY.json"
+done
+mkdir -p "$FS10D/results/m-cand-b" "$FS10D/results/m-g1"
+(
+  sleep 2
+  for s in m-es m-cand-a m-cand-b m-base m-g1; do
+    make_slot_done "$FS10D" "$s" DONE
+  done
+) &
+BG10D=$!
+if bash "$B/supervise-m.sh" --stage=1 --source "local:$FS10D" --out "$W/sup1d" --skip-key-push \
+   --since "2026-12-20T11:00:00Z" --poll-s=1 --replica-fallback-s=1 --sync-wait-max-s=10 --go-lead-s=0 --max-wait-s=15 > "$W/sup1d.log" 2>&1; then
+  wait "$BG10D" || true
+  if jq -e '.marker == "GO" and (.slots == ["m-es","m-cand-a","m-base"])' "$FS10D/sync/GO.json" >/dev/null \
+     && grep -q 'm-cand-b late' "$W/sup1d.log"; then
+    ok "cas 10d : supervise-m.sh late replica fallback (GO pour m-es, m-cand-a, m-base)"
+  else
+    fail "cas 10d : unexpected GO.json ($(cat "$FS10D/sync/GO.json" 2>/dev/null || true))"
+  fi
+else
+  wait "$BG10D" || true
+  fail "cas 10d : supervise-m.sh fallback failed ($(cat "$W/sup1d.log"))"
+fi
+
+# 10e. supervise-m.sh mid-run ABORT on m-es PARTIAL + batched destroy order
+FS10E="$W/fake-s3-abort"
+mkdir -p "$FS10E/results" "$FS10E/sync" "$W/sup1e"
+for s in m-es m-cand-a m-cand-b m-base; do
+  mkdir -p "$FS10E/results/$s"
+  jq -nc --arg s "$s" '{marker:"READY", slot:$s}' > "$FS10E/results/$s/READY.json"
+done
+make_slot_done "$FS10E" m-es PARTIAL
+sup1e_rc=0
+bash "$B/supervise-m.sh" --stage=1 --source "local:$FS10E" --out "$W/sup1e" --skip-key-push \
+  --since "2026-12-20T11:00:00Z" --poll-s=0 --max-wait-s=10 > "$W/sup1e.log" 2>&1 || sup1e_rc=$?
+if [ "$sup1e_rc" -eq 2 ] && [ -s "$FS10E/sync/ABORT.json" ] && grep -q 'Aborted: yes' "$W/sup1e/destroy-order-m-fleet.md"; then
+  ok "cas 10e : supervise-m.sh écrit ABORT.json et ordre groupé sur échec critique (m-es PARTIAL)"
+else
+  fail "cas 10e : abort check failed rc=$sup1e_rc ($(cat "$W/sup1e.log"))"
+fi
+
 if [ "$RC" -eq 0 ]; then
   printf 'PASS collect.test.sh (%s)\n' "$W"
 else
