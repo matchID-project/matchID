@@ -762,6 +762,7 @@ if [ -s "$W/check_ud.sh" ]; then
   cat > "$F6D/ud-ok.sh" <<'UD'
 #!/usr/bin/env bash
 export MANIFEST_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+export TOOLCHAIN_SHA256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 # --- run-m-start ---
 # Key is NEVER embedded here; push replay.key to the 0700 tmpfs drop dir logged by REPLAY_KEY_WAITING.
 export RUN_J_VARIANT=m
@@ -778,15 +779,33 @@ UD
   sed -i '/# --- run-m-end ---/i export REPLAY_KEY_HEX=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' "$F6D/ud-keyhex.sh"
   cp "$F6D/ud-ok.sh" "$F6D/ud-barehex.sh"
   sed -i '/# --- run-m-end ---/i export SOME_OTHER_VAR=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789' "$F6D/ud-barehex.sh"
+  cp "$F6D/ud-ok.sh" "$F6D/ud-outside.sh"
+  printf 'export OTHER=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\n' >> "$F6D/ud-outside.sh"
+  cp "$F6D/ud-ok.sh" "$F6D/ud-outside-keyhex.sh"
+  printf 'export REPLAY_KEY_HEX=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n' >> "$F6D/ud-outside-keyhex.sh"
+  cat > "$F6D/ud-nom-outside.sh" <<'UD'
+#!/usr/bin/env bash
+export MANIFEST_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+export OTHER_VAR=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+UD
+  cp "$F6D/ud-ok.sh" "$F6D/ud-pin-in-block.sh"
+  sed -i '/# --- run-m-end ---/i export MANIFEST_SHA256=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc' "$F6D/ud-pin-in-block.sh"
+  cp "$F6D/ud-ok.sh" "$F6D/ud-pin-trailing.sh"
+  printf 'export MANIFEST_SHA256=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd # extra\n' >> "$F6D/ud-pin-trailing.sh"
   f6_call() {
     bash -c 'set -euo pipefail; log() { :; }; . "$1"; check_user_data_no_key "$2"' _ "$W/check_ud.sh" "$1"
   }
   if f6_call "$F6D/ud-ok.sh" >/dev/null 2>&1 \
      && ! f6_call "$F6D/ud-keyhex.sh" >/dev/null 2>&1 \
-     && ! f6_call "$F6D/ud-barehex.sh" >/dev/null 2>&1; then
-    ok "F6: check_user_data_no_key allows hash pins and rejects REPLAY_KEY_HEX and unexpected 64-hex in Run M block"
+     && ! f6_call "$F6D/ud-barehex.sh" >/dev/null 2>&1 \
+     && ! f6_call "$F6D/ud-outside.sh" >/dev/null 2>&1 \
+     && ! f6_call "$F6D/ud-outside-keyhex.sh" >/dev/null 2>&1 \
+     && ! f6_call "$F6D/ud-nom-outside.sh" >/dev/null 2>&1 \
+     && ! f6_call "$F6D/ud-pin-in-block.sh" >/dev/null 2>&1 \
+     && ! f6_call "$F6D/ud-pin-trailing.sh" >/dev/null 2>&1; then
+    ok "F6/N2: check_user_data_no_key scans whole file with pin allowlist and rejects unexpected 64-hex inside or outside Run M block"
   else
-    fail "F6: check_user_data_no_key validation failed"
+    fail "F6/N2: check_user_data_no_key validation failed"
   fi
 else
   fail "F6: check_user_data_no_key not found in bundle.sh"
