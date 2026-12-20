@@ -129,5 +129,41 @@ else
   fail "h_init/h_clean for role j ($(cat "$W/hinit.log"))"
 fi
 
+# 6. Run M variant (RUN_J_VARIANT=m): dry-run, expected files, invalid guard, shred cleanup
+mkdir -p "$W/in-m" "$W/out-m" "$W/run-m"
+if BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m" BENCH_RUN="$W/run-m" RUN_J_VARIANT=m bash "$B/run-j.sh" --dry-run > "$W/dry-m.log" 2>&1; then
+  if grep -q 'phase replay-es' "$W/dry-m.log" \
+     && grep -q 'phase replay-surch-baseline' "$W/dry-m.log" \
+     && grep -q 'phase replay-surch-candidate' "$W/dry-m.log" \
+     && grep -q 'R1a,R1b,R2x1,R2x4,R3' "$W/dry-m.log" \
+     && grep -q 'REPLAY_KEY_HEX' "$W/dry-m.log" \
+     && grep -q 'shred' "$W/dry-m.log" \
+     && grep -q 'summary.json' "$W/dry-m.log" \
+     && ! grep -qE '(^|[[:space:]])/tmp(/|$)' "$W/dry-m.log"; then
+    ok "run-j.sh RUN_J_VARIANT=m --dry-run covers 3 engines, workloads, key/shred, summary without /tmp"
+  else
+    fail "run-j.sh RUN_J_VARIANT=m --dry-run unexpected output ($(cat "$W/dry-m.log"))"
+  fi
+else
+  fail "run-j.sh RUN_J_VARIANT=m --dry-run failed ($(cat "$W/dry-m.log"))"
+fi
+
+if BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m" BENCH_RUN="$W/run-m" RUN_J_VARIANT=z bash "$B/run-j.sh" --dry-run >/dev/null 2>&1; then
+  fail "run-j.sh must reject invalid RUN_J_VARIANT=z"
+else
+  ok "run-j.sh rejects invalid RUN_J_VARIANT"
+fi
+
+mkdir -p "$W/out-m2"
+while IFS= read -r line; do
+  case "$line" in ''|'#'*) continue ;; esac
+  printf '{}' > "$W/out-m2/$line"
+done < "$B/expected-files-m.txt"
+if BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m2" BENCH_RUN="$W/run-m" RUN_J_VARIANT=m bash "$B/run-j.sh" --check-expected >/dev/null 2>&1; then
+  ok "check-expected passes when all expected Run M files exist"
+else
+  fail "check-expected failed for Run M"
+fi
+
 printf 'run-j.test.sh: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

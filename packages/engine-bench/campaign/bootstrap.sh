@@ -713,8 +713,10 @@ h_verify_inputs() {
     || die "Run ${VM_ROLE^^} input verification failed"
   rm -f -- "$verifier"
   chmod 755 "$tree"/scripts/*.sh "$tree"/surch/deploy/bench-local/*.sh "$tree"/oracle/*
-  chmod 700 "$tree/private" "$tree/private/realq"
-  chmod 600 "$tree/private/realq/"*.ndjson
+  if [ -d "$tree/private/realq" ]; then
+    chmod 700 "$tree/private" "$tree/private/realq"
+    chmod 600 "$tree/private/realq/"*.ndjson
+  fi
 }
 
 h_inputs() {

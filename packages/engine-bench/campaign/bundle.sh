@@ -156,8 +156,13 @@ H_EXTRA_BODIES_FILE=${H_EXTRA_BODIES_FILE:-}
 RUN_MAX_H=${RUN_MAX_H:-12000}
 RUN_MAX_I=${RUN_MAX_I:-9000}
 RUN_MAX_J=${RUN_MAX_J:-9600}
-# Runs K and L reuse the Run J harness with their own image, prefix and collector.
+RUN_MAX_M=${RUN_MAX_M:-28800}
+# Runs K, L and M reuse the Run J harness with their own image, prefix and collector.
 RUN_J_VARIANT=${RUN_J_VARIANT:-j}
+REPLAY_PACK_KEY=${REPLAY_PACK_KEY:-replay/pack.sealed}
+REPLAY_PACK_SHA256=${REPLAY_PACK_SHA256:-}
+REPLAY_WORKLOADS=${REPLAY_WORKLOADS:-R1a,R1b,R2x1,R2x4,R3}
+M_SURCH_CONFIG=${M_SURCH_CONFIG:-}
 # VM D : échantillon de requêtes réelles (données personnelles : préfixe privé du
 # bucket seulement, jamais dans le dépôt).
 REALQ_FILE=
@@ -203,7 +208,7 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
   *,j,*)
     [ "$REQUIRE,$USER_DATA_ROLES,$NEW_SURCH,$UPLOAD,$SKIP_CORPUS" = j,j,1,0,0 ] && [ "$S3_BASE_PREFIX" = campaign-v1 ] \
       || die "Run J requires --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload and the corpus"
-    case "$RUN_J_VARIANT" in j|k|l) ;; *) die "RUN_J_VARIANT must be j, k or l (got $RUN_J_VARIANT)" ;; esac
+    case "$RUN_J_VARIANT" in j|k|l|m) ;; *) die "RUN_J_VARIANT must be j, k, l or m (got $RUN_J_VARIANT)" ;; esac
     BUILD_J=1
     if [ "$RUN_J_VARIANT" = k ]; then
       [ "${S3_PREFIX_GIVEN:-campaign-v1-k}" = campaign-v1-k ] || die "Unexpected Run K prefix"
@@ -217,6 +222,17 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
       SURCH_IMAGE_COMMIT=6f21b856f8303b0fe43ea3657022e32629977cb7
       SURCH_DIGEST=sha256:b5aacb78363de4e66c949b3e6f1591d7b91b16e9751134f16f3f5715b5bb14d9
       H_SURCH_CONFIG=sha256:5c3b6dd37e3cba187fd2c6a72d45213244dea1e9176655d0fc3228ece1bd11de
+    elif [ "$RUN_J_VARIANT" = m ]; then
+      [ "${S3_PREFIX_GIVEN:-campaign-v1-m}" = campaign-v1-m ] || die "Unexpected Run M prefix"
+      S3_PREFIX=campaign-v1-m
+      SURCH_IMAGE_COMMIT=30c85e8fe99483f1e5d67a8ea28703b84826fecf
+      SURCH_DIGEST=sha256:17a166264571d839468fa0dd78e08ee2895d79ca57049185bc3f448c411dd63f
+      H_SURCH_CONFIG=$M_SURCH_CONFIG
+      SURCH_BASELINE_COMMIT=6f21b856f8303b0fe43ea3657022e32629977cb7
+      SURCH_BASELINE_DIGEST=sha256:b5aacb78363de4e66c949b3e6f1591d7b91b16e9751134f16f3f5715b5bb14d9
+      SURCH_BASELINE_CONFIG=sha256:5c3b6dd37e3cba187fd2c6a72d45213244dea1e9176655d0fc3228ece1bd11de
+      SURCH_BASELINE_REF=ghcr.io/rhanka/surch:sha-$SURCH_BASELINE_COMMIT@$SURCH_BASELINE_DIGEST
+      SURCH_BASELINE_TAG=campaign-v1/surch:sha-${SURCH_BASELINE_COMMIT:0:7}
     else
       [ "${S3_PREFIX_GIVEN:-campaign-v1-j}" = campaign-v1-j ] || die "Unexpected Run J prefix"
       S3_PREFIX=campaign-v1-j
@@ -226,11 +242,15 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
     fi
     SURCH_IMAGE_REF=ghcr.io/rhanka/surch:sha-$SURCH_IMAGE_COMMIT@$SURCH_DIGEST
     SURCH_TAG=campaign-v1/surch:sha-${SURCH_IMAGE_COMMIT:0:7}
-    [ "$(stat -c %a -- "$G_BODIES_FILE" 2>/dev/null)" = 600 ] || die "Run J requires the Run G bodies in a mode-600 file"
-    node "$B/h-legs.mjs" check-g "$G_BODIES_FILE" || die "Invalid Run G bodies"
-    [ -n "$H_EXTRA_BODIES_FILE" ] || die "Run J requires H_EXTRA_BODIES_FILE"
-    node "$B/h-legs.mjs" check "$G_BODIES_FILE" "$H_EXTRA_BODIES_FILE" >/dev/null || die "Invalid Run J sample"
-    [[ "$RUN_MAX_J" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$RUN_MAX_J" -le 9600 ] || die "Run J timer exceeds 9600 seconds"
+    if [ "$RUN_J_VARIANT" = m ]; then
+      [[ "$RUN_MAX_M" =~ ^[1-9][0-9]{0,5}$ ]] && [ "$RUN_MAX_M" -le 43200 ] || die "Run M timer exceeds 43200 seconds"
+    else
+      [ "$(stat -c %a -- "$G_BODIES_FILE" 2>/dev/null)" = 600 ] || die "Run J requires the Run G bodies in a mode-600 file"
+      node "$B/h-legs.mjs" check-g "$G_BODIES_FILE" || die "Invalid Run G bodies"
+      [ -n "$H_EXTRA_BODIES_FILE" ] || die "Run J requires H_EXTRA_BODIES_FILE"
+      node "$B/h-legs.mjs" check "$G_BODIES_FILE" "$H_EXTRA_BODIES_FILE" >/dev/null || die "Invalid Run J sample"
+      [[ "$RUN_MAX_J" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$RUN_MAX_J" -le 9600 ] || die "Run J timer exceeds 9600 seconds"
+    fi
     ;;
   *,i,*)
     [ "$REQUIRE,$USER_DATA_ROLES,$NEW_SURCH,$UPLOAD,$SKIP_CORPUS" = i,i,1,0,0 ] && [ "$S3_BASE_PREFIX" = campaign-v1 ] \
@@ -623,6 +643,11 @@ collect_scripts() {
     for fj in run-j.sh h-runner.sh h-legs.mjs h-report.mjs i-parity.mjs timed-search.mjs expected-files-j.txt; do
       [ -s "$BUNDLE/inputs/scripts/$fj" ] || die "Missing Run J file: $fj"
     done
+    if [ "${RUN_J_VARIANT:-j}" = m ]; then
+      for fj in replay-seal.mjs replay-run.mjs replay-report.mjs expected-files-m.txt; do
+        [ -s "$BUNDLE/inputs/scripts/$fj" ] || die "Missing Run M file: $fj"
+      done
+    fi
   fi
   install -D -m 644 "$B/compose.ext.yml" "$BUNDLE/inputs/scripts/campaign/compose.ext.yml"
   if [ -f "$src/surch.Dockerfile" ]; then
@@ -957,6 +982,9 @@ collect_images_reuse() {
     timeout 1800 docker save "${save_platform[@]}" -o "$file" "$SURCH_TAG" || die "docker save en échec : $SURCH_TAG"
     info=$(node "$B/image-digests.mjs" "$file" "${archive_options[@]}") || die "identité illisible dans l'archive de $SURCH_TAG (image-digests.mjs)"
     if [ "$BUILD_H" = 1 ] || [ "$BUILD_I" = 1 ] || [ "$BUILD_J" = 1 ]; then
+      if [ "${RUN_J_VARIANT:-j}" = m ] && [ -z "$H_SURCH_CONFIG" ]; then
+        die "Run M requires M_SURCH_CONFIG (linux/amd64 image config sha256 for surch 30c85e8)"
+      fi
       jq -e --arg config "$H_SURCH_CONFIG" '
         .platform == {os:"linux", architecture:"amd64"}
         and .config_digest == $config and .config_sha256 == $config
@@ -979,6 +1007,28 @@ collect_images_reuse() {
                       manifest_digest:$info.manifest_digest, diff_ids:$info.diff_ids}}]' <<< "$IMAGES_JSON") \
       || die "--new-surch : entrée d'image illisible"
     log "image surch nouvelle : $SURCH_TAG ← $SURCH_IMAGE_REF ($(stat -c %s "$file") octets, config $(jq -r '.config_digest' <<< "$info"))"
+    if [ "${RUN_J_VARIANT:-j}" = m ]; then
+      local b_src b_file b_info
+      b_src=$(image_source "$SURCH_BASELINE_REF" "$SURCH_BASELINE_TAG" 2>/dev/null) \
+        || die "Run M baseline image absent: $SURCH_BASELINE_REF ni $SURCH_BASELINE_TAG"
+      docker tag "$b_src" "$SURCH_BASELINE_TAG" || die "docker tag $b_src $SURCH_BASELINE_TAG en échec"
+      b_file="$BUNDLE/inputs/images/$(printf '%s' "$SURCH_BASELINE_TAG" | tr '/:@' '___').tar"
+      timeout 1800 docker save "${save_platform[@]}" -o "$b_file" "$SURCH_BASELINE_TAG" || die "docker save en échec : $SURCH_BASELINE_TAG"
+      b_info=$(node "$B/image-digests.mjs" "$b_file" "${archive_options[@]}") || die "identité illisible dans l'archive de $SURCH_BASELINE_TAG (image-digests.mjs)"
+      jq -e --arg config "$SURCH_BASELINE_CONFIG" '
+        .platform == {os:"linux", architecture:"amd64"}
+        and .config_digest == $config and .config_sha256 == $config
+      ' <<< "$b_info" >/dev/null || die "Run M baseline archive config differs from pinned Run L image"
+      record "$b_file"
+      IMAGES_JSON=$(jq -c --arg ref "$SURCH_BASELINE_REF" --arg tag "$SURCH_BASELINE_TAG" --arg digest "$SURCH_BASELINE_DIGEST" \
+        --arg id "$(docker image inspect --format '{{.Id}}' "$b_src")" --arg file "images/$(basename "$b_file")" \
+        --argjson bytes "$(stat -c %s "$b_file")" --arg sha256 "$(sha "$b_file")" --argjson info "$b_info" \
+        '. + [{ref:$ref, tag:$tag, digest:$digest, id:$id, file:$file, roles:["j"], bytes:$bytes, sha256:$sha256,
+               archive:{layout:$info.layout, platform:$info.platform, config_digest:$info.config_digest,
+                        manifest_digest:$info.manifest_digest, diff_ids:$info.diff_ids}}]' <<< "$IMAGES_JSON") \
+        || die "Run M baseline image entry failed"
+      log "image surch baseline (Run L) : $SURCH_BASELINE_TAG ← $SURCH_BASELINE_REF ($(stat -c %s "$b_file") octets)"
+    fi
   fi
   if roles_intersect "$REQUIRE,$USER_DATA_ROLES" c; then
     # run-c : la VM C charge ce que charge B (bootstrap : .roles contient
@@ -1078,6 +1128,10 @@ collect_realq() {
 
 collect_g_bodies() {
   [ "$BUILD_G" = 1 ] || [ "$BUILD_H" = 1 ] || [ "$BUILD_I" = 1 ] || [ "$BUILD_J" = 1 ] || return 0
+  if [ "${RUN_J_VARIANT:-j}" = m ]; then
+    log "Run M: skips Run G/H private sample (replays sealed capture pack instead)"
+    return 0
+  fi
   local dest=$BUNDLE/inputs/private/realq/g-bodies.ndjson
   install -d -m 700 "$BUNDLE/inputs/private" "$BUNDLE/inputs/private/realq"
   install -m 600 "$G_BODIES_FILE" "$dest"
@@ -1354,7 +1408,7 @@ write_user_data() {
       continue
     fi
     first=${first:-$role}
-    case "$role" in a) run_max=25200 ;; b) run_max=27000 ;; c) run_max=$RUN_MAX_C ;; d) run_max=$RUN_MAX_D ;; e) run_max=$RUN_MAX_E ;; g) run_max=$RUN_MAX_G ;; h) run_max=$RUN_MAX_H ;; i) run_max=$RUN_MAX_I ;; j) run_max=$RUN_MAX_J ;; esac
+    case "$role" in a) run_max=25200 ;; b) run_max=27000 ;; c) run_max=$RUN_MAX_C ;; d) run_max=$RUN_MAX_D ;; e) run_max=$RUN_MAX_E ;; g) run_max=$RUN_MAX_G ;; h) run_max=$RUN_MAX_H ;; i) run_max=$RUN_MAX_I ;; j) if [ "${RUN_J_VARIANT:-j}" = m ]; then run_max=$RUN_MAX_M; else run_max=$RUN_MAX_J; fi ;; esac
     body=$BUNDLE/user-data-$role.sh
     {
       printf '#!/usr/bin/env bash\n'
@@ -1386,6 +1440,17 @@ write_user_data() {
         done
       fi
       if [ "$role" = h ] || [ "$role" = i ] || [ "$role" = j ]; then
+        if [ "$role" = j ] && [ "${RUN_J_VARIANT:-j}" = m ]; then
+          printf '# REPLAY_KEY_HEX is NEVER embedded here; pass it in VM launch env only.\n'
+          printf 'export RUN_J_VARIANT=m\n'
+          printf 'export REPLAY_PACK_KEY=%q\n' "$REPLAY_PACK_KEY"
+          if [ -n "$REPLAY_PACK_SHA256" ]; then printf 'export REPLAY_PACK_SHA256=%q\n' "$REPLAY_PACK_SHA256"; fi
+          printf 'export REPLAY_WORKLOADS=%q\n' "$REPLAY_WORKLOADS"
+          printf 'export SURCH_BASELINE_IMAGE=%q\n' "$SURCH_BASELINE_TAG"
+          printf 'export SURCH_BASELINE_COMMIT=%q\n' "$SURCH_BASELINE_COMMIT"
+          printf 'export SURCH_BASELINE_DIGEST=%q\n' "$SURCH_BASELINE_DIGEST"
+          printf 'export SURCH_BASELINE_CONFIG=%q\n' "$SURCH_BASELINE_CONFIG"
+        fi
         printf '\nwrite_h_verifier() {\nbase64 -d <<\x27VERIFIER\x27 | zstd -dqc\n'
         zstd -qc "$B/manifest-verify.mjs" | base64
         printf 'VERIFIER\n}\n'
@@ -1533,6 +1598,12 @@ if [ "$BUILD_J" = 1 ]; then
       host:"bench-engine-2026-12-l", zone:"fr-par-1", interval_s:120, run_max_s:$budget,
       no_marker_before_t0_s:($budget+1500)
     }' > "$BUNDLE/collector-l.json"
+  elif [ "$RUN_J_VARIANT" = m ]; then
+    jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_M" '{
+      role:"j", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-m",
+      host:"bench-engine-2026-12-m", zone:"fr-par-1", interval_s:120, run_max_s:$budget,
+      no_marker_before_t0_s:($budget+1500)
+    }' > "$BUNDLE/collector-m.json"
   else
     jq -n --arg prefix "$S3_PREFIX" --argjson budget "$RUN_MAX_J" '{
       role:"j", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-j",
