@@ -51,8 +51,14 @@ REPLAY_WORKLOADS=${REPLAY_WORKLOADS:-R1a,R1b,R2x1,R2x4,R3}
 REPLAY_PACK_KEY=${REPLAY_PACK_KEY:-replay/pack.sealed}
 REPLAY_PACK_SHA256=${REPLAY_PACK_SHA256:-}
 REPLAY_PACK_LOCAL=${REPLAY_PACK_LOCAL:-}
+REPLAY_KEY_WAIT_S=${REPLAY_KEY_WAIT_S:-5400}
+REPLAY_KEY_DROP_DIR=${REPLAY_KEY_DROP_DIR:-}
+REPLAY_KEY_DROP_USER=${REPLAY_KEY_DROP_USER:-}
+REPLAY_KEY_POLL_S=${REPLAY_KEY_POLL_S:-1}
+REPLAY_KEY_CONSOLE=${REPLAY_KEY_CONSOLE:-/dev/console}
 SURCH_BASELINE_IMAGE=${SURCH_BASELINE_IMAGE:-campaign-v1/surch:sha-6f21b85}
 M_TMP_ROOT=
+M_DROP_DIR=
 M_KEY_FILE=
 M_SEALED_FILE=
 M_PACK_DIR=
@@ -119,6 +125,7 @@ m_shred_dir() {
 
 m_clean() {
   unset REPLAY_KEY_HEX || true
+  if [ -n "$M_DROP_DIR" ]; then m_shred_dir "$M_DROP_DIR"; M_DROP_DIR=; fi
   if [ -n "$M_KEY_FILE" ]; then m_shred_file "$M_KEY_FILE"; M_KEY_FILE=; fi
   if [ -n "$M_SEALED_FILE" ]; then m_shred_file "$M_SEALED_FILE"; M_SEALED_FILE=; fi
   if [ -n "$M_PACK_DIR" ]; then m_shred_dir "$M_PACK_DIR"; M_PACK_DIR=; fi
@@ -132,11 +139,137 @@ j_clean() {
   h_clean
 }
 
+m_assert_tmpfs_path() {
+  local target=$1 probe=$1
+  [ -n "$target" ] || die "Run M tmpfs path must not be empty"
+  [ ! -L "$target" ] || die "Run M tmpfs path must not be a symlink: $target"
+  while [ ! -e "$probe" ] && [ "$probe" != "/" ]; do
+    probe=$(dirname -- "$probe")
+    [ ! -L "$probe" ] || die "Run M tmpfs parent must not be a symlink: $probe"
+  done
+  if [ ! -d "$probe" ] || [ ! -w "$probe" ] || [ "$(stat -f -c %T "$probe" 2>/dev/null || true)" != tmpfs ]; then
+    die "Run M requires a writable tmpfs at $target (refusing disk fallback for key, pack, or records)"
+  fi
+}
+
+m_default_ssh_user() {
+  if [ -n "${REPLAY_KEY_DROP_USER:-}" ]; then
+    printf '%s\n' "$REPLAY_KEY_DROP_USER"
+    return 0
+  fi
+  local u
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && id "$SUDO_USER" >/dev/null 2>&1; then
+    printf '%s\n' "$SUDO_USER"
+    return 0
+  fi
+  for u in ubuntu debian admin; do
+    if id "$u" >/dev/null 2>&1; then
+      printf '%s\n' "$u"
+      return 0
+    fi
+  done
+  id -un 2>/dev/null || printf 'root\n'
+}
+
+m_emit_key_waiting() {
+  local line="REPLAY_KEY_WAITING path=$1"
+  printf '%s\n' "$line" >&2
+  if command -v logger >/dev/null 2>&1; then
+    logger -t run-j "$line" 2>/dev/null || true
+  fi
+  local con=${REPLAY_KEY_CONSOLE:-/dev/console}
+  if [ -c "$con" ] && [ -w "$con" ]; then
+    printf '%s\n' "$line" > "$con" 2>/dev/null || true
+  fi
+}
+
+m_wait_for_key() {
+  local base=${M_TMPFS_DIR:-/dev/shm}
+  local drop_dir=${REPLAY_KEY_DROP_DIR:-$base/replay-drop}
+  local wait_s=${REPLAY_KEY_WAIT_S:-5400}
+  local poll_s=${REPLAY_KEY_POLL_S:-1}
+  local drop_user drop_group now deadline run_cap effective_wait_s drop_file raw_file cand warned_bad=0
+
+  [[ "$wait_s" =~ ^[1-9][0-9]{0,6}$ ]] || die "REPLAY_KEY_WAIT_S must be a positive integer"
+  [[ "$poll_s" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v p="$poll_s" 'BEGIN{exit !(p > 0)}' \
+    || die "REPLAY_KEY_POLL_S must be a positive number"
+  [ "$drop_dir" != "/" ] || die "REPLAY_KEY_DROP_DIR must not be /"
+  m_assert_tmpfs_path "$drop_dir"
+
+  if [ -e "$drop_dir" ] && [ ! -d "$drop_dir" ]; then
+    die "REPLAY_KEY_DROP_DIR exists and is not a directory: $drop_dir"
+  fi
+  mkdir -p -m 700 -- "$drop_dir"
+  chmod 700 -- "$drop_dir"
+  M_DROP_DIR=$drop_dir
+
+  drop_user=$(m_default_ssh_user)
+  if [ "$(id -u)" = 0 ]; then
+    id "$drop_user" >/dev/null 2>&1 || die "REPLAY_KEY_DROP_USER does not exist: $drop_user"
+    drop_group=$(id -gn "$drop_user" 2>/dev/null || printf '%s' "$drop_user")
+    chown "$drop_user:$drop_group" -- "$drop_dir" || die "Failed to chown $drop_dir to $drop_user:$drop_group"
+  fi
+
+  now=$(date -u +%s)
+  deadline=$(( now + wait_s ))
+  if [[ "${RUN_DEADLINE_EPOCH:-}" =~ ^[0-9]+$ ]] && [ "$RUN_DEADLINE_EPOCH" -gt 0 ]; then
+    run_cap=$(( RUN_DEADLINE_EPOCH - ${J_PACK_RESERVE_S:-900} ))
+    if [ "$run_cap" -lt "$deadline" ]; then
+      deadline=$run_cap
+    fi
+  fi
+  effective_wait_s=$(( deadline - now ))
+  [ "$effective_wait_s" -gt 0 ] || effective_wait_s=0
+
+  log "key drop dir ready: $drop_dir (mode 0700, owner $drop_user, wait up to ${effective_wait_s}s for replay.key)"
+  m_emit_key_waiting "$drop_dir"
+
+  drop_file=$drop_dir/replay.key
+  raw_file=$M_TMP_ROOT/replay.key.raw
+  while :; do
+    if [ -L "$drop_file" ]; then
+      m_shred_dir "$drop_dir"; M_DROP_DIR=
+      die "REPLAY_KEY_INVALID: symlink refused at $drop_file"
+    fi
+    if [ -f "$drop_file" ]; then
+      cand=$(tr -d '[:space:]' < "$drop_file" 2>/dev/null || true)
+      if [[ "$cand" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        if mv -f -- "$drop_file" "$raw_file" 2>/dev/null; then
+          if [ -L "$raw_file" ] || [ ! -f "$raw_file" ]; then
+            m_shred_file "$raw_file"
+            m_shred_dir "$drop_dir"; M_DROP_DIR=
+            die "REPLAY_KEY_INVALID: non-regular replay.key refused"
+          fi
+          cand=$(tr -d '[:space:]' < "$raw_file" 2>/dev/null || true)
+          m_shred_file "$raw_file"
+        else
+          cand=
+        fi
+        if [[ "$cand" =~ ^[0-9a-fA-F]{64}$ ]]; then
+          ( umask 077; printf '%s\n' "$cand" > "$M_KEY_FILE" )
+          chmod 600 "$M_KEY_FILE"
+          unset cand
+          m_shred_dir "$drop_dir"; M_DROP_DIR=
+          log "replay.key accepted from tmpfs drop dir and drop dir shredded"
+          return 0
+        fi
+      elif [ "${#cand}" -ge 64 ] && [ "$warned_bad" = 0 ]; then
+        log "REPLAY_KEY_INVALID_FORMAT: waiting for valid 64-hex replay.key in $drop_dir"
+        warned_bad=1
+      fi
+      unset cand
+    fi
+    if [ "$(date -u +%s)" -ge "$deadline" ]; then
+      m_shred_dir "$drop_dir"; M_DROP_DIR=
+      die "REPLAY_KEY_TIMEOUT: replay.key did not appear in $drop_dir within ${effective_wait_s}s"
+    fi
+    sleep "$poll_s"
+  done
+}
+
 m_init_tmpfs() {
   local base=${M_TMPFS_DIR:-/dev/shm}
-  if [ ! -d "$base" ] || [ ! -w "$base" ] || [ "$(stat -f -c %T "$base" 2>/dev/null || true)" != tmpfs ]; then
-    die "Run M requires a writable tmpfs at $base (refusing disk fallback for key, pack, or records)"
-  fi
+  m_assert_tmpfs_path "$base"
   M_TMP_ROOT=$(mktemp -d "$base/m-replay.XXXXXX")
   chmod 700 "$M_TMP_ROOT"
   M_KEY_FILE=$M_TMP_ROOT/replay.key
@@ -147,11 +280,15 @@ m_init_tmpfs() {
 }
 
 m_fetch_and_open() {
-  local key_hex=${REPLAY_KEY_HEX:-}
-  [[ "$key_hex" =~ ^[0-9a-fA-F]{64}$ ]] || die "REPLAY_KEY_HEX missing or not 64 hex chars"
-  ( umask 077; printf '%s\n' "$key_hex" > "$M_KEY_FILE" )
-  chmod 600 "$M_KEY_FILE"
-  unset REPLAY_KEY_HEX key_hex
+  if [ -n "${REPLAY_KEY_HEX:-}" ]; then
+    local key_hex=${REPLAY_KEY_HEX}
+    [[ "$key_hex" =~ ^[0-9a-fA-F]{64}$ ]] || die "REPLAY_KEY_HEX missing or not 64 hex chars"
+    ( umask 077; printf '%s\n' "$key_hex" > "$M_KEY_FILE" )
+    chmod 600 "$M_KEY_FILE"
+    unset REPLAY_KEY_HEX key_hex
+  else
+    m_wait_for_key
+  fi
 
   if [ -n "$REPLAY_PACK_LOCAL" ]; then
     [ -s "$REPLAY_PACK_LOCAL" ] || die "REPLAY_PACK_LOCAL missing"
@@ -290,7 +427,7 @@ m_replay_engine() {
 m_run() {
   phase m-replay
   if [ "$DRY" = "1" ]; then
-    log "DRY Run M replay: fetch sealed pack s3://.../$S3_PREFIX/$REPLAY_PACK_KEY, key from REPLAY_KEY_HEX via 0600 tmpfs file, open via replay-seal.mjs"
+    log "DRY Run M replay: fetch sealed pack s3://.../$S3_PREFIX/$REPLAY_PACK_KEY, key via 0700 tmpfs drop dir (${REPLAY_KEY_DROP_DIR:-${M_TMPFS_DIR:-/dev/shm}/replay-drop}, REPLAY_KEY_WAITING, wait ${REPLAY_KEY_WAIT_S}s) or REPLAY_KEY_HEX test env -> 0600 tmpfs file, open via replay-seal.mjs"
     m_replay_engine es es
     m_replay_engine surch-baseline surch "$SURCH_BASELINE_IMAGE"
     m_replay_engine surch-candidate surch
@@ -562,7 +699,11 @@ if [ "$DRY" != 1 ] && [ -s "$OUT/surch-conditions.jsonl" ]; then
   fi
 fi
 if [ "$J_MARKER" = PARTIAL ]; then
-  REASON="one or more Run J ingest, CPU, supplemental or parity checks did not complete cleanly"
+  if [ "$RUN_J_VARIANT" = m ]; then
+    REASON=${REASON:-"one or more Run M replay checks did not complete cleanly"}
+  else
+    REASON="one or more Run J ingest, CPU, supplemental or parity checks did not complete cleanly"
+  fi
 fi
 finalize "$J_MARKER"
 exit "$PACK_RC"

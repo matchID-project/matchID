@@ -107,3 +107,40 @@ test('une image absente est tolérée hors rôle demandé et exigée dans le rô
   assert.equal(vmA.code, 0, vmA.sortie);
   rmSync(arbreTest.racine, { recursive: true, force: true });
 });
+
+test('Run M baseline surch legacy archive passes without manifest_digest while unrelated legacy image fails', () => {
+  const contenu = 'tar factice baseline';
+  const baseImg = {
+    ref: 'ghcr.io/rhanka/surch:sha-6f21b85@sha256:b5aacb78363de4e66c949b3e6f1591d7b91b16e9751134f16f3f5715b5bb14d9',
+    tag: 'campaign-v1/surch:sha-6f21b85',
+    roles: ['j'],
+    file: 'images/baseline.tar',
+    sha256: sha256(contenu),
+    archive: {
+      layout: 'historique',
+      platform: { os: 'linux', architecture: 'amd64' },
+      config_digest: `sha256:${'b'.repeat(64)}`,
+      manifest_digest: null,
+      diff_ids: [`sha256:${'d'.repeat(64)}`],
+    },
+  };
+  const arbreTest = arbre({ images: [baseImg], fichiers: { 'images/baseline.tar': contenu } });
+  const m = {
+    campaign: 'campaign-v1',
+    surch: { tag: 'campaign-v1/surch:sha-30c85e8' },
+    runJ: { draft: false, missing: [] },
+    runM: { baselineTag: 'campaign-v1/surch:sha-6f21b85' },
+    files: [{ path: 'images/baseline.tar', bytes: Buffer.byteLength(contenu), sha256: sha256(contenu) }],
+    images: [baseImg],
+  };
+  writeFileSync(arbreTest.manifeste, `${JSON.stringify(m, null, 2)}\n`);
+  const okRes = verifier(arbreTest, '--require-images=j');
+  assert.equal(okRes.code, 0, okRes.sortie);
+
+  m.runM.baselineTag = 'campaign-v1/surch:other';
+  writeFileSync(arbreTest.manifeste, `${JSON.stringify(m, null, 2)}\n`);
+  const badRes = verifier(arbreTest, '--require-images=j');
+  assert.equal(badRes.code, 1, badRes.sortie);
+  assert.match(badRes.sortie, /manifest_digest/);
+  rmSync(arbreTest.racine, { recursive: true, force: true });
+});
