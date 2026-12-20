@@ -101,7 +101,6 @@ export const classifySearchBody = (body: unknown, fullText = false) => {
 };
 
 export interface SearchAccessLog {
-  route?: string;
   queryShape: QueryShape;
   engine: typeof engineLabel;
   engineTimeMs?: number;
@@ -115,7 +114,6 @@ export const startSearchAccessLog = (
 ): SearchAccessLog | undefined => {
   if (!response?.locals) return;
   const accessLog: SearchAccessLog = {
-    route: response.req?.route && `${response.req.method} ${response.req.route.path}`,
     queryShape,
     engine: engineLabel,
     page: Number.isFinite(page) ? page : undefined,

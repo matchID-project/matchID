@@ -1,10 +1,8 @@
-import type express from 'express';
-import { Controller, Get, Route, Request, Response, Tags } from 'tsoa';
+import { Controller, Get, Route, Response, Tags } from 'tsoa';
 import { HealthcheckResponse, ReadinessResponse } from '../models/result';
 import { checkClientHealth, getClient, getSearchIndex } from '../elasticsearch';
 import { checkRedisHealth } from '../redisClient';
 import loggerStream from '../logger';
-import { searchOptions } from '../searchCapture';
 
 interface DecesRecord {
   DATE_DECES: string;
@@ -62,15 +60,14 @@ export class StatusController extends Controller {
    */
   @Tags('Info')
   @Get('/version')
-  public async version(@Request() request?: express.Request): Promise<any> {
+  public async version(): Promise<any> {
     try {
       const client = getClient();
       const index = getSearchIndex();
-      const options = searchOptions(`${request?.method ?? 'GET'} /deces/api/v1/version`);
 
       const countResponse = await client.count({
         index
-      }, ...options);
+      });
       const uniqRecordsCount = countResponse.count;
 
       let lastRecordDate: string;
@@ -84,7 +81,7 @@ export class StatusController extends Controller {
           ],
           size: 1
         } as any
-      }, ...options);
+      });
 
       if (searchResponse.hits.hits.length > 0) {
         const source = searchResponse.hits.hits[0]._source as DecesRecord;
@@ -97,7 +94,7 @@ export class StatusController extends Controller {
         index,
         format: 'json',
         h: 'creation.date.string'
-      }, ...options);
+      });
 
       if (indicesResponse.length > 0) {
         updateDate = indicesResponse[0]['creation.date.string']
@@ -114,10 +111,11 @@ export class StatusController extends Controller {
         lastDataset,
         updateDate
       };
-    } catch {
+    } catch (error) {
       loggerStream.write(JSON.stringify({
         "backend": {
           "server-date": new Date(Date.now()).toISOString(),
+          "error": error.toString(),
           "msg": "Error fetching version info"
         }
       }));

@@ -1,44 +1,12 @@
-import { execFile, execFileSync, spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { lstat, open, readdir, readFile, realpath, rename, statfs, unlink, writeFile } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { open, unlink } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { debuglog, parseArgs, promisify } from 'node:util';
 
-import { clocksAgree, privateFile, readWindow, validCutoff, validateSearch, validateWindow, windowName } from './capture-window.mjs';
-
-const privateRoot = '/home/antoinefa/src/matchID/matchID/tmp/bench-cache/bulk-capture-private';
-const stop = new Error('Stop and revert');
-
-async function privateDirectory(path) {
-  const info = await lstat(path);
-  if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o7777) !== 0o700 ||
-      await realpath(path) !== path) throw new Error();
-}
-
-const windowBudget = 10 * 1024 ** 3;
-
-async function budget(directory, init) {
-  const {bavail, bsize} = await statfs(privateRoot);
-  const free = bavail * bsize - 50 * 1024 ** 3;
-  if (init && free < windowBudget) throw stop;
-  let used = 0;
-  for (const name of await readdir(directory)) {
-    const path = join(directory, name);
-    const info = await lstat(path);
-    if (!privateFile(info)) throw new Error();
-    if (/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.partial$/.test(name)) {
-      await unlink(path);
-    } else used += info.size;
-  }
-  const remaining = Math.min(free, windowBudget - used);
-  if (remaining <= 0) throw stop;
-  return remaining;
-}
-
 const exec = promisify(execFile);
-const deadline = {timeout: 7000, killSignal: 'SIGKILL'};
-const usage = 'Usage: node scripts/extract-bulk-capture.mjs --context CONTEXT [--pass-env NAME[,NAME]] ([--delete] OUTPUT.ndjson | --incremental DIRECTORY)';
+const usage = 'Usage: node scripts/extract-bulk-capture.mjs --context CONTEXT [--pass-env NAME[,NAME]] [--delete] OUTPUT.ndjson';
 const diagnosticMessage = 'Bulk capture export requires Node child process, stream and inspector diagnostics to be disabled.';
 const exportFailure = 'Bulk capture export failed or its verification did not pass.';
 const deleteFailure = 'Bulk capture deletion could not be confirmed. The verified export was retained.';
@@ -56,7 +24,7 @@ function diagnosticsEnabled(debuglog) {
 
 // This exact script runs in the backend container. Segment names and hashes
 // are separate arguments and the directory comes from the backend environment.
-async function remoteMain(diagnosticsEnabled, maxBytes, validCutoff, clocksAgree) {
+async function remoteMain(diagnosticsEnabled, maxBytes) {
   const { createHash } = require('node:crypto');
   const { once } = require('node:events');
   const { constants } = require('node:fs');
@@ -66,12 +34,14 @@ async function remoteMain(diagnosticsEnabled, maxBytes, validCutoff, clocksAgree
   const { pipeline } = require('node:stream/promises');
   const { debuglog } = require('node:util');
 
-  // Bound the pod-side process even when the workstation disconnects.
-  setTimeout(() => process.exit(1), 6000).unref();
   if (diagnosticsEnabled(debuglog)) throw new Error('Diagnostics enabled');
   const [operation, name, expectedSize, expectedHash] = process.argv.slice(1);
   const directory = process.env.BACKEND_BULK_CAPTURE_DIR;
   const segmentName = /^capture-\d{13}-[a-f0-9-]{36}\.ndjson$/;
+  if (!directory && operation === 'list') {
+    process.stdout.write('{"segments":[],"expired":0}');
+    return;
+  }
   if (!directory || !isAbsolute(directory)) throw new Error('Invalid capture directory');
 
   function pidIsAlive(pid) {
@@ -170,22 +140,7 @@ async function remoteMain(diagnosticsEnabled, maxBytes, validCutoff, clocksAgree
     if (operation === 'list') {
       const segments = [];
       let expired = 0;
-      let heartbeat;
-      if (name === 'window') {
-        const path = join(directory, '.heartbeat');
-        const info = await lstat(path);
-        if (!info.isFile() || info.size > 1024 || (info.mode & 0o777) !== 0o600) throw new Error();
-        heartbeat = JSON.parse(await readFile(path, 'utf8'));
-        const {series, since, at, until, pid, elapsedMs} = heartbeat;
-        const now = Date.now();
-        if (!series || !pidIsAlive(pid) || process.env.BACKEND_BULK_CAPTURE_RATIO !== '1' ||
-            process.env.BACKEND_SEARCH_CAPTURE_RATIO !== '1' || process.env.BACKEND_CAPTURE_UNTIL !== until ||
-            !validCutoff(until, now) || !validCutoff(until, Date.parse(since)) ||
-            !clocksAgree(Date.parse(at) - Date.parse(since), elapsedMs) ||
-            !(Date.parse(at) <= now && now - Date.parse(at) <= 90_000)) throw new Error();
-      }
-      const names = (await readdir(directory)).filter(entry => segmentName.test(entry) &&
-        (!heartbeat || Number(entry.slice(8, 21)) >= Date.parse(heartbeat.since))).sort();
+      const names = (await readdir(directory)).filter(entry => segmentName.test(entry)).sort();
       if (names.length > 4096) throw new Error('Too many segments');
       for (const name of names) {
         const segment = await inspect(join(directory, name));
@@ -194,7 +149,7 @@ async function remoteMain(diagnosticsEnabled, maxBytes, validCutoff, clocksAgree
           segments.push({name, bytes, count, sha256});
         } else expired++;
       }
-      process.stdout.write(JSON.stringify({segments, expired, heartbeat}));
+      process.stdout.write(JSON.stringify({segments, expired}));
       return;
     }
     if (!segmentName.test(name)) throw new Error('Invalid segment name');
@@ -217,14 +172,14 @@ async function remoteMain(diagnosticsEnabled, maxBytes, validCutoff, clocksAgree
   });
 }
 
-const remoteScript = `(${remoteMain})(${diagnosticsEnabled}, ${maxSegmentBytes}, ${validCutoff}, ${clocksAgree}).catch(() => {
+const remoteScript = `(${remoteMain})(${diagnosticsEnabled}, ${maxSegmentBytes}).catch(() => {
   process.exitCode = 1;
   process.stderr.write('Bulk capture remote operation failed.\\n');
 });`;
 
 async function copySegment(args, file, segment, kubectlEnv) {
   const child = spawn('kubectl', [...args, 'read', segment.name, String(segment.bytes)], {
-    ...deadline, env: kubectlEnv, stdio: ['ignore', 'pipe', 'ignore'],
+    env: kubectlEnv, stdio: ['ignore', 'pipe', 'ignore'],
   });
   const exited = new Promise(resolve => {
     child.once('error', () => resolve(false));
@@ -257,11 +212,10 @@ async function copySegment(args, file, segment, kubectlEnv) {
       for (const line of lines) {
         if (Buffer.byteLength(line) >= maxRecordBytes) throw new Error('Record too large');
         const entry = JSON.parse(line);
-        if (entry?.v !== 2 || (segment.series && entry.series !== segment.series)) throw new Error('Invalid record');
-        if (entry.type === 'search') validateSearch(entry);
-        if ((entry.type === 'capture' || entry.type === 'search') && typeof entry.body === 'string') {
+        if (entry?.v !== 2) throw new Error('Invalid record');
+        if (entry.type === 'capture' && typeof entry.body === 'string') {
           captures++;
-        } else if (entry.type !== 'stats' && entry.type !== 'jobEnd') {
+        } else if (entry.type !== 'stats') {
           throw new Error('Invalid record');
         }
         records++;
@@ -320,47 +274,6 @@ async function exportSegments(output, snapshots, kubectlEnv) {
   }
 }
 
-// Publish only complete, verified segments. Repeated timer runs never need
-// to delete pod files or download an overlapping snapshot again.
-async function incremental(directory, snapshots, kubectlEnv, remaining) {
-  const dir = await open(directory, 'r');
-  let expiredSegments = 0;
-  try {
-    for (const {args, segments, expired} of snapshots) {
-      expiredSegments += expired;
-      for (const segment of segments) {
-        const target = join(directory, segment.sha256 + '.ndjson');
-        const existing = await lstat(target).catch(error => {
-          if (error.code !== 'ENOENT') throw error;
-        });
-        if (existing) {
-          if (!privateFile(existing) || existing.size !== segment.bytes ||
-              createHash('sha256').update(await readFile(target)).digest('hex') !== segment.sha256) {
-            throw new Error('Invalid local segment');
-          }
-          continue;
-        }
-        remaining -= segment.bytes;
-        if (remaining < 0) throw stop;
-        const temp = join(directory, randomUUID() + '.partial');
-        const result = await exportSegments(temp, [{args, segments: [segment], expired: 0}], kubectlEnv);
-        if (result.expiredSegments) {
-          expiredSegments++;
-          await unlink(temp);
-          continue;
-        }
-        await rename(temp, target);
-        await dir.sync();
-        console.log(`records=${result.records} captures=${result.captures} bytes=${result.bytes} sha256=${segment.sha256}`);
-      }
-    }
-  } finally {
-    await dir.close();
-  }
-  console.log(`expiredSegments=${expiredSegments}`);
-  if (expiredSegments) process.exitCode = 1;
-}
-
 async function main() {
   if (diagnosticsEnabled(debuglog)) {
     console.error(diagnosticMessage);
@@ -372,15 +285,11 @@ async function main() {
   let passEnv;
   try {
     const parsed = parseArgs({
-      options: {context: {type: 'string'}, delete: {type: 'boolean'}, incremental: {type: 'boolean'},
-        pod: {type: 'string'}, uid: {type: 'string'}, start: {type: 'string'}, until: {type: 'string'}, init: {type: 'boolean'},
-        'pass-env': {type: 'string', multiple: true}},
+      options: {context: {type: 'string'}, delete: {type: 'boolean'}, 'pass-env': {type: 'string', multiple: true}},
       allowPositionals: true,
     });
     ({values} = parsed);
-    if (parsed.positionals.length !== 1 || !values.context || (values.incremental && values.delete)) {
-      throw new Error('Invalid arguments');
-    }
+    if (parsed.positionals.length !== 1 || !values.context) throw new Error('Invalid arguments');
     passEnv = values['pass-env']?.flatMap(list => list.split(',')) ?? [];
     if (passEnv.some(name => !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name))) throw new Error('Invalid environment name');
     [output] = parsed.positionals;
@@ -394,35 +303,15 @@ async function main() {
   const base = ['--context', values.context, '--namespace', 'matchid-prod'];
   const snapshots = [];
   let exported;
-  let lock;
   try {
-    await privateDirectory(privateRoot);
-    let expected;
-    let remaining;
-    if (values.incremental) {
-      if (dirname(output) !== privateRoot || !windowName.test(basename(output))) throw new Error();
-      await privateDirectory(output);
-      // Also serialize direct incremental invocations with wrapper polls.
-      lock = await open(output, 'r');
-      execFileSync('flock', ['-n', '3'], {stdio: ['ignore', 'ignore', 'ignore', lock.fd]});
-      remaining = await budget(output, values.init);
-      if (values.init && !validCutoff(values.until, Date.now())) throw new Error();
-      expected = values.init ? values : await readWindow(output);
-      if (expected.context !== values.context || !expected.uid || !expected.pod) throw new Error();
-    } else if (values.init || dirname(output) !== privateRoot) throw new Error();
-    const fields = values.incremental ? '{.metadata.name}{" "}{.metadata.uid}' : '{.metadata.name}';
     const {stdout} = await exec('kubectl', [...base, 'get', 'pods', '-l', 'app.kubernetes.io/name=deces-backend',
-      '-o', `jsonpath={range .items[*]}${fields}{"\\n"}{end}`], {...deadline, env: kubectlEnv});
+      '-o', 'jsonpath={range .items[*]}{.metadata.name}{"\\n"}{end}'], {env: kubectlEnv});
     const pods = stdout.trim().split('\n');
-    if (expected) {
-      if (pods.length !== 1 || pods[0] !== `${expected.pod} ${expected.uid}`) throw new Error();
-      pods[0] = expected.pod;
-    }
     if (pods.some(pod => !podName.test(pod))) throw new Error('Invalid backend pod list');
     for (const pod of pods) {
       const args = [...base, 'exec', pod, '-c', 'deces-backend', '--', 'node', '-e', remoteScript, '--'];
-      const {stdout} = await exec('kubectl', [...args, 'list', ...(expected ? ['window'] : [])], {...deadline, env: kubectlEnv});
-      const {segments, expired, heartbeat} = JSON.parse(stdout);
+      const {stdout} = await exec('kubectl', [...args, 'list'], {env: kubectlEnv});
+      const {segments, expired} = JSON.parse(stdout);
       if (!Array.isArray(segments) || !Number.isSafeInteger(expired) || expired < 0 ||
         segments.length + expired > 4096 || segments.some(segment =>
         !segmentName.test(segment.name) || !Number.isSafeInteger(segment.bytes) || segment.bytes < 1 ||
@@ -431,35 +320,16 @@ async function main() {
       ) || new Set(segments.map(segment => segment.name)).size !== segments.length) {
         throw new Error('Invalid segment list');
       }
-      if (expected) {
-        const {series, since, until} = heartbeat;
-        if (until !== expected.until || !validCutoff(until, Date.now())) throw new Error();
-        if (values.init) {
-          const {context, uid, start} = expected;
-          const binding = validateWindow({windowId: basename(output), pod, uid, context, start, since, until, series}, output);
-          await writeFile(join(output, '.window.json'), JSON.stringify(binding), {flag: 'wx', mode: 0o600});
-          console.log(binding.windowId);
-          return;
-        }
-        if (series !== expected.series || since !== expected.since) throw new Error();
-        for (const segment of segments) segment.series = series;
-      }
       snapshots.push({args, segments, expired});
-    }
-    if (values.incremental) {
-      await incremental(output, snapshots, kubectlEnv, remaining);
-      return;
     }
     const result = await exportSegments(output, snapshots, kubectlEnv);
     exported = result.exported;
     const {bytes, records, captures, expiredSegments} = result;
     console.log(`records=${records} captures=${captures} bytes=${bytes} expiredSegments=${expiredSegments}`);
-  } catch (error) {
-    console.error(error === stop ? 'stopAndRevert=1' : exportFailure);
-    process.exitCode = error === stop ? 4 : 1;
+  } catch {
+    console.error(exportFailure);
+    process.exitCode = 1;
     return;
-  } finally {
-    await lock?.close();
   }
 
   if (!values.delete) return;
@@ -468,7 +338,7 @@ async function main() {
   for (const {args, segments} of exported) {
     for (const {name, bytes, sha256} of segments) {
       try {
-        const {stdout} = await exec('kubectl', [...args, 'delete', name, String(bytes), sha256], {...deadline, env: kubectlEnv});
+        const {stdout} = await exec('kubectl', [...args, 'delete', name, String(bytes), sha256], {env: kubectlEnv});
         if (stdout !== '1') throw new Error('Deletion not confirmed');
         deleted++;
       } catch {

@@ -1,11 +1,10 @@
 import { estypes } from '@elastic/elasticsearch';
 import { performance } from 'node:perf_hooks';
-import { fullBulkCapture, queueBulkCapture, recordBulkEngineFailure, sampleBulkCapture, type BulkCaptureMetadata } from './bulkCapture';
+import { queueBulkCapture, recordBulkEngineFailure, sampleBulkCapture, type BulkCaptureMetadata } from './bulkCapture';
 import { getClient } from './elasticsearch';
 import loggerStream from './logger';
 import { BodyResponse, ScrolledResponse } from './models/body';
 import { hitCount, recordEngineTime, SearchAccessLog } from './searchAccessLog';
-import { searchOptions } from './searchCapture';
 
 const log = (json:any) => {
   loggerStream.write(JSON.stringify({
@@ -22,7 +21,6 @@ const isBodyResponse = (body: BodyResponse|ScrolledResponse): body is BodyRespon
 
 export const runRequest = async (body: BodyResponse|ScrolledResponse, scroll: string, accessLog?: SearchAccessLog): Promise<any> => {
   const client = getClient();
-  const options = searchOptions(accessLog?.route);
   let operation = 'unknown';
   const startedAt = accessLog && performance.now();
   let response: estypes.SearchResponse | estypes.ScrollResponse;
@@ -32,20 +30,20 @@ export const runRequest = async (body: BodyResponse|ScrolledResponse, scroll: st
       response = await client.scroll({
         scroll_id: body.scroll_id,
         scroll
-      }, ...options);
+      });
     } else if (scroll && isBodyResponse(body)) {
       operation = 'search_with_scroll';
       response = await client.search({
         index: 'deces',
         scroll,
         body: body as any
-      }, ...options);
+      });
     } else if (isBodyResponse(body)) {
       operation = 'search';
       response = await client.search({
         index: 'deces',
         body: body as any
-      }, ...options);
+      });
     } else {
       operation = 'invalid_body_type';
       throw new Error('Invalid request body type');
@@ -107,15 +105,8 @@ export const runBulkRequest = async (
     }
   }
   let response: estypes.MsearchResponse;
-  let transportRetries: number | undefined;
   try {
-    if (fullBulkCapture && sampled && serialized !== undefined && typeof csv === 'function') {
-      const result = await client.msearch(bulkRequest, {meta: true});
-      response = result.body;
-      transportRetries = result.meta.attempts;
-    } else {
-      response = await client.msearch(bulkRequest, ...searchOptions(csv ? undefined : accessLog?.route));
-    }
+    response = await client.msearch(bulkRequest);
   } catch {
     recordEngineTime(accessLog, startedAt);
     const message = 'Elasticsearch bulk request failed';
@@ -127,7 +118,7 @@ export const runBulkRequest = async (
   }
   const engineMs = recordEngineTime(accessLog, startedAt);
   if (sampled) {
-    queueBulkCapture(serialized, response, typeof csv === 'function' ? csv : undefined, Date.now(), engineMs, transportRetries);
+    queueBulkCapture(serialized, response, typeof csv === 'function' ? csv : undefined, Date.now(), engineMs);
   }
   if (accessLog && response?.responses?.length > 0) {
     let hits = 0;
