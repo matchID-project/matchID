@@ -909,6 +909,7 @@ image_filter_jq() {
         elif $f == "es" then ($t == $es_tag or ($t | test("(^|/)es:|elasticsearch")))
         elif $f == "surch-candidate" or $f == "candidate" then ($t == $surch_tag or $t == "alpine:3")
         elif $f == "surch-baseline" or $f == "baseline" then ($t == $base_tag or $t == "alpine:3")
+        elif $f == "dataprep" then ($t | test("matchid-backend"))
         elif $f == "alpine" then ($t == "alpine:3")
         else ($t == $f)
         end)
@@ -935,12 +936,15 @@ step_images() {
     [ -s "$tarfile" ] || die "image annoncée par le manifeste mais absente : $tarfile"
     timeout 900 docker load -i "$tarfile" >/dev/null || die "docker load en échec : $tarfile"
     n=$((n + 1))
-  done < <(jq -r --arg role "${VM_ROLE:-?}" --arg filter "${VM_ENGINE_FILTER:-}" "$jq_defs"'
+  done < <(jq -r --arg role "${VM_ROLE:-?}" --arg slot "${VM_SLOT:-}" --arg filter "${VM_ENGINE_FILTER:-}" "$jq_defs"'
       (.surch.tag // "") as $surch_tag |
       (.runM.baselineTag // "") as $base_tag |
       (.es.tag // "campaign-v1/es:8.6.1") as $es_tag |
-      .images[]? | select((.roles // []) as $r | (($r | length) == 0) or ($r | index($role)))
-      | select(matches_engine($filter; $surch_tag; $base_tag; $es_tag))
+      .images[]? | select((.roles // []) as $r |
+        (($r | length) == 0)
+        or ($r | index($role))
+        or (($slot | startswith("m-build-")) and ($r | index("j-dataprep"))))
+      | select(((.roles // []) | index("j-dataprep")) or matches_engine($filter; $surch_tag; $base_tag; $es_tag))
       | select(.missing != true) | .file // empty' "$IN/manifest.json")
   [ "$n" -gt 0 ] || die "le manifeste ne nomme aucune image pour le rôle ${VM_ROLE:-?} (filtre=${VM_ENGINE_FILTER:-all}) (W1-11)"
   log "images chargées : $n"
