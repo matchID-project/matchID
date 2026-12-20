@@ -10,10 +10,24 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { prepareReplay } from './replay-prepare.mjs';
-import { buildReport, classifyPair, latencyStats, percentile, renderMarkdown } from './replay-report.mjs';
-import { createScrollMapper, ensureScrollKeepaliveEndpoint, runReplay, scaleOffsetMs } from './replay-run.mjs';
-import { openPack, sealPack } from './replay-seal.mjs';
+import { prepareReplay, parseJsonSafe as prepareParseJson } from './replay-prepare.mjs';
+import {
+  assertNoForbiddenFields,
+  buildReport,
+  classifyPair,
+  latencyStats,
+  parseJsonSafe as reportParseJson,
+  percentile,
+  renderMarkdown,
+} from './replay-report.mjs';
+import {
+  createScrollMapper,
+  ensureScrollKeepaliveEndpoint,
+  parseJsonSafe as runParseJson,
+  runReplay,
+  scaleOffsetMs,
+} from './replay-run.mjs';
+import { openPack, parseJsonSafe as sealParseJson, sealPack } from './replay-seal.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const TEST_ROOT_BASE = resolve(HERE, '../../../tmp/replay-m-test-work');
@@ -64,6 +78,7 @@ async function writeSyntheticWindow(baseDir, windowId, { series, since, until, r
 
 async function buildTwoWindowFixture(root) {
   const jobSha = sha256('synthetic-job-001');
+  const otherJobSha = sha256('synthetic-other-job-999');
   const series1 = 'series-synth-1';
   const series2 = 'series-synth-2';
   const baseMs = Date.parse('2026-12-01T10:00:00.000Z');
@@ -75,33 +90,55 @@ async function buildTwoWindowFixture(root) {
   const orphanScroll = 'SYNTH_ORPHAN_SECRET_9';
 
   const win1Records = [
+    // Prior stats snapshot strictly before selected job start (1000ms): has 1 earlier bulk failure
+    // so we prove delta scoping ignores losses that happened before the selected job.
+    {
+      v: 2, type: 'stats', series: series1, recordSeq: 1, at: iso(500), elapsedMs: 500,
+      eligible: 1, sampled: 1, busySkips: 0, oversizeDrops: 0, engineFailures: 1,
+      representationFailures: 0, writesOk: 0, writeErrors: 0, lostMarkers: 0,
+      search: {
+        eligible: 10, sampled: 10, busySkips: 2, oversizeDrops: 0, engineFailures: 0,
+        representationFailures: 0, writesOk: 8, writeErrors: 0, scrollOverlap: 0, scrollInFlight: 1,
+      },
+    },
+    // Unrelated job batch (must be ignored when selecting jobSha)
+    {
+      v: 2, type: 'capture', series: series1, recordSeq: 2, at: iso(900),
+      jobId: otherJobSha, batch: 0, items: 3, attempt: 1, transportRetries: 0, engineMs: 100,
+      body: msearchBody(3, 'OTHER_JOB_IGNORE'),
+    },
+    {
+      v: 2, type: 'jobEnd', series: series1, recordSeq: 3, at: iso(950),
+      jobId: otherJobSha, rows: 3, singleAttempt: true,
+    },
+    // Deliberately write batch 2 BEFORE batch 0 and batch 1 to test sorting!
+    // Batch 2: [2000, 2200]
+    {
+      v: 2, type: 'capture', series: series1, recordSeq: 4, at: iso(2200),
+      jobId: jobSha, batch: 2, items: 2, attempt: 1, transportRetries: 0, engineMs: 200,
+      body: msearchBody(2, 'TESTNOM_C'),
+    },
     // Batch 0: [1000, 1400]
     {
-      v: 2, type: 'capture', series: series1, recordSeq: 1, at: iso(1400),
+      v: 2, type: 'capture', series: series1, recordSeq: 5, at: iso(1400),
       jobId: jobSha, batch: 0, items: 2, attempt: 1, transportRetries: 0, engineMs: 400,
       body: msearchBody(2, 'TESTNOM_A'),
     },
     // Batch 1 overlaps batch 0: [1200, 1600] -> observed inFlight = 2!
     {
-      v: 2, type: 'capture', series: series1, recordSeq: 2, at: iso(1600),
+      v: 2, type: 'capture', series: series1, recordSeq: 6, at: iso(1600),
       jobId: jobSha, batch: 1, items: 2, attempt: 1, transportRetries: 0, engineMs: 400,
       body: msearchBody(2, 'TESTNOM_B'),
     },
-    // Batch 2: [2000, 2200]
-    {
-      v: 2, type: 'capture', series: series1, recordSeq: 3, at: iso(2200),
-      jobId: jobSha, batch: 2, items: 2, attempt: 1, transportRetries: 0, engineMs: 200,
-      body: msearchBody(2, 'TESTNOM_C'),
-    },
     // Batch 3: [2300, 2500]
     {
-      v: 2, type: 'capture', series: series1, recordSeq: 4, at: iso(2500),
+      v: 2, type: 'capture', series: series1, recordSeq: 7, at: iso(2500),
       jobId: jobSha, batch: 3, items: 1, attempt: 1, transportRetries: 0, engineMs: 200,
       body: msearchBody(1, 'TESTNOM_D'),
     },
     // Interactive 1: initial scroll search at start=800, end=850
     {
-      v: 2, type: 'search', series: series1, recordSeq: 5, seq: 1, at: iso(850),
+      v: 2, type: 'search', series: series1, recordSeq: 8, seq: 1, at: iso(850),
       engine: 'es', engineMs: 50, route: 'POST /deces/api/v1/search', method: 'POST',
       endpoint: '/deces/_search?scroll=1m', status: 200, hits: 12,
       cursorOut: cDigest(series1, scroll1),
@@ -109,7 +146,7 @@ async function buildTwoWindowFixture(root) {
     },
     // Interactive 2: scroll continuation using scroll1 -> returns scroll1Rotated
     {
-      v: 2, type: 'search', series: series1, recordSeq: 6, seq: 2, at: iso(1050),
+      v: 2, type: 'search', series: series1, recordSeq: 9, seq: 2, at: iso(1050),
       engine: 'es', engineMs: 30, route: 'POST /deces/api/v1/search', method: 'POST',
       endpoint: '/_search/scroll', status: 200, hits: 12,
       cursorIn: cDigest(series1, scroll1),
@@ -118,10 +155,21 @@ async function buildTwoWindowFixture(root) {
     },
     // Interactive 3: normal search with synthetic identity
     {
-      v: 2, type: 'search', series: series1, recordSeq: 7, seq: 3, at: iso(1800),
+      v: 2, type: 'search', series: series1, recordSeq: 10, seq: 3, at: iso(1800),
       engine: 'es', engineMs: 20, route: 'GET /deces/api/v1/id/:id', method: 'GET',
       endpoint: '/deces/_count', status: 200, hits: 42,
       body: '',
+    },
+    // Closing stats snapshot: bulk engineFailures stayed at 1 (delta=0 for selected job!),
+    // interactive drops grew to busySkips=3, oversizeDrops=1.
+    {
+      v: 2, type: 'stats', series: series1, recordSeq: 11, at: iso(3000), elapsedMs: 3000,
+      eligible: 5, sampled: 5, busySkips: 0, oversizeDrops: 0, engineFailures: 1,
+      representationFailures: 0, writesOk: 4, writeErrors: 0, lostMarkers: 0,
+      search: {
+        eligible: 14, sampled: 14, busySkips: 3, oversizeDrops: 1, engineFailures: 2,
+        representationFailures: 0, writesOk: 10, writeErrors: 0, scrollOverlap: 1, scrollInFlight: 2,
+      },
     },
   ];
 
@@ -176,6 +224,21 @@ test('replay-prepare converts synthetic multi-window fixture with scroll tokens,
     assert.equal(meta.interactive.scroll.opened, 1);
     assert.equal(meta.interactive.scroll.continuations, 2);
     assert.equal(meta.interactive.scroll.orphans, 1);
+
+    // M5 capture stats: value-free counts carried, prior bulk failure ignored for selected job.
+    assert.equal(meta.captureStats.statsRecords, 2);
+    assert.equal(meta.captureStats.bulk.engineFailures, 1);
+    assert.equal(meta.captureStats.selectedJobBulkLosses.lossesTotal, 0);
+    assert.equal(meta.captureStats.search.busySkips, 3);
+    assert.equal(meta.captureStats.search.oversizeDrops, 1);
+    assert.equal(meta.captureStats.search.engineFailures, 2);
+    assert.equal(meta.captureStats.search.dropsTotal, 4);
+    assert.equal(meta.captureStats.search.scrollOverlap, 1);
+    assert.equal(meta.captureStats.search.scrollInFlightMax, 2);
+
+    // Unrelated job batches must not appear in bulk.ndjson.
+    const bulkRawText = await readFile(join(packDir, 'bulk.ndjson'), 'utf8');
+    assert.equal(bulkRawText.includes('OTHER_JOB_IGNORE'), false);
 
     // Permissions check: 0700 dir, 0600 files.
     assert.equal((await stat(packDir)).mode & 0o777, 0o700);
@@ -528,4 +591,239 @@ test('replay-report computes percentiles, parity classes, and gates G1..G5 with 
   // Skipped G5 when baseline omitted.
   const noBaseReport = buildReport({ esRecords, candidateRecords: candPass });
   assert.equal(noBaseReport.gates.G5.status, 'skipped');
+});
+
+test('replay-prepare M5 refuses when bulk losses occurred for selected job', async () => {
+  const root = await makeTempDir('prep-loss-');
+  try {
+    const jobSha = sha256('lossy-job');
+    const series = 'series-loss';
+    const baseMs = Date.parse('2026-12-01T10:00:00.000Z');
+    const iso = (o) => new Date(baseMs + o).toISOString();
+    const win = await writeSyntheticWindow(root, 'window-LOSSYJOB0001', {
+      series,
+      since: iso(0),
+      until: iso(60_000),
+      records: [
+        {
+          v: 2, type: 'stats', series, recordSeq: 1, at: iso(50), elapsedMs: 50,
+          eligible: 0, sampled: 0, busySkips: 0, oversizeDrops: 0, engineFailures: 0,
+          representationFailures: 0, writesOk: 0, writeErrors: 0, lostMarkers: 0,
+        },
+        {
+          v: 2, type: 'capture', series, recordSeq: 2, at: iso(200),
+          jobId: jobSha, batch: 0, items: 2, attempt: 1, transportRetries: 0, engineMs: 100,
+          body: msearchBody(2),
+        },
+        {
+          v: 2, type: 'stats', series, recordSeq: 3, at: iso(300), elapsedMs: 300,
+          eligible: 2, sampled: 2, busySkips: 1, oversizeDrops: 0, engineFailures: 1,
+          representationFailures: 0, writesOk: 1, writeErrors: 0, lostMarkers: 0,
+        },
+      ],
+    });
+    await assert.rejects(
+      () => prepareReplay({ windows: [win], jobSha256: jobSha, outDir: join(root, 'out') }),
+      /capture losses.*busySkips=1.*engineFailures=1/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('replay-seal rejects tampered meta.json sha256 even when GCM tag is valid', async () => {
+  const root = await makeTempDir('seal-meta-');
+  try {
+    const { jobSha, win1, win2 } = await buildTwoWindowFixture(root);
+    const packDir = join(root, 'pack');
+    await prepareReplay({ windows: [win1, win2], jobSha256: jobSha, outDir: packDir });
+
+    const metaPath = join(packDir, 'meta.json');
+    const meta = JSON.parse(await readFile(metaPath, 'utf8'));
+    meta.files['bulk.ndjson'].sha256 = '0'.repeat(64);
+    await writeFile(metaPath, JSON.stringify(meta, null, 2) + '\n', { mode: 0o600 });
+
+    const sealedFile = join(root, 'tampered-meta.sealed');
+    const keyFile = join(root, 'pack.key');
+    await sealPack({ packDir, outFile: sealedFile, keyOutFile: keyFile });
+
+    const openedDir = join(root, 'opened');
+    await assert.rejects(
+      () => openPack({ inFile: sealedFile, keyFile, outDir: openedDir }),
+      /Integrity mismatch for bulk\.ndjson/,
+    );
+    await assert.rejects(() => stat(join(openedDir, 'bulk.ndjson')));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('replay-run pacing verifies R2x1 vs R2x4 elapsed time, L2 inflight guard, and L3 excludes scroll cleanup', async () => {
+  const root = await makeTempDir('run-l23-');
+  const seen = { deleteCalledAt: 0, maxBulkInFlight: 0, curBulkInFlight: 0 };
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.method === 'DELETE' && req.url === '/_search/scroll') {
+        seen.deleteCalledAt = Date.now();
+        // Deliberately delay cleanup by 200ms to prove L3 wallMs excludes cleanup.
+        setTimeout(() => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ succeeded: true, num_freed: 1 }));
+        }, 200);
+        return;
+      }
+      if (req.url?.startsWith('/_msearch')) {
+        seen.curBulkInFlight++;
+        if (seen.curBulkInFlight > seen.maxBulkInFlight) seen.maxBulkInFlight = seen.curBulkInFlight;
+        const lines = Buffer.concat(chunks).toString('utf8').trimEnd().split('\n');
+        const count = lines.length / 2;
+        setTimeout(() => {
+          seen.curBulkInFlight--;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            responses: Array.from({ length: count }, () => ({
+              status: 200,
+              hits: { total: { value: 1, relation: 'eq' }, hits: [{ _id: 'd1', _score: 1.0 }] },
+            })),
+          }));
+        }, 20);
+        return;
+      }
+      if (req.url?.startsWith('/deces/_search')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ _scroll_id: 'LIVE_SCROLL_CLEANUP', hits: { total: { value: 1, relation: 'eq' }, hits: [{ _id: 'd1', _score: 1.0 }] } }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ count: 1 }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const packDir = join(root, 'pack');
+    await mkdir(packDir, { recursive: true, mode: 0o700 });
+    const bulk = [{ idx: 0, batch: 0, offsetMs: 0, engineMs: 10, inFlight: 1, items: 1, body: msearchBody(1) }];
+    const interactive = [
+      { idx: 0, seq: 1, offsetMs: 0, engineMs: 5, route: 'POST /deces/api/v1/search', method: 'POST', endpoint: '/deces/_search?scroll=1m', status: 200, hits: 1, scrollOut: 'scroll:1', body: '{}' },
+      { idx: 1, seq: 2, offsetMs: 160, engineMs: 5, route: 'GET /deces/api/v1/id/:id', method: 'GET', endpoint: '/deces/_count', status: 200, hits: 1, body: '' },
+    ];
+    await writeFile(join(packDir, 'bulk.ndjson'), bulk.map((b) => JSON.stringify(b)).join('\n') + '\n', { mode: 0o600 });
+    await writeFile(join(packDir, 'interactive.ndjson'), interactive.map((r) => JSON.stringify(r)).join('\n') + '\n', { mode: 0o600 });
+    await writeFile(join(packDir, 'meta.json'), JSON.stringify({ bulk: { observedMaxInFlight: 1 } }), { mode: 0o600 });
+
+    // L2: non-standard observedMaxInFlight rejected without explicit override.
+    await assert.rejects(
+      () => runReplay({ packDir, engine: 'es', url: baseUrl, outFile: join(root, 'out-bad.ndjson'), workloads: ['R1a'] }),
+      /observedMaxInFlight \(1\); expected 2/,
+    );
+
+    // Allowed with override.
+    const resOverride = await runReplay({
+      packDir, engine: 'es', url: baseUrl, outFile: join(root, 'out-ov.ndjson'),
+      workloads: ['R2x1', 'R2x4'], allowNonstandardInFlight: true,
+    });
+    const r2x1 = resOverride.workloads.find((w) => w.workload === 'R2x1');
+    const r2x4 = resOverride.workloads.find((w) => w.workload === 'R2x4');
+    // R2x1 spans ~160ms; R2x4 spans ~40ms. Both must NOT include the 200ms DELETE cleanup delay (L3)!
+    assert.ok(r2x1.wallMs >= 130 && r2x1.wallMs < 300, `Expected R2x1 wallMs ~160ms (excluding 200ms cleanup), got ${r2x1.wallMs}`);
+    assert.ok(r2x4.wallMs >= 25 && r2x4.wallMs < 130, `Expected R2x4 wallMs ~40ms (excluding 200ms cleanup), got ${r2x4.wallMs}`);
+    assert.ok(seen.deleteCalledAt > 0);
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('M1/M3/M4/M5/L1/L4 report gates, error rates, bulk tie-order label, interactive drops, and sanitized JSON parsing', async () => {
+  // M4: malformed JSON error messages never include input preview across all 4 modules.
+  const secretInput = '{"lastName":"TESTNOM_PII_SENTINEL"';
+  for (const [name, fn] of [
+    ['prepare', prepareParseJson],
+    ['seal', sealParseJson],
+    ['run', runParseJson],
+    ['report', reportParseJson],
+  ]) {
+    assert.throws(
+      () => fn(secretInput, `${name}-fixture`),
+      (err) => {
+        assert.match(err.message, /Invalid JSON/);
+        assert.equal(err.message.includes('TESTNOM_PII_SENTINEL'), false, `${name} leaked input in error`);
+        return true;
+      },
+    );
+  }
+
+  // M1: dmesgOomDelta alone does NOT fail G4; oomCount uses cgroup oomKillDelta only.
+  const mkReq = (wl, n, lat, ok = true, err = null) =>
+    Array.from({ length: n }, (_, i) => ({
+      type: 'req', workload: wl, stream: 'interactive', idx: i,
+      route: 'POST /deces/api/v1/search', endpoint: '/deces/_search', method: 'POST',
+      status: ok ? 200 : 500, latencyMs: lat, totalValue: 1, totalRelation: 'eq',
+      topKIds: [`d${i}`], topKScores: [1.0], ok, error: err,
+    }));
+
+  const es60 = [
+    ...mkReq('R2x1', 60, 100, true, null),
+    { type: 'workload_meta', engine: 'es', workload: 'R2x1', wallMs: 5000, cpuUsecDelta: 10_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+  ];
+  const candDmesgOnly = [
+    ...mkReq('R2x1', 60, 50, true, null),
+    { type: 'workload_meta', engine: 'surch-candidate', workload: 'R2x1', wallMs: 4000, cpuUsecDelta: 4_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 3, restarts: 0 },
+  ];
+  const rM1 = buildReport({
+    esRecords: es60,
+    candidateRecords: candDmesgOnly,
+    meta: {
+      windows: 1,
+      jobSha256: sha256('j'),
+      bulk: { batches: 1, rows: 1 },
+      interactive: { requests: 60, durationSpanMs: 1000, scroll: { tokens: 0, opened: 0, continuations: 0, orphans: 0 } },
+      windowSpanMs: 1000,
+      captureStats: {
+        statsRecords: 2,
+        series: 1,
+        bulk: { busySkips: 0, oversizeDrops: 0, engineFailures: 0, representationFailures: 0, writeErrors: 0, lostMarkers: 0, lossesTotal: 0 },
+        selectedJobBulkLosses: { busySkips: 0, oversizeDrops: 0, engineFailures: 0, representationFailures: 0, writeErrors: 0, lostMarkers: 0, lossesTotal: 0 },
+        search: { busySkips: 5, oversizeDrops: 2, engineFailures: 1, representationFailures: 0, writeErrors: 0, scrollOverlap: 0, scrollInFlightMax: 1, dropsTotal: 7 },
+      },
+    },
+  });
+  assert.equal(rM1.gates.G4.status, 'pass');
+  assert.equal(rM1.engines['surch-candidate'].R2x1.oomCount, 0);
+  assert.equal(rM1.engines['surch-candidate'].R2x1.dmesgOomDelta, 3);
+  const mdM1 = renderMarkdown(rM1);
+  // L1 label + M5 interactive drops + M1 informational dmesg column
+  assert.match(mdM1, /tie-order not distinguishable/);
+  assert.match(mdM1, /Interactive drops: total=7/);
+  assert.match(mdM1, /dmesg OOM \(info\)/);
+
+  // M3: candidate n < 50 with ES n >= 50 -> route not counted as passing (inconclusive).
+  const candTooFew = [
+    ...mkReq('R2x1', 20, 10, true, null),
+    { type: 'workload_meta', engine: 'surch-candidate', workload: 'R2x1', wallMs: 1000, cpuUsecDelta: 1_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+  ];
+  const rM3Count = buildReport({ esRecords: es60, candidateRecords: candTooFew });
+  assert.equal(rM3Count.gates.G2.status, 'inconclusive');
+
+  // M3: candidate faster p95 (50 vs 100) but higher error/timeout rate -> G2 fails!
+  const candErrors = [
+    ...mkReq('R2x1', 55, 50, true, null),
+    ...mkReq('R2x1', 5, 50, false, 'timeout').map((r, i) => ({ ...r, idx: 55 + i })),
+    { type: 'workload_meta', engine: 'surch-candidate', workload: 'R2x1', wallMs: 4000, cpuUsecDelta: 4_000_000, rssPeakBytes: 100, rssFinalBytes: 90, oomKillDelta: 0, dmesgOomDelta: 0, restarts: 0 },
+  ];
+  const rM3Err = buildReport({ esRecords: es60, candidateRecords: candErrors });
+  assert.equal(rM3Err.gates.G2.status, 'fail');
+  assert.ok(rM3Err.gates.G2.failures[0].reasons.includes('error_rate_regression'));
+  assert.ok(rM3Err.gates.G2.failures[0].reasons.includes('timeout_rate_regression'));
+  assert.match(renderMarkdown(rM3Err), /8\.33%/); // 5/60 = 8.33%
+
+  // L4: assertNoForbiddenFields rejects querystrings in endpoint/route/values.
+  assert.throws(() => assertNoForbiddenFields({ endpoint: '/deces/_search?q=TESTNOM' }), /endpoint/);
+  assert.throws(() => assertNoForbiddenFields({ route: 'GET /secret/route' }), /route/);
+  assert.throws(() => assertNoForbiddenFields({ note: 'leaked ?lastName=TESTNOM' }), /querystring/);
+  assert.doesNotThrow(() => assertNoForbiddenFields(rM1));
 });

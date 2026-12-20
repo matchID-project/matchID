@@ -133,11 +133,9 @@ j_clean() {
 }
 
 m_init_tmpfs() {
-  local base=$RUN
-  if [ -d /dev/shm ] && [ -w /dev/shm ] && [ "$(stat -f -c %T /dev/shm 2>/dev/null || true)" = tmpfs ]; then
-    base=/dev/shm
-  else
-    log "AVERTISSEMENT /dev/shm tmpfs indisponible; dossier prive sous \$RUN"
+  local base=${M_TMPFS_DIR:-/dev/shm}
+  if [ ! -d "$base" ] || [ ! -w "$base" ] || [ "$(stat -f -c %T "$base" 2>/dev/null || true)" != tmpfs ]; then
+    die "Run M requires a writable tmpfs at $base (refusing disk fallback for key, pack, or records)"
   fi
   M_TMP_ROOT=$(mktemp -d "$base/m-replay.XXXXXX")
   chmod 700 "$M_TMP_ROOT"
