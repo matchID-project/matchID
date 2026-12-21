@@ -1047,11 +1047,81 @@ if (
 2026-12-20 12:00:06 - end : run deces_dataprep successfully
 DPLOG
   m_dataprep_parse_log "$W/dp-sample.log" "$W/dp-sample.json" 12.5
-  jq -e '.wall_s == 12.5 and .inserted_chunks == 2 and .inserted_lines == 1000 and .retried_chunks == 1 and .ooops_count == 2 and .http_429_count == 1 and .item_errors == 2 and .connection_timeouts == 1 and .completed == true and .succeeded == true' "$W/dp-sample.json" >/dev/null
+  jq -e '.wall_s == 12.5 and .recipe_log_wall_s == 5.571 and .inserted_chunks == 2 and .inserted_lines == 1000 and .retried_chunks == 1 and .failed_subchunks == 1 and .ooops_count == 2 and .http_429_count == 1 and .item_errors == 2 and .connection_timeouts == 1 and .completed == true and .succeeded == true' "$W/dp-sample.json" >/dev/null
 ) > "$W/m5a3.log" 2>&1; then
-  ok "M5a3: m_dataprep_parse_log extracts backpressure, retries, errors, and completion"
+  ok "M5a3: m_dataprep_parse_log extracts backpressure, retries, failed_subchunks, recipe_log_wall_s, errors, and completion"
 else
   fail "M5a3: m_dataprep_parse_log failed ($(cat "$W/m5a3.log" "$W/dp-sample.json" 2>/dev/null || true))"
+fi
+
+# M5a4: FIX-RVDPREP regressions — snap subdir single source of truth, engine readback settings,
+# memory.peak loud failure, mem parser, s5cmd fallback, and ES/surch live-fact log parsing
+if (
+  set -Eeuo pipefail
+  log() { printf '%s\n' "$*" >&2; }
+  die() { printf 'DIE: %s\n' "$*" >&2; exit 1; }
+  eval "$(awk '/^m_engine_snap_subdir\(\) \{/,/^\}/' "$B/run-j.sh")"
+  eval "$(awk '/^m_parse_mem_bytes\(\) \{/,/^\}/' "$B/run-j.sh")"
+  eval "$(awk '/^m_read_index_settings\(\) \{/,/^\}/' "$B/run-j.sh")"
+  eval "$(awk '/^j_read_cgroup_mem\(\) \{/,/^\}/' "$B/run-j.sh")"
+  eval "$(awk '/^m_dataprep_parse_log\(\) \{/,/^\}/' "$B/run-j.sh")"
+
+  # 1) m_engine_snap_subdir derives from commit/manifest/image tag, never old hardcoded literals
+  [ "$(M_ENGINE=all M_SNAP_SUBDIR=m-wrong SURCH_IMAGE_COMMIT=afbd850364084b422722292f4aa943c5c1d249df m_engine_snap_subdir surch-candidate 2>/dev/null)" = "m-surch-afbd850" ]
+  [ "$(M_ENGINE=all SURCH_BASELINE_COMMIT=3dbf467b6cbde9339c3201a989d9e36026acdce8 m_engine_snap_subdir surch-baseline)" = "m-surch-3dbf467" ]
+  mkdir -p "$W/mi-in"
+  jq -nc '{runM:{candidateCommit:"afbd850364084b422722292f4aa943c5c1d249df",baselineCommit:"3dbf467b6cbde9339c3201a989d9e36026acdce8"}}' > "$W/mi-in/manifest.json"
+  [ "$(IN="$W/mi-in" M_ENGINE=all SURCH_IMAGE=campaign-v1/surch:sha-30c85e8 m_engine_snap_subdir surch-candidate)" = "m-surch-afbd850" ]
+  [ "$(IN="$W/mi-in" M_ENGINE=all SURCH_BASELINE_IMAGE=campaign-v1/surch:sha-6f21b85 m_engine_snap_subdir surch-baseline)" = "m-surch-3dbf467" ]
+  # Without commit/manifest/sha tag, it must fail loudly instead of falling back to 30c85e8
+  ! (IN="$W/no-manifest" M_ENGINE=all SURCH_IMAGE=surch-untagged SURCH_IMAGE_COMMIT="" M_SNAP_SUBDIR="" m_engine_snap_subdir surch-candidate) 2>/dev/null
+
+  # 2) m_parse_mem_bytes parses docker stats MemUsage units cleanly
+  [ "$(m_parse_mem_bytes '174.9MiB / 57.5GiB')" = "183395942" ]
+  [ "$(m_parse_mem_bytes '4.5GiB / 57.5GiB')" = "4831838208" ]
+  [ "$(m_parse_mem_bytes '512KiB / 10GiB')" = "524288" ]
+  [ "$(m_parse_mem_bytes 'bad-value')" = "null" ]
+
+  # 3) m_read_index_settings reads actual settings (ES object vs surch nulls) without hardcoding
+  timeout() { shift; "$@"; }
+  curl() {
+    case "$*" in
+      *es-ok/deces/_settings*) printf '{"deces":{"settings":{"index":{"refresh_interval":"30s","number_of_replicas":"0","number_of_shards":"1","translog":{"durability":"request"}}}}}\n200\n' ;;
+      *surch-null/deces/_settings*) printf '{"deces":{"settings":{"index":{"refresh_interval":null,"number_of_replicas":null}}}}\n200\n' ;;
+      *err-500/deces/_settings*) printf '{}\n500\n' ;;
+    esac
+  }
+  [ "$(m_read_index_settings http://es-ok deces)" = '{"refresh_interval":"30s","number_of_replicas":0,"number_of_shards":1,"translog.durability":"request"}' ]
+  [ "$(m_read_index_settings http://surch-null deces)" = "null" ]
+  [ "$(m_read_index_settings http://err-500 deces 2>"$W/m5a4-settings.err")" = "null" ]
+  grep -q 'WARNING: GET http://err-500/deces/_settings returned HTTP 500' "$W/m5a4-settings.err"
+
+  # 4) j_read_cgroup_mem logs ERROR loudly and sets memory_peak_readable=false when unreadable
+  g_cgroup() { printf '%s\n' "$W/cg-missing"; }
+  docker() { printf 'false\n'; }
+  cg_out=$(j_read_cgroup_mem bench-test 2>"$W/m5a4-cg.err")
+  jq -e '.memory_peak_bytes == null and .memory_peak_readable == false and .memory_peak_error == "unreadable"' <<< "$cg_out" >/dev/null
+  grep -q 'ERROR memory.peak unreadable for bench-test' "$W/m5a4-cg.err"
+
+  # 5) m_dataprep_parse_log counts ConnectionTimeout after 3 tries (value-free surch failure shape)
+  cat > "$W/dp-timeout.log" <<'DPTIMEOUT'
+2026-12-20 13:00:00.000000 - start recipe deces_dataprep
+2026-12-20 13:00:10 - inserted subchunk 1, 500 lines to elasticsearch/deces
+2026-12-20 13:00:25 - Ooops: ConnectionTimeout
+2026-12-20 13:00:40 - Ooops: ConnectionTimeout
+2026-12-20 13:00:55 - elasticsearch bulk of subchunk 2 failed after 3 tries elasticsearch/deces
+2026-12-20 13:00:56 - end of all
+DPTIMEOUT
+  m_dataprep_parse_log "$W/dp-timeout.log" "$W/dp-timeout.json" 56.0
+  jq -e '.inserted_chunks == 1 and .inserted_lines == 500 and .retried_chunks == 0 and .failed_subchunks == 1 and .connection_timeouts == 2 and .recipe_log_wall_s == 56 and .completed == true and .succeeded == false' "$W/dp-timeout.json" >/dev/null
+
+  # 6) s5cmd fallback uses explicit if/fi instead of A || B && C pitfall
+  ! grep -q '\[ -n "\$s5cmd_bin" \] || \[ -x .* \] &&' "$B/run-j.sh"
+  grep -q 'if \[ -z "\$s5cmd_bin" \] && \[ -x "\${IN:-}/toolchain/bin/s5cmd" \]; then' "$B/run-j.sh"
+) > "$W/m5a4.log" 2>&1; then
+  ok "M5a4: FIX-RVDPREP regressions (snap subdir SSOT, mem parser, readback settings, loud memory.peak error, timeout log, s5cmd if/fi)"
+else
+  fail "M5a4: FIX-RVDPREP regressions failed ($(cat "$W/m5a4.log" 2>/dev/null || true))"
 fi
 
 # M5c2: static check for m-g1 ABBA volume reuse, restore HTTP error capture, and readable surch logs

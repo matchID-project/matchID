@@ -825,7 +825,8 @@ if (
   S3_ENDPOINT=https://s3.fr-par.scw.cloud
   S3_REGION=fr-par
   RUN_MAX_M=2400
-  RUN_MAX_BUILD_M=3600
+  RUN_MAX_BUILD_M=4800
+  SURCH_IMAGE_COMMIT=30c85e8fe99483f1e5d67a8ea28703b84826fecf
   PAYLOAD_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
   REPLAY_PACK_KEY=replay/pack.sealed
   REPLAY_PACK_SHA256=1111111111111111111111111111111111111111111111111111111111111111
@@ -844,10 +845,11 @@ if (
     [ -s "$ud" ] && [ -s "$ud.sha256" ]
     check_user_data_no_key "$ud"
     ! grep -qE 'REPLAY_KEY_HEX=[0-9a-fA-F]{64}' "$ud"
+    grep -q '^export SURCH_IMAGE_COMMIT=30c85e8fe99483f1e5d67a8ea28703b84826fecf$' "$ud"
   done
   for s in m-build-es m-build-cand m-build-base; do
     grep -q '^export VM_NEEDS_CORPUS_ZST=1$' "$BUNDLE/user-data-$s.sh"
-    grep -q '^export RUN_MAX_S=3600$' "$BUNDLE/user-data-$s.sh"
+    grep -q '^export RUN_MAX_S=4800$' "$BUNDLE/user-data-$s.sh"
     grep -q '^export C_BOOT_MARGIN_S=600$' "$BUNDLE/user-data-$s.sh"
     grep -q '^export J_PACK_RESERVE_S=600$' "$BUNDLE/user-data-$s.sh"
   done
@@ -885,6 +887,12 @@ if (
   ! (RUN_MAX_M=2400 M_S2_S=900 m_fleet_budget_check) 2>/dev/null
   ! (RUN_MAX_M=2400 M_SERVE_BOOT_MARGIN_S=1200 M_SERVE_PACK_RESERVE_S=900 m_fleet_budget_check) 2>/dev/null
   ! (RUN_MAX_BUILD_M=2000 m_fleet_budget_check) 2>/dev/null
+  # Dataprep timeout must fit inside usable build time (2520 + 300 + 300 + 1200 = 4320 > 3600)
+  ! (RUN_MAX_BUILD_M=3600 M_BUILD_METHOD=dataprep M_DATAPREP_TIMEOUT_S=2520 m_fleet_budget_check) 2>/dev/null
+  ! (RUN_MAX_BUILD_M=4800 M_BUILD_METHOD=dataprep M_DATAPREP_TIMEOUT_S=3600 m_fleet_budget_check) 2>/dev/null
+  (RUN_MAX_BUILD_M=3600 M_BUILD_METHOD=bulk m_fleet_budget_check)
+  # Snapshot subdir SSOT: missing SURCH_IMAGE_COMMIT must fail instead of falling back to old literal
+  ! (SURCH_IMAGE_COMMIT="" m_fleet_slot_specs) 2>/dev/null
   # Raising RUN_MAX_M resolves an oversized S2 plan
   (RUN_MAX_M=3000 M_S2_S=900 m_fleet_budget_check)
   # Default zone is fr-par-1; BENCH_ZONE=fr-par-2 overrides top-level and per-slot zone and flips fallback_zones
