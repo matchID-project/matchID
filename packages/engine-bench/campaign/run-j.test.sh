@@ -1219,6 +1219,9 @@ if (
   # 3) Builders refuse overrides outside <S3_PREFIX>/snap/
   ! (S3_PREFIX=campaign-v1-mi M_ENGINE=es M_SNAP_SUBDIR=m-es M_SNAP_BASE_PATH_OVERRIDE=snap/m-es m_engine_snap_base_path es build) 2>/dev/null
   ! (S3_PREFIX=campaign-v1-mi M_ENGINE=es M_SNAP_SUBDIR=m-es M_SNAP_BASE_PATH_OVERRIDE=campaign-v1-m/snap/m-es m_engine_snap_base_path es build) 2>/dev/null
+  # LOW 3: build mode also refuses an override within the same prefix that differs from commit-derived default
+  ! (S3_PREFIX=campaign-v1-mi M_ENGINE=surch-candidate M_SNAP_SUBDIR=m-surch-afbd850 M_SNAP_BASE_PATH_OVERRIDE_CAND=campaign-v1-mi/snap/m-surch-30c85e8 m_engine_snap_base_path surch-candidate build) 2>/dev/null
+  [ "$(S3_PREFIX=campaign-v1-mi M_ENGINE=surch-candidate M_SNAP_SUBDIR=m-surch-afbd850 M_SNAP_BASE_PATH_OVERRIDE_CAND=campaign-v1-mi/snap/m-surch-afbd850 m_engine_snap_base_path surch-candidate build)" = "campaign-v1-mi/snap/m-surch-afbd850" ]
 
   # 4) Serving allows explicit legacy bucket-root overrides (with WARNING), per-engine for m-g1
   ov_out=$(S3_PREFIX=campaign-v1-m M_ENGINE=surch-candidate M_SNAP_SUBDIR=m-surch-30c85e8 M_SNAP_BASE_PATH_OVERRIDE=snap/m-surch-30c85e8 m_engine_snap_base_path surch-candidate serve 2>"$W/m5ns-ov.err")
@@ -1652,14 +1655,19 @@ if (
   ds_fb=$(m_index_disk_stats fake-surch surch vol-surch)
   jq -e '.disk_bytes == 21505650 and .disk_file_count == 13 and .disk_unique_inodes == 10' <<< "$ds_fb" >/dev/null
 
-  # 4) m_dataprep_count_probe emits value-free count metadata
+  # 4) m_dataprep_count_probe emits value-free count metadata and WARNING on non-200 (LOW 4)
   timeout() { shift; "$@"; }
   curl() { printf '{"count":12345,"nom":"SHOULD_NOT_APPEAR"}\n200\n'; }
   cp_out=$(m_dataprep_count_probe http://127.0.0.1:9200 deces 60.5 true)
   jq -e '.http_code == 200 and .count == 12345 and .during_ingest == true and .elapsed_s == 60.5' <<< "$cp_out" >/dev/null
   ! grep -q 'SHOULD_NOT_APPEAR' <<< "$cp_out"
 
-  # 5) Static wiring checks in run-j.sh for dataprep mode captures + loud peak RSS failure
+  curl() { printf '{"error":{"type":"security_exception"}}\n401\n'; }
+  cp_err_out=$(m_dataprep_count_probe http://127.0.0.1:9200 deces 120.0 true 2>"$W/cp-warn.err")
+  jq -e '.http_code == 401 and .count == null and .error_type == "security_exception"' <<< "$cp_err_out" >/dev/null
+  grep -q 'WARNING: dataprep _count probe returned http_code=401' "$W/cp-warn.err"
+
+  # 5) Static wiring checks in run-j.sh for dataprep mode captures + loud peak RSS failure + LOW 5 clamp
   grep -q 'm_surch_ensure_dataprep_rust_log' "$B/run-j.sh"
   grep -q 'm_capture_surch_logs "\$name" "\$label" "\$OUT/\$surch_logs_file"' "$B/run-j.sh"
   grep -q 'peak_rss_ok:\$peak_rss_ok, peak_rss_failures:\$peak_rss_failures' "$B/run-j.sh"
@@ -1669,6 +1677,8 @@ if (
   grep -q 'index_disk_file_count:\$disk_file_count' "$B/run-j.sh"
   grep -q 'surch-logs-surch-candidate.json' "$B/run-j.sh"
   grep -q 'surch-logs-surch-baseline.json' "$B/run-j.sh"
+  grep -q 'clamping to 60s max cadence' "$B/run-j.sh"
+  grep -q 'capped at 60 s minimum interval' "$B/replay-report.mjs"
 
   # 6) dataprep-surch.rehearsal.sh --dry-run and /tmp refusal
   bash "$B/dataprep-surch.rehearsal.sh" campaign-v1/surch:sha-afbd850 --dry-run > "$W/reh-dry.log" 2>&1
@@ -1680,6 +1690,46 @@ if (
   ok "M5lotb: dataprep lot-B diagnostics (RUST_LOG, value-free logs, disk stats, _count probe, loud peak RSS, rehearsal dry-run)"
 else
   fail "M5lotb: dataprep lot-B diagnostics failed ($(cat "$W/m5lotb.log" 2>/dev/null || true))"
+fi
+
+if (
+  set -Eeuo pipefail
+  eval "$(awk '/^m_dataprep_eval_bulk_verdict\(\) \{/,/^\}/' "$B/run-j.sh")"
+
+  # Clean pass matching expected unique count with 0 loss and 0 failed subchunks
+  v=$(m_dataprep_eval_bulk_verdict true 0 0 29357141 29357141 29357141)
+  jq -e '.bulk_ok == true and .verdict == "PASS" and .data_loss_docs == 0 and .count_match == true and (.fail_reasons | length == 0)' <<< "$v" >/dev/null
+
+  # Clean pass when no expected count is provided
+  v=$(m_dataprep_eval_bulk_verdict true 0 0 27005 27005 null)
+  jq -e '.bulk_ok == true and .verdict == "PASS" and .data_loss_docs == 0 and .count_match == null' <<< "$v" >/dev/null
+
+  # Positive data_loss_docs must FAIL even when completed=true, item_err=0, failed_subchunks=0, count_match=true
+  v=$(m_dataprep_eval_bulk_verdict true 0 0 29357141 29357200 29357141)
+  jq -e '.bulk_ok == false and .verdict == "FAIL" and .data_loss_docs == 59 and (.fail_reasons | index("data_loss_docs:59") != null)' <<< "$v" >/dev/null
+
+  # Negative data_loss_docs (_count > inserted_lines) must FAIL
+  v=$(m_dataprep_eval_bulk_verdict true 0 0 29357200 29357141 null)
+  jq -e '.bulk_ok == false and .verdict == "FAIL" and .data_loss_docs == -59 and (.fail_reasons | index("data_loss_docs_negative:-59") != null)' <<< "$v" >/dev/null
+
+  # failed_subchunks > 0 must FAIL
+  v=$(m_dataprep_eval_bulk_verdict true 0 2 29357141 29357141 29357141)
+  jq -e '.bulk_ok == false and .verdict == "FAIL" and (.fail_reasons | index("failed_subchunks:2") != null)' <<< "$v" >/dev/null
+
+  # docs != M_EXPECTED_DOCS must FAIL
+  v=$(m_dataprep_eval_bulk_verdict true 0 0 29357140 29357140 29357141)
+  jq -e '.bulk_ok == false and .verdict == "FAIL" and .count_match == false and (.fail_reasons | index("count_mismatch:29357140!=29357141") != null)' <<< "$v" >/dev/null
+
+  # dataprep_incomplete, item_errors, docs_invalid must all FAIL
+  v=$(m_dataprep_eval_bulk_verdict false 3 0 0 100 100)
+  jq -e '.bulk_ok == false and .verdict == "FAIL" and (.fail_reasons | index("dataprep_incomplete") != null and index("item_errors:3") != null and index("docs_invalid") != null)' <<< "$v" >/dev/null
+
+  grep -q 'M_EXPECTED_DOCS' "$B/run-j.sh"
+  grep -q 'bulk_fail_reasons' "$B/run-j.sh"
+) > "$W/m5verdict.log" 2>&1; then
+  ok "M5verdict: m_dataprep_eval_bulk_verdict gates bulk_ok/verdict on data_loss_docs, failed_subchunks, and M_EXPECTED_DOCS"
+else
+  fail "M5verdict: m_dataprep_eval_bulk_verdict failed ($(cat "$W/m5verdict.log" 2>/dev/null || true))"
 fi
 
 printf 'run-j.test.sh: %d passed, %d failed\n' "$pass" "$fail"

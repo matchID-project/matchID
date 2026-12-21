@@ -1051,10 +1051,16 @@ if ! (RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mi M_CAND_DIGEST="sha256:$(printf 'a
    && grep -q 'M_CAND_DIGEST must be sha256:<64 hex>' "$W2/lotb-nd.log" \
    && ! (RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mi-lotb M_CAND_DIGEST="sha256:$(printf 'a%.0s' {1..64})" M_CAND_COMMIT="abc1234" BUNDLE="$W2/lotb-short" \
         timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/lotb-sh.log" 2>&1) \
-   && grep -q 'M_CAND_COMMIT must be a 40-hex OCI revision commit' "$W2/lotb-sh.log"; then
-  ok "PREP-LOTB: bundle.sh validates M_CAND_DIGEST + M_CAND_COMMIT pair and allows campaign-v1-mi-* prefixes"
+   && grep -q 'M_CAND_COMMIT must be a 40-hex OCI revision commit' "$W2/lotb-sh.log" \
+   && ! (RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mlb M_CAND_DIGEST="sha256:$(printf 'a%.0s' {1..64})" M_CAND_COMMIT="abc1234" BUNDLE="$W2/lotb-mlb" \
+        timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/lotb-mlb.log" 2>&1) \
+   && grep -q 'M_CAND_COMMIT must be a 40-hex OCI revision commit' "$W2/lotb-mlb.log" \
+   && ! (RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mlb M_EXPECTED_DOCS=0 BUNDLE="$W2/lotb-exp0" \
+        timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/lotb-exp0.log" 2>&1) \
+   && grep -q 'M_EXPECTED_DOCS must be a positive integer' "$W2/lotb-exp0.log"; then
+  ok "PREP-LOTB: bundle.sh validates M_CAND_DIGEST + M_CAND_COMMIT pair, M_EXPECTED_DOCS, and allows campaign-v1-mi-* / campaign-v1-mlb prefixes"
 else
-  fail "PREP-LOTB: M_CAND_DIGEST/COMMIT validation failed"
+  fail "PREP-LOTB: M_CAND_DIGEST/COMMIT/M_EXPECTED_DOCS validation failed"
 fi
 
 # Static check: rehearse-dataprep-proxy.mjs excluded from bundle, surch-log-sanitize.mjs included

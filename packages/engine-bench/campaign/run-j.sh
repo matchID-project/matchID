@@ -105,6 +105,7 @@ M_DATAPREP_PROJECT_NAME=${M_DATAPREP_PROJECT_NAME:-deces-dataprep}
 M_DATAPREP_CONNECTOR=${M_DATAPREP_CONNECTOR:-upload}
 M_DATAPREP_INPUT_PREFIX=${M_DATAPREP_INPUT_PREFIX:-}
 M_DATAPREP_BUCKET=${M_DATAPREP_BUCKET:-}
+M_EXPECTED_DOCS=${M_EXPECTED_DOCS:-}
 M_DATAPREP_EXPECT_COUNT=${M_DATAPREP_EXPECT_COUNT:-}
 M_DATAPREP_FILES_TO_PROCESS=${M_DATAPREP_FILES_TO_PROCESS:-'deces-((19[7-9][0-9]|20(0[0-9]|1[0-9]|2[0-4]))|202[56]-m(0[1-9]|1[0-2]))\.txt\.gz'}
 M_DATAPREP_PROJECTS_DIR=${M_DATAPREP_PROJECTS_DIR:-}
@@ -1286,6 +1287,9 @@ m_engine_snap_base_path() {
         "${prefix}/snap/"?*) ;;
         *) die "Refusing builder snapshot base_path override '$override' for $label: builders must write under '${prefix}/snap/'" ;;
       esac
+      if [ "$override" != "$default_path" ]; then
+        die "Refusing builder snapshot base_path override '$override' for $label: must match commit-derived default '$default_path'"
+      fi
     elif [ "$override" != "$default_path" ]; then
       log "WARNING: serving $label using explicit legacy snapshot base_path override '$override' (namespaced default: '$default_path')"
     fi
@@ -1479,9 +1483,89 @@ m_dataprep_count_probe() {
     [[ "$count" =~ ^[0-9]+$ ]] || count=null
   fi
   [[ "$code" =~ ^[0-9]{3}$ ]] || code=0
+  if [ "$code" -ne 200 ] || [ "$count" = null ]; then
+    log "WARNING: dataprep _count probe returned http_code=$code count=$count (elapsed=${elapsed_s}s during_ingest=$during_ingest)" >&2
+  fi
   jq -nc --arg ts "$ts" --argjson elapsed_s "$elapsed_s" --argjson http_code "$code" \
     --argjson count "$count" --argjson error_type "$err_type" --argjson during_ingest "$during_ingest" \
     '{ts:$ts, elapsed_s:$elapsed_s, http_code:$http_code, count:$count, error_type:$error_type, during_ingest:$during_ingest}'
+}
+
+# Evaluate dataprep builder verdict (bulk_ok / FAIL reasons / data_loss_docs / count_match).
+# Usage: m_dataprep_eval_bulk_verdict <dp_completed> <item_err> <failed_subchunks> <docs> <inserted_lines> <eff_expected>
+m_dataprep_eval_bulk_verdict() {
+  local dp_completed=${1:-false} item_err=${2:-0} failed_subchunks=${3:-0}
+  local docs=${4:-null} inserted_lines=${5:-0} eff_expected=${6:-null}
+  local data_loss_docs=null data_loss_pct=null dp_count_ok=true count_match=null bulk_ok=true verdict=PASS
+  local -a reasons=()
+
+  [[ "$item_err" =~ ^[0-9]+$ ]] || item_err=0
+  [[ "$failed_subchunks" =~ ^[0-9]+$ ]] || failed_subchunks=0
+  [[ "$inserted_lines" =~ ^[0-9]+$ ]] || inserted_lines=0
+
+  if [[ "$docs" =~ ^[0-9]+$ ]]; then
+    data_loss_docs=$(( inserted_lines - docs ))
+    if [ "$inserted_lines" -gt 0 ]; then
+      data_loss_pct=$(awk -v loss="$data_loss_docs" -v ins="$inserted_lines" 'BEGIN{printf "%.4f", (loss / ins) * 100}')
+    fi
+  else
+    docs=null
+  fi
+
+  if [ "$docs" = null ] || [ "$docs" -le 0 ]; then
+    dp_count_ok=false
+    reasons+=("docs_invalid")
+  fi
+
+  if [[ "$eff_expected" =~ ^[0-9]+$ ]] && [ "$eff_expected" -gt 0 ]; then
+    if [ "$docs" != null ]; then
+      if [ "$docs" -eq "$eff_expected" ]; then
+        count_match=true
+      else
+        count_match=false
+        dp_count_ok=false
+        reasons+=("count_mismatch:${docs}!=${eff_expected}")
+      fi
+    else
+      count_match=false
+    fi
+  fi
+
+  if [ "$dp_completed" != true ]; then
+    reasons+=("dataprep_incomplete")
+  fi
+  if [ "$item_err" -gt 0 ]; then
+    reasons+=("item_errors:${item_err}")
+  fi
+  if [ "$failed_subchunks" -gt 0 ]; then
+    reasons+=("failed_subchunks:${failed_subchunks}")
+  fi
+  if [ "$data_loss_docs" != null ] && [ "$inserted_lines" -gt 0 ] && [ "$data_loss_docs" -ne 0 ]; then
+    if [ "$data_loss_docs" -gt 0 ]; then
+      reasons+=("data_loss_docs:${data_loss_docs}")
+    else
+      reasons+=("data_loss_docs_negative:${data_loss_docs}")
+    fi
+  fi
+
+  local reasons_json='[]'
+  if [ "${#reasons[@]}" -gt 0 ]; then
+    bulk_ok=false
+    verdict=FAIL
+    reasons_json=$(printf '%s\n' "${reasons[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')
+  fi
+
+  jq -nc \
+    --argjson bulk_ok "$bulk_ok" \
+    --arg verdict "$verdict" \
+    --argjson data_loss_docs "$data_loss_docs" \
+    --argjson data_loss_pct "$data_loss_pct" \
+    --argjson dp_count_ok "$dp_count_ok" \
+    --argjson count_match "$count_match" \
+    --argjson fail_reasons "$reasons_json" \
+    '{bulk_ok:$bulk_ok, verdict:$verdict, data_loss_docs:$data_loss_docs,
+      data_loss_pct:$data_loss_pct, dp_count_ok:$dp_count_ok,
+      count_match:$count_match, fail_reasons:$fail_reasons}'
 }
 
 m_sample_docker_stats_pair() {
@@ -1864,6 +1948,10 @@ m_dataprep_run() {
   local eng_mem_sample=null eng_docker_mem_peak_bytes=null
   local count_start_s=${M_DATAPREP_COUNT_START_S:-60}
   local count_interval_s=${M_DATAPREP_COUNT_INTERVAL_S:-60}
+  if ! [[ "$count_interval_s" =~ ^[0-9]+$ ]] || [ "$count_interval_s" -lt 60 ]; then
+    log "WARNING: M_DATAPREP_COUNT_INTERVAL_S='$count_interval_s' < 60s; clamping to 60s max cadence to limit _count perturbation during ingest"
+    count_interval_s=60
+  fi
   local cpu_interval_s=${M_DATAPREP_CPU_INTERVAL_S:-60}
   local count_sample_1=null count_sample_2=null count_1_elapsed_s=-1
   local cpu_buckets_file="$RUN/.cpu-per-min-$label.ndjson"
@@ -2207,7 +2295,8 @@ m_build_one_engine() {
   local engine_cpu_s=null backend_cpu_s=null total_cpu_s=null total_cpu_s_per_doc=null
   local eng_docker_peak=null ingest_counts_json=null cpu_per_min_json='[]' cpu_per_min_source=null
   local peak_rss_ok=true peak_rss_failures_json='[]' surch_logs_file=null
-  local bulk_file bulk_ok=false docs=null docs_s=null wall_s=null refresh_s=null flush_s=null item_err=null hard_fail=null errs=null
+  local bulk_file bulk_ok=false bulk_verdict=FAIL bulk_fail_reasons_json='[]'
+  local docs=null docs_s=null wall_s=null refresh_s=null flush_s=null item_err=null hard_fail=null errs=null
   local http_429_count=null retried_chunks=null failed_subchunks=null inserted_chunks=null inserted_lines=null
   local data_loss_docs=null data_loss_pct=null recipe_log_wall_s=null sync_wall_s=null
   local ooops_count=null connection_timeouts=null segment_count=null
@@ -2357,35 +2446,30 @@ m_build_one_engine() {
     if [ "$docs" != null ] && [ "$wall_s" != null ] && awk -v w="$wall_s" 'BEGIN{exit !(w > 0)}'; then
       docs_s=$(awk -v n="$docs" -v w="$wall_s" 'BEGIN{printf "%.1f", n / w}')
     fi
-    if [[ "$docs" =~ ^[0-9]+$ ]] && [[ "$inserted_lines" =~ ^[0-9]+$ ]]; then
-      data_loss_docs=$(( inserted_lines - docs ))
-      if [ "$inserted_lines" -gt 0 ]; then
-        data_loss_pct=$(awk -v loss="$data_loss_docs" -v ins="$inserted_lines" 'BEGIN{printf "%.4f", (loss / ins) * 100}')
-      fi
-    fi
-    # In dataprep mode, expected/count_match stay null unless explicitly specified.
-    if [[ "${M_DATAPREP_EXPECT_COUNT:-}" =~ ^[0-9]+$ ]] && [ "$M_DATAPREP_EXPECT_COUNT" -gt 0 ]; then
+    if [ -n "${M_EXPECTED_DOCS:-}" ]; then
+      [[ "$M_EXPECTED_DOCS" =~ ^[1-9][0-9]*$ ]] \
+        || die "M_EXPECTED_DOCS must be a positive integer (got '$M_EXPECTED_DOCS')"
+      eff_expected=$M_EXPECTED_DOCS
+    elif [[ "${M_DATAPREP_EXPECT_COUNT:-}" =~ ^[0-9]+$ ]] && [ "$M_DATAPREP_EXPECT_COUNT" -gt 0 ]; then
       eff_expected=$M_DATAPREP_EXPECT_COUNT
     elif [ "$EXPECT_COUNT_EXPLICIT" = 1 ] && [[ "${EXPECT_COUNT:-}" =~ ^[0-9]+$ ]] && [ "$EXPECT_COUNT" -gt 0 ]; then
       eff_expected=$EXPECT_COUNT
     fi
-    if [ "$docs" != null ] && [ "$eff_expected" != null ]; then
-      if [ "$docs" -eq "$eff_expected" ]; then count_match=true; else count_match=false; fi
-    fi
-    # Dataprep re-reads live INSEE files, so doc count may differ from 28,917,511.
-    # Builders pass if dataprep completes cleanly with 0 item_errors, 0 failed_subchunks, and docs > 0
-    # (cross-engine self-consistency is checked in replay-report.mjs); enforce exact
-    # count only when M_DATAPREP_EXPECT_COUNT is explicitly set.
-    local dp_count_ok=true
-    if [ "$docs" = null ] || ! [[ "$docs" =~ ^[0-9]+$ ]] || [ "$docs" -le 0 ]; then
-      dp_count_ok=false
-    elif [[ "${M_DATAPREP_EXPECT_COUNT:-}" =~ ^[0-9]+$ ]] && [ "$M_DATAPREP_EXPECT_COUNT" -gt 0 ] && [ "$docs" -ne "$M_DATAPREP_EXPECT_COUNT" ]; then
-      dp_count_ok=false
-    fi
-    if [ "$dp_completed" = true ] && [ "${item_err:-0}" -eq 0 ] && [ "${failed_subchunks:-0}" -eq 0 ] && [ "$dp_count_ok" = true ]; then
-      bulk_ok=true
+    # Dataprep lot-B gate: require completion, 0 item_errors, 0 failed_subchunks,
+    # data_loss_docs == 0 (when inserted_lines > 0), docs > 0, and exact _count == expected
+    # when M_EXPECTED_DOCS / M_DATAPREP_EXPECT_COUNT / explicit EXPECT_COUNT is provided.
+    local dp_verdict_json
+    dp_verdict_json=$(m_dataprep_eval_bulk_verdict "$dp_completed" "${item_err:-0}" "${failed_subchunks:-0}" "$docs" "${inserted_lines:-0}" "${eff_expected:-null}")
+    bulk_ok=$(jq -r '.bulk_ok' <<< "$dp_verdict_json")
+    bulk_verdict=$(jq -r '.verdict' <<< "$dp_verdict_json")
+    data_loss_docs=$(jq -c '.data_loss_docs' <<< "$dp_verdict_json")
+    data_loss_pct=$(jq -c '.data_loss_pct' <<< "$dp_verdict_json")
+    count_match=$(jq -c '.count_match' <<< "$dp_verdict_json")
+    bulk_fail_reasons_json=$(jq -c '.fail_reasons' <<< "$dp_verdict_json")
+    if [ "$bulk_ok" != true ]; then
+      log "ERROR build-$label: builder verdict=FAIL (bulk_ok=false) docs=$docs expected=${eff_expected:-null} data_loss_docs=$data_loss_docs failed_subchunks=${failed_subchunks:-0} reasons=$(jq -c '.' <<< "$bulk_fail_reasons_json")"
     else
-      bulk_ok=false
+      log "build-$label: builder verdict=PASS (bulk_ok=true) docs=$docs expected=${eff_expected:-null} data_loss_docs=$data_loss_docs failed_subchunks=${failed_subchunks:-0}"
     fi
     dp_meta_json=$(jq -nc \
       --arg build_method dataprep \
@@ -2489,6 +2573,13 @@ m_build_one_engine() {
     if [ "$docs" != null ] && [[ "$eff_expected" =~ ^[0-9]+$ ]] && [ "$eff_expected" -gt 0 ]; then
       if [ "$docs" -eq "$eff_expected" ]; then count_match=true; else count_match=false; fi
     fi
+    if [ "$bulk_ok" = true ]; then
+      bulk_verdict=PASS
+      bulk_fail_reasons_json='[]'
+    else
+      bulk_verdict=FAIL
+      bulk_fail_reasons_json='["bulk_failed"]'
+    fi
     dp_meta_json=$(jq -nc --arg build_method bulk --argjson flush_s "$flush_s" \
       --argjson segment_count "$segment_count" --argjson count_match "${count_match:-null}" \
       '{build_method:$build_method, flush_s:$flush_s, segment_count:$segment_count, count_match:$count_match}')
@@ -2580,7 +2671,9 @@ m_build_one_engine() {
   local slot_id=${M_SLOT:-$label}
   jq -nc \
     --arg slot "$slot_id" --arg engine "$label" --arg image "$img_tag" \
-    --argjson ok "$bulk_ok" --argjson docs "$docs" --argjson expected "${eff_expected:-null}" \
+    --argjson ok "$bulk_ok" --argjson bulk_ok "$bulk_ok" \
+    --arg verdict "$bulk_verdict" --argjson bulk_fail_reasons "$bulk_fail_reasons_json" \
+    --argjson docs "$docs" --argjson expected "${eff_expected:-null}" \
     --argjson wall_s "$wall_s" --argjson docs_per_s "$docs_s" --argjson refresh_s "$refresh_s" \
     --arg wall_scope "$wall_scope" --arg cpu_scope "$cpu_scope" \
     --argjson cpu_s "$cpu_s" --argjson cpu_s_per_doc "$cpu_s_per_doc" \
@@ -2611,6 +2704,7 @@ m_build_one_engine() {
     --argjson dp "$dp_meta_json" \
     --argjson cg "$cg_json" \
     '{schema:"campaign-v1/indexing", slot:$slot, engine:$engine, image:$image, ok:$ok,
+      bulk_ok:$bulk_ok, verdict:$verdict, bulk_fail_reasons:$bulk_fail_reasons,
       docs:$docs, expected:$expected, wall_s:$wall_s, wall_scope:$wall_scope,
       docs_per_s:$docs_per_s, refresh_s:$refresh_s,
       cpu_s:$cpu_s, cpu_scope:$cpu_scope, cpu_s_per_doc:$cpu_s_per_doc,
@@ -2642,12 +2736,19 @@ m_build_one_engine() {
     --arg snap_name "$snap_name" --arg base_path "$base_path" --arg image "$img_tag" \
     --argjson docs "$docs" --argjson bytes "${snap_bytes:-null}" \
     --argjson snap_wall_s "$snap_wall_s" --argjson ok "$bulk_ok" \
+    --argjson bulk_ok "$bulk_ok" --arg verdict "$bulk_verdict" \
+    --argjson bulk_fail_reasons "$bulk_fail_reasons_json" \
+    --argjson expected "${eff_expected:-null}" --argjson count_match "${count_match:-null}" \
+    --argjson data_loss_docs "${data_loss_docs:-null}" --argjson failed_subchunks "${failed_subchunks:-null}" \
     --arg at "$(date -u +%FT%TZ)" \
     --slurpfile idx "$OUT/indexing-$label.json" \
     '{schema:"campaign-v1/snap-manifest-part", prefix:$prefix, slot:$slot, engine:$engine,
       snap_subdir:$snap_subdir, snap_name:$snap_name, base_path:$base_path,
-      image:$image, docs:$docs, bytes:$bytes, snapshot_wall_s:$snap_wall_s,
-      ok:$ok, at:$at, indexing:$idx[0]}' > "$part_file"
+      image:$image, docs:$docs, expected:$expected, count_match:$count_match,
+      data_loss_docs:$data_loss_docs, failed_subchunks:$failed_subchunks,
+      bytes:$bytes, snapshot_wall_s:$snap_wall_s,
+      ok:$ok, bulk_ok:$bulk_ok, verdict:$verdict, bulk_fail_reasons:$bulk_fail_reasons,
+      at:$at, indexing:$idx[0]}' > "$part_file"
   m_sync_put "$part_file" "snap/parts/$slot_id.json" || log "WARNING: snap-manifest part upload failed for $slot_id"
 
   if [ "$bulk_ok" != true ] || [ "$(jq -r '.docker_oom_killed' <<< "$cg_json")" = true ] \

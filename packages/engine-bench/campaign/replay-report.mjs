@@ -889,6 +889,9 @@ function sanitizeIndexingEntry(raw) {
     engine: pickStr(raw.engine),
     image: pickStr(raw.image),
     ok: pickBool(raw.ok),
+    bulk_ok: pickBool(raw.bulk_ok ?? raw.ok),
+    verdict: pickStr(raw.verdict) ?? (pickBool(raw.ok) === null ? null : (raw.ok ? 'PASS' : 'FAIL')),
+    bulk_fail_reasons: Array.isArray(raw.bulk_fail_reasons) ? raw.bulk_fail_reasons.filter((x) => typeof x === 'string') : [],
     docs: pickNum(raw.docs),
     expected: pickNum(raw.expected),
     wall_s: pickNum(raw.wall_s),
@@ -1389,7 +1392,7 @@ export function renderMarkdown(summary) {
     lines.push('## Indexing (report only — AMEND2 PRO2-L builders)');
     lines.push('');
     lines.push(`> ${summary.indexing.note}`);
-    lines.push('> Scope: in dataprep mode, `wall_s` and both `engine_cpu_s` and `backend_cpu_s` cover `[recipe PUT /run, poll_end]` (excluding S3 pre-sync, container boot, `_refresh`, and `_flush`). `recipe_log_wall_s` records the backend log timestamp span; `Fits 10Gi` applies to engine peak RSS only (builders are uncapped).');
+    lines.push('> Scope: in dataprep mode, `wall_s` and both `engine_cpu_s` and `backend_cpu_s` cover `[recipe PUT /run, poll_end]` (excluding S3 pre-sync, container boot, `_refresh`, and `_flush`). `recipe_log_wall_s` records the backend log timestamp span; `Fits 10Gi` applies to engine peak RSS only (builders are uncapped). Periodic `_count` probes during ingest are capped at 60 s minimum interval (max 1 probe/min) and may add minor read load on the engine under test (especially disk-backed surch postings).');
     if (summary.indexing.doc_count_consistent !== null && summary.indexing.doc_count_consistent !== undefined) {
       const countsStr = Object.entries(summary.indexing.doc_counts ?? {}).map(([k, v]) => `${k}=${v}`).join(', ');
       lines.push(`> Cross-engine doc count consistency: **${summary.indexing.doc_count_consistent ? 'PASS' : 'MISMATCH'}** (${countsStr})`);
@@ -1412,8 +1415,8 @@ export function renderMarkdown(summary) {
       (s) => s.build_method !== null || s.workers !== null || s.concurrency !== null || s.docs_per_request !== null || s.container_memory !== null,
     );
     if (hasLoaderMeta) {
-      lines.push('| Engine | Method / Config | CPUs | Memory | Heap | Refresh (s) | Flush (s) | Segments | 429 | Timeouts | Subchunks (ins/retry/fail) | Data Loss (lines-_count) | Fits 10Gi (engine) | Settings Source | Load Settings | Restored Settings |');
-      lines.push('|--------|-----------------|------|--------|------|-------------|-----------|----------|-----|----------|----------------------------|--------------------------|--------------------|-----------------|---------------|-------------------|');
+      lines.push('| Engine | Method / Config | Verdict | CPUs | Memory | Heap | Refresh (s) | Flush (s) | Segments | 429 | Timeouts | Subchunks (ins/retry/fail) | Data Loss (lines-_count) | Fits 10Gi (engine) | Settings Source | Load Settings | Restored Settings |');
+      lines.push('|--------|-----------------|---------|------|--------|------|-------------|-----------|----------|-----|----------|----------------------------|--------------------------|--------------------|-----------------|---------------|-------------------|');
       for (const [eng, s] of Object.entries(summary.indexing.engines)) {
         const loader = s.build_method === 'dataprep'
           ? `dataprep (ES_THREADS=${s.es_threads ?? '-'}, RECIPE=${s.recipe_threads ?? '-'}/${s.recipe_queue ?? '-'}, CHUNK=${s.chunk_size ?? '-'}, ES_CHUNK=${s.es_chunk ?? '-'})`
@@ -1429,7 +1432,10 @@ export function renderMarkdown(summary) {
         const dataLoss = s.data_loss_docs !== null
           ? `${s.data_loss_docs}${s.data_loss_pct !== null ? ` (${s.data_loss_pct}%)` : ''}`
           : '-';
-        lines.push(`| ${eng} | ${loader} | ${s.container_cpus ?? '-'} | ${s.container_memory ?? '-'} | ${s.es_heap ?? '-'} | ${s.refresh_s ?? '-'} | ${s.flush_s ?? '-'} | ${s.segment_count ?? '-'} | ${s.http_429_count ?? '-'} | ${s.connection_timeouts ?? '-'} | ${subchunks} | ${dataLoss} | ${fits} | ${s.settings_source ?? '-'} | \`${loadS}\` | \`${restS}\` |`);
+        const verdictStr = s.verdict
+          ? (s.verdict === 'PASS' ? 'PASS' : `FAIL${s.bulk_fail_reasons?.length ? ` (${s.bulk_fail_reasons.join(',')})` : ''}`)
+          : '-';
+        lines.push(`| ${eng} | ${loader} | ${verdictStr} | ${s.container_cpus ?? '-'} | ${s.container_memory ?? '-'} | ${s.es_heap ?? '-'} | ${s.refresh_s ?? '-'} | ${s.flush_s ?? '-'} | ${s.segment_count ?? '-'} | ${s.http_429_count ?? '-'} | ${s.connection_timeouts ?? '-'} | ${subchunks} | ${dataLoss} | ${fits} | ${s.settings_source ?? '-'} | \`${loadS}\` | \`${restS}\` |`);
       }
       lines.push('');
     }

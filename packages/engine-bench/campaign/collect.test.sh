@@ -463,12 +463,33 @@ jq -nc '{schema:"campaign-v1/snap-manifest-part", prefix:"campaign-v1-mi", slot:
 if bash "$B/supervise-m.sh" --stage=0 --build-slots=m-build-cand,m-build-base --prefix=campaign-v1-mi --source "local:$FS10B3" --out "$W/sup0-b3" \
    --since "2026-12-20T11:00:00Z" --poll-s=0 --max-wait-s=10 > "$W/sup0-b3.log" 2>&1 \
    && ! grep -q 'missing snap-manifest part for m-build-es' "$W/sup0-b3.log" \
-   && jq -e '(.builders | length) == 2 and ([.builders[].slot] == ["m-build-cand","m-build-base"])' "$FS10B3/snap/snap-manifest.json" >/dev/null \
+   && jq -e '.verdict == "PASS" and (.builders | length) == 2 and ([.builders[].slot] == ["m-build-cand","m-build-base"])' "$FS10B3/snap/snap-manifest.json" >/dev/null \
+   && grep -q 'Stage 0 builder verdict=PASS' "$W/sup0-b3.log" \
    && ! bash "$B/supervise-m.sh" --stage=0 --build-slots=m-build-bad --out "$W/sup0-bad" --dry-run 2>/dev/null \
    && ! bash "$B/supervise-m.sh" --stage=0 --build-slots=m-build-cand,m-build-cand --out "$W/sup0-dup" --dry-run 2>/dev/null; then
   ok "cas 10b3 : supervise-m.sh stage 0 --build-slots=m-build-cand,m-build-base fusionne les 2 slots surch sans alerte ES"
 else
   fail "cas 10b3 : supervise-m.sh --build-slots ($(cat "$W/sup0-b3.log" 2>/dev/null || true))"
+fi
+
+# 10b4. supervise-m.sh Stage 0 surfaces FAIL verdict and reasons visibly when data_loss_docs / count_mismatch / failed_subchunks fail
+FS10B4="$W/fake-s3-s0-fail"
+mkdir -p "$FS10B4/results" "$FS10B4/sync" "$FS10B4/snap/parts" "$W/sup0-b4"
+make_slot_done "$FS10B4" m-build-cand PARTIAL
+make_slot_done "$FS10B4" m-build-base DONE
+jq -nc '{schema:"campaign-v1/snap-manifest-part", prefix:"campaign-v1-mlb", slot:"m-build-cand", engine:"surch-candidate", snap_subdir:"m-surch-lotb123", snap_name:"snap-m-surch-lotb123", base_path:"campaign-v1-mlb/snap/m-surch-lotb123", image:"img", docs:29357100, expected:29357141, count_match:false, data_loss_docs:41, failed_subchunks:1, bytes:2, snapshot_wall_s:0.2, ok:false, bulk_ok:false, verdict:"FAIL", bulk_fail_reasons:["count_mismatch:29357100!=29357141","failed_subchunks:1","data_loss_docs:41"], indexing:{engine:"surch-candidate", docs:29357100, expected:29357141, data_loss_docs:41, failed_subchunks:1, ok:false, bulk_ok:false, verdict:"FAIL", bulk_fail_reasons:["count_mismatch:29357100!=29357141","failed_subchunks:1","data_loss_docs:41"], wall_s:0.2, docs_per_s:100}}' \
+  > "$FS10B4/snap/parts/m-build-cand.json"
+jq -nc '{schema:"campaign-v1/snap-manifest-part", prefix:"campaign-v1-mlb", slot:"m-build-base", engine:"surch-baseline", snap_subdir:"m-surch-3dbf467", snap_name:"snap-m-surch-3dbf467", base_path:"campaign-v1-mlb/snap/m-surch-3dbf467", image:"img", docs:29357141, expected:29357141, count_match:true, data_loss_docs:0, failed_subchunks:0, bytes:2, snapshot_wall_s:0.2, ok:true, bulk_ok:true, verdict:"PASS", bulk_fail_reasons:[], indexing:{engine:"surch-baseline", docs:29357141, expected:29357141, data_loss_docs:0, failed_subchunks:0, ok:true, bulk_ok:true, verdict:"PASS", bulk_fail_reasons:[], wall_s:0.2, docs_per_s:100}}' \
+  > "$FS10B4/snap/parts/m-build-base.json"
+if bash "$B/supervise-m.sh" --stage=0 --build-slots=m-build-cand,m-build-base --prefix=campaign-v1-mlb --source "local:$FS10B4" --out "$W/sup0-b4" \
+   --since "2026-12-20T11:00:00Z" --poll-s=0 --max-wait-s=10 > "$W/sup0-b4.log" 2>&1 \
+   && jq -e '.verdict == "FAIL" and (.builders[] | select(.slot=="m-build-cand") | .verdict == "FAIL" and .bulk_ok == false and .data_loss_docs == 41 and .failed_subchunks == 1)' "$FS10B4/snap/snap-manifest.json" >/dev/null \
+   && grep -q 'ERROR: Stage 0 builder verdict=FAIL' "$W/sup0-b4.log" \
+   && grep -q 'data_loss_docs:41' "$W/sup0-b4.log" \
+   && grep -q 'FAIL (count_mismatch:29357100!=29357141,failed_subchunks:1,data_loss_docs:41)' "$W/sup0-b4/destroy-order-m-fleet.md"; then
+  ok "cas 10b4 : supervise-m.sh stage 0 affiche verdict=FAIL et les raisons dans snap-manifest, log et destroy-order"
+else
+  fail "cas 10b4 : supervise-m.sh verdict=FAIL ($(cat "$W/sup0-b4.log" 2>/dev/null || true))"
 fi
 
 # 10c. supervise-m.sh Stage 1: parallel SSH key push via stdin + atomic rename + READY->GO + local report + batched destroy order
