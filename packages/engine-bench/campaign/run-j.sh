@@ -1150,9 +1150,13 @@ m_read_cgroup_cpu_usec() {
 }
 
 m_index_disk_bytes() {
-  local name=$1 kind=$2 path bytes
+  local name=$1 kind=$2 vol=${3:-} path bytes
   if [ "$kind" = es ]; then path=/usr/share/elasticsearch/data; else path=/data; fi
   bytes=$(docker exec "$name" du -sb "$path" 2>/dev/null | awk '{print $1}' || echo "")
+  if ! [[ "$bytes" =~ ^[0-9]+$ ]] && [ -n "$vol" ] && docker image inspect "${CHOWN_IMAGE:-alpine:3}" >/dev/null 2>&1; then
+    bytes=$(docker run --rm --pull=never -v "$vol:/data:ro" "${CHOWN_IMAGE:-alpine:3}" \
+      sh -c 'find /data -type f -exec stat -c "%i %s" {} + 2>/dev/null | awk "!seen[\$1]++ {s+=\$2} END{print s+0}"' 2>/dev/null || echo "")
+  fi
   [[ "$bytes" =~ ^[0-9]+$ ]] && printf '%s\n' "$bytes" || printf 'null\n'
 }
 
@@ -1697,7 +1701,9 @@ m_build_one_engine() {
     docs=$(count_of "$engine_url" "$INDEX" || echo null)
     [[ "$docs" =~ ^[0-9]+$ ]] || docs=null
     record_count "$kind" "build-$label" "$engine_url" "$INDEX"
-    segment_count=$(m_dataprep_segment_count "$engine_url" "$INDEX")
+    if [ "$kind" = es ]; then
+      segment_count=$(m_dataprep_segment_count "$engine_url" "$INDEX")
+    fi
     if [ "$docs" != null ] && [ "$wall_s" != null ] && awk -v w="$wall_s" 'BEGIN{exit !(w > 0)}'; then
       docs_s=$(awk -v n="$docs" -v w="$wall_s" 'BEGIN{printf "%.1f", n / w}')
     fi
@@ -1772,7 +1778,9 @@ m_build_one_engine() {
       bulk_file=$OUT/bulk-$label.json
       record_count surch "build-$label" "http://127.0.0.1:$port" "$INDEX"
     fi
-    segment_count=$(m_dataprep_segment_count "$engine_url" "$INDEX")
+    if [ "$kind" = es ]; then
+      segment_count=$(m_dataprep_segment_count "$engine_url" "$INDEX")
+    fi
     if [ -s "$bulk_file" ]; then
       bulk_ok=$(jq -r '.ok // false' "$bulk_file" 2>/dev/null || echo false)
       docs=$(jq -c '.docs // null' "$bulk_file" 2>/dev/null || echo null)
@@ -1798,7 +1806,7 @@ m_build_one_engine() {
   if [[ "$peak_rss_bytes" =~ ^[0-9]+$ ]]; then
     if [ "$peak_rss_bytes" -le 10737418240 ]; then fits_10gi_pod=true; else fits_10gi_pod=false; fi
   fi
-  disk_bytes=$(m_index_disk_bytes "$name" "$kind")
+  disk_bytes=$(m_index_disk_bytes "$name" "$kind" "$vol")
 
   local load_settings_json restored_settings_json=null
   load_settings_json=$(jq -c '.' <<< "$eff_load_settings" 2>/dev/null || echo 'null')

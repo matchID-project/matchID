@@ -179,6 +179,7 @@ M_BUILD_PACK_RESERVE_S=${M_BUILD_PACK_RESERVE_S:-600}
 M_BUILD_MARGIN_S=${M_BUILD_MARGIN_S:-300}
 # Runs K, L and M reuse the Run J harness with their own image, prefix and collector.
 RUN_J_VARIANT=${RUN_J_VARIANT:-j}
+M_BUILDERS_ONLY=${M_BUILDERS_ONLY:-0}
 REPLAY_PACK_KEY=${REPLAY_PACK_KEY:-replay/pack.sealed}
 REPLAY_PACK_SHA256=${REPLAY_PACK_SHA256:-}
 REPLAY_WORKLOADS=${REPLAY_WORKLOADS:-warmup,S1,S2}
@@ -275,16 +276,25 @@ m_fleet_slot_budget() {
 
 m_fleet_slot_specs() {
   # Format: slot|stage|flavor|disk_gb|role_mode|engine|snap_subdir|needs_corpus|engine_filter|source|sync_barrier|workloads|run_max
+  local cand_short=$SURCH_IMAGE_COMMIT
+  local base_short=${SURCH_BASELINE_COMMIT:-6f21b85}
+  [ -n "$cand_short" ] || cand_short=30c85e8
+  cand_short=${cand_short:0:7}
+  base_short=${base_short:0:7}
   cat <<EOF
 m-build-es|0|PRO2-L|150|build|es|m-es|1|es|ingest|0||$RUN_MAX_BUILD_M
-m-build-cand|0|PRO2-L|150|build|surch-candidate|m-surch-30c85e8|1|surch-candidate|ingest|0||$RUN_MAX_BUILD_M
-m-build-base|0|PRO2-L|150|build|surch-baseline|m-surch-6f21b85|1|surch-baseline|ingest|0||$RUN_MAX_BUILD_M
+m-build-cand|0|PRO2-L|150|build|surch-candidate|m-surch-$cand_short|1|surch-candidate|ingest|0||$RUN_MAX_BUILD_M
+m-build-base|0|PRO2-L|150|build|surch-baseline|m-surch-$base_short|1|surch-baseline|ingest|0||$RUN_MAX_BUILD_M
+EOF
+  if [ "${M_BUILDERS_ONLY:-0}" != 1 ]; then
+    cat <<EOF
 m-es|1|BASIC3-X4C-16G|100|serve|es|m-es|0|es|snapshot|1|warmup,S1,S2|$RUN_MAX_M
-m-cand-a|1|BASIC3-X4C-16G|100|serve|surch-candidate|m-surch-30c85e8|0|surch-candidate|snapshot|1|warmup,S1,S2|$RUN_MAX_M
-m-cand-b|1|BASIC3-X4C-16G|100|serve|surch-candidate|m-surch-30c85e8|0|surch-candidate|snapshot|1|warmup,S1,S2|$RUN_MAX_M
-m-base|1|BASIC3-X4C-16G|100|serve|surch-baseline|m-surch-6f21b85|0|surch-baseline|snapshot|1|warmup,S1,S2|$RUN_MAX_M
+m-cand-a|1|BASIC3-X4C-16G|100|serve|surch-candidate|m-surch-$cand_short|0|surch-candidate|snapshot|1|warmup,S1,S2|$RUN_MAX_M
+m-cand-b|1|BASIC3-X4C-16G|100|serve|surch-candidate|m-surch-$cand_short|0|surch-candidate|snapshot|1|warmup,S1,S2|$RUN_MAX_M
+m-base|1|BASIC3-X4C-16G|100|serve|surch-baseline|m-surch-$base_short|0|surch-baseline|snapshot|1|warmup,S1,S2|$RUN_MAX_M
 m-g1|1|BASIC3-X4C-16G|100|g1|all||0|all|snapshot|0|R1b,G5_abba|$RUN_MAX_M
 EOF
+  fi
 }
 
 m_fleet_budget_check() {
@@ -332,16 +342,33 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
       SURCH_DIGEST=sha256:b5aacb78363de4e66c949b3e6f1591d7b91b16e9751134f16f3f5715b5bb14d9
       H_SURCH_CONFIG=sha256:5c3b6dd37e3cba187fd2c6a72d45213244dea1e9176655d0fc3228ece1bd11de
     elif [ "$RUN_J_VARIANT" = m ]; then
-      [ "${S3_PREFIX_GIVEN:-campaign-v1-m}" = campaign-v1-m ] || die "Unexpected Run M prefix"
-      [[ "$M_SURCH_CONFIG" =~ ^sha256:[0-9a-f]{64}$ ]] \
-        || die "Run M requires M_SURCH_CONFIG as sha256:<64 hex> (linux/amd64 image config for surch 30c85e8)"
-      S3_PREFIX=campaign-v1-m
-      SURCH_IMAGE_COMMIT=30c85e8fe99483f1e5d67a8ea28703b84826fecf
-      SURCH_DIGEST=sha256:17a166264571d839468fa0dd78e08ee2895d79ca57049185bc3f448c411dd63f
-      H_SURCH_CONFIG=$M_SURCH_CONFIG
-      SURCH_BASELINE_COMMIT=6f21b856f8303b0fe43ea3657022e32629977cb7
-      SURCH_BASELINE_DIGEST=sha256:b5aacb78363de4e66c949b3e6f1591d7b91b16e9751134f16f3f5715b5bb14d9
-      SURCH_BASELINE_CONFIG=sha256:5c3b6dd37e3cba187fd2c6a72d45213244dea1e9176655d0fc3228ece1bd11de
+      case "${S3_PREFIX_GIVEN:-campaign-v1-m}" in
+        campaign-v1-m)
+          [[ "$M_SURCH_CONFIG" =~ ^sha256:[0-9a-f]{64}$ ]] \
+            || die "Run M requires M_SURCH_CONFIG as sha256:<64 hex> (linux/amd64 image config for surch 30c85e8)"
+          S3_PREFIX=campaign-v1-m
+          SURCH_IMAGE_COMMIT=30c85e8fe99483f1e5d67a8ea28703b84826fecf
+          SURCH_DIGEST=sha256:17a166264571d839468fa0dd78e08ee2895d79ca57049185bc3f448c411dd63f
+          H_SURCH_CONFIG=$M_SURCH_CONFIG
+          SURCH_BASELINE_COMMIT=6f21b856f8303b0fe43ea3657022e32629977cb7
+          SURCH_BASELINE_DIGEST=sha256:b5aacb78363de4e66c949b3e6f1591d7b91b16e9751134f16f3f5715b5bb14d9
+          SURCH_BASELINE_CONFIG=sha256:5c3b6dd37e3cba187fd2c6a72d45213244dea1e9176655d0fc3228ece1bd11de
+          ;;
+        campaign-v1-mi)
+          S3_PREFIX=campaign-v1-mi
+          M_BUILDERS_ONLY=1
+          # Indexing bundle (escompat): candidate = 30c85e8 + ES root, baseline = 6f21b85 + ES root.
+          SURCH_IMAGE_COMMIT=afbd850364084b422722292f4aa943c5c1d249df
+          SURCH_DIGEST=sha256:8e877cc5ef8c5c54e58d77b33ac62a5fa97831d7898281f662d0f5c6f0ea77f4
+          H_SURCH_CONFIG=${M_SURCH_CONFIG:-sha256:1325d4e8852d4cec3daf8607b6c8df9fc8943739a2059ed4e0435608b9c88a13}
+          [[ "$H_SURCH_CONFIG" =~ ^sha256:[0-9a-f]{64}$ ]] \
+            || die "Run M indexing requires valid sha256 H_SURCH_CONFIG"
+          SURCH_BASELINE_COMMIT=3dbf467b6cbde9339c3201a989d9e36026acdce8
+          SURCH_BASELINE_DIGEST=sha256:360bb1acfc4a458b62990bf222c2b2f9a54599abf41de913fd1613c6dbd5fdb1
+          SURCH_BASELINE_CONFIG=sha256:ac19496e315d064b4d5a39fab895c1829479a7f54624a1aab241007b52b45b33
+          ;;
+        *) die "Unexpected Run M prefix" ;;
+      esac
       SURCH_BASELINE_REF=ghcr.io/rhanka/surch:sha-$SURCH_BASELINE_COMMIT@$SURCH_BASELINE_DIGEST
       SURCH_BASELINE_TAG=campaign-v1/surch:sha-${SURCH_BASELINE_COMMIT:0:7}
     else
@@ -625,8 +652,28 @@ check_surch_revision() {
   [ "$rev" = "$SURCH_IMAGE_COMMIT" ] \
     || die "image surch $src : révision OCI $rev ≠ SURCH_IMAGE_COMMIT $SURCH_IMAGE_COMMIT (digest et commit ne désignent pas la même image)"
   log "révision surch : $rev = SURCH_IMAGE_COMMIT ($src)"
+  if [ "$BUILD_J" = 1 ] && [ "${RUN_J_VARIANT:-j}" = m ] && [ -n "${SURCH_BASELINE_REF:-}" ]; then
+    local bsrc brev
+    bsrc=$(image_source "$SURCH_BASELINE_REF" "$SURCH_BASELINE_TAG" 2>/dev/null || true)
+    if [ -n "$bsrc" ]; then
+      brev=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$bsrc" 2>/dev/null || true)
+      [ "$brev" = "<no value>" ] && brev=
+      SURCH_BASELINE_REVISION_LABEL=$brev
+      if [ -z "$brev" ]; then
+        if [ "$S3_PREFIX" = campaign-v1-mi ]; then
+          die "étiquette OCI org.opencontainers.image.revision absente de la baseline $bsrc ($SURCH_BASELINE_COMMIT)"
+        fi
+        log "révision surch baseline : étiquette OCI absente de $bsrc"
+      else
+        [ "$brev" = "$SURCH_BASELINE_COMMIT" ] \
+          || die "image surch baseline $bsrc : révision OCI $brev ≠ SURCH_BASELINE_COMMIT $SURCH_BASELINE_COMMIT"
+        log "révision surch baseline : $brev = SURCH_BASELINE_COMMIT ($bsrc)"
+      fi
+    fi
+  fi
 }
 SURCH_REVISION_LABEL=
+SURCH_BASELINE_REVISION_LABEL=
 check_surch_revision
 
 prepare() {
@@ -1350,8 +1397,13 @@ write_manifest() {
     --argjson h "$BUILD_H" --argjson i "$BUILD_I" --argjson j "$BUILD_J" --argjson draft "$H_DRAFT" \
     --arg runJVariant "${RUN_J_VARIANT:-j}" \
     --arg mBaseTag "${SURCH_BASELINE_TAG:-}" \
+    --arg mBaseCommit "${SURCH_BASELINE_COMMIT:-}" \
     --arg mBaseDigest "${SURCH_BASELINE_DIGEST:-}" \
     --arg mBaseConfig "${SURCH_BASELINE_CONFIG:-}" \
+    --arg mBaseRevision "${SURCH_BASELINE_REVISION_LABEL:-}" \
+    --arg mS3Prefix "${S3_PREFIX:-}" \
+    --argjson mBuildersOnly "${M_BUILDERS_ONLY:-0}" \
+    --arg mDpInputPrefix "${M_DATAPREP_INPUT_PREFIX:-${S3_PREFIX:-campaign-v1-m}/dataprep-input}" \
     --argjson hMissing "$(printf '%s\n' "${H_MISSING[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')" \
     --arg surchImageCommit "$SURCH_IMAGE_COMMIT" \
     --arg surchHarnessCommit "$SURCH_HARNESS_COMMIT" \
@@ -1395,7 +1447,16 @@ write_manifest() {
       + (if $h == 1 then {runH:{draft:($draft == 1), missing:$hMissing}} else {} end)
       + (if $i == 1 then {runI:{draft:false, missing:[]}} else {} end)
       + (if $j == 1 then {runJ:{draft:false, missing:[]}} else {} end)
-      + (if $j == 1 and $runJVariant == "m" then {runM:{baselineTag:$mBaseTag, baselineDigest:$mBaseDigest, baselineConfig:$mBaseConfig}} else {} end)' > "$BUNDLE/manifest.json"
+      + (if $j == 1 and $runJVariant == "m" then {runM:{
+          s3Prefix:$mS3Prefix,
+          buildersOnly:($mBuildersOnly == 1),
+          dataprepInputPrefix:$mDpInputPrefix,
+          candidateTag:$surchTag, candidateCommit:$surchImageCommit, candidateDigest:$surchPinnedDigest,
+          candidateRevision:(if $surchRevision == "" then null else $surchRevision end),
+          baselineTag:$mBaseTag, baselineCommit:$mBaseCommit, baselineDigest:$mBaseDigest,
+          baselineConfig:$mBaseConfig,
+          baselineRevision:(if $mBaseRevision == "" then null else $mBaseRevision end)
+        }} else {} end)' > "$BUNDLE/manifest.json"
   if [ "$BUILD_H" = 1 ] || [ "$BUILD_I" = 1 ] || [ "$BUILD_J" = 1 ]; then
     jq --slurpfile prev "$REUSE_DIR/manifest.json" --argjson is_i "$BUILD_I" --argjson is_j "$BUILD_J" --arg basePrefix "$S3_BASE_PREFIX" '
       ($prev[0].files | map({key:.path,value:.sha256}) | from_entries) as $base
@@ -1729,6 +1790,7 @@ write_m_fleet_user_data() {
         printf 'export M_DATAPREP_CONNECTOR=%q\n' "${M_DATAPREP_CONNECTOR:-upload}"
         printf 'export M_DATAPREP_INPUT_PREFIX=%q\n' "${M_DATAPREP_INPUT_PREFIX:-$S3_PREFIX/dataprep-input}"
         printf 'export M_DATAPREP_BUCKET=%q\n' "${M_DATAPREP_BUCKET:-}"
+        if [ -n "${M_DATAPREP_TIMEOUT_S:-}" ]; then printf 'export M_DATAPREP_TIMEOUT_S=%q\n' "$M_DATAPREP_TIMEOUT_S"; fi
       fi
       if [ "$role_mode" != build ]; then
         printf 'export REPLAY_PACK_KEY=%q\n' "$REPLAY_PACK_KEY"

@@ -214,7 +214,7 @@ for (const image of manifest.images ?? []) {
   bilanImages.checked += 1;
   const archive = image.archive ?? {};
   const legacyRunHSurch = (manifest.runH?.draft === false || manifest.runI?.draft === false || manifest.runJ?.draft === false) &&
-    (image.tag === manifest.surch?.tag || (manifest.runJ?.draft === false && Boolean(manifest.runM?.baselineTag) && image.tag === manifest.runM.baselineTag)) &&
+    (image.tag === manifest.surch?.tag || (manifest.runJ?.draft === false && Boolean(manifest.runM) && (image.tag === manifest.runM.baselineTag || roles.includes('j-dataprep')))) &&
     archive.layout === 'historique' && archive.platform?.os === 'linux' && archive.platform?.architecture === 'amd64';
   const manques = [];
   if (!image.tag) manques.push('tag');
