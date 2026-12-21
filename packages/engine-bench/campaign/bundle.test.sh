@@ -1081,6 +1081,57 @@ else
   fail "PREP-LOTB: bundle script inclusion mismatch"
 fi
 
+# PREP-M3: scaling slots m-build-w1/w8/w30, per-slot writer config, per-slot timeout, no-baseline check
+if (
+  set -Eeuo pipefail
+  eval "$(awk '
+    /^m_build_slot_timeout_s\(\) \{/,/^\}/
+    /^m_build_slot_dataprep_config\(\) \{/,/^\}/
+    /^m_needs_baseline_image\(\) \{/,/^\}/
+    /^m_build_slot_configs_json\(\) \{/,/^\}/
+    /^m_fleet_slot_budget\(\) \{/,/^\}/
+    /^m_validate_build_slots\(\) \{/,/^\}/
+    /^m_build_slot_enabled\(\) \{/,/^\}/
+    /^m_fleet_slot_specs\(\) \{/,/^\}/
+    /^m_fleet_budget_check\(\) \{/,/^\}/
+  ' "$BUNDLE_SH")"
+  die() { echo "DIE: $*" >&2; exit 1; }
+  BENCH_CACHE="$W2/mm3-cache"
+  SURCH_IMAGE_COMMIT=ee3a54b4f751268a6a5667a7596b1e909eef654b
+  SURCH_BASELINE_COMMIT=3dbf467b6cbde9339c3201a989d9e36026acdce8
+  RUN_MAX_BUILD_M=4800
+  RUN_MAX_M=2400
+  M_BUILDERS_ONLY=1
+  M_BUILD_SLOTS=m-build-w1,m-build-w8,m-build-w30
+  specs=$(m_fleet_slot_specs)
+  [ "$(printf '%s\n' "$specs" | wc -l)" -eq 3 ]
+  printf '%s\n' "$specs" | grep -q '^m-build-w1|0|PRO2-L|150|build|surch-w1|m-surch-ee3a54b-w1|'
+  printf '%s\n' "$specs" | grep -q '^m-build-w8|0|PRO2-L|150|build|surch-w8|m-surch-ee3a54b-w8|'
+  printf '%s\n' "$specs" | grep -q '^m-build-w30|0|PRO2-L|150|build|surch-w30|m-surch-ee3a54b-w30|'
+  ! m_needs_baseline_image
+  [ "$(m_build_slot_dataprep_config m-build-w1)" = "1|3|5|M3 1w|2700" ]
+  [ "$(m_build_slot_dataprep_config m-build-w8)" = "8|10|12|M3 8w|2700" ]
+  [ "$(m_build_slot_dataprep_config m-build-w30)" = "30|32|34|M3 30w|2700" ]
+  m_fleet_budget_check
+  cfgs=$(m_build_slot_configs_json)
+  jq -e '."m-build-w1".esThreads==1 and ."m-build-w1".recipeThreads==3 and ."m-build-w1".recipeQueue==5 and ."m-build-w1".label=="M3 1w" and ."m-build-w1".timeoutS==2700
+    and ."m-build-w8".esThreads==8 and ."m-build-w8".recipeThreads==10 and ."m-build-w8".recipeQueue==12 and ."m-build-w8".label=="M3 8w" and ."m-build-w8".timeoutS==2700
+    and ."m-build-w30".esThreads==30 and ."m-build-w30".recipeThreads==32 and ."m-build-w30".recipeQueue==34 and ."m-build-w30".label=="M3 30w" and ."m-build-w30".timeoutS==2700' <<< "$cfgs" >/dev/null
+  # Per-slot timeout override validated by budget check
+  M_DATAPREP_TIMEOUT_S_W1=2000
+  [ "$(m_build_slot_timeout_s m-build-w1 2700)" = "2000" ]
+  [ "$(m_build_slot_timeout_s m-build-w8 2700)" = "2700" ]
+  ! (M_DATAPREP_TIMEOUT_S_W1=99999 m_fleet_budget_check) 2>/dev/null
+  # campaign-v1-mm3 prefix accepted
+  ! (RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mm3 M_CAND_DIGEST="sha256:$(printf 'a%.0s' {1..64})" M_CAND_COMMIT="short" BUNDLE="$W2/mm3-bad" \
+        timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/mm3-bad.log" 2>&1)
+  grep -q 'M_CAND_COMMIT must be a 40-hex OCI revision commit' "$W2/mm3-bad.log"
+) > "$W2/mm3-slots.log" 2>&1; then
+  ok "PREP-M3: m-build-w1/w8/w30 slots, writer configs, per-slot timeout budget, no-baseline check, and campaign-v1-mm3 prefix"
+else
+  fail "PREP-M3: m-build-w1/w8/w30 check failed ($(cat "$W2/mm3-slots.log" 2>/dev/null || true))"
+fi
+
 if [ "$RC" -eq 0 ]; then
   printf 'PASS bundle.test.sh (%s)\n' "$W"
 else

@@ -514,6 +514,36 @@ else
   fail "cas 10b5 : supervise-m.sh labels ($(cat "$W/sup0-b5.log" 2>/dev/null || true))"
 fi
 
+# 10b6. supervise-m.sh Stage 0 with M3 scaling slots m-build-w1,m-build-w8,m-build-w30 and default labels M3 1w/8w/30w
+FS10B6="$W/fake-s3-s0-mm3"
+mkdir -p "$FS10B6/results" "$FS10B6/sync" "$FS10B6/snap/parts" "$W/sup0-b6"
+make_slot_done "$FS10B6" m-build-w1 PARTIAL
+make_slot_done "$FS10B6" m-build-w8 DONE
+make_slot_done "$FS10B6" m-build-w30 PARTIAL
+jq -nc '{schema:"campaign-v1/snap-manifest-part", prefix:"campaign-v1-mm3", slot:"m-build-w1", engine:"surch-w1", snap_subdir:"m-surch-ee3a54b-w1", snap_name:"snap-m-surch-ee3a54b-w1", base_path:"campaign-v1-mm3/snap/m-surch-ee3a54b-w1", image:"img-c", docs:24000000, expected:29357141, count_match:false, data_loss_docs:0, failed_subchunks:0, bytes:2, snapshot_wall_s:0.2, ok:false, bulk_ok:false, verdict:"FAIL", bulk_fail_reasons:["dataprep_timeout"], indexing:{engine:"surch-w1", docs:24000000, expected:29357141, ok:false, bulk_ok:false, verdict:"FAIL", wall_s:2700, docs_per_s:8888.9}}' \
+  > "$FS10B6/snap/parts/m-build-w1.json"
+jq -nc '{schema:"campaign-v1/snap-manifest-part", prefix:"campaign-v1-mm3", slot:"m-build-w8", engine:"surch-w8", snap_subdir:"m-surch-ee3a54b-w8", snap_name:"snap-m-surch-ee3a54b-w8", base_path:"campaign-v1-mm3/snap/m-surch-ee3a54b-w8", image:"img-c", docs:29357141, expected:29357141, count_match:true, data_loss_docs:0, failed_subchunks:0, bytes:2, snapshot_wall_s:0.2, ok:true, bulk_ok:true, verdict:"PASS", bulk_fail_reasons:[], indexing:{engine:"surch-w8", docs:29357141, expected:29357141, ok:true, bulk_ok:true, verdict:"PASS", wall_s:1800, docs_per_s:16309.5}}' \
+  > "$FS10B6/snap/parts/m-build-w8.json"
+jq -nc '{schema:"campaign-v1/snap-manifest-part", prefix:"campaign-v1-mm3", slot:"m-build-w30", engine:"surch-w30", snap_subdir:"m-surch-ee3a54b-w30", snap_name:"snap-m-surch-ee3a54b-w30", base_path:"campaign-v1-mm3/snap/m-surch-ee3a54b-w30", image:"img-c", docs:26000000, expected:29357141, count_match:false, data_loss_docs:500, failed_subchunks:12, bytes:2, snapshot_wall_s:0.2, ok:false, bulk_ok:false, verdict:"FAIL", bulk_fail_reasons:["failed_subchunks:12"], indexing:{engine:"surch-w30", docs:26000000, expected:29357141, ok:false, bulk_ok:false, verdict:"FAIL", wall_s:2700, docs_per_s:9629.6}}' \
+  > "$FS10B6/snap/parts/m-build-w30.json"
+if bash "$B/supervise-m.sh" --stage=0 --build-slots=m-build-w1,m-build-w8,m-build-w30 \
+   --prefix=campaign-v1-mm3 --source "local:$FS10B6" --out "$W/sup0-b6" \
+   --since "2026-12-20T11:00:00Z" --poll-s=0 --max-wait-s=10 > "$W/sup0-b6.log" 2>&1 \
+   && jq -e '(.builders | length == 3)
+      and (.builders[] | select(.slot=="m-build-w1") | .display_label == "M3 1w")
+      and (.builders[] | select(.slot=="m-build-w8") | .display_label == "M3 8w")
+      and (.builders[] | select(.slot=="m-build-w30") | .display_label == "M3 30w")' "$FS10B6/snap/snap-manifest.json" >/dev/null \
+   && grep -q 'builder m-build-w1 (M3 1w):' "$W/sup0-b6.log" \
+   && grep -q 'builder m-build-w8 (M3 8w):' "$W/sup0-b6.log" \
+   && grep -q 'builder m-build-w30 (M3 30w):' "$W/sup0-b6.log" \
+   && grep -q '`m-build-w1 (M3 1w)`' "$W/sup0-b6/destroy-order-m-fleet.md" \
+   && grep -q '`m-build-w8 (M3 8w)`' "$W/sup0-b6/destroy-order-m-fleet.md" \
+   && grep -q '`m-build-w30 (M3 30w)`' "$W/sup0-b6/destroy-order-m-fleet.md"; then
+  ok "cas 10b6 : supervise-m.sh stage 0 supporte m-build-w1/w8/w30 et les labels M3 1w/8w/30w"
+else
+  fail "cas 10b6 : supervise-m.sh M3 slots ($(cat "$W/sup0-b6.log" 2>/dev/null || true))"
+fi
+
 # 10c. supervise-m.sh Stage 1: parallel SSH key push via stdin + atomic rename + READY->GO + local report + batched destroy order
 FS10C="$W/fake-s3-s1"
 mkdir -p "$FS10C/results" "$FS10C/sync" "$W/drops" "$W/sup1"

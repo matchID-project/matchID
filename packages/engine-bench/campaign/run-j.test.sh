@@ -1732,5 +1732,70 @@ else
   fail "M5verdict: m_dataprep_eval_bulk_verdict failed ($(cat "$W/m5verdict.log" 2>/dev/null || true))"
 fi
 
+if (
+  set -Eeuo pipefail
+  eval "$(awk '
+    /^m_read_cgroup_anon_bytes\(\) \{/,/^\}/
+    /^m_dataprep_build_series_json\(\) \{/,/^\}/
+    /^m_dataprep_eval_bulk_verdict\(\) \{/,/^\}/
+    /^m_engine_snap_subdir\(\) \{/,/^\}/
+  ' "$B/run-j.sh")"
+  die() { echo "DIE: $*" >&2; exit 1; }
+  log() { :; }
+
+  # 1) m_dataprep_build_series_json keeps ALL samples (>2), aligns cpu_per_min & docs_per_s, computes cores p50/p95/max & peak anon
+  cf="$W/m3-counts.ndjson"; bf="$W/m3-cpu.ndjson"
+  cat > "$cf" <<'EOF'
+{"ts":"2026-12-22T00:01:00Z","elapsed_s":60.0,"http_code":200,"count":600000,"dur_ms":12,"error_type":null,"during_ingest":true}
+{"ts":"2026-12-22T00:02:00Z","elapsed_s":120.0,"http_code":200,"count":1500000,"dur_ms":18,"error_type":null,"during_ingest":true}
+{"ts":"2026-12-22T00:03:00Z","elapsed_s":180.0,"http_code":200,"count":2400000,"dur_ms":25,"error_type":null,"during_ingest":true}
+{"ts":"2026-12-22T00:03:02Z","elapsed_s":182.0,"http_code":200,"count":2420000,"dur_ms":20,"error_type":null,"during_ingest":false}
+EOF
+  cat > "$bf" <<'EOF'
+{"ts":"2026-12-22T00:01:00Z","minute":1,"elapsed_s":60.0,"delta_s":60.0,"engine_cpu_s":120.0,"engine_cpu_cores":2.0,"engine_cpu_pct":200.0,"backend_cpu_s":240.0,"backend_cpu_cores":4.0,"backend_cpu_pct":400.0,"engine_mem_bytes":1000,"backend_mem_bytes":2000,"engine_anon_bytes":1073741824,"backend_anon_bytes":2147483648,"count":600000,"count_http_code":200,"count_dur_ms":12}
+{"ts":"2026-12-22T00:02:00Z","minute":2,"elapsed_s":120.0,"delta_s":60.0,"engine_cpu_s":180.0,"engine_cpu_cores":3.0,"engine_cpu_pct":300.0,"backend_cpu_s":360.0,"backend_cpu_cores":6.0,"backend_cpu_pct":600.0,"engine_mem_bytes":1500,"backend_mem_bytes":2500,"engine_anon_bytes":2147483648,"backend_anon_bytes":4294967296,"count":1500000,"count_http_code":200,"count_dur_ms":18}
+{"ts":"2026-12-22T00:03:00Z","minute":3,"elapsed_s":180.0,"delta_s":60.0,"engine_cpu_s":240.0,"engine_cpu_cores":4.0,"engine_cpu_pct":400.0,"backend_cpu_s":120.0,"backend_cpu_cores":2.0,"backend_cpu_pct":200.0,"engine_mem_bytes":1200,"backend_mem_bytes":2200,"engine_anon_bytes":1610612736,"backend_anon_bytes":3221225472,"count":2400000,"count_http_code":200,"count_dur_ms":25}
+{"ts":"2026-12-22T00:03:02Z","minute":4,"elapsed_s":182.0,"delta_s":2.0,"engine_cpu_s":20.0,"engine_cpu_cores":10.0,"engine_cpu_pct":1000.0,"backend_cpu_s":20.0,"backend_cpu_cores":10.0,"backend_cpu_pct":1000.0,"engine_mem_bytes":1200,"backend_mem_bytes":2200,"engine_anon_bytes":1610612736,"backend_anon_bytes":3221225472,"count":2420000,"count_http_code":200,"count_dur_ms":20}
+EOF
+  res=$(m_dataprep_build_series_json 60 "$cf" "$bf")
+  jq -e '
+    (.ingest_counts.series | length == 4)
+    and (.ingest_counts.series[0].dur_ms == 12 and .ingest_counts.series[0].docs_per_s == 10000)
+    and (.ingest_counts.series[1].delta_docs == 900000 and .ingest_counts.series[1].docs_per_s == 15000)
+    and (.ingest_counts.series[2].delta_docs == 900000 and .ingest_counts.series[2].docs_per_s == 15000)
+    and (.cpu_per_min | length == 4)
+    and (.cpu_per_min[1].elapsed_s == 120 and .cpu_per_min[1].docs_per_s == 15000 and .cpu_per_min[1].backend_anon_bytes == 4294967296)
+    and (.cores_summary.filter_min_delta_s == 5)
+    and (.cores_summary.engine.count == 3 and .cores_summary.engine.p50 == 3 and .cores_summary.engine.p95 == 4 and .cores_summary.engine.max == 4)
+    and (.cores_summary.backend.count == 3 and .cores_summary.backend.p50 == 4 and .cores_summary.backend.p95 == 6 and .cores_summary.backend.max == 6)
+    and (.anon_summary.engine_peak_bytes == 2147483648)
+    and (.anon_summary.backend_peak_bytes == 4294967296)
+  ' <<< "$res" >/dev/null
+
+  # 2) Regression check: $eng_cpu_s typo in m_dataprep_run jq merge MUST be gone
+  ! grep -q 'engine_cpu_s: \$eng_cpu_s' "$B/run-j.sh"
+  grep -q 'engine_cpu_s: \$engine_cpu_s' "$B/run-j.sh"
+
+  # 3) dataprep_timeout recorded in bulk_fail_reasons when timed_out=true
+  vt=$(m_dataprep_eval_bulk_verdict false 0 0 20000000 20000000 29357141 true)
+  jq -e '.bulk_ok == false and (.fail_reasons | index("dataprep_timeout") != null and index("dataprep_incomplete") != null)' <<< "$vt" >/dev/null
+
+  # 4) m_engine_snap_subdir handles surch-w1/w8/w30
+  SURCH_IMAGE_COMMIT=ee3a54b4f751268a6a5667a7596b1e909eef654b
+  [ "$(m_engine_snap_subdir surch-w1)" = "m-surch-ee3a54b-w1" ]
+  [ "$(m_engine_snap_subdir surch-w8)" = "m-surch-ee3a54b-w8" ]
+  [ "$(m_engine_snap_subdir surch-w30)" = "m-surch-ee3a54b-w30" ]
+
+  # 5) m_read_cgroup_anon_bytes parses memory.stat anon
+  mkdir -p "$W/cg-fake"
+  printf 'anon 123456789\nfile 987654321\n' > "$W/cg-fake/memory.stat"
+  g_cgroup() { printf '%s\n' "$W/cg-fake"; }
+  [ "$(m_read_cgroup_anon_bytes fake)" = "123456789" ]
+) > "$W/m5mm3.log" 2>&1; then
+  ok "M5mm3: full _count series, aligned CPU/anon buckets, cores p50/p95/max (stub filtered), \$engine_cpu_s fix, timeout verdict, surch-w* subdirs"
+else
+  fail "M5mm3: M3 series/scaling check failed ($(cat "$W/m5mm3.log" 2>/dev/null || true))"
+fi
+
 printf 'run-j.test.sh: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

@@ -897,6 +897,9 @@ m_replay_engine() {
     if [ "$label" = surch-baseline ]; then
       vol=${SURCH_VOLUME}-baseline
       SURCH_VOLUME=$vol
+    elif [[ "$label" =~ ^surch-(w1|w8|w30)$ ]]; then
+      vol=${SURCH_VOLUME}-${BASH_REMATCH[1]}
+      SURCH_VOLUME=$vol
     else
       vol=$SURCH_VOLUME
     fi
@@ -1165,6 +1168,17 @@ m_read_cgroup_cpu_usec() {
   fi
 }
 
+m_read_cgroup_anon_bytes() {
+  local name=$1 dir val
+  dir=$(g_cgroup "$name") || dir=
+  if [ -n "$dir" ] && [ -r "$dir/memory.stat" ]; then
+    val=$(awk '$1 == "anon" {print $2}' "$dir/memory.stat" 2>/dev/null || echo null)
+    [[ "$val" =~ ^[0-9]+$ ]] && printf '%s\n' "$val" || printf 'null\n'
+  else
+    echo null
+  fi
+}
+
 m_index_disk_stats() {
   local name=$1 kind=$2 vol=${3:-} path raw="" bytes=null files=null unique=null
   if [ "$kind" = es ]; then path=/usr/share/elasticsearch/data; else path=/data; fi
@@ -1215,6 +1229,20 @@ m_engine_snap_subdir() {
       [[ "$commit" =~ ^[0-9a-f]{7,40}$ ]] \
         || die "Cannot derive snapshot subdir for surch-candidate: set SURCH_IMAGE_COMMIT, manifest runM.candidateCommit, SURCH_IMAGE (:sha-<hex>), or M_SNAP_SUBDIR"
       printf 'm-surch-%s\n' "${commit:0:7}"
+      ;;
+    surch-w1|surch-w8|surch-w30)
+      local w_suffix=${label#surch-}
+      if [ -n "${SURCH_IMAGE_COMMIT:-}" ]; then
+        commit=$SURCH_IMAGE_COMMIT
+      elif [ -s "$manifest_file" ]; then
+        commit=$(jq -r '.runM.candidateCommit // .surch.imageCommit // .surch.commit // empty' "$manifest_file" 2>/dev/null || true)
+      fi
+      if [ -z "$commit" ] && [[ "${SURCH_IMAGE:-}" =~ :sha-([0-9a-f]{7,40})$ ]]; then
+        commit=${BASH_REMATCH[1]}
+      fi
+      [[ "$commit" =~ ^[0-9a-f]{7,40}$ ]] \
+        || die "Cannot derive snapshot subdir for $label: set SURCH_IMAGE_COMMIT, manifest runM.candidateCommit, SURCH_IMAGE (:sha-<hex>), or M_SNAP_SUBDIR"
+      printf 'm-surch-%s-%s\n' "${commit:0:7}" "$w_suffix"
       ;;
     surch-baseline)
       if [ -n "${SURCH_BASELINE_COMMIT:-}" ]; then
@@ -1268,6 +1296,9 @@ m_engine_snap_base_path() {
     es) override_var=M_SNAP_BASE_PATH_OVERRIDE_ES ;;
     surch-candidate) override_var=M_SNAP_BASE_PATH_OVERRIDE_CAND ;;
     surch-baseline) override_var=M_SNAP_BASE_PATH_OVERRIDE_BASE ;;
+    surch-w1) override_var=M_SNAP_BASE_PATH_OVERRIDE_W1 ;;
+    surch-w8) override_var=M_SNAP_BASE_PATH_OVERRIDE_W8 ;;
+    surch-w30) override_var=M_SNAP_BASE_PATH_OVERRIDE_W30 ;;
     *) die "Unknown Run M engine label: $label" ;;
   esac
 
@@ -1472,9 +1503,13 @@ m_capture_surch_logs() {
 
 m_dataprep_count_probe() {
   local url=$1 index=$2 elapsed_s=$3 during_ingest=$4
-  local ts resp code body count=null err_type=null
+  local ts resp code body count=null err_type=null t0 t1 dur_ms=0
   ts=$(date -u +%FT%TZ)
+  t0=$(now_ms)
   resp=$(timeout 30 curl -sS --noproxy '*' -w '\n%{http_code}' "$url/$index/_count" 2>/dev/null || printf '\nerr\n')
+  t1=$(now_ms)
+  dur_ms=$(( t1 - t0 ))
+  [ "$dur_ms" -lt 0 ] && dur_ms=0
   code=$(printf '%s\n' "$resp" | tail -n 1)
   body=$(printf '%s\n' "$resp" | sed '$d')
   if [ -n "$body" ]; then
@@ -1484,18 +1519,118 @@ m_dataprep_count_probe() {
   fi
   [[ "$code" =~ ^[0-9]{3}$ ]] || code=0
   if [ "$code" -ne 200 ] || [ "$count" = null ]; then
-    log "WARNING: dataprep _count probe returned http_code=$code count=$count (elapsed=${elapsed_s}s during_ingest=$during_ingest)" >&2
+    log "WARNING: dataprep _count probe returned http_code=$code count=$count dur_ms=$dur_ms (elapsed=${elapsed_s}s during_ingest=$during_ingest)" >&2
   fi
   jq -nc --arg ts "$ts" --argjson elapsed_s "$elapsed_s" --argjson http_code "$code" \
-    --argjson count "$count" --argjson error_type "$err_type" --argjson during_ingest "$during_ingest" \
-    '{ts:$ts, elapsed_s:$elapsed_s, http_code:$http_code, count:$count, error_type:$error_type, during_ingest:$during_ingest}'
+    --argjson count "$count" --argjson dur_ms "$dur_ms" --argjson error_type "$err_type" --argjson during_ingest "$during_ingest" \
+    '{ts:$ts, elapsed_s:$elapsed_s, http_code:$http_code, count:$count, dur_ms:$dur_ms, error_type:$error_type, during_ingest:$during_ingest}'
+}
+
+# Build enriched ingest_counts (full _count series + per-interval docs/s),
+# aligned cpu_per_min (with anon bytes & count fields), cores_summary (p50/p95/max),
+# and anon_summary (peak anon bytes) from NDJSON files using --slurpfile (no ARG_MAX risk).
+# Usage: m_dataprep_build_series_json <count_interval_s> <count_series_ndjson> <cpu_buckets_ndjson>
+m_dataprep_build_series_json() {
+  local count_interval_s=${1:-60} count_file=$2 cpu_file=$3
+  jq -n --argjson target_s "$count_interval_s" \
+    --slurpfile raw_counts "$count_file" \
+    --slurpfile raw_cpu "$cpu_file" '
+    def round2: (. * 100 | round) / 100;
+    def round3: (. * 1000 | round) / 1000;
+    def pct($sorted; $p):
+      if ($sorted | length) == 0 then null
+      else
+        ((($p / 100) * ($sorted | length) | ceil) - 1) as $i
+        | $sorted[if $i < 0 then 0 elif $i >= ($sorted | length) then ($sorted | length) - 1 else $i end]
+      end;
+    def core_stats($vals):
+      ([$vals[] | select(type == "number" and isfinite)] | sort) as $s
+      | {
+          count: ($s | length),
+          p50: (if ($s | length) == 0 then null else (pct($s; 50) | round3) end),
+          p95: (if ($s | length) == 0 then null else (pct($s; 95) | round3) end),
+          max: (if ($s | length) == 0 then null else ($s[-1] | round3) end)
+        };
+    def max_num($vals):
+      ([$vals[] | select(type == "number" and isfinite)]) as $n
+      | if ($n | length) == 0 then null else ($n | max) end;
+
+    # Derive delta_s, delta_docs, docs_per_s for each consecutive sample in the _count series.
+    (reduce $raw_counts[] as $cur (
+      {prev: null, items: []};
+      (if .prev != null then (($cur.elapsed_s - .prev.elapsed_s) | round3)
+       elif ($cur.elapsed_s != null and $cur.elapsed_s > 0) then ($cur.elapsed_s | round3)
+       else null end) as $ds
+      | (if (.prev != null and .prev.count != null and $cur.count != null) then ($cur.count - .prev.count)
+         elif (.prev == null and $cur.count != null and $cur.elapsed_s != null and $cur.elapsed_s > 0) then $cur.count
+         else null end) as $dd
+      | (if ($dd != null and $ds != null and $ds > 0) then (($dd / $ds) | round2) else null end) as $dps
+      | {
+          prev: (if $cur.count != null then $cur else .prev end),
+          items: (.items + [($cur + {
+            delta_s: (if ($ds != null and $ds >= 0) then $ds else null end),
+            delta_docs: $dd,
+            docs_per_s: $dps
+          })])
+        }
+    ) | .items) as $series
+
+    # Backwards-compatible sample_1 / sample_2 interval fields.
+    | ($series[0] // null) as $s1
+    | ($series[1] // null) as $s2
+    | (if ($s1 != null and $s2 != null and ($s2.elapsed_s - $s1.elapsed_s) >= 0)
+       then (($s2.elapsed_s - $s1.elapsed_s) | round3) else null end) as $ds12
+    | (if ($s1 != null and $s2 != null and $s1.count != null and $s2.count != null)
+       then ($s2.count - $s1.count) else null end) as $dd12
+    | (if ($dd12 != null and $ds12 != null and $ds12 > 0)
+       then (($dd12 / $ds12) | round2) else null end) as $dps12
+
+    # Align docs_per_s onto cpu_per_min rows (same index / elapsed_s when recorded on aligned ticks).
+    | (reduce range(0; ($raw_cpu | length)) as $i (
+        [];
+        . + [$raw_cpu[$i] + {
+          docs_per_s: (
+            if $raw_cpu[$i].docs_per_s != null then $raw_cpu[$i].docs_per_s
+            else
+              ($series | map(select(.elapsed_s == $raw_cpu[$i].elapsed_s)) | .[0].docs_per_s // null)
+            end
+          )
+        }]
+      )) as $cpu_per_min
+
+    # Filter out tiny trailing stub (< 5s) when full buckets exist so p95/max stay clean.
+    | ($cpu_per_min | map(select((.delta_s // 0) >= 5))) as $full_buckets
+    | (if ($full_buckets | length) > 0 then $full_buckets else $cpu_per_min end) as $stat_buckets
+    | (if ($full_buckets | length) > 0 then 5 else 0 end) as $min_delta_used
+
+    | {
+        ingest_counts: {
+          interval_target_s: $target_s,
+          sample_1: $s1,
+          sample_2: $s2,
+          delta_s: $ds12,
+          delta_docs: $dd12,
+          docs_per_s_interval: $dps12,
+          series: $series
+        },
+        cpu_per_min: $cpu_per_min,
+        cores_summary: {
+          filter_min_delta_s: $min_delta_used,
+          engine: core_stats([$stat_buckets[].engine_cpu_cores]),
+          backend: core_stats([$stat_buckets[].backend_cpu_cores])
+        },
+        anon_summary: {
+          engine_peak_bytes: max_num([$cpu_per_min[].engine_anon_bytes]),
+          backend_peak_bytes: max_num([$cpu_per_min[].backend_anon_bytes])
+        }
+      }'
 }
 
 # Evaluate dataprep builder verdict (bulk_ok / FAIL reasons / data_loss_docs / count_match).
-# Usage: m_dataprep_eval_bulk_verdict <dp_completed> <item_err> <failed_subchunks> <docs> <inserted_lines> <eff_expected>
+# Usage: m_dataprep_eval_bulk_verdict <dp_completed> <item_err> <failed_subchunks> <docs> <inserted_lines> <eff_expected> [timed_out]
 m_dataprep_eval_bulk_verdict() {
   local dp_completed=${1:-false} item_err=${2:-0} failed_subchunks=${3:-0}
-  local docs=${4:-null} inserted_lines=${5:-0} eff_expected=${6:-null}
+  local docs=${4:-null} inserted_lines=${5:-0} eff_expected=${6:-null} timed_out=${7:-false}
   local data_loss_docs=null data_loss_pct=null dp_count_ok=true count_match=null bulk_ok=true verdict=PASS
   local -a reasons=()
 
@@ -1533,6 +1668,9 @@ m_dataprep_eval_bulk_verdict() {
 
   if [ "$dp_completed" != true ]; then
     reasons+=("dataprep_incomplete")
+  fi
+  if [ "$timed_out" = true ]; then
+    reasons+=("dataprep_timeout")
   fi
   if [ "$item_err" -gt 0 ]; then
     reasons+=("item_errors:${item_err}")
@@ -1953,10 +2091,12 @@ m_dataprep_run() {
     count_interval_s=60
   fi
   local cpu_interval_s=${M_DATAPREP_CPU_INTERVAL_S:-60}
-  local count_sample_1=null count_sample_2=null count_1_elapsed_s=-1
+  local next_sample_s=$count_start_s count_sample_idx=0 timed_out=false
+  local count_series_file="$RUN/.count-series-$label.ndjson"
   local cpu_buckets_file="$RUN/.cpu-per-min-$label.ndjson"
   local prev_cpu_ms=0 prev_eng_cpu=null prev_be_cpu=null cpu_minute=0 cpu_source=unavailable
   local -a extra_mounts=()
+  : > "$count_series_file"
   : > "$cpu_buckets_file"
 
   projects_dir=$(m_dataprep_resolve_projects_dir) \
@@ -2081,10 +2221,16 @@ YAML
   _record_cpu_bucket() {
     local now_t=$1 eng_now=$2 be_now=$3 eng_pct_fb=${4:-null} be_pct_fb=${5:-null}
     local eng_mem_b=${6:-null} be_mem_b=${7:-null}
+    local eng_anon_b=${8:-null} be_anon_b=${9:-null}
+    local sample_elapsed_s=${10:-} sample_count=${11:-null} sample_http=${12:-null} sample_dur_ms=${13:-null}
     local delta_ms=$(( now_t - prev_cpu_ms ))
     [ "$delta_ms" -le 0 ] && return 0
     local elapsed_s_b delta_s_b d_eng_s=null d_be_s=null eng_cores=null be_cores=null eng_pct=null be_pct=null
-    elapsed_s_b=$(awk -v ms="$(( now_t - start_ms ))" 'BEGIN{printf "%.3f", ms / 1000}')
+    if [ -n "$sample_elapsed_s" ]; then
+      elapsed_s_b=$sample_elapsed_s
+    else
+      elapsed_s_b=$(awk -v ms="$(( now_t - start_ms ))" 'BEGIN{printf "%.3f", ms / 1000}')
+    fi
     delta_s_b=$(awk -v ms="$delta_ms" 'BEGIN{printf "%.3f", ms / 1000}')
     if [[ "$prev_eng_cpu" =~ ^[0-9]+$ ]] && [[ "$eng_now" =~ ^[0-9]+$ ]] && [ "$eng_now" -ge "$prev_eng_cpu" ]; then
       d_eng_s=$(awk -v d="$(( eng_now - prev_eng_cpu ))" 'BEGIN{printf "%.4f", d / 1000000}')
@@ -2108,10 +2254,14 @@ YAML
       --argjson engine_cpu_s "$d_eng_s" --argjson engine_cpu_cores "$eng_cores" --argjson engine_cpu_pct "$eng_pct" \
       --argjson backend_cpu_s "$d_be_s" --argjson backend_cpu_cores "$be_cores" --argjson backend_cpu_pct "$be_pct" \
       --argjson engine_mem_bytes "$eng_mem_b" --argjson backend_mem_bytes "$be_mem_b" \
+      --argjson engine_anon_bytes "$eng_anon_b" --argjson backend_anon_bytes "$be_anon_b" \
+      --argjson count "$sample_count" --argjson count_http_code "$sample_http" --argjson count_dur_ms "$sample_dur_ms" \
       '{ts:$ts, minute:$minute, elapsed_s:$elapsed_s, delta_s:$delta_s,
         engine_cpu_s:$engine_cpu_s, engine_cpu_cores:$engine_cpu_cores, engine_cpu_pct:$engine_cpu_pct,
         backend_cpu_s:$backend_cpu_s, backend_cpu_cores:$backend_cpu_cores, backend_cpu_pct:$backend_cpu_pct,
-        engine_mem_bytes:$engine_mem_bytes, backend_mem_bytes:$backend_mem_bytes}' >> "$cpu_buckets_file"
+        engine_mem_bytes:$engine_mem_bytes, backend_mem_bytes:$backend_mem_bytes,
+        engine_anon_bytes:$engine_anon_bytes, backend_anon_bytes:$backend_anon_bytes,
+        count:$count, count_http_code:$count_http_code, count_dur_ms:$count_dur_ms}' >> "$cpu_buckets_file"
     prev_cpu_ms=$now_t
     prev_eng_cpu=$eng_now
     prev_be_cpu=$be_now
@@ -2119,8 +2269,10 @@ YAML
 
   local stats_raw s_name s_cpup s_memu s_pct_num s_mem_num
   local last_eng_pct_fb=null last_be_pct_fb=null
-  local cur_ms cur_elapsed_s
-  while [ "$waited" -lt "$M_EFF_DP_TIMEOUT_S" ]; do
+  local cur_ms cur_elapsed_s tick_elapsed_s tick_sample tick_count tick_http tick_dur
+  local tick_eng_cpu tick_be_cpu tick_eng_anon tick_be_anon
+  local loop_finished=0
+  while true; do
     eng_mem_sample=null
     be_mem_sample=null
     stats_raw=$(m_sample_docker_stats_pair "$target_host" "$be_name")
@@ -2150,39 +2302,58 @@ YAML
 
     cur_ms=$(now_ms)
     cur_elapsed_s=$(( (cur_ms - start_ms) / 1000 ))
-    # Two _count probes spaced by count_interval_s during ingest.
-    if [ "$count_sample_1" = null ] && [ "$cur_elapsed_s" -ge "$count_start_s" ]; then
-      count_sample_1=$(m_dataprep_count_probe "$target_url" "$INDEX" "$(awk -v ms="$(( cur_ms - start_ms ))" 'BEGIN{printf "%.3f", ms/1000}')" true)
-      count_1_elapsed_s=$cur_elapsed_s
-      log "dataprep($label): ingest _count #1 at ${cur_elapsed_s}s: $count_sample_1"
-    elif [ "$count_sample_1" != null ] && [ "$count_sample_2" = null ] && [ "$(( cur_elapsed_s - count_1_elapsed_s ))" -ge "$count_interval_s" ]; then
-      count_sample_2=$(m_dataprep_count_probe "$target_url" "$INDEX" "$(awk -v ms="$(( cur_ms - start_ms ))" 'BEGIN{printf "%.3f", ms/1000}')" true)
-      log "dataprep($label): ingest _count #2 at ${cur_elapsed_s}s: $count_sample_2"
-    fi
-
-    # Per-minute CPU buckets for both engine and dataprep-backend.
-    if [ "$(( (cur_ms - prev_cpu_ms) / 1000 ))" -ge "$cpu_interval_s" ]; then
+    # Aligned _count + cgroup cpu_usage_usec + anon memory tick every count_interval_s (min 60s).
+    if [ "$cur_elapsed_s" -ge "$next_sample_s" ]; then
+      tick_elapsed_s=$(awk -v ms="$(( cur_ms - start_ms ))" 'BEGIN{printf "%.3f", ms/1000}')
+      tick_eng_cpu=$(m_read_cgroup_cpu_usec "$target_host")
+      tick_be_cpu=$(m_read_cgroup_cpu_usec "$be_name")
+      tick_eng_anon=$(m_read_cgroup_anon_bytes "$target_host")
+      tick_be_anon=$(m_read_cgroup_anon_bytes "$be_name")
+      tick_sample=$(m_dataprep_count_probe "$target_url" "$INDEX" "$tick_elapsed_s" true)
+      printf '%s\n' "$tick_sample" >> "$count_series_file"
+      count_sample_idx=$(( count_sample_idx + 1 ))
+      tick_count=$(jq -c '.count // null' <<< "$tick_sample" 2>/dev/null || echo null)
+      tick_http=$(jq -c '.http_code // null' <<< "$tick_sample" 2>/dev/null || echo null)
+      tick_dur=$(jq -c '.dur_ms // null' <<< "$tick_sample" 2>/dev/null || echo null)
+      _record_cpu_bucket "$cur_ms" "$tick_eng_cpu" "$tick_be_cpu" \
+        "$last_eng_pct_fb" "$last_be_pct_fb" "$eng_mem_sample" "$be_mem_sample" \
+        "$tick_eng_anon" "$tick_be_anon" "$tick_elapsed_s" "$tick_count" "$tick_http" "$tick_dur"
+      log "dataprep($label): ingest tick #$count_sample_idx at ${cur_elapsed_s}s: $tick_sample"
+      next_sample_s=$(( cur_elapsed_s + count_interval_s ))
+    elif [ "$(( (cur_ms - prev_cpu_ms) / 1000 ))" -ge "$cpu_interval_s" ] && [ "$cpu_interval_s" -lt "$count_interval_s" ]; then
       _record_cpu_bucket "$cur_ms" "$(m_read_cgroup_cpu_usec "$target_host")" "$(m_read_cgroup_cpu_usec "$be_name")" \
-        "$last_eng_pct_fb" "$last_be_pct_fb" "$eng_mem_sample" "$be_mem_sample"
+        "$last_eng_pct_fb" "$last_be_pct_fb" "$eng_mem_sample" "$be_mem_sample" \
+        "$(m_read_cgroup_anon_bytes "$target_host")" "$(m_read_cgroup_anon_bytes "$be_name")"
     fi
 
     log_file=$(find "$be_log_dir" -maxdepth 2 -type f -iname "*${M_EFF_DP_RECIPE}*" 2>/dev/null | sort | tail -n 1 || true)
     if [ -n "$log_file" ] && grep -q 'end of all' "$log_file" 2>/dev/null; then
+      loop_finished=1
       break
     fi
     if ! docker inspect -f '{{.State.Running}}' "$be_name" 2>/dev/null | grep -qx true; then
       log "ERROR dataprep($label): backend container exited before 'end of all'"
+      loop_finished=1
+      break
+    fi
+    if [ "$cur_elapsed_s" -ge "$M_EFF_DP_TIMEOUT_S" ]; then
+      timed_out=true
+      log "WARNING dataprep($label): reached wall cap M_DATAPREP_TIMEOUT_S=${M_EFF_DP_TIMEOUT_S}s (elapsed=${cur_elapsed_s}s); recording partial run"
       break
     fi
     sleep "$poll_s"
     waited=$(( waited + poll_s ))
   done
 
-  local end_ms
+  local end_ms end_elapsed_s final_sample final_count final_http final_dur
+  local eng_anon1 be_anon1
   end_ms=$(now_ms)
   elapsed_ms=$(( end_ms - start_ms ))
+  end_elapsed_s=$(awk -v ms="$elapsed_ms" 'BEGIN{printf "%.3f", ms / 1000}')
   eng_cpu1=$(m_read_cgroup_cpu_usec "$target_host")
   be_cpu1=$(m_read_cgroup_cpu_usec "$be_name")
+  eng_anon1=$(m_read_cgroup_anon_bytes "$target_host")
+  be_anon1=$(m_read_cgroup_anon_bytes "$be_name")
   be_cg_json=$(j_read_cgroup_mem "$be_name")
   stats_raw=$(m_sample_docker_stats_pair "$target_host" "$be_name")
   while IFS=$'\t' read -r s_name s_cpup s_memu; do
@@ -2204,29 +2375,22 @@ YAML
       fi
     fi
   done <<< "$stats_raw"
-  _record_cpu_bucket "$end_ms" "$eng_cpu1" "$be_cpu1" "$last_eng_pct_fb" "$last_be_pct_fb" "$eng_mem_sample" "$be_mem_sample"
 
-  # If the run finished faster than the 60s schedule, still record post-poll _count(s) so fields are never silently empty.
-  if [ "$count_sample_1" = null ]; then
-    count_sample_1=$(m_dataprep_count_probe "$target_url" "$INDEX" "$(awk -v ms="$elapsed_ms" 'BEGIN{printf "%.3f", ms/1000}')" false)
+  # Final aligned end-of-ingest _count sample (still no refresh triggered).
+  final_sample=$(m_dataprep_count_probe "$target_url" "$INDEX" "$end_elapsed_s" false)
+  printf '%s\n' "$final_sample" >> "$count_series_file"
+  final_count=$(jq -c '.count // null' <<< "$final_sample" 2>/dev/null || echo null)
+  final_http=$(jq -c '.http_code // null' <<< "$final_sample" 2>/dev/null || echo null)
+  final_dur=$(jq -c '.dur_ms // null' <<< "$final_sample" 2>/dev/null || echo null)
+  _record_cpu_bucket "$end_ms" "$eng_cpu1" "$be_cpu1" "$last_eng_pct_fb" "$last_be_pct_fb" "$eng_mem_sample" "$be_mem_sample" \
+    "$eng_anon1" "$be_anon1" "$end_elapsed_s" "$final_count" "$final_http" "$final_dur"
+
+  local series_bundle_file="$RUN/.dp-series-bundle-$label.json"
+  if ! m_dataprep_build_series_json "$count_interval_s" "$count_series_file" "$cpu_buckets_file" > "$series_bundle_file"; then
+    log "ERROR dataprep($label): failed to build series summary JSON"
+    printf '{"ingest_counts":null,"cpu_per_min":[],"cores_summary":null,"anon_summary":null}\n' > "$series_bundle_file"
   fi
-  if [ "$count_sample_2" = null ]; then
-    count_sample_2=$(m_dataprep_count_probe "$target_url" "$INDEX" "$(awk -v ms="$elapsed_ms" 'BEGIN{printf "%.3f", ms/1000}')" false)
-  fi
-  local ingest_counts_json cpu_per_min_json
-  ingest_counts_json=$(jq -nc --argjson target_s "$count_interval_s" --argjson s1 "$count_sample_1" --argjson s2 "$count_sample_2" '
-    ($s2.elapsed_s - $s1.elapsed_s) as $ds |
-    (if ($s1.count != null and $s2.count != null) then ($s2.count - $s1.count) else null end) as $dd |
-    {
-      interval_target_s: $target_s,
-      sample_1: $s1,
-      sample_2: $s2,
-      delta_s: (if $ds >= 0 then (($ds * 1000 | round) / 1000) else null end),
-      delta_docs: $dd,
-      docs_per_s_interval: (if ($dd != null and $ds > 0) then ((($dd / $ds) * 100 | round) / 100) else null end)
-    }')
-  cpu_per_min_json=$(jq -sc '.' "$cpu_buckets_file" 2>/dev/null || echo '[]')
-  rm -f -- "$cpu_buckets_file"
+  rm -f -- "$cpu_buckets_file" "$count_series_file"
 
   if [[ "$eng_cpu0" =~ ^[0-9]+$ ]] && [[ "$eng_cpu1" =~ ^[0-9]+$ ]] && [ "$eng_cpu1" -ge "$eng_cpu0" ]; then
     eng_cpu_s=$(awk -v d="$(( eng_cpu1 - eng_cpu0 ))" 'BEGIN{printf "%.4f", d / 1000000}')
@@ -2245,8 +2409,9 @@ YAML
   be_peak_rss=$(jq -c '.memory_peak_bytes // null' <<< "$be_cg_json" 2>/dev/null || echo null)
   be_peak_ok=$(jq -c '.memory_peak_readable // false' <<< "$be_cg_json" 2>/dev/null || echo false)
   be_peak_err=$(jq -c '.memory_peak_error // null' <<< "$be_cg_json" 2>/dev/null || echo null)
-  jq -c \
+  if ! jq -c \
     --argjson sync_wall_s "$sync_wall_s" \
+    --argjson timed_out "$timed_out" \
     --argjson engine_cpu_s "$eng_cpu_s" \
     --argjson backend_cpu_s "$be_cpu_s" \
     --argjson total_cpu_s "$total_cpu_s" \
@@ -2255,13 +2420,13 @@ YAML
     --argjson backend_memory_peak_error "$be_peak_err" \
     --argjson backend_docker_mem_peak_bytes "$be_docker_mem_peak_bytes" \
     --argjson engine_docker_mem_peak_bytes "$eng_docker_mem_peak_bytes" \
-    --argjson ingest_counts "$ingest_counts_json" \
-    --argjson cpu_per_min "$cpu_per_min_json" \
+    --slurpfile series_bundle "$series_bundle_file" \
     --arg cpu_per_min_source "$cpu_source" \
     --arg recipe_sha "$recipe_index_settings_sha256" \
     '. + {
       sync_wall_s: $sync_wall_s,
-      engine_cpu_s: $eng_cpu_s,
+      timed_out: $timed_out,
+      engine_cpu_s: $engine_cpu_s,
       backend_cpu_s: $backend_cpu_s,
       total_cpu_s: $total_cpu_s,
       backend_memory_peak_bytes: $backend_memory_peak_bytes,
@@ -2269,11 +2434,18 @@ YAML
       backend_memory_peak_error: $backend_memory_peak_error,
       backend_docker_mem_peak_bytes: $backend_docker_mem_peak_bytes,
       engine_docker_mem_peak_bytes: $engine_docker_mem_peak_bytes,
-      ingest_counts: $ingest_counts,
-      cpu_per_min: $cpu_per_min,
+      ingest_counts: $series_bundle[0].ingest_counts,
+      cpu_per_min: $series_bundle[0].cpu_per_min,
+      cores_summary: $series_bundle[0].cores_summary,
+      anon_summary: $series_bundle[0].anon_summary,
       cpu_per_min_source: $cpu_per_min_source,
       recipe_index_settings_sha256: (if $recipe_sha == "null" or $recipe_sha == "" then null else $recipe_sha end)
-    }' "$out_json" > "$tmp_dp" && mv -f -- "$tmp_dp" "$out_json"
+    }' "$out_json" > "$tmp_dp"; then
+    rm -f -- "$tmp_dp" "$series_bundle_file"
+    die "dataprep($label): failed to merge series/CPU metrics into $out_json"
+  fi
+  mv -f -- "$tmp_dp" "$out_json"
+  rm -f -- "$series_bundle_file"
   if [ "$be_peak_ok" != true ]; then
     log "ERROR dataprep($label): backend memory.peak unreadable (error=$be_peak_err, docker_stats_peak_bytes=$be_docker_mem_peak_bytes)"
   fi
@@ -2294,6 +2466,7 @@ m_build_one_engine() {
   local disk_stats_json='{}' disk_file_count=null disk_unique_inodes=null
   local engine_cpu_s=null backend_cpu_s=null total_cpu_s=null total_cpu_s_per_doc=null
   local eng_docker_peak=null ingest_counts_json=null cpu_per_min_json='[]' cpu_per_min_source=null
+  local cores_summary_json=null anon_summary_json=null dp_timed_out=false
   local peak_rss_ok=true peak_rss_failures_json='[]' surch_logs_file=null
   local bulk_file bulk_ok=false bulk_verdict=FAIL bulk_fail_reasons_json='[]'
   local docs=null docs_s=null wall_s=null refresh_s=null flush_s=null item_err=null hard_fail=null errs=null
@@ -2329,6 +2502,9 @@ m_build_one_engine() {
     name=$SURCH_NAME; port=$SURCH_PORT; cpuset=$CPUSET_SURCH
     if [ "$label" = surch-baseline ]; then
       vol=${SURCH_VOLUME}-baseline
+      SURCH_VOLUME=$vol
+    elif [[ "$label" =~ ^surch-(w1|w8|w30)$ ]]; then
+      vol=${SURCH_VOLUME}-${BASH_REMATCH[1]}
       SURCH_VOLUME=$vol
     else
       vol=$SURCH_VOLUME
@@ -2410,6 +2586,7 @@ m_build_one_engine() {
     errs=$(( ${item_err:-0} + ${ooops_count:-0} ))
     local dp_completed
     dp_completed=$(jq -r '.completed // false' "$dp_file" 2>/dev/null || echo false)
+    dp_timed_out=$(jq -r '.timed_out // false' "$dp_file" 2>/dev/null || echo false)
     local be_peak_rss be_peak_ok be_peak_err be_docker_peak
     be_peak_rss=$(jq -c '.backend_memory_peak_bytes // null' "$dp_file" 2>/dev/null || echo null)
     be_peak_ok=$(jq -c '.backend_memory_peak_readable // false' "$dp_file" 2>/dev/null || echo false)
@@ -2418,6 +2595,8 @@ m_build_one_engine() {
     eng_docker_peak=$(jq -c '.engine_docker_mem_peak_bytes // null' "$dp_file" 2>/dev/null || echo null)
     ingest_counts_json=$(jq -c '.ingest_counts // null' "$dp_file" 2>/dev/null || echo null)
     cpu_per_min_json=$(jq -c '.cpu_per_min // []' "$dp_file" 2>/dev/null || echo '[]')
+    cores_summary_json=$(jq -c '.cores_summary // null' "$dp_file" 2>/dev/null || echo null)
+    anon_summary_json=$(jq -c '.anon_summary // null' "$dp_file" 2>/dev/null || echo null)
     cpu_per_min_source=$(jq -r '.cpu_per_min_source // "unavailable"' "$dp_file" 2>/dev/null || echo unavailable)
 
     # Read actual index settings from the engine (never assume recipe YAML or hardcode values).
@@ -2459,7 +2638,7 @@ m_build_one_engine() {
     # data_loss_docs == 0 (when inserted_lines > 0), docs > 0, and exact _count == expected
     # when M_EXPECTED_DOCS / M_DATAPREP_EXPECT_COUNT / explicit EXPECT_COUNT is provided.
     local dp_verdict_json
-    dp_verdict_json=$(m_dataprep_eval_bulk_verdict "$dp_completed" "${item_err:-0}" "${failed_subchunks:-0}" "$docs" "${inserted_lines:-0}" "${eff_expected:-null}")
+    dp_verdict_json=$(m_dataprep_eval_bulk_verdict "$dp_completed" "${item_err:-0}" "${failed_subchunks:-0}" "$docs" "${inserted_lines:-0}" "${eff_expected:-null}" "$dp_timed_out")
     bulk_ok=$(jq -r '.bulk_ok' <<< "$dp_verdict_json")
     bulk_verdict=$(jq -r '.verdict' <<< "$dp_verdict_json")
     data_loss_docs=$(jq -c '.data_loss_docs' <<< "$dp_verdict_json")
@@ -2487,6 +2666,7 @@ m_build_one_engine() {
       --argjson flush_s "$flush_s" \
       --argjson recipe_log_wall_s "$recipe_log_wall_s" \
       --argjson sync_wall_s "$sync_wall_s" \
+      --argjson timed_out "$dp_timed_out" \
       --argjson inserted_chunks "${inserted_chunks:-0}" \
       --argjson inserted_lines "${inserted_lines:-0}" \
       --argjson http_429_count "${http_429_count:-0}" \
@@ -2505,6 +2685,8 @@ m_build_one_engine() {
       --argjson engine_docker_mem_peak_bytes "$eng_docker_peak" \
       --argjson ingest_counts "$ingest_counts_json" \
       --argjson cpu_per_min "$cpu_per_min_json" \
+      --argjson cores_summary "$cores_summary_json" \
+      --argjson anon_summary "$anon_summary_json" \
       --arg cpu_per_min_source "$cpu_per_min_source" \
       --arg recipe_sha "$recipe_index_settings_sha256" \
       '{build_method:$build_method, dataprep_backend_image:$dataprep_backend_image,
@@ -2513,6 +2695,7 @@ m_build_one_engine() {
         es_threads:$es_threads, recipe_threads:$recipe_threads,
         recipe_queue:$recipe_queue, es_chunk:$es_chunk, es_max_tries:$es_max_tries,
         flush_s:$flush_s, recipe_log_wall_s:$recipe_log_wall_s, sync_wall_s:$sync_wall_s,
+        timed_out:$timed_out,
         inserted_chunks:$inserted_chunks, inserted_lines:$inserted_lines,
         http_429_count:$http_429_count, retried_chunks:$retried_chunks,
         failed_subchunks:$failed_subchunks, data_loss_docs:$data_loss_docs,
@@ -2526,6 +2709,8 @@ m_build_one_engine() {
         engine_docker_mem_peak_bytes:$engine_docker_mem_peak_bytes,
         ingest_counts:$ingest_counts,
         cpu_per_min:$cpu_per_min,
+        cores_summary:$cores_summary,
+        anon_summary:$anon_summary,
         cpu_per_min_source:$cpu_per_min_source,
         recipe_index_settings_sha256:(if $recipe_sha == "null" or $recipe_sha == "" then null else $recipe_sha end)}')
   else
@@ -2672,6 +2857,9 @@ m_build_one_engine() {
   case "$label" in
     surch-candidate) display_label=${M_CAND_LABEL:-} ;;
     surch-baseline) display_label=${M_BASE_LABEL:-} ;;
+    surch-w1) display_label=${M_SLOT_LABEL:-M3 1w} ;;
+    surch-w8) display_label=${M_SLOT_LABEL:-M3 8w} ;;
+    surch-w30) display_label=${M_SLOT_LABEL:-M3 30w} ;;
   esac
   jq -nc \
     --arg slot "$slot_id" --arg engine "$label" --arg display_label "$display_label" --arg image "$img_tag" \
@@ -2781,6 +2969,9 @@ m_build_snapshots() {
       ;;
     surch-baseline|baseline)
       m_build_one_engine surch-baseline surch "$SURCH_BASELINE_IMAGE"
+      ;;
+    surch-w1|surch-w8|surch-w30)
+      m_build_one_engine "$M_ENGINE" surch
       ;;
     all)
       m_build_one_engine es es
@@ -3419,6 +3610,10 @@ missing_expected() {
           surch-baseline|baseline)
             req+=(indexing-surch-baseline.json snap-manifest-part.json)
             [ "${M_BUILD_METHOD:-dataprep}" = dataprep ] && req+=(surch-logs-surch-baseline.json)
+            ;;
+          surch-w1|surch-w8|surch-w30)
+            req+=("indexing-${M_ENGINE}.json" snap-manifest-part.json)
+            [ "${M_BUILD_METHOD:-dataprep}" = dataprep ] && req+=("surch-logs-${M_ENGINE}.json")
             ;;
           all)
             req+=(indexing-es.json indexing-surch-candidate.json indexing-surch-baseline.json snap-manifest-part.json)

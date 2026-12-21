@@ -112,8 +112,8 @@ STAGE0_SLOTS=()
 _seen_bs=,
 for _bs in ${BUILD_SLOTS//,/ }; do
   case "$_bs" in
-    m-build-es|m-build-cand|m-build-base) ;;
-    *) die "invalid builder slot '$_bs' in --build-slots='$BUILD_SLOTS' (allowed: m-build-es,m-build-cand,m-build-base)" ;;
+    m-build-es|m-build-cand|m-build-base|m-build-w1|m-build-w8|m-build-w30) ;;
+    *) die "invalid builder slot '$_bs' in --build-slots='$BUILD_SLOTS' (allowed: m-build-es,m-build-cand,m-build-base,m-build-w1,m-build-w8,m-build-w30)" ;;
   esac
   case "$_seen_bs" in
     *",$_bs,"*) die "duplicate builder slot '$_bs' in --build-slots='$BUILD_SLOTS'" ;;
@@ -339,7 +339,13 @@ merge_snap_manifest() {
       parts:(map({(.engine): .}) | add),
       builders:map({
         slot, engine,
-        display_label:(.display_label // .indexing.display_label // (if .engine == "surch-candidate" and $cand_label != "" then $cand_label elif .engine == "surch-baseline" and $base_label != "" then $base_label else null end)),
+        display_label:(.display_label // .indexing.display_label // (
+          if .engine == "surch-candidate" and $cand_label != "" then $cand_label
+          elif .engine == "surch-baseline" and $base_label != "" then $base_label
+          elif .engine == "surch-w1" then "M3 1w"
+          elif .engine == "surch-w8" then "M3 8w"
+          elif .engine == "surch-w30" then "M3 30w"
+          else null end)),
         prefix:(.prefix // null), snap_subdir, snap_name, base_path, image,
         docs,
         expected:(.expected // .indexing.expected // null),
