@@ -288,9 +288,22 @@ push_keys_parallel() {
 merge_snap_manifest() {
   local parts_dir=$OUT/snap-parts
   mkdir -p "$parts_dir"
-  local slot part_files=()
+  local slot part_files=() part_prefix part_base
   for slot in "${STAGE0_SLOTS[@]}"; do
     if store_get "snap/parts/$slot.json" "$parts_dir/$slot.json"; then
+      part_prefix=$(jq -r '.prefix // empty' "$parts_dir/$slot.json" 2>/dev/null || true)
+      part_base=$(jq -r '.base_path // empty' "$parts_dir/$slot.json" 2>/dev/null || true)
+      if [ -n "$part_prefix" ] && [ "$part_prefix" != "$S3_PREFIX" ]; then
+        log "ERROR: snap-manifest part for $slot belongs to prefix '$part_prefix' (expected '$S3_PREFIX'); refusing to merge"
+        return 1
+      fi
+      if [ -n "$part_base" ] && [[ "$part_base" != "${S3_PREFIX}/snap/"* ]]; then
+        if [ -n "$part_prefix" ]; then
+          log "ERROR: snap-manifest part for $slot has non-namespaced base_path '$part_base' (expected under '${S3_PREFIX}/snap/'); refusing to merge"
+          return 1
+        fi
+        log "WARNING: legacy snap-manifest part for $slot has non-namespaced base_path '$part_base' (expected under '${S3_PREFIX}/snap/')"
+      fi
       part_files+=("$parts_dir/$slot.json")
     else
       log "WARNING: missing snap-manifest part for $slot"
@@ -300,7 +313,7 @@ merge_snap_manifest() {
   jq -s --arg prefix "$S3_PREFIX" --arg at "$(date -u +%FT%TZ)" \
     '{schema:"campaign-v1/snap-manifest", prefix:$prefix, generatedAt:$at,
       parts:(map({(.engine): .}) | add),
-      builders:map({slot, engine, snap_subdir, snap_name, base_path, image, docs, bytes, snapshot_wall_s, ok}),
+      builders:map({slot, engine, prefix:(.prefix // null), snap_subdir, snap_name, base_path, image, docs, bytes, snapshot_wall_s, ok}),
       indexing:map(.indexing)}' \
     "${part_files[@]}" > "$OUT/snap-manifest.json"
   store_put "$OUT/snap-manifest.json" "snap/snap-manifest.json" \

@@ -1003,7 +1003,8 @@ for spec in "m-build-es|es|m-es|heap=62000m" "m-build-cand|surch-candidate|m-sur
   fi
   if ! grep -q "DRY m_build_one_engine: slot=$slot engine=$eng" "$W/dry-$slot.log" \
      || ! grep -q "method=dataprep backend=matchid/matchid-backend:0.4.0-300ef7 connector=upload input_prefix=campaign-v1-m/dataprep-input cpus=uncapped mem=uncapped $expected_heap CHUNK_SIZE=75000 ES_THREADS=30 RECIPE_THREADS=32 RECIPE_QUEUE=34 ES_CHUNK=500" "$W/dry-$slot.log" \
-     || ! grep -q "snap/$sub" "$W/dry-$slot.log" \
+     || ! grep -q "snapshot s3://.../campaign-v1-m/snap/$sub " "$W/dry-$slot.log" \
+     || grep -q "campaign-v1-m/campaign-v1-m/" "$W/dry-$slot.log" \
      || ! grep -q "snap/parts/$slot.json" "$W/dry-$slot.log"; then
     m5a_ok=0; break
   fi
@@ -1149,6 +1150,7 @@ for spec in "m-es|es" "m-cand-a|surch-candidate" "m-cand-b|surch-candidate" "m-b
     m5b_ok=0; break
   fi
   if ! grep -q "caps=(cpus=3.5 mem=10g es_heap=3g stop_t=10)" "$W/dry-$slot.log" \
+     || ! grep -q "snap_base_path=campaign-v1-m/snap/" "$W/dry-$slot.log" \
      || ! grep -q "sync_barrier=1" "$W/dry-$slot.log" \
      || ! grep -q "workloads=warmup,S1,S2" "$W/dry-$slot.log"; then
     m5b_ok=0; break
@@ -1161,6 +1163,7 @@ done
 if BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m-g1" BENCH_RUN="$W/run-m-g1" \
    RUN_J_VARIANT=m M_SLOT=m-g1 VM_SLOT=m-g1 M_ROLE_MODE=g1 M_SOURCE=snapshot M_SYNC_BARRIER=0 \
    bash "$B/run-j.sh" --dry-run > "$W/dry-m-g1.log" 2>&1 \
+   && grep -q 'snap_base_paths=(es=campaign-v1-m/snap/m-es,surch-candidate=campaign-v1-m/snap/m-surch-' "$W/dry-m-g1.log" \
    && grep -q 'both surch containers kept running' "$W/dry-m-g1.log" \
    && grep -q 'docker stop -t 10' "$W/dry-m-g1.log"; then
   ok "M5c: m-g1 dry-run (R1b + G5_abba keeping both surch containers running)"
@@ -1171,20 +1174,200 @@ fi
 # M5d: ES S3 repo config (https Scaleway & http fake-S3) and no secret in argv
 if (
   set -Eeuo pipefail
-  S3_BUCKET=test-bucket; S3_REGION=fr-par; S3_SNAP_PATH=snap/m-es
+  S3_BUCKET=test-bucket; S3_REGION=fr-par; S3_SNAP_PATH=campaign-v1-mi/snap/m-es
   eval "$(awk '/^es_s3_repo_body\(\) \{/,/^\}/' "$B/run-b.sh")"
   S3_ENDPOINT=https://s3.fr-par.scw.cloud
-  r_https=$(es_s3_repo_body false snap/m-es)
-  jq -e '.type == "s3" and .settings.protocol == "https" and .settings.endpoint == "s3.fr-par.scw.cloud" and .settings.path_style_access == true and .settings.base_path == "snap/m-es" and .settings.readonly == false' <<< "$r_https" >/dev/null
+  r_https=$(es_s3_repo_body false campaign-v1-mi/snap/m-es)
+  jq -e '.type == "s3" and .settings.protocol == "https" and .settings.endpoint == "s3.fr-par.scw.cloud" and .settings.path_style_access == true and .settings.base_path == "campaign-v1-mi/snap/m-es" and .settings.readonly == false' <<< "$r_https" >/dev/null
   S3_ENDPOINT=http://127.0.0.1:19000
-  r_http=$(es_s3_repo_body true snap/m-es)
-  jq -e '.settings.protocol == "http" and .settings.endpoint == "127.0.0.1:19000" and .settings.readonly == true' <<< "$r_http" >/dev/null
+  r_http=$(es_s3_repo_body true campaign-v1-mi/snap/m-es)
+  jq -e '.settings.protocol == "http" and .settings.endpoint == "127.0.0.1:19000" and .settings.base_path == "campaign-v1-mi/snap/m-es" and .settings.readonly == true' <<< "$r_http" >/dev/null
 ) > "$W/m5d.log" 2>&1 \
   && grep -q 'bin/elasticsearch-keystore add --stdin --force s3.client.default.access_key' "$B/run-b.sh" \
   && grep -q 'bin/elasticsearch-keystore add --stdin --force s3.client.default.secret_key' "$B/run-b.sh"; then
-  ok "M5d: es_s3_repo_body (https/http, path_style_access) and stdin keystore injection"
+  ok "M5d: es_s3_repo_body (https/http, namespaced base_path, path_style_access) and stdin keystore injection"
 else
   fail "M5d: es_s3_repo_body check failed ($(cat "$W/m5d.log"))"
+fi
+
+# M5ns: FIX-SNAPNS — S3_PREFIX namespacing, legacy serving overrides, and cross-prefix overwrite guard
+if (
+  set -Eeuo pipefail
+  log() { printf '%s\n' "$*" >&2; }
+  die() { printf 'DIE: %s\n' "$*" >&2; exit 1; }
+  eval "$(awk '/^m_engine_snap_subdir\(\) \{/,/^\}/' "$B/run-j.sh")"
+  eval "$(awk '/^m_normalize_s3_prefix\(\) \{/,/^\}/' "$B/run-j.sh")"
+  eval "$(awk '/^m_validate_snap_path\(\) \{/,/^\}/' "$B/run-j.sh")"
+  eval "$(awk '/^m_engine_snap_base_path\(\) \{/,/^\}/' "$B/run-j.sh")"
+  eval "$(awk '/^m_snap_resolve_s5cmd\(\) \{/,/^\}/' "$B/run-j.sh")"
+  eval "$(awk '/^m_snap_guard_write\(\) \{/,/^\}/' "$B/run-j.sh")"
+
+  # 1) Normalization & validation reject empty, traversal, and invalid chars
+  [ "$(m_normalize_s3_prefix '/campaign-v1-mi/')" = "campaign-v1-mi" ]
+  ! (m_normalize_s3_prefix '') 2>/dev/null
+  ! (m_normalize_s3_prefix '../escape') 2>/dev/null
+  ! (m_normalize_s3_prefix 'a//b') 2>/dev/null
+  ! (m_validate_snap_path 'snap/../m-es' es) 2>/dev/null
+  ! (m_validate_snap_path 'snap/bad path' es) 2>/dev/null
+
+  # 2) Distinct namespaces per S3_PREFIX for ES and surch builders + serving
+  [ "$(S3_PREFIX=campaign-v1-m M_ENGINE=es M_SNAP_SUBDIR=m-es m_engine_snap_base_path es build)" = "campaign-v1-m/snap/m-es" ]
+  [ "$(S3_PREFIX=campaign-v1-mi M_ENGINE=es M_SNAP_SUBDIR=m-es m_engine_snap_base_path es build)" = "campaign-v1-mi/snap/m-es" ]
+  [ "$(S3_PREFIX=campaign-v1-mi M_ENGINE=surch-candidate M_SNAP_SUBDIR=m-surch-afbd850 m_engine_snap_base_path surch-candidate build)" = "campaign-v1-mi/snap/m-surch-afbd850" ]
+  [ "$(S3_PREFIX=campaign-v1-m M_ENGINE=surch-baseline M_SNAP_SUBDIR=m-surch-6f21b85 m_engine_snap_base_path surch-baseline serve)" = "campaign-v1-m/snap/m-surch-6f21b85" ]
+
+  # 3) Builders refuse overrides outside <S3_PREFIX>/snap/
+  ! (S3_PREFIX=campaign-v1-mi M_ENGINE=es M_SNAP_SUBDIR=m-es M_SNAP_BASE_PATH_OVERRIDE=snap/m-es m_engine_snap_base_path es build) 2>/dev/null
+  ! (S3_PREFIX=campaign-v1-mi M_ENGINE=es M_SNAP_SUBDIR=m-es M_SNAP_BASE_PATH_OVERRIDE=campaign-v1-m/snap/m-es m_engine_snap_base_path es build) 2>/dev/null
+
+  # 4) Serving allows explicit legacy bucket-root overrides (with WARNING), per-engine for m-g1
+  ov_out=$(S3_PREFIX=campaign-v1-m M_ENGINE=surch-candidate M_SNAP_SUBDIR=m-surch-30c85e8 M_SNAP_BASE_PATH_OVERRIDE=snap/m-surch-30c85e8 m_engine_snap_base_path surch-candidate serve 2>"$W/m5ns-ov.err")
+  [ "$ov_out" = "snap/m-surch-30c85e8" ]
+  grep -q "WARNING: serving surch-candidate using explicit legacy snapshot base_path override 'snap/m-surch-30c85e8'" "$W/m5ns-ov.err"
+  # Single override refused when M_ENGINE=all
+  ! (S3_PREFIX=campaign-v1-m M_ENGINE=all SURCH_IMAGE=campaign-v1/surch:sha-30c85e8 M_SNAP_BASE_PATH_OVERRIDE=snap/m-surch-30c85e8 m_engine_snap_base_path surch-candidate serve) 2>/dev/null
+  # Per-engine overrides work for m-g1 (M_ENGINE=all)
+  [ "$(S3_PREFIX=campaign-v1-m M_ENGINE=all SURCH_IMAGE=campaign-v1/surch:sha-30c85e8 M_SNAP_BASE_PATH_OVERRIDE_CAND=snap/m-surch-30c85e8 m_engine_snap_base_path surch-candidate serve 2>/dev/null)" = "snap/m-surch-30c85e8" ]
+  [ "$(S3_PREFIX=campaign-v1-m M_ENGINE=all SURCH_BASELINE_IMAGE=campaign-v1/surch:sha-6f21b85 M_SNAP_BASE_PATH_OVERRIDE_BASE=snap/m-surch-6f21b85 m_engine_snap_base_path surch-baseline serve 2>/dev/null)" = "snap/m-surch-6f21b85" ]
+
+  # 5) Guard with fake s5cmd backed by local directory
+  FAKE_S3_DIR="$W/snapns-fake-s3"
+  FAKE_S5="$W/snapns-fake-s5cmd"
+  mkdir -p "$FAKE_S3_DIR" "$W/snapns-run"
+  cat > "$FAKE_S5" <<'FAKES5'
+#!/usr/bin/env bash
+set -euo pipefail
+root=${FAKE_S3_ROOT:?}
+[ "${1:-}" = "--endpoint-url" ] && shift 2
+cmd=$1; shift
+case "$cmd" in
+  ls)
+    uri=$1
+    rel=${uri#s3://*/}
+    dir=${rel%\*}
+    dir=${dir%/}
+    if [ "${FAKE_S5_LS_ERR:-0}" = "1" ]; then
+      echo "ERROR \"ls $uri\": AccessDenied" >&2
+      exit 1
+    fi
+    if [ ! -d "$root/$dir" ] || [ -z "$(ls -A "$root/$dir" 2>/dev/null)" ]; then
+      echo "ERROR \"ls $uri\": no object found" >&2
+      exit 1
+    fi
+    for f in "$root/$dir"/.snap-owner.json "$root/$dir"/*; do
+      [ -e "$f" ] || continue
+      base=$(basename "$f")
+      if [ -d "$f" ]; then
+        printf '%29s  %s/\n' "DIR" "$base"
+      else
+        sz=$(wc -c < "$f" | tr -d ' ')
+        printf '2026/12/20 02:10:00 %9s  %s\n' "$sz" "$base"
+      fi
+    done
+    ;;
+  cp)
+    src=$1; dst=$2
+    if [[ "$src" == s3://* ]]; then
+      rel=${src#s3://*/}
+      [ -f "$root/$rel" ] || { echo "ERROR cp: not found" >&2; exit 1; }
+      cp -f -- "$root/$rel" "$dst"
+    else
+      rel=${dst#s3://*/}
+      mkdir -p -- "$(dirname -- "$root/$rel")"
+      cp -f -- "$src" "$root/$rel"
+    fi
+    ;;
+  *) exit 2 ;;
+esac
+FAKES5
+  chmod +x "$FAKE_S5"
+
+  export FAKE_S3_ROOT="$FAKE_S3_DIR" S5CMD_BIN="$FAKE_S5" S3_ON=1 DRY=0
+  export S3_BUCKET=test-bucket S3_ENDPOINT=http://127.0.0.1:19000 RUN="$W/snapns-run"
+
+  # 5a) Guard rejects non-namespaced write even in DRY=1
+  ! (DRY=1 S3_PREFIX=campaign-v1-mi m_snap_guard_write es m-es snap-m-es snap/m-es 1) 2>/dev/null
+  ! (DRY=1 S3_PREFIX=campaign-v1-mi m_snap_guard_write es m-es snap-m-es campaign-v1-m/snap/m-es 1) 2>/dev/null
+  ! (DRY=1 S3_PREFIX=campaign-v1-mi m_snap_guard_write es m-es snap-m-es campaign-v1-mi/snap 1) 2>/dev/null
+
+  # 5b) Pre-indexing check (write_marker=0) allows empty repo without stamping marker
+  S3_PREFIX=campaign-v1-mi M_SLOT=m-build-es m_snap_guard_write es m-es snap-m-es campaign-v1-mi/snap/m-es 0
+  [ ! -e "$FAKE_S3_DIR/campaign-v1-mi/snap/m-es/.snap-owner.json" ]
+
+  # 5c) Write check (write_marker=1) stamps .snap-owner.json for empty repo
+  S3_PREFIX=campaign-v1-mi M_SLOT=m-build-es m_snap_guard_write es m-es snap-m-es campaign-v1-mi/snap/m-es 1
+  jq -e '.schema == "campaign-v1/snap-owner" and .prefix == "campaign-v1-mi" and .base_path == "campaign-v1-mi/snap/m-es" and .snap_name == "snap-m-es"' \
+    "$FAKE_S3_DIR/campaign-v1-mi/snap/m-es/.snap-owner.json" >/dev/null
+
+  # 5d) Same-prefix re-run succeeds
+  S3_PREFIX=campaign-v1-mi M_SLOT=m-build-es m_snap_guard_write es m-es snap-m-es campaign-v1-mi/snap/m-es 1
+
+  # 5e) Cross-prefix marker REFUSED even when M_ALLOW_UNMARKED_REPO=1
+  mkdir -p "$FAKE_S3_DIR/campaign-v1-x/snap/m-es"
+  printf '{"schema":"campaign-v1/snap-owner","prefix":"campaign-v1-m"}\n' > "$FAKE_S3_DIR/campaign-v1-x/snap/m-es/.snap-owner.json"
+  if (S3_PREFIX=campaign-v1-x M_ALLOW_UNMARKED_REPO=1 m_snap_guard_write es m-es snap-m-es campaign-v1-x/snap/m-es 1) 2>"$W/m5ns-x.err"; then
+    echo "expected cross-prefix refusal" >&2; exit 1
+  fi
+  grep -q "belongs to prefix 'campaign-v1-m' (expected 'campaign-v1-x')" "$W/m5ns-x.err"
+
+  # 5f) Unmarked existing repo with index-0 REFUSED and reports snapshot name from index-0
+  mkdir -p "$FAKE_S3_DIR/campaign-v1-u/snap/m-es"
+  printf '\x00\x00\x00\x00\x00\x00\x00\x00' > "$FAKE_S3_DIR/campaign-v1-u/snap/m-es/index.latest"
+  printf '{"snapshots":[{"name":"snap-m-es","uuid":"u1","state":1}]}\n' > "$FAKE_S3_DIR/campaign-v1-u/snap/m-es/index-0"
+  if (S3_PREFIX=campaign-v1-u m_snap_guard_write es m-es snap-m-es campaign-v1-u/snap/m-es 1) 2>"$W/m5ns-u.err"; then
+    echo "expected unmarked repo refusal" >&2; exit 1
+  fi
+  grep -q 'index-0' "$W/m5ns-u.err"
+  grep -q 'snapshots=\[snap-m-es\]' "$W/m5ns-u.err"
+
+  # 5g) Unmarked existing repo allowed ONLY with M_ALLOW_UNMARKED_REPO=1 (stamps owner)
+  S3_PREFIX=campaign-v1-u M_ALLOW_UNMARKED_REPO=1 M_SLOT=m-build-es m_snap_guard_write es m-es snap-m-es campaign-v1-u/snap/m-es 1 2>"$W/m5ns-adopt.err"
+  grep -q 'WARNING: M_ALLOW_UNMARKED_REPO=1' "$W/m5ns-adopt.err"
+  jq -e '.prefix == "campaign-v1-u"' "$FAKE_S3_DIR/campaign-v1-u/snap/m-es/.snap-owner.json" >/dev/null
+
+  # 5h) Listing failure (AccessDenied) fails closed
+  if (FAKE_S5_LS_ERR=1 S3_PREFIX=campaign-v1-err m_snap_guard_write es m-es snap-m-es campaign-v1-err/snap/m-es 1) 2>"$W/m5ns-err.err"; then
+    echo "expected fail-closed on ls error" >&2; exit 1
+  fi
+  grep -q 'failed to inspect repo' "$W/m5ns-err.err"
+
+  # 6) End-to-end run-j.sh --dry-run checks for campaign-v1-mi build + legacy campaign-v1-m serving overrides
+  BENCH_IN="$W/in-m" BENCH_OUT="$W/out-mi-es" BENCH_RUN="$W/run-mi-es" \
+    S3_PREFIX=campaign-v1-mi M_HOST_CPUS=32 M_HOST_MEM_MIB=128000 \
+    RUN_J_VARIANT=m M_SLOT=m-build-es VM_SLOT=m-build-es M_ROLE_MODE=build M_ENGINE=es M_SNAP_SUBDIR=m-es \
+    bash "$B/run-j.sh" --dry-run > "$W/dry-mi-es.log" 2>&1
+  grep -q 'snapshot s3://.../campaign-v1-mi/snap/m-es (snap-m-es)' "$W/dry-mi-es.log"
+  ! grep -q 'campaign-v1-mi/campaign-v1-mi/' "$W/dry-mi-es.log"
+
+  ! BENCH_IN="$W/in-m" BENCH_OUT="$W/out-mi-bad" BENCH_RUN="$W/run-mi-bad" \
+    S3_PREFIX=campaign-v1-mi M_HOST_CPUS=32 M_HOST_MEM_MIB=128000 \
+    M_SNAP_BASE_PATH_OVERRIDE=snap/m-es \
+    RUN_J_VARIANT=m M_SLOT=m-build-es VM_SLOT=m-build-es M_ROLE_MODE=build M_ENGINE=es M_SNAP_SUBDIR=m-es \
+    bash "$B/run-j.sh" --dry-run > "$W/dry-mi-bad.log" 2>&1
+
+  BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m-leg" BENCH_RUN="$W/run-m-leg" \
+    S3_PREFIX=campaign-v1-m M_SNAP_BASE_PATH_OVERRIDE=snap/m-surch-30c85e8 \
+    RUN_J_VARIANT=m M_SLOT=m-cand-a VM_SLOT=m-cand-a M_ROLE_MODE=serve M_ENGINE=surch-candidate M_SOURCE=snapshot \
+    bash "$B/run-j.sh" --dry-run > "$W/dry-m-leg.log" 2>&1
+  grep -q 'snap_base_path=snap/m-surch-30c85e8' "$W/dry-m-leg.log"
+  grep -q 'explicit legacy snapshot base_path override' "$W/dry-m-leg.log"
+
+  BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m-g1-leg" BENCH_RUN="$W/run-m-g1-leg" \
+    S3_PREFIX=campaign-v1-m \
+    M_SNAP_BASE_PATH_OVERRIDE_CAND=snap/m-surch-30c85e8 \
+    M_SNAP_BASE_PATH_OVERRIDE_BASE=snap/m-surch-6f21b85 \
+    RUN_J_VARIANT=m M_SLOT=m-g1 VM_SLOT=m-g1 M_ROLE_MODE=g1 M_SOURCE=snapshot \
+    bash "$B/run-j.sh" --dry-run > "$W/dry-m-g1-leg.log" 2>&1
+  grep -q 'snap_base_paths=(es=campaign-v1-m/snap/m-es,surch-candidate=snap/m-surch-30c85e8,surch-baseline=snap/m-surch-6f21b85)' "$W/dry-m-g1-leg.log"
+
+  # 7) Static checks on run-j.sh wiring
+  grep -q 'schema:"campaign-v1/snap-manifest-part", prefix:\$prefix' "$B/run-j.sh"
+  grep -q 'm_snap_guard_write "\$label" "\$snap_subdir" "\$snap_name" "\$base_path" 0' "$B/run-j.sh"
+  grep -q 'm_snap_guard_write "\$label" "\$snap_subdir" "\$snap_name" "\$base_path" 1' "$B/run-j.sh"
+) > "$W/m5ns.log" 2>&1; then
+  ok "M5ns: FIX-SNAPNS namespacing, legacy serving overrides, and cross-prefix/unmarked repo guard"
+else
+  fail "M5ns: FIX-SNAPNS checks failed ($(cat "$W/m5ns.log" 2>/dev/null || true))"
 fi
 
 # M5e: SURCH_MEMORY_LIMIT_BYTES stripped per SURCH-NOTES.md P1

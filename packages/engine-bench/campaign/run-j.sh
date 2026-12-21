@@ -69,6 +69,11 @@ M_ROLE_MODE=${M_ROLE_MODE:-}
 M_ENGINE=${M_ENGINE:-all}
 M_SOURCE=${M_SOURCE:-ingest}
 M_SNAP_SUBDIR=${M_SNAP_SUBDIR:-}
+M_SNAP_BASE_PATH_OVERRIDE=${M_SNAP_BASE_PATH_OVERRIDE:-}
+M_SNAP_BASE_PATH_OVERRIDE_ES=${M_SNAP_BASE_PATH_OVERRIDE_ES:-}
+M_SNAP_BASE_PATH_OVERRIDE_CAND=${M_SNAP_BASE_PATH_OVERRIDE_CAND:-}
+M_SNAP_BASE_PATH_OVERRIDE_BASE=${M_SNAP_BASE_PATH_OVERRIDE_BASE:-}
+M_ALLOW_UNMARKED_REPO=${M_ALLOW_UNMARKED_REPO:-0}
 M_SYNC_BARRIER=${M_SYNC_BARRIER:-0}
 M_SYNC_POLL_S=${M_SYNC_POLL_S:-5}
 M_SYNC_WAIT_MAX_S=${M_SYNC_WAIT_MAX_S:-300}
@@ -1207,6 +1212,187 @@ m_engine_snap_subdir() {
   esac
 }
 
+m_normalize_s3_prefix() {
+  local p=${1:-}
+  p=${p#/}
+  p=${p%/}
+  [[ "$p" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] \
+    || die "Invalid S3_PREFIX '$1': must be non-empty relative prefix using [A-Za-z0-9._-/] with no empty segments"
+  case "/$p/" in
+    */../*|*/./*) die "Invalid S3_PREFIX '$1': path traversal segments are not allowed" ;;
+  esac
+  printf '%s\n' "$p"
+}
+
+m_validate_snap_path() {
+  local p=${1:-} label=${2:-snapshot}
+  p=${p#/}
+  p=${p%/}
+  [[ "$p" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] \
+    || die "Invalid $label snapshot base_path '$1': must be non-empty relative path using [A-Za-z0-9._-/]"
+  case "/$p/" in
+    */../*|*/./*) die "Invalid $label snapshot base_path '$1': path traversal segments are not allowed" ;;
+  esac
+  printf '%s\n' "$p"
+}
+
+m_engine_snap_base_path() {
+  local label=$1 mode=${2:-build}
+  local prefix snap_subdir default_path override="" override_var=""
+  prefix=$(m_normalize_s3_prefix "${S3_PREFIX:-}")
+  snap_subdir=$(m_engine_snap_subdir "$label")
+  default_path="${prefix}/snap/${snap_subdir}"
+
+  case "$label" in
+    es) override_var=M_SNAP_BASE_PATH_OVERRIDE_ES ;;
+    surch-candidate) override_var=M_SNAP_BASE_PATH_OVERRIDE_CAND ;;
+    surch-baseline) override_var=M_SNAP_BASE_PATH_OVERRIDE_BASE ;;
+    *) die "Unknown Run M engine label: $label" ;;
+  esac
+
+  if [ -n "${!override_var:-}" ]; then
+    override=${!override_var}
+  elif [ -n "${M_SNAP_BASE_PATH_OVERRIDE:-}" ]; then
+    if [ "$mode" = serve ] && [ "${M_ENGINE:-all}" = "all" ]; then
+      die "M_SNAP_BASE_PATH_OVERRIDE cannot be used when M_ENGINE=all; set M_SNAP_BASE_PATH_OVERRIDE_ES, _CAND, or _BASE instead"
+    fi
+    override=$M_SNAP_BASE_PATH_OVERRIDE
+  fi
+
+  if [ -n "$override" ]; then
+    override=$(m_validate_snap_path "$override" "$label")
+    if [ "$mode" = build ]; then
+      case "$override" in
+        "${prefix}/snap/"?*) ;;
+        *) die "Refusing builder snapshot base_path override '$override' for $label: builders must write under '${prefix}/snap/'" ;;
+      esac
+    elif [ "$override" != "$default_path" ]; then
+      log "WARNING: serving $label using explicit legacy snapshot base_path override '$override' (namespaced default: '$default_path')"
+    fi
+    printf '%s\n' "$override"
+    return 0
+  fi
+
+  printf '%s\n' "$default_path"
+}
+
+m_snap_resolve_s5cmd() {
+  local s5cmd_bin=${S5CMD_BIN:-$(command -v s5cmd || true)}
+  if [ -z "$s5cmd_bin" ] && [ -x "${IN:-}/toolchain/bin/s5cmd" ]; then
+    s5cmd_bin="$IN/toolchain/bin/s5cmd"
+  fi
+  [ -n "$s5cmd_bin" ] || die "s5cmd not found; required for snapshot repo ownership guard"
+  printf '%s\n' "$s5cmd_bin"
+}
+
+m_snap_guard_write() {
+  local label=$1 snap_subdir=$2 snap_name=$3 raw_base_path=$4 write_marker=${5:-1}
+  local prefix base_path s5cmd_bin ls_out ls_rc=0
+  local has_owner=0 first_meta="" obj line max_index="" max_gen=-1 gen
+  local tmp_dir owner_tmp idx_tmp marker_tmp owner_prefix existing_snaps=""
+
+  prefix=$(m_normalize_s3_prefix "${S3_PREFIX:-}")
+  base_path=$(m_validate_snap_path "$raw_base_path" "$label")
+  case "$base_path" in
+    "${prefix}/snap/"?*) ;;
+    *) die "Refusing to write snapshot for $label into '$base_path': outside S3_PREFIX namespace '${prefix}/snap/'" ;;
+  esac
+
+  if [ "${DRY:-0}" = "1" ]; then
+    log "DRY m_snap_guard_write: namespace OK for s3://.../$base_path (prefix=$prefix)"
+    return 0
+  fi
+  if [ "${S3_ON:-0}" != "1" ]; then
+    log "m_snap_guard_write: S3 disabled; skipping remote ownership check for $base_path"
+    return 0
+  fi
+
+  s5cmd_bin=$(m_snap_resolve_s5cmd)
+  tmp_dir=${RUN:-${TMPDIR:-.}}
+  mkdir -p -- "$tmp_dir"
+
+  ls_out=$(timeout 60 "$s5cmd_bin" --endpoint-url "$S3_ENDPOINT" ls "s3://$S3_BUCKET/$base_path/*" 2>&1) || ls_rc=$?
+  if [ "$ls_rc" -ne 0 ]; then
+    if printf '%s\n' "$ls_out" | grep -qiE 'no object found|NoSuchKey'; then
+      ls_out=""
+    else
+      die "Refusing to write snapshot into '$base_path': failed to inspect repo s3://$S3_BUCKET/$base_path/ (rc=$ls_rc: $ls_out)"
+    fi
+  fi
+
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      DIR\ *|*" DIR "*) continue ;;
+    esac
+    obj=${line##* }
+    obj=${obj##*/}
+    [ -n "$obj" ] || continue
+    case "$obj" in
+      .snap-owner.json)
+        has_owner=1
+        ;;
+      index.latest|meta-*.dat|snap-*.dat|incompatible-snapshots)
+        [ -n "$first_meta" ] || first_meta=$obj
+        ;;
+      index-[0-9]*)
+        [ -n "$first_meta" ] || first_meta=$obj
+        gen=${obj#index-}
+        if [[ "$gen" =~ ^[0-9]+$ ]] && [ "$gen" -gt "$max_gen" ]; then
+          max_gen=$gen
+          max_index=$obj
+        fi
+        ;;
+    esac
+  done <<< "$ls_out"
+
+  if [ "$has_owner" = "1" ]; then
+    owner_tmp=$(mktemp "$tmp_dir/.snap-owner-check.XXXXXX")
+    if ! timeout 30 "$s5cmd_bin" --endpoint-url "$S3_ENDPOINT" cp "s3://$S3_BUCKET/$base_path/.snap-owner.json" "$owner_tmp" >/dev/null 2>&1; then
+      rm -f -- "$owner_tmp"
+      die "Refusing to write snapshot into '$base_path': failed to read existing .snap-owner.json"
+    fi
+    owner_prefix=$(jq -r 'if type == "object" and (.prefix | type == "string") and (.prefix | length > 0) then .prefix else empty end' "$owner_tmp" 2>/dev/null || true)
+    rm -f -- "$owner_tmp"
+    [ -n "$owner_prefix" ] || die "Refusing to write snapshot into '$base_path': existing .snap-owner.json is unreadable or missing prefix"
+    if [ "$owner_prefix" != "$prefix" ]; then
+      die "Refusing to write snapshot into '$base_path': existing .snap-owner.json belongs to prefix '$owner_prefix' (expected '$prefix')"
+    fi
+  elif [ -n "$first_meta" ]; then
+    if [ -n "$max_index" ]; then
+      idx_tmp=$(mktemp "$tmp_dir/.snap-index-check.XXXXXX")
+      if timeout 30 "$s5cmd_bin" --endpoint-url "$S3_ENDPOINT" cp "s3://$S3_BUCKET/$base_path/$max_index" "$idx_tmp" >/dev/null 2>&1; then
+        existing_snaps=$(jq -r '[.snapshots[]?.name // empty] | join(",")' "$idx_tmp" 2>/dev/null || true)
+      fi
+      rm -f -- "$idx_tmp"
+    fi
+    if [ "${M_ALLOW_UNMARKED_REPO:-0}" != "1" ]; then
+      die "Refusing to write snapshot into '$base_path': existing unmarked snapshot repo metadata ($first_meta${existing_snaps:+, snapshots=[$existing_snaps]}) found with no .snap-owner.json for prefix '$prefix'"
+    fi
+    log "WARNING: M_ALLOW_UNMARKED_REPO=1 — adopting unmarked repo '$base_path' ($first_meta${existing_snaps:+, snapshots=[$existing_snaps]}) for prefix '$prefix'"
+  fi
+
+  if [ "$write_marker" = "1" ]; then
+    marker_tmp=$(mktemp "$tmp_dir/.snap-owner-write.XXXXXX")
+    jq -nc \
+      --arg prefix "$prefix" \
+      --arg slot "${M_SLOT:-$label}" \
+      --arg engine "$label" \
+      --arg snap_subdir "$snap_subdir" \
+      --arg snap_name "$snap_name" \
+      --arg base_path "$base_path" \
+      --arg at "$(date -u +%FT%TZ)" \
+      '{schema:"campaign-v1/snap-owner", prefix:$prefix, slot:$slot, engine:$engine,
+        snap_subdir:$snap_subdir, snap_name:$snap_name, base_path:$base_path, at:$at}' > "$marker_tmp"
+    if ! timeout 60 "$s5cmd_bin" --endpoint-url "$S3_ENDPOINT" cp "$marker_tmp" "s3://$S3_BUCKET/$base_path/.snap-owner.json" >/dev/null; then
+      rm -f -- "$marker_tmp"
+      die "Failed to write snapshot owner marker s3://$S3_BUCKET/$base_path/.snap-owner.json"
+    fi
+    rm -f -- "$marker_tmp"
+    log "snapshot owner marker verified/stamped: s3://$S3_BUCKET/$base_path/.snap-owner.json (prefix=$prefix)"
+  fi
+}
+
 m_surch_strip_memory_limit_env() {
   # SURCH-NOTES.md P1: Do NOT pass SURCH_MEMORY_LIMIT_BYTES (with --memory=10g
   # surch admission budget = max(cgroup/4, 8 GiB) = 8 GiB naturally).
@@ -1814,7 +2000,7 @@ m_build_one_engine() {
 
   snap_subdir=$(m_engine_snap_subdir "$label")
   snap_name="${M_SNAP_NAME_PREFIX}-${snap_subdir}"
-  base_path="snap/${snap_subdir}"
+  base_path=$(m_engine_snap_base_path "$label" build)
   phase "build-$label"
 
   if [ "$kind" = es ]; then
@@ -1833,13 +2019,17 @@ m_build_one_engine() {
 
   if [ "$DRY" = "1" ]; then
     if [ "$M_EFF_BUILD_METHOD" = dataprep ]; then
-      log "DRY m_build_one_engine: slot=${M_SLOT:-?} engine=$label ($img_tag) method=dataprep backend=$M_EFF_DP_IMAGE connector=$M_EFF_DP_CONNECTOR input_prefix=$M_EFF_DP_INPUT_PREFIX cpus=$M_EFF_BUILD_CPUS mem=$M_EFF_BUILD_MEM heap=$([ "$kind" = es ] && echo "$M_EFF_BUILD_ES_HEAP" || echo n/a) CHUNK_SIZE=$M_EFF_DP_CHUNK_SIZE ES_THREADS=$M_EFF_DP_ES_THREADS RECIPE_THREADS=$M_EFF_DP_RECIPE_THREADS RECIPE_QUEUE=$M_EFF_DP_RECIPE_QUEUE ES_CHUNK=$M_EFF_DP_ES_CHUNK -> snapshot s3://.../$S3_PREFIX/$base_path ($snap_name) -> snap/parts/${M_SLOT:-$label}.json"
+      log "DRY m_build_one_engine: slot=${M_SLOT:-?} engine=$label ($img_tag) method=dataprep backend=$M_EFF_DP_IMAGE connector=$M_EFF_DP_CONNECTOR input_prefix=$M_EFF_DP_INPUT_PREFIX cpus=$M_EFF_BUILD_CPUS mem=$M_EFF_BUILD_MEM heap=$([ "$kind" = es ] && echo "$M_EFF_BUILD_ES_HEAP" || echo n/a) CHUNK_SIZE=$M_EFF_DP_CHUNK_SIZE ES_THREADS=$M_EFF_DP_ES_THREADS RECIPE_THREADS=$M_EFF_DP_RECIPE_THREADS RECIPE_QUEUE=$M_EFF_DP_RECIPE_QUEUE ES_CHUNK=$M_EFF_DP_ES_CHUNK -> snapshot s3://.../$base_path ($snap_name) -> snap/parts/${M_SLOT:-$label}.json"
     else
-      log "DRY m_build_one_engine: slot=${M_SLOT:-?} engine=$label ($img_tag) method=bulk cpus=$M_EFF_BUILD_CPUS mem=$M_EFF_BUILD_MEM heap=$([ "$kind" = es ] && echo "$M_EFF_BUILD_ES_HEAP" || echo n/a) loader=${M_EFF_BUILD_WORKERS}wx${M_EFF_BUILD_CONCURRENCY}x${M_EFF_BUILD_DOCS}(maxB=$M_EFF_BUILD_MAX_BYTES) ingest -> snapshot s3://.../$S3_PREFIX/$base_path ($snap_name) -> snap/parts/${M_SLOT:-$label}.json"
+      log "DRY m_build_one_engine: slot=${M_SLOT:-?} engine=$label ($img_tag) method=bulk cpus=$M_EFF_BUILD_CPUS mem=$M_EFF_BUILD_MEM heap=$([ "$kind" = es ] && echo "$M_EFF_BUILD_ES_HEAP" || echo n/a) loader=${M_EFF_BUILD_WORKERS}wx${M_EFF_BUILD_CONCURRENCY}x${M_EFF_BUILD_DOCS}(maxB=$M_EFF_BUILD_MAX_BYTES) ingest -> snapshot s3://.../$base_path ($snap_name) -> snap/parts/${M_SLOT:-$label}.json"
     fi
+    m_snap_guard_write "$label" "$snap_subdir" "$snap_name" "$base_path" 0
     SURCH_IMAGE=$saved_surch_image; SURCH_VOLUME=$saved_surch_volume
     return 0
   fi
+
+  # Fail fast before spending build time if the target snapshot repo belongs to another prefix.
+  m_snap_guard_write "$label" "$snap_subdir" "$snap_name" "$base_path" 0
 
   stop_all_engines
   local -a build_limits=()
@@ -2094,7 +2284,8 @@ m_build_one_engine() {
     total_cpu_s_per_doc=$(awk -v c="$total_cpu_s" -v n="$docs" 'BEGIN{printf "%.8f", c / n}')
   fi
 
-  # Snapshot to S3 under campaign-v1-m/snap/<engine>/
+  # Snapshot to S3 under <S3_PREFIX>/snap/<snap_subdir> (guard + owner marker before write).
+  m_snap_guard_write "$label" "$snap_subdir" "$snap_name" "$base_path" 1
   SNAP_NAME=$snap_name
   S3_SNAP_PATH=$base_path
   if [ "$kind" = es ]; then
@@ -2154,14 +2345,17 @@ m_build_one_engine() {
     > "$OUT/indexing-$label.json"
 
   local part_file="$OUT/snap-manifest-part.json"
+  local part_prefix
+  part_prefix=$(m_normalize_s3_prefix "${S3_PREFIX:-}")
   jq -n \
+    --arg prefix "$part_prefix" \
     --arg slot "$slot_id" --arg engine "$label" --arg snap_subdir "$snap_subdir" \
     --arg snap_name "$snap_name" --arg base_path "$base_path" --arg image "$img_tag" \
     --argjson docs "$docs" --argjson bytes "${snap_bytes:-null}" \
     --argjson snap_wall_s "$snap_wall_s" --argjson ok "$bulk_ok" \
     --arg at "$(date -u +%FT%TZ)" \
     --slurpfile idx "$OUT/indexing-$label.json" \
-    '{schema:"campaign-v1/snap-manifest-part", slot:$slot, engine:$engine,
+    '{schema:"campaign-v1/snap-manifest-part", prefix:$prefix, slot:$slot, engine:$engine,
       snap_subdir:$snap_subdir, snap_name:$snap_name, base_path:$base_path,
       image:$image, docs:$docs, bytes:$bytes, snapshot_wall_s:$snap_wall_s,
       ok:$ok, at:$at, indexing:$idx[0]}' > "$part_file"
@@ -2207,7 +2401,7 @@ m_start_serving_engine() {
 
   snap_subdir=$(m_engine_snap_subdir "$label")
   snap_name="${M_SNAP_NAME_PREFIX}-${snap_subdir}"
-  base_path="snap/${snap_subdir}"
+  base_path=$(m_engine_snap_base_path "$label" serve)
 
   if [ "$kind" = es ]; then
     name=${custom_name:-$ES_NAME}; vol=${custom_vol:-$ES_VOLUME}; port=${custom_port:-$ES_PORT}
@@ -2244,6 +2438,7 @@ m_start_serving_engine() {
       if [ "$reuse_volume" = "1" ]; then
         log "$label: reusing already-restored volume $vol (skipping second restore)"
       elif [ "${M_SOURCE:-snapshot}" = snapshot ]; then
+        log "$label: restoring snapshot '$snap_name' from base_path='$base_path'"
         restore_es "$snap_name" "$base_path"
         [ -s "$OUT/restore-timing.json" ] && restore_s=$(jq -r '.wall_s // 0' "$OUT/restore-timing.json" 2>/dev/null || echo 0)
       else
@@ -2276,6 +2471,7 @@ m_start_serving_engine() {
         c_index_state "abba-$label" "$name" reopened
         c_reopen_check "abba-$label" "$name"
       elif [ "${M_SOURCE:-snapshot}" = snapshot ]; then
+        log "$label: restoring snapshot '$snap_name' from base_path='$base_path'"
         S3_SNAP_PATH=$base_path
         SNAP_NAME=$snap_name
         local r_saved_name=$RESTORED_NAME r_saved_vol=$RESTORED_VOLUME r_saved_port=$RESTORED_PORT r_saved_url=$RESTORED_URL
@@ -2342,7 +2538,9 @@ m_serve_slot() {
   esac
   phase "serve-$slot"
   if [ "$DRY" = "1" ]; then
-    log "DRY m_serve_slot: slot=$slot engine=$label source=${M_SOURCE:-snapshot} sync_barrier=${M_SYNC_BARRIER:-0} caps=(cpus=$J_P1_CPUS mem=$J_P1_MEM es_heap=$J_P1_ES_HEAP stop_t=$STOP_ENGINE_TIMEOUT_S) pack_reserve_s=$J_PACK_RESERVE_S workloads=$REPLAY_WORKLOADS"
+    local dry_base_path
+    dry_base_path=$(m_engine_snap_base_path "$label" serve)
+    log "DRY m_serve_slot: slot=$slot engine=$label source=${M_SOURCE:-snapshot} snap_base_path=$dry_base_path sync_barrier=${M_SYNC_BARRIER:-0} caps=(cpus=$J_P1_CPUS mem=$J_P1_MEM es_heap=$J_P1_ES_HEAP stop_t=$STOP_ENGINE_TIMEOUT_S) pack_reserve_s=$J_PACK_RESERVE_S workloads=$REPLAY_WORKLOADS"
     return 0
   fi
 
@@ -2410,7 +2608,11 @@ m_g1_slot() {
   local slot=${M_SLOT:-m-g1}
   phase "g1-$slot"
   if [ "$DRY" = "1" ]; then
-    log "DRY m_g1_slot: slot=$slot R1b (es, surch-candidate, surch-baseline sequentially, docker stop -t $STOP_ENGINE_TIMEOUT_S) + G5_abba (both surch containers kept running, SURCH-NOTES P2, no docker stop between passes) pack_reserve_s=$J_PACK_RESERVE_S abort_poll_s=$M_ABORT_POLL_S"
+    local dry_es_base dry_cand_base dry_base_base
+    dry_es_base=$(m_engine_snap_base_path es serve)
+    dry_cand_base=$(m_engine_snap_base_path surch-candidate serve)
+    dry_base_base=$(m_engine_snap_base_path surch-baseline serve)
+    log "DRY m_g1_slot: slot=$slot snap_base_paths=(es=$dry_es_base,surch-candidate=$dry_cand_base,surch-baseline=$dry_base_base) R1b (es, surch-candidate, surch-baseline sequentially, docker stop -t $STOP_ENGINE_TIMEOUT_S) + G5_abba (both surch containers kept running, SURCH-NOTES P2, no docker stop between passes) pack_reserve_s=$J_PACK_RESERVE_S abort_poll_s=$M_ABORT_POLL_S"
     return 0
   fi
 

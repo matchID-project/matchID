@@ -419,19 +419,36 @@ mkdir -p "$FS10/snap/parts"
 for spec in "m-build-es|es|m-es" "m-build-cand|surch-candidate|m-surch-30c85e8" "m-build-base|surch-baseline|m-surch-6f21b85"; do
   IFS='|' read -r slot eng sub <<< "$spec"
   [ "$slot" != m-build-es ] && make_slot_done "$FS10" "$slot" DONE
-  jq -nc --arg s "$slot" --arg e "$eng" --arg sub "$sub" \
-    '{schema:"campaign-v1/snap-manifest-part", slot:$s, engine:$e, snap_subdir:$sub, snap_name:("snap-"+$sub), base_path:("snap/"+$sub), image:"img", docs:10000, bytes:1234, snapshot_wall_s:1.2, ok:true, indexing:{engine:$e, docs:10000, wall_s:2.0, docs_per_s:5000}}' \
+  jq -nc --arg prefix "campaign-v1-m" --arg s "$slot" --arg e "$eng" --arg sub "$sub" \
+    '{schema:"campaign-v1/snap-manifest-part", prefix:$prefix, slot:$s, engine:$e, snap_subdir:$sub, snap_name:("snap-"+$sub), base_path:($prefix+"/snap/"+$sub), image:"img", docs:10000, bytes:1234, snapshot_wall_s:1.2, ok:true, indexing:{engine:$e, docs:10000, wall_s:2.0, docs_per_s:5000}}' \
     > "$FS10/snap/parts/$slot.json"
 done
 if bash "$B/supervise-m.sh" --stage=0 --source "local:$FS10" --out "$W/sup0" \
    --since "2026-12-20T11:00:00Z" --poll-s=0 --max-wait-s=15 > "$W/sup0.log" 2>&1 \
-   && jq -e '.schema == "campaign-v1/snap-manifest" and (.builders | length == 3) and (.indexing | length == 3)' "$FS10/snap/snap-manifest.json" >/dev/null \
+   && jq -e '.schema == "campaign-v1/snap-manifest" and (.builders | length == 3) and (.indexing | length == 3) and (.builders | all(.prefix == "campaign-v1-m" and (.base_path | startswith("campaign-v1-m/snap/"))))' "$FS10/snap/snap-manifest.json" >/dev/null \
    && grep -q 'bench-engine-2026-12-m-build-es' "$W/sup0/destroy-order-m-fleet.md" \
    && grep -q 'bench-engine-2026-12-m-build-cand' "$W/sup0/destroy-order-m-fleet.md" \
    && grep -q 'bench-engine-2026-12-m-build-base' "$W/sup0/destroy-order-m-fleet.md"; then
   ok "cas 10b : supervise-m.sh stage 0 fusionne snap-manifest.json et écrit l'ordre groupé"
 else
   fail "cas 10b : supervise-m.sh stage 0 ($(cat "$W/sup0.log"))"
+fi
+
+# 10b2. supervise-m.sh Stage 0 refuses snap-manifest part from another prefix or un-namespaced base_path
+FS10B2="$W/fake-s3-s0-cross"
+mkdir -p "$FS10B2/snap/parts" "$FS10B2/results"
+make_slot_done "$FS10B2" m-build-es DONE
+make_slot_done "$FS10B2" m-build-cand DONE
+make_slot_done "$FS10B2" m-build-base DONE
+jq -nc '{schema:"campaign-v1/snap-manifest-part", prefix:"campaign-v1-mi", slot:"m-build-es", engine:"es", snap_subdir:"m-es", snap_name:"snap-m-es", base_path:"campaign-v1-mi/snap/m-es", image:"img", docs:10, bytes:1, snapshot_wall_s:0.1, ok:true, indexing:{engine:"es", docs:10, wall_s:0.1, docs_per_s:100}}' \
+  > "$FS10B2/snap/parts/m-build-es.json"
+if bash "$B/supervise-m.sh" --stage=0 --prefix=campaign-v1-m --source "local:$FS10B2" --out "$W/sup0-b2" \
+   --since "2026-12-20T11:00:00Z" --poll-s=0 --max-wait-s=10 > "$W/sup0-b2.log" 2>&1 \
+   && grep -q "belongs to prefix 'campaign-v1-mi' (expected 'campaign-v1-m')" "$W/sup0-b2.log" \
+   && [ ! -e "$FS10B2/snap/snap-manifest.json" ]; then
+  ok "cas 10b2 : supervise-m.sh stage 0 refuse de fusionner une part d'un autre préfixe"
+else
+  fail "cas 10b2 : supervise-m.sh cross-prefix part ($(cat "$W/sup0-b2.log" 2>/dev/null || true))"
 fi
 
 # 10c. supervise-m.sh Stage 1: parallel SSH key push via stdin + atomic rename + READY->GO + local report + batched destroy order
