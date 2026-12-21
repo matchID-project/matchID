@@ -136,7 +136,7 @@ case "$VM" in
   i) ROLE_RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_I:-9000}} ;;
   j)
     case "$SLOT" in
-      m-build-*) ROLE_RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_BUILD_M:-3600}} ;;
+      m-build-*) ROLE_RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_BUILD_M:-4800}} ;;
       m-*) ROLE_RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_M:-2400}} ;;
       *) ROLE_RUN_MAX_S=${RUN_MAX_S:-${RUN_MAX_J:-9600}} ;;
     esac

@@ -159,7 +159,7 @@ RUN_MAX_H=${RUN_MAX_H:-12000}
 RUN_MAX_I=${RUN_MAX_I:-9000}
 RUN_MAX_J=${RUN_MAX_J:-9600}
 RUN_MAX_M=${RUN_MAX_M:-2400}
-RUN_MAX_BUILD_M=${RUN_MAX_BUILD_M:-3600}
+RUN_MAX_BUILD_M=${RUN_MAX_BUILD_M:-4800}
 # Run M fleet explicit budget plan (seconds; derived from REDESIGN.md §2 and AMEND2.md).
 M_SERVE_BOOT_MARGIN_S=${M_SERVE_BOOT_MARGIN_S:-300}
 M_G1_BOOT_MARGIN_S=${M_G1_BOOT_MARGIN_S:-300}
@@ -175,6 +175,7 @@ M_SYNC_WAIT_MAX_S=${M_SYNC_WAIT_MAX_S:-300}
 M_SERVE_MARGIN_S=${M_SERVE_MARGIN_S:-300}
 M_BUILD_BOOT_MARGIN_S=${M_BUILD_BOOT_MARGIN_S:-600}
 M_BUILD_INGEST_SNAP_S=${M_BUILD_INGEST_SNAP_S:-1500}
+M_BUILD_DP_POST_ALLOWANCE_S=${M_BUILD_DP_POST_ALLOWANCE_S:-300}
 M_BUILD_PACK_RESERVE_S=${M_BUILD_PACK_RESERVE_S:-600}
 M_BUILD_MARGIN_S=${M_BUILD_MARGIN_S:-300}
 # Runs K, L and M reuse the Run J harness with their own image, prefix and collector.
@@ -242,6 +243,16 @@ m_fleet_slot_budget() {
       restore_s=0
       barrier_s=0
       workload_s=${M_BUILD_INGEST_SNAP_S:-1500}
+      if [ "${M_BUILD_METHOD:-dataprep}" = dataprep ]; then
+        local dp_timeout_s=${M_DATAPREP_TIMEOUT_S:-2520}
+        local dp_post_s=${M_BUILD_DP_POST_ALLOWANCE_S:-300}
+        [[ "$dp_timeout_s" =~ ^[0-9]+$ ]] || die "Run M fleet budget: M_DATAPREP_TIMEOUT_S must be a non-negative integer (got '$dp_timeout_s')"
+        [[ "$dp_post_s" =~ ^[0-9]+$ ]] || die "Run M fleet budget: M_BUILD_DP_POST_ALLOWANCE_S must be a non-negative integer (got '$dp_post_s')"
+        local dp_required_s=$(( dp_timeout_s + dp_post_s ))
+        if [ "$dp_required_s" -gt "$workload_s" ]; then
+          workload_s=$dp_required_s
+        fi
+      fi
       margin_s=${M_BUILD_MARGIN_S:-300}
       ;;
     g1)
@@ -276,9 +287,12 @@ m_fleet_slot_budget() {
 
 m_fleet_slot_specs() {
   # Format: slot|stage|flavor|disk_gb|role_mode|engine|snap_subdir|needs_corpus|engine_filter|source|sync_barrier|workloads|run_max
-  local cand_short=$SURCH_IMAGE_COMMIT
-  local base_short=${SURCH_BASELINE_COMMIT:-6f21b85}
-  [ -n "$cand_short" ] || cand_short=30c85e8
+  local cand_short=${SURCH_IMAGE_COMMIT:-}
+  local base_short=${SURCH_BASELINE_COMMIT:-}
+  [[ "$cand_short" =~ ^[0-9a-f]{7,40}$ ]] \
+    || die "Run M fleet: SURCH_IMAGE_COMMIT must be a 7-40 hex commit (got '${cand_short:-<empty>}')"
+  [[ "$base_short" =~ ^[0-9a-f]{7,40}$ ]] \
+    || die "Run M fleet: SURCH_BASELINE_COMMIT must be a 7-40 hex commit (got '${base_short:-<empty>}')"
   cand_short=${cand_short:0:7}
   base_short=${base_short:0:7}
   cat <<EOF
@@ -1704,6 +1718,7 @@ write_user_data() {
           if [ -n "$REPLAY_PACK_SHA256" ]; then printf 'export REPLAY_PACK_SHA256=%q\n' "$REPLAY_PACK_SHA256"; fi
           printf 'export REPLAY_WORKLOADS=%q\n' "$REPLAY_WORKLOADS"
           if [ -n "${REPLAY_KEY_WAIT_S:-}" ]; then printf 'export REPLAY_KEY_WAIT_S=%q\n' "$REPLAY_KEY_WAIT_S"; fi
+          printf 'export SURCH_IMAGE_COMMIT=%q\n' "$SURCH_IMAGE_COMMIT"
           printf 'export SURCH_BASELINE_IMAGE=%q\n' "$SURCH_BASELINE_TAG"
           printf 'export SURCH_BASELINE_COMMIT=%q\n' "$SURCH_BASELINE_COMMIT"
           printf 'export SURCH_BASELINE_DIGEST=%q\n' "$SURCH_BASELINE_DIGEST"
@@ -1808,6 +1823,7 @@ write_m_fleet_user_data() {
         fi
         if [ -n "${REPLAY_KEY_WAIT_S:-}" ]; then printf 'export REPLAY_KEY_WAIT_S=%q\n' "$REPLAY_KEY_WAIT_S"; fi
       fi
+      printf 'export SURCH_IMAGE_COMMIT=%q\n' "$SURCH_IMAGE_COMMIT"
       printf 'export SURCH_BASELINE_IMAGE=%q\n' "$SURCH_BASELINE_TAG"
       printf 'export SURCH_BASELINE_COMMIT=%q\n' "$SURCH_BASELINE_COMMIT"
       printf 'export SURCH_BASELINE_DIGEST=%q\n' "$SURCH_BASELINE_DIGEST"

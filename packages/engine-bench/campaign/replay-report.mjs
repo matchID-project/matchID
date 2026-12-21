@@ -870,7 +870,7 @@ export function assertNoForbiddenFields(obj, path = '', keyName = '') {
 // Normalize and validate value-free indexing metrics from AMEND2 builders.
 function sanitizeIndexSettings(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const allowed = new Set(['refresh_interval', 'number_of_replicas', 'translog.durability', 'queries.cache.enabled']);
+  const allowed = new Set(['refresh_interval', 'number_of_replicas', 'number_of_shards', 'translog.durability', 'queries.cache.enabled']);
   const out = {};
   for (const [k, v] of Object.entries(raw)) {
     if (!allowed.has(k)) continue;
@@ -883,22 +883,38 @@ function sanitizeIndexingEntry(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const pickNum = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
   const pickStr = (v) => (typeof v === 'string' ? v : null);
+  const pickBool = (v) => (typeof v === 'boolean' ? v : null);
   return {
     slot: pickStr(raw.slot),
     engine: pickStr(raw.engine),
     image: pickStr(raw.image),
-    ok: typeof raw.ok === 'boolean' ? raw.ok : null,
+    ok: pickBool(raw.ok),
     docs: pickNum(raw.docs),
     expected: pickNum(raw.expected),
     wall_s: pickNum(raw.wall_s),
+    wall_scope: pickStr(raw.wall_scope),
+    recipe_log_wall_s: pickNum(raw.recipe_log_wall_s),
+    sync_wall_s: pickNum(raw.sync_wall_s),
     docs_per_s: pickNum(raw.docs_per_s),
     refresh_s: pickNum(raw.refresh_s),
     restore_settings_s: pickNum(raw.restore_settings_s),
     cpu_s: pickNum(raw.cpu_s),
+    cpu_scope: pickStr(raw.cpu_scope),
     cpu_s_per_doc: pickNum(raw.cpu_s_per_doc),
     cpu_s_per_1m_docs: pickNum(raw.cpu_s_per_1m_docs),
+    engine_cpu_s: pickNum(raw.engine_cpu_s),
+    backend_cpu_s: pickNum(raw.backend_cpu_s),
+    total_cpu_s: pickNum(raw.total_cpu_s),
+    total_cpu_s_per_doc: pickNum(raw.total_cpu_s_per_doc),
     rss_peak_bytes: pickNum(raw.rss_peak_bytes ?? raw.memory_peak_bytes),
-    fits_10gi_pod: typeof raw.fits_10gi_pod === 'boolean' ? raw.fits_10gi_pod : null,
+    memory_peak_readable: pickBool(raw.memory_peak_readable),
+    memory_peak_error: pickStr(raw.memory_peak_error),
+    backend_memory_peak_bytes: pickNum(raw.backend_memory_peak_bytes),
+    backend_memory_peak_readable: pickBool(raw.backend_memory_peak_readable),
+    backend_memory_peak_error: pickStr(raw.backend_memory_peak_error),
+    backend_docker_mem_peak_bytes: pickNum(raw.backend_docker_mem_peak_bytes),
+    fits_10gi_pod: pickBool(raw.fits_10gi_pod),
+    fits_10gi_pod_scope: pickStr(raw.fits_10gi_pod_scope),
     index_disk_bytes: pickNum(raw.index_disk_bytes),
     segment_count: pickNum(raw.segment_count),
     flush_s: pickNum(raw.flush_s),
@@ -908,10 +924,15 @@ function sanitizeIndexingEntry(raw) {
     item_errors: pickNum(raw.item_errors),
     hard_failures: pickNum(raw.hard_failures),
     http_429_count: pickNum(raw.http_429_count),
+    inserted_chunks: pickNum(raw.inserted_chunks),
+    inserted_lines: pickNum(raw.inserted_lines),
     retried_chunks: pickNum(raw.retried_chunks),
+    failed_subchunks: pickNum(raw.failed_subchunks),
+    data_loss_docs: pickNum(raw.data_loss_docs),
+    data_loss_pct: pickNum(raw.data_loss_pct),
     ooops_count: pickNum(raw.ooops_count),
     connection_timeouts: pickNum(raw.connection_timeouts),
-    count_match: typeof raw.count_match === 'boolean' ? raw.count_match : null,
+    count_match: pickBool(raw.count_match),
     build_method: pickStr(raw.build_method),
     dataprep_backend_image: pickStr(raw.dataprep_backend_image),
     dataprep_connector: pickStr(raw.dataprep_connector),
@@ -936,8 +957,11 @@ function sanitizeIndexingEntry(raw) {
     host_mem_mib: pickNum(raw.host_mem_mib),
     load_settings: sanitizeIndexSettings(raw.load_settings),
     restored_settings: sanitizeIndexSettings(raw.restored_settings),
+    observed_settings: sanitizeIndexSettings(raw.observed_settings),
+    settings_source: pickStr(raw.settings_source),
+    recipe_index_settings_sha256: pickStr(raw.recipe_index_settings_sha256),
     oom_kill: pickNum(raw.oom_kill),
-    docker_oom_killed: typeof raw.docker_oom_killed === 'boolean' ? raw.docker_oom_killed : null,
+    docker_oom_killed: pickBool(raw.docker_oom_killed),
   };
 }
 
@@ -1365,24 +1389,31 @@ export function renderMarkdown(summary) {
     lines.push('## Indexing (report only — AMEND2 PRO2-L builders)');
     lines.push('');
     lines.push(`> ${summary.indexing.note}`);
+    lines.push('> Scope: in dataprep mode, `wall_s` and both `engine_cpu_s` and `backend_cpu_s` cover `[recipe PUT /run, poll_end]` (excluding S3 pre-sync, container boot, `_refresh`, and `_flush`). `recipe_log_wall_s` records the backend log timestamp span; `Fits 10Gi` applies to engine peak RSS only (builders are uncapped).');
     if (summary.indexing.doc_count_consistent !== null && summary.indexing.doc_count_consistent !== undefined) {
       const countsStr = Object.entries(summary.indexing.doc_counts ?? {}).map(([k, v]) => `${k}=${v}`).join(', ');
       lines.push(`> Cross-engine doc count consistency: **${summary.indexing.doc_count_consistent ? 'PASS' : 'MISMATCH'}** (${countsStr})`);
     }
     lines.push('');
     const mib = (b) => (b === null || b === undefined ? '-' : (b / (1024 * 1024)).toFixed(1));
-    lines.push('| Engine | Docs | Wall (s) | docs/s | CPU-s/doc | Peak RSS (MiB) | Index Disk (MiB) | Snap Wall (s) | Snap Size (MiB) | Errors |');
-    lines.push('|--------|------|----------|--------|-----------|----------------|------------------|---------------|-----------------|--------|');
+    lines.push('| Engine | Docs | Wall (s) | docs/s | CPU-s/doc | Peak RSS (MiB) | Backend RSS (MiB) | Backend CPU (s) | Index Disk (MiB) | Snap Wall (s) | Snap Size (MiB) | Errors |');
+    lines.push('|--------|------|----------|--------|-----------|----------------|-------------------|-----------------|------------------|---------------|-----------------|--------|');
     for (const [eng, s] of Object.entries(summary.indexing.engines)) {
-      lines.push(`| ${eng} | ${s.docs ?? '-'} | ${s.wall_s ?? '-'} | ${s.docs_per_s ?? '-'} | ${s.cpu_s_per_doc ?? '-'} | ${mib(s.rss_peak_bytes)} | ${mib(s.index_disk_bytes)} | ${s.snapshot_wall_s ?? '-'} | ${mib(s.snapshot_bytes)} | ${s.errors ?? '-'} |`);
+      const engRss = s.rss_peak_bytes !== null ? mib(s.rss_peak_bytes) : (s.memory_peak_readable === false ? `unreadable (${s.memory_peak_error ?? 'err'})` : '-');
+      const beRss = s.backend_memory_peak_bytes !== null
+        ? mib(s.backend_memory_peak_bytes)
+        : (s.backend_docker_mem_peak_bytes !== null
+          ? `${mib(s.backend_docker_mem_peak_bytes)} (docker)`
+          : (s.backend_memory_peak_readable === false ? `unreadable (${s.backend_memory_peak_error ?? 'err'})` : '-'));
+      lines.push(`| ${eng} | ${s.docs ?? '-'} | ${s.wall_s ?? '-'} | ${s.docs_per_s ?? '-'} | ${s.cpu_s_per_doc ?? '-'} | ${engRss} | ${beRss} | ${s.backend_cpu_s ?? '-'} | ${mib(s.index_disk_bytes)} | ${s.snapshot_wall_s ?? '-'} | ${mib(s.snapshot_bytes)} | ${s.errors ?? '-'} |`);
     }
     lines.push('');
     const hasLoaderMeta = Object.values(summary.indexing.engines).some(
       (s) => s.build_method !== null || s.workers !== null || s.concurrency !== null || s.docs_per_request !== null || s.container_memory !== null,
     );
     if (hasLoaderMeta) {
-      lines.push('| Engine | Method / Config | CPUs | Memory | Heap | Refresh (s) | Flush (s) | Segments | 429 | Retries | Fits 10Gi | Load Settings | Restored Settings |');
-      lines.push('|--------|-----------------|------|--------|------|-------------|-----------|----------|-----|---------|-----------|---------------|-------------------|');
+      lines.push('| Engine | Method / Config | CPUs | Memory | Heap | Refresh (s) | Flush (s) | Segments | 429 | Timeouts | Subchunks (ins/retry/fail) | Data Loss (lines-_count) | Fits 10Gi (engine) | Settings Source | Load Settings | Restored Settings |');
+      lines.push('|--------|-----------------|------|--------|------|-------------|-----------|----------|-----|----------|----------------------------|--------------------------|--------------------|-----------------|---------------|-------------------|');
       for (const [eng, s] of Object.entries(summary.indexing.engines)) {
         const loader = s.build_method === 'dataprep'
           ? `dataprep (ES_THREADS=${s.es_threads ?? '-'}, RECIPE=${s.recipe_threads ?? '-'}/${s.recipe_queue ?? '-'}, CHUNK=${s.chunk_size ?? '-'}, ES_CHUNK=${s.es_chunk ?? '-'})`
@@ -1392,7 +1423,13 @@ export function renderMarkdown(summary) {
         const loadS = s.load_settings ? JSON.stringify(s.load_settings) : '-';
         const restS = s.restored_settings ? JSON.stringify(s.restored_settings) : '-';
         const fits = s.fits_10gi_pod === null ? '-' : (s.fits_10gi_pod ? 'yes' : 'no');
-        lines.push(`| ${eng} | ${loader} | ${s.container_cpus ?? '-'} | ${s.container_memory ?? '-'} | ${s.es_heap ?? '-'} | ${s.refresh_s ?? '-'} | ${s.flush_s ?? '-'} | ${s.segment_count ?? '-'} | ${s.http_429_count ?? '-'} | ${s.retried_chunks ?? '-'} | ${fits} | \`${loadS}\` | \`${restS}\` |`);
+        const subchunks = (s.inserted_chunks !== null || s.retried_chunks !== null || s.failed_subchunks !== null)
+          ? `${s.inserted_chunks ?? '-'}/${s.retried_chunks ?? '-'}/${s.failed_subchunks ?? '-'}`
+          : '-';
+        const dataLoss = s.data_loss_docs !== null
+          ? `${s.data_loss_docs}${s.data_loss_pct !== null ? ` (${s.data_loss_pct}%)` : ''}`
+          : '-';
+        lines.push(`| ${eng} | ${loader} | ${s.container_cpus ?? '-'} | ${s.container_memory ?? '-'} | ${s.es_heap ?? '-'} | ${s.refresh_s ?? '-'} | ${s.flush_s ?? '-'} | ${s.segment_count ?? '-'} | ${s.http_429_count ?? '-'} | ${s.connection_timeouts ?? '-'} | ${subchunks} | ${dataLoss} | ${fits} | ${s.settings_source ?? '-'} | \`${loadS}\` | \`${restS}\` |`);
       }
       lines.push('');
     }

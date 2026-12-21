@@ -2288,7 +2288,11 @@ test('INTEG report: G2/G2s print n per route (pass+n/a), ABBA 4 separate files, 
       schema: 'campaign-v1/indexing', slot: 'm-build-cand', engine: 'surch-candidate', ok: true,
       docs: 10000, expected: 10000, wall_s: 10, docs_per_s: 1000, cpu_s: 10.5, cpu_s_per_doc: 0.00105,
       cpu_s_per_1m_docs: 1050, refresh_s: 0.4, flush_s: null, segment_count: 12,
-      http_429_count: 3, retried_chunks: 2, ooops_count: 0, connection_timeouts: 0,
+      http_429_count: 3, inserted_chunks: 100, retried_chunks: 2, failed_subchunks: 1,
+      inserted_lines: 50000, data_loss_docs: 500, data_loss_pct: 1,
+      ooops_count: 0, connection_timeouts: 1,
+      backend_memory_peak_bytes: 183395942, backend_memory_peak_readable: true, backend_cpu_s: 12.34,
+      settings_source: 'engine_readback', wall_scope: 'recipe_trigger_to_poll_end', cpu_scope: 'recipe_run_engine_only',
       fits_10gi_pod: true, count_match: true,
       build_method: 'dataprep', dataprep_connector: 's3', chunk_size: 75000,
       es_threads: 30, recipe_threads: 32, recipe_queue: 34, es_chunk: 500, es_max_tries: 3,
@@ -2373,8 +2377,24 @@ test('INTEG report: G2/G2s print n per route (pass+n/a), ABBA 4 separate files, 
     assert.equal(summary.indexing.engines['surch-candidate'].recipe_queue, 34);
     assert.equal(summary.indexing.engines['surch-candidate'].http_429_count, 3);
     assert.equal(summary.indexing.engines['surch-candidate'].retried_chunks, 2);
+    assert.equal(summary.indexing.engines['surch-candidate'].inserted_chunks, 100);
+    assert.equal(summary.indexing.engines['surch-candidate'].failed_subchunks, 1);
+    assert.equal(summary.indexing.engines['surch-candidate'].inserted_lines, 50000);
+    assert.equal(summary.indexing.engines['surch-candidate'].data_loss_docs, 500);
+    assert.equal(summary.indexing.engines['surch-candidate'].data_loss_pct, 1);
+    assert.equal(summary.indexing.engines['surch-candidate'].connection_timeouts, 1);
+    assert.equal(summary.indexing.engines['surch-candidate'].backend_memory_peak_bytes, 183395942);
+    assert.equal(summary.indexing.engines['surch-candidate'].backend_memory_peak_readable, true);
+    assert.equal(summary.indexing.engines['surch-candidate'].backend_cpu_s, 12.34);
+    assert.equal(summary.indexing.engines['surch-candidate'].settings_source, 'engine_readback');
+    assert.equal(summary.indexing.engines['surch-candidate'].wall_scope, 'recipe_trigger_to_poll_end');
+    assert.equal(summary.indexing.engines['surch-candidate'].cpu_scope, 'recipe_run_engine_only');
     assert.equal(summary.indexing.engines['surch-candidate'].segment_count, 12);
     assert.equal(summary.indexing.engines['surch-candidate'].fits_10gi_pod, true);
+    assert.match(md, /100\/2\/1/);
+    assert.match(md, /500 \(1%\)/);
+    assert.match(md, /engine_readback/);
+    assert.match(md, /Backend RSS \(MiB\)/);
     assert.equal(md.includes('DROPME'), false);
     assert.match(md, /## Indexing \(report only/);
     assert.match(md, /dataprep \(ES_THREADS=30, RECIPE=32\/34, CHUNK=75000, ES_CHUNK=500\)/);
