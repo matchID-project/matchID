@@ -887,6 +887,7 @@ function sanitizeIndexingEntry(raw) {
   return {
     slot: pickStr(raw.slot),
     engine: pickStr(raw.engine),
+    display_label: pickStr(raw.display_label),
     image: pickStr(raw.image),
     ok: pickBool(raw.ok),
     bulk_ok: pickBool(raw.bulk_ok ?? raw.ok),
@@ -1012,6 +1013,8 @@ export function buildIndexingSummary(indexingRecords) {
     doc_counts: docCounts,
     doc_count_consistent: docCountConsistent,
     engines: byEngine,
+    candidateLabel: cand?.display_label ?? null,
+    baselineLabel: base?.display_label ?? null,
     candidateVsBaselineDeltaPct: g5Delta,
   };
 }
@@ -1394,7 +1397,9 @@ export function renderMarkdown(summary) {
     lines.push(`> ${summary.indexing.note}`);
     lines.push('> Scope: in dataprep mode, `wall_s` and both `engine_cpu_s` and `backend_cpu_s` cover `[recipe PUT /run, poll_end]` (excluding S3 pre-sync, container boot, `_refresh`, and `_flush`). `recipe_log_wall_s` records the backend log timestamp span; `Fits 10Gi` applies to engine peak RSS only (builders are uncapped). Periodic `_count` probes during ingest are capped at 60 s minimum interval (max 1 probe/min) and may add minor read load on the engine under test (especially disk-backed surch postings).');
     if (summary.indexing.doc_count_consistent !== null && summary.indexing.doc_count_consistent !== undefined) {
-      const countsStr = Object.entries(summary.indexing.doc_counts ?? {}).map(([k, v]) => `${k}=${v}`).join(', ');
+      const countsStr = Object.entries(summary.indexing.doc_counts ?? {})
+        .map(([k, v]) => `${summary.indexing.engines[k]?.display_label || k}=${v}`)
+        .join(', ');
       lines.push(`> Cross-engine doc count consistency: **${summary.indexing.doc_count_consistent ? 'PASS' : 'MISMATCH'}** (${countsStr})`);
     }
     lines.push('');
@@ -1408,7 +1413,8 @@ export function renderMarkdown(summary) {
         : (s.backend_docker_mem_peak_bytes !== null
           ? `${mib(s.backend_docker_mem_peak_bytes)} (docker)`
           : (s.backend_memory_peak_readable === false ? `unreadable (${s.backend_memory_peak_error ?? 'err'})` : '-'));
-      lines.push(`| ${eng} | ${s.docs ?? '-'} | ${s.wall_s ?? '-'} | ${s.docs_per_s ?? '-'} | ${s.cpu_s_per_doc ?? '-'} | ${engRss} | ${beRss} | ${s.backend_cpu_s ?? '-'} | ${mib(s.index_disk_bytes)} | ${s.snapshot_wall_s ?? '-'} | ${mib(s.snapshot_bytes)} | ${s.errors ?? '-'} |`);
+      const engDisplay = s.display_label || eng;
+      lines.push(`| ${engDisplay} | ${s.docs ?? '-'} | ${s.wall_s ?? '-'} | ${s.docs_per_s ?? '-'} | ${s.cpu_s_per_doc ?? '-'} | ${engRss} | ${beRss} | ${s.backend_cpu_s ?? '-'} | ${mib(s.index_disk_bytes)} | ${s.snapshot_wall_s ?? '-'} | ${mib(s.snapshot_bytes)} | ${s.errors ?? '-'} |`);
     }
     lines.push('');
     const hasLoaderMeta = Object.values(summary.indexing.engines).some(
@@ -1435,13 +1441,16 @@ export function renderMarkdown(summary) {
         const verdictStr = s.verdict
           ? (s.verdict === 'PASS' ? 'PASS' : `FAIL${s.bulk_fail_reasons?.length ? ` (${s.bulk_fail_reasons.join(',')})` : ''}`)
           : '-';
-        lines.push(`| ${eng} | ${loader} | ${verdictStr} | ${s.container_cpus ?? '-'} | ${s.container_memory ?? '-'} | ${s.es_heap ?? '-'} | ${s.refresh_s ?? '-'} | ${s.flush_s ?? '-'} | ${s.segment_count ?? '-'} | ${s.http_429_count ?? '-'} | ${s.connection_timeouts ?? '-'} | ${subchunks} | ${dataLoss} | ${fits} | ${s.settings_source ?? '-'} | \`${loadS}\` | \`${restS}\` |`);
+        const engDisplay = s.display_label || eng;
+        lines.push(`| ${engDisplay} | ${loader} | ${verdictStr} | ${s.container_cpus ?? '-'} | ${s.container_memory ?? '-'} | ${s.es_heap ?? '-'} | ${s.refresh_s ?? '-'} | ${s.flush_s ?? '-'} | ${s.segment_count ?? '-'} | ${s.http_429_count ?? '-'} | ${s.connection_timeouts ?? '-'} | ${subchunks} | ${dataLoss} | ${fits} | ${s.settings_source ?? '-'} | \`${loadS}\` | \`${restS}\` |`);
       }
       lines.push('');
     }
     const d = summary.indexing.candidateVsBaselineDeltaPct;
     if (d) {
-      lines.push('### Indexing G5-style delta (surch-candidate vs surch-baseline, %)');
+      const candLabel = summary.indexing.candidateLabel || 'surch-candidate';
+      const baseLabel = summary.indexing.baselineLabel || 'surch-baseline';
+      lines.push(`### Indexing G5-style delta (${candLabel} vs ${baseLabel}, %)`);
       lines.push('');
       lines.push('| Metric | Delta % |');
       lines.push('|--------|---------|');

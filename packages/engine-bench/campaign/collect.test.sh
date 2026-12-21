@@ -492,6 +492,28 @@ else
   fail "cas 10b4 : supervise-m.sh verdict=FAIL ($(cat "$W/sup0-b4.log" 2>/dev/null || true))"
 fi
 
+# 10b5. supervise-m.sh Stage 0 propagates lot C / lot B display labels to snap-manifest, logs, and destroy-order
+FS10B5="$W/fake-s3-s0-labels"
+mkdir -p "$FS10B5/results" "$FS10B5/sync" "$FS10B5/snap/parts" "$W/sup0-b5"
+make_slot_done "$FS10B5" m-build-cand DONE
+make_slot_done "$FS10B5" m-build-base DONE
+jq -nc '{schema:"campaign-v1/snap-manifest-part", prefix:"campaign-v1-mlc", slot:"m-build-cand", engine:"surch-candidate", snap_subdir:"m-surch-ee3a54b", snap_name:"snap-m-surch-ee3a54b", base_path:"campaign-v1-mlc/snap/m-surch-ee3a54b", image:"img-c", docs:29357141, expected:29357141, count_match:true, data_loss_docs:0, failed_subchunks:0, bytes:2, snapshot_wall_s:0.2, ok:true, bulk_ok:true, verdict:"PASS", bulk_fail_reasons:[], indexing:{engine:"surch-candidate", docs:29357141, expected:29357141, ok:true, bulk_ok:true, verdict:"PASS", wall_s:0.2, docs_per_s:100}}' \
+  > "$FS10B5/snap/parts/m-build-cand.json"
+jq -nc '{schema:"campaign-v1/snap-manifest-part", prefix:"campaign-v1-mlc", slot:"m-build-base", engine:"surch-baseline", snap_subdir:"m-surch-36a7ea8", snap_name:"snap-m-surch-36a7ea8", base_path:"campaign-v1-mlc/snap/m-surch-36a7ea8", image:"img-b", docs:29357141, expected:29357141, count_match:true, data_loss_docs:0, failed_subchunks:0, bytes:2, snapshot_wall_s:0.2, ok:true, bulk_ok:true, verdict:"PASS", bulk_fail_reasons:[], indexing:{engine:"surch-baseline", docs:29357141, expected:29357141, ok:true, bulk_ok:true, verdict:"PASS", wall_s:0.2, docs_per_s:100}}' \
+  > "$FS10B5/snap/parts/m-build-base.json"
+if bash "$B/supervise-m.sh" --stage=0 --build-slots=m-build-cand,m-build-base --cand-label="lot C" --base-label="lot B" \
+   --prefix=campaign-v1-mlc --source "local:$FS10B5" --out "$W/sup0-b5" \
+   --since "2026-12-20T11:00:00Z" --poll-s=0 --max-wait-s=10 > "$W/sup0-b5.log" 2>&1 \
+   && jq -e '(.builders[] | select(.slot=="m-build-cand") | .display_label == "lot C") and (.builders[] | select(.slot=="m-build-base") | .display_label == "lot B")' "$FS10B5/snap/snap-manifest.json" >/dev/null \
+   && grep -q 'builder m-build-cand (lot C):' "$W/sup0-b5.log" \
+   && grep -q 'builder m-build-base (lot B):' "$W/sup0-b5.log" \
+   && grep -q '`m-build-cand (lot C)`' "$W/sup0-b5/destroy-order-m-fleet.md" \
+   && grep -q '`m-build-base (lot B)`' "$W/sup0-b5/destroy-order-m-fleet.md"; then
+  ok "cas 10b5 : supervise-m.sh stage 0 affiche les labels lot C / lot B dans snap-manifest, log et destroy-order"
+else
+  fail "cas 10b5 : supervise-m.sh labels ($(cat "$W/sup0-b5.log" 2>/dev/null || true))"
+fi
+
 # 10c. supervise-m.sh Stage 1: parallel SSH key push via stdin + atomic rename + READY->GO + local report + batched destroy order
 FS10C="$W/fake-s3-s1"
 mkdir -p "$FS10C/results" "$FS10C/sync" "$W/drops" "$W/sup1"

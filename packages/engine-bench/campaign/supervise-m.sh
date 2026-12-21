@@ -40,6 +40,8 @@ ABORT_NOW=0
 ABORT_REASON="manual abort"
 ALLOW_DROP_PREFIX=${SUPERVISE_ALLOW_DROP_PREFIX:-}
 BUILD_SLOTS=${M_BUILD_SLOTS-m-build-es,m-build-cand,m-build-base}
+CAND_LABEL=${M_CAND_LABEL:-}
+BASE_LABEL=${M_BASE_LABEL:-}
 
 log() { printf '[supervise-m %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die() { log "FAIL: $*"; exit 1; }
@@ -87,6 +89,10 @@ while [ $# -gt 0 ]; do
     --abort-reason=*) ABORT_REASON=${arg#*=}; shift ;;
     --build-slots) BUILD_SLOTS=${2:?}; shift 2 ;;
     --build-slots=*) BUILD_SLOTS=${arg#*=}; shift ;;
+    --cand-label) CAND_LABEL=${2:?}; shift 2 ;;
+    --cand-label=*) CAND_LABEL=${arg#*=}; shift ;;
+    --base-label) BASE_LABEL=${2:?}; shift 2 ;;
+    --base-label=*) BASE_LABEL=${arg#*=}; shift ;;
     --dry-run) DRY=1; shift ;;
     -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $arg" ;;
@@ -327,11 +333,14 @@ merge_snap_manifest() {
   done
   [ "${#part_files[@]}" -gt 0 ] || return 1
   jq -s --arg prefix "$S3_PREFIX" --arg at "$(date -u +%FT%TZ)" \
+    --arg cand_label "$CAND_LABEL" --arg base_label "$BASE_LABEL" \
     '{schema:"campaign-v1/snap-manifest", prefix:$prefix, generatedAt:$at,
       verdict:(if (length > 0 and all(.[]; .ok == true and (.bulk_ok // .ok) == true)) then "PASS" else "FAIL" end),
       parts:(map({(.engine): .}) | add),
       builders:map({
-        slot, engine, prefix:(.prefix // null), snap_subdir, snap_name, base_path, image,
+        slot, engine,
+        display_label:(.display_label // .indexing.display_label // (if .engine == "surch-candidate" and $cand_label != "" then $cand_label elif .engine == "surch-baseline" and $base_label != "" then $base_label else null end)),
+        prefix:(.prefix // null), snap_subdir, snap_name, base_path, image,
         docs,
         expected:(.expected // .indexing.expected // null),
         count_match:(.count_match // .indexing.count_match // null),
@@ -348,7 +357,7 @@ merge_snap_manifest() {
   overall_verdict=$(jq -r '.verdict' "$OUT/snap-manifest.json" 2>/dev/null || echo FAIL)
   while IFS= read -r summary_line; do
     [ -n "$summary_line" ] && log "$summary_line"
-  done < <(jq -r '.builders[] | "builder \(.slot) (\(.engine)): verdict=\(.verdict) bulk_ok=\(.bulk_ok) docs=\(.docs // "null") expected=\(.expected // "null") data_loss_docs=\(.data_loss_docs // "null") failed_subchunks=\(.failed_subchunks // "null") reasons=\(.bulk_fail_reasons | @json)"' "$OUT/snap-manifest.json")
+  done < <(jq -r '.builders[] | "builder \(.slot) (\(.display_label // .engine)): verdict=\(.verdict) bulk_ok=\(.bulk_ok) docs=\(.docs // "null") expected=\(.expected // "null") data_loss_docs=\(.data_loss_docs // "null") failed_subchunks=\(.failed_subchunks // "null") reasons=\(.bulk_fail_reasons | @json)"' "$OUT/snap-manifest.json")
   if [ "$overall_verdict" != PASS ]; then
     log "ERROR: Stage 0 builder verdict=FAIL (one or more builders failed bulk_ok/data_loss/count gate)"
   else
@@ -493,7 +502,7 @@ write_batched_destroy_order() {
   local status_map_ref=$1
   local aborted=$2
   local order="$OUT/destroy-order-m-fleet.md"
-  local at slot flavor disk marker complete
+  local at slot flavor disk marker complete slot_disp dlabel
   at=$(date -u +%FT%TZ)
   {
     printf '# Batched Destruction Order — Run M Fleet (Stage %s)\n\n' "$STAGE"
@@ -514,11 +523,14 @@ write_batched_destroy_order() {
       marker=$(jq -r --arg s "$slot" '.[$s].marker // "NONE"' <<< "$status_map_ref")
       complete=$(jq -r --arg s "$slot" '.[$s].evidence_complete // "no"' <<< "$status_map_ref")
       bverdict="-"
+      slot_disp="$slot"
       if [ "$STAGE" = 0 ] && [ -s "$OUT/snap-manifest.json" ]; then
         bverdict=$(jq -r --arg s "$slot" '(.builders[] | select(.slot == $s) | if .verdict == "PASS" then "PASS" else "FAIL (\((.bulk_fail_reasons // []) | join(",")))" end) // "MISSING"' "$OUT/snap-manifest.json" 2>/dev/null || echo "-")
+        dlabel=$(jq -r --arg s "$slot" '(.builders[] | select(.slot == $s) | .display_label // empty) // empty' "$OUT/snap-manifest.json" 2>/dev/null || true)
+        [ -n "$dlabel" ] && slot_disp="$slot ($dlabel)"
       fi
       printf '| `%s` | `bench-engine-2026-12-%s` | %s | %s | `%s` | `%s` | %s | %s |\n' \
-        "$slot" "$slot" "$flavor" "$disk" "$ZONE" "$marker" "$bverdict" "$complete"
+        "$slot_disp" "$slot" "$flavor" "$disk" "$ZONE" "$marker" "$bverdict" "$complete"
     done
     printf '\nThen confirm empty listings in project `tests`, zone `%s`:\n\n' "$ZONE"
     printf '```bash\n'

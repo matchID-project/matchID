@@ -2425,3 +2425,35 @@ test('INTEG report: G2/G2s print n per route (pass+n/a), ABBA 4 separate files, 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('buildIndexingSummary and renderMarkdown use display_label (lot C / lot B) when present', () => {
+  const idx = buildIndexingSummary([
+    { schema: 'campaign-v1/indexing', slot: 'm-build-cand', engine: 'surch-candidate', display_label: 'lot C', docs: 29357141, wall_s: 1000, docs_per_s: 29357, ok: true, bulk_ok: true, verdict: 'PASS' },
+    { schema: 'campaign-v1/indexing', slot: 'm-build-base', engine: 'surch-baseline', display_label: 'lot B', docs: 29357141, wall_s: 1200, docs_per_s: 24464, ok: true, bulk_ok: true, verdict: 'PASS' },
+  ]);
+  assert.equal(idx.candidateLabel, 'lot C');
+  assert.equal(idx.baselineLabel, 'lot B');
+  assert.equal(idx.engines['surch-candidate'].display_label, 'lot C');
+  assert.equal(idx.engines['surch-baseline'].display_label, 'lot B');
+  const md = renderMarkdown({
+    schema: 'campaign-v1/replay-report',
+    generatedAt: '2026-12-21T00:00:00Z',
+    mode: 'fleet',
+    workloads: ['warmup'],
+    engines: {},
+    gates: {
+      G1: { status: 'pass', ratio: 1 },
+      G2: { status: 'pass', checked: 0, notApplicable: 0, failures: [] },
+      G3: { status: 'pass', identical: 0, tieOrder: 0, setGap: 0, totalGap: 0, statusGap: 0, incomplete: 0 },
+      G4: { status: 'pass', issues: [], note: 'clean' },
+      G5: { status: 'skipped', reason: 'test' },
+    },
+    parity: { candidateVsEs: { byWorkload: {} } },
+    indexing: idx,
+  });
+  assert.match(md, /lot C=29357141, lot B=29357141/);
+  assert.match(md, /\| lot C \| 29357141 \|/);
+  assert.match(md, /\| lot B \| 29357141 \|/);
+  assert.match(md, /### Indexing G5-style delta \(lot C vs lot B, %\)/);
+  assert.equal(md.includes('surch-candidate vs surch-baseline'), false);
+});

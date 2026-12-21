@@ -1057,10 +1057,19 @@ if ! (RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mi M_CAND_DIGEST="sha256:$(printf 'a
    && grep -q 'M_CAND_COMMIT must be a 40-hex OCI revision commit' "$W2/lotb-mlb.log" \
    && ! (RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mlb M_EXPECTED_DOCS=0 BUNDLE="$W2/lotb-exp0" \
         timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/lotb-exp0.log" 2>&1) \
-   && grep -q 'M_EXPECTED_DOCS must be a positive integer' "$W2/lotb-exp0.log"; then
-  ok "PREP-LOTB: bundle.sh validates M_CAND_DIGEST + M_CAND_COMMIT pair, M_EXPECTED_DOCS, and allows campaign-v1-mi-* / campaign-v1-mlb prefixes"
+   && grep -q 'M_EXPECTED_DOCS must be a positive integer' "$W2/lotb-exp0.log" \
+   && ! (RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mlc M_BASE_DIGEST="sha256:$(printf 'c%.0s' {1..64})" BUNDLE="$W2/mlc-base-nc" \
+        timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/mlc-base-nc.log" 2>&1) \
+   && grep -q 'M_BASE_COMMIT must be a 40-hex OCI revision commit' "$W2/mlc-base-nc.log" \
+   && ! (RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mlc M_BASE_COMMIT="$(printf 'd%.0s' {1..40})" BUNDLE="$W2/mlc-base-nd" \
+        timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/mlc-base-nd.log" 2>&1) \
+   && grep -q 'M_BASE_DIGEST must be sha256:<64 hex>' "$W2/mlc-base-nd.log" \
+   && ! (RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mlc M_CAND_LABEL='bad;label' BUNDLE="$W2/mlc-bad-label" \
+        timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/mlc-bad-label.log" 2>&1) \
+   && grep -q 'M_CAND_LABEL must match' "$W2/mlc-bad-label.log"; then
+  ok "PREP-LOTB/MLC: bundle.sh validates M_CAND_*/M_BASE_* pairs, labels, M_EXPECTED_DOCS, and allows campaign-v1-mi*/mlb/mlc prefixes"
 else
-  fail "PREP-LOTB: M_CAND_DIGEST/COMMIT/M_EXPECTED_DOCS validation failed"
+  fail "PREP-LOTB/MLC: M_CAND_*/M_BASE_*/label/M_EXPECTED_DOCS validation failed"
 fi
 
 # Static check: rehearse-dataprep-proxy.mjs excluded from bundle, surch-log-sanitize.mjs included
