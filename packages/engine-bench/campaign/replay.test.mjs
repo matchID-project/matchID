@@ -2458,12 +2458,45 @@ test('buildIndexingSummary and renderMarkdown use display_label (lot C / lot B) 
   assert.equal(md.includes('surch-candidate vs surch-baseline'), false);
 });
 
-test('buildIndexingSummary and renderMarkdown compute 5M-doc bands, cores p50/p95, peak anon, and M3 scaling ratios (8w/1w, 30w/1w)', async () => {
-  const { buildIndexingSummary, computeIngestBands, renderMarkdown } = await import('./replay-report.mjs');
+test('buildIndexingSummary and renderMarkdown compute 5M-doc bands anchored at first real sample, identical-band M3 ratios, cores p50/p95, and peak anon', async () => {
+  const { buildIndexingSummary, computeIngestBands, computeRateOverDocRange, renderMarkdown } = await import('./replay-report.mjs');
 
-  // Verify 5M-doc band linear interpolation including partial tail and non-monotonic glitch handling
+  // 1) Anchored at first real sample (no synthetic (0,0)): REVIEW-M3 priming example
+  const primingBands = computeIngestBands([
+    { elapsed_s: 60, count: 2_000_000, http_code: 200, dur_ms: 10 },
+    { elapsed_s: 660, count: 5_000_000, http_code: 200, dur_ms: 12 },
+  ], 5_000_000);
+  assert.equal(primingBands.length, 1);
+  assert.equal(primingBands[0].label, '0-5M');
+  assert.equal(primingBands[0].start_docs, 2_000_000);
+  assert.equal(primingBands[0].end_docs, 5_000_000);
+  assert.equal(primingBands[0].start_s, 60);
+  assert.equal(primingBands[0].end_s, 660);
+  assert.equal(primingBands[0].docs_per_s, 5000);
+  assert.equal(primingBands[0].partial, true);
+
+  // 2) Full 0-5M band only when a real (0,0) sample is present
+  const zeroAnchored = computeIngestBands([
+    { elapsed_s: 0, count: 0, http_code: 200, dur_ms: 5 },
+    { elapsed_s: 500, count: 5_000_000, http_code: 200, dur_ms: 10 },
+  ], 5_000_000);
+  assert.equal(zeroAnchored.length, 1);
+  assert.equal(zeroAnchored[0].start_docs, 0);
+  assert.equal(zeroAnchored[0].end_docs, 5_000_000);
+  assert.equal(zeroAnchored[0].docs_per_s, 10000);
+  assert.equal(zeroAnchored[0].partial, false);
+
+  // 3) Edge cases: empty, single sample, all invalid, flat count, same timestamp, glitch at start, first sample > 5M
+  assert.deepEqual(computeIngestBands([], 5_000_000), []);
+  assert.deepEqual(computeIngestBands([{ elapsed_s: 60, count: 1_000_000, http_code: 200 }], 5_000_000), []);
+  assert.deepEqual(computeIngestBands([{ elapsed_s: 60, count: 1_000_000, http_code: 500 }, { elapsed_s: 120, count: 2_000_000, http_code: 503 }], 5_000_000), []);
+  assert.deepEqual(computeIngestBands([{ elapsed_s: 60, count: 1_000_000, http_code: 200 }, { elapsed_s: 120, count: 1_000_000, http_code: 200 }], 5_000_000), []);
+  assert.deepEqual(computeIngestBands([{ elapsed_s: 60, count: 1_000_000, http_code: 200 }, { elapsed_s: 60, count: 2_000_000, http_code: 200 }], 5_000_000), []);
+  // First sample HTTP 500 skipped; duplicate elapsed_s takes max; non-monotonic glitch held flat
   const glitchSeries = [
+    { elapsed_s: 10, count: 100_000, http_code: 500, dur_ms: 5 },
     { elapsed_s: 250, count: 2_500_000, http_code: 200, dur_ms: 10 },
+    { elapsed_s: 250, count: 2_400_000, http_code: 200, dur_ms: 10 },
     { elapsed_s: 500, count: 5_000_000, http_code: 200, dur_ms: 12 },
     { elapsed_s: 600, count: 4_900_000, http_code: 200, dur_ms: 15 },
     { elapsed_s: 1000, count: 10_000_000, http_code: 200, dur_ms: 20 },
@@ -2472,8 +2505,10 @@ test('buildIndexingSummary and renderMarkdown compute 5M-doc bands, cores p50/p9
   const bands = computeIngestBands(glitchSeries, 5_000_000);
   assert.equal(bands.length, 3);
   assert.equal(bands[0].label, '0-5M');
+  assert.equal(bands[0].start_docs, 2_500_000);
+  assert.equal(bands[0].end_docs, 5_000_000);
   assert.equal(bands[0].docs_per_s, 10000);
-  assert.equal(bands[0].partial, false);
+  assert.equal(bands[0].partial, true);
   assert.equal(bands[1].label, '5-10M');
   assert.equal(bands[1].docs_per_s, 10000);
   assert.equal(bands[1].partial, false);
@@ -2481,6 +2516,21 @@ test('buildIndexingSummary and renderMarkdown compute 5M-doc bands, cores p50/p9
   assert.equal(bands[2].docs_per_s, 10000);
   assert.equal(bands[2].partial, true);
   assert.equal(bands[2].end_docs, 12_000_000);
+
+  // First sample past 5M skips phantom 0-5M band
+  const lateStart = computeIngestBands([
+    { elapsed_s: 60, count: 6_000_000, http_code: 200 },
+    { elapsed_s: 460, count: 10_000_000, http_code: 200 },
+  ], 5_000_000);
+  assert.equal(lateStart.length, 1);
+  assert.equal(lateStart[0].label, '5-10M');
+  assert.equal(lateStart[0].start_docs, 6_000_000);
+  assert.equal(lateStart[0].docs_per_s, 10000);
+  assert.equal(lateStart[0].partial, true);
+  assert.equal(computeRateOverDocRange([
+    { elapsed_s: 60, count: 6_000_000, http_code: 200 },
+    { elapsed_s: 460, count: 10_000_000, http_code: 200 },
+  ], 0, 5_000_000), null);
 
   const makeSlot = (slot, engine, display_label, docs, docs_per_s, series, cpu_per_min, extra = {}) => ({
     schema: 'campaign-v1/indexing',
@@ -2520,31 +2570,72 @@ test('buildIndexingSummary and renderMarkdown compute 5M-doc bands, cores p50/p9
     { minute: 2, elapsed_s: 120, delta_s: 60, engine_cpu_cores: 3.0, backend_cpu_cores: 3.5, engine_anon_bytes: 4.2 * 1024 ** 3, backend_anon_bytes: 47.2 * 1024 ** 3 },
   ];
 
+  // Different first-sample counts (w1@500k, w8@1M, w30@2M): ratios MUST be computed on identical [2M, 5M] band
   const idx = buildIndexingSummary([
     makeSlot('m-build-w1', 'surch-w1', 'M3 1w', 24_000_000, 8888.9, [
-      { elapsed_s: 500, count: 5_000_000, http_code: 200, dur_ms: 8 },
-      { elapsed_s: 1000, count: 10_000_000, http_code: 200, dur_ms: 10 },
+      { elapsed_s: 60, count: 500_000, http_code: 200, dur_ms: 8 },
+      { elapsed_s: 510, count: 5_000_000, http_code: 200, dur_ms: 10 },
+      { elapsed_s: 1010, count: 10_000_000, http_code: 200, dur_ms: 11 },
     ], cpuW1, { timed_out: true, wall_s: 2700, refresh_s: 20.1 }),
     makeSlot('m-build-w8', 'surch-w8', 'M3 8w', 29_357_141, 18000, [
-      { elapsed_s: 250, count: 5_000_000, http_code: 200, dur_ms: 15 },
-      { elapsed_s: 500, count: 10_000_000, http_code: 200, dur_ms: 18 },
+      { elapsed_s: 60, count: 1_000_000, http_code: 200, dur_ms: 15 },
+      { elapsed_s: 260, count: 5_000_000, http_code: 200, dur_ms: 18 },
+      { elapsed_s: 510, count: 10_000_000, http_code: 200, dur_ms: 20 },
     ], cpuW8, { wall_s: 1630, retried_chunks: 4, refresh_s: 31.4 }),
     makeSlot('m-build-w30', 'surch-w30', 'M3 30w', 26_000_000, 9629.6, [
-      { elapsed_s: 400, count: 5_000_000, http_code: 200, dur_ms: 50 },
-      { elapsed_s: 900, count: 10_000_000, http_code: 200, dur_ms: 60 },
+      { elapsed_s: 60, count: 2_000_000, http_code: 200, dur_ms: 50 },
+      { elapsed_s: 660, count: 5_000_000, http_code: 200, dur_ms: 60 },
+      { elapsed_s: 1160, count: 10_000_000, http_code: 200, dur_ms: 62 },
     ], cpuW30, { wall_s: 2700, failed_subchunks: 292, retried_chunks: 715, refresh_s: 61.7 }),
   ]);
 
   assert.ok(idx.writeScaling);
   assert.equal(idx.writeScaling.slots.length, 3);
+  assert.equal(idx.writeScaling.ratios.band, '2-5M');
+  assert.equal(idx.writeScaling.ratios.start_docs, 2_000_000);
+  assert.equal(idx.writeScaling.ratios.end_docs, 5_000_000);
+  assert.equal(idx.writeScaling.ratios.any_partial, true);
   assert.equal(idx.writeScaling.ratios.w1_docs_per_s, 10000);
   assert.equal(idx.writeScaling.ratios.w8_docs_per_s, 20000);
-  assert.equal(idx.writeScaling.ratios.w30_docs_per_s, 12500);
+  assert.equal(idx.writeScaling.ratios.w30_docs_per_s, 5000);
   assert.equal(idx.writeScaling.ratios.ratio_8w_1w, 2);
-  assert.equal(idx.writeScaling.ratios.ratio_30w_1w, 1.25);
+  assert.equal(idx.writeScaling.ratios.ratio_30w_1w, 0.5);
+  assert.equal(idx.writeScaling.ratios.ratio_30w_8w, 0.25);
   // 2s stub bucket must be filtered from w1 cores p50/p95/max
   const w1 = idx.writeScaling.slots.find((s) => s.slot === 'm-build-w1');
   assert.equal(w1.cores_summary.engine.max, 1.2);
+
+  // Full 5-10M common band when all slots' first real sample is >= 5M (no phantom 0-5M band)
+  const idx5to10 = buildIndexingSummary([
+    makeSlot('m-build-w1', 'surch-w1', 'M3 1w', 10_000_000, 10000, [
+      { elapsed_s: 500, count: 5_000_000, http_code: 200 },
+      { elapsed_s: 1000, count: 10_000_000, http_code: 200 },
+    ], cpuW1),
+    makeSlot('m-build-w30', 'surch-w30', 'M3 30w', 10_000_000, 12000, [
+      { elapsed_s: 400, count: 5_000_000, http_code: 200 },
+      { elapsed_s: 900, count: 10_000_000, http_code: 200 },
+    ], cpuW30),
+  ]);
+  assert.equal(idx5to10.writeScaling.ratios.band, '5-10M');
+  assert.equal(idx5to10.writeScaling.ratios.any_partial, false);
+  assert.equal(idx5to10.writeScaling.ratios.w1_docs_per_s, 10000);
+  assert.equal(idx5to10.writeScaling.ratios.w30_docs_per_s, 10000);
+  assert.equal(idx5to10.writeScaling.ratios.ratio_30w_1w, 1);
+  assert.equal(idx5to10.writeScaling.ratios.ratio_8w_1w, null);
+
+  // Disjoint doc ranges -> null band & null ratios (never divide incompatible bands)
+  const idxDisjoint = buildIndexingSummary([
+    makeSlot('m-build-w1', 'surch-w1', 'M3 1w', 2_000_000, 5000, [
+      { elapsed_s: 60, count: 500_000, http_code: 200 },
+      { elapsed_s: 360, count: 2_000_000, http_code: 200 },
+    ], cpuW1),
+    makeSlot('m-build-w30', 'surch-w30', 'M3 30w', 8_000_000, 20000, [
+      { elapsed_s: 60, count: 3_000_000, http_code: 200 },
+      { elapsed_s: 310, count: 8_000_000, http_code: 200 },
+    ], cpuW30),
+  ]);
+  assert.equal(idxDisjoint.writeScaling.ratios.band, null);
+  assert.equal(idxDisjoint.writeScaling.ratios.ratio_30w_1w, null);
 
   const md = renderMarkdown({
     schema: 'campaign-v1/replay-report',
@@ -2566,14 +2657,16 @@ test('buildIndexingSummary and renderMarkdown compute 5M-doc bands, cores p50/p9
   assert.match(md, /#### M3 1w \(`m-build-w1`\) — wall cap reached \(partial\)/);
   assert.match(md, /#### M3 8w \(`m-build-w8`\)/);
   assert.match(md, /#### M3 30w \(`m-build-w30`\) — FAIL/);
-  assert.match(md, /\| docs\/s \(0-5M\) \| 10000 \|/);
-  assert.match(md, /\| docs\/s \(0-5M\) \| 20000 \|/);
-  assert.match(md, /\| docs\/s \(0-5M\) \| 12500 \|/);
+  assert.match(md, /\| docs\/s \(0-5M\) \| 10000 \(partial 500000\.\.5000000\) \|/);
+  assert.match(md, /\| docs\/s \(0-5M\) \| 20000 \(partial 1000000\.\.5000000\) \|/);
+  assert.match(md, /\| docs\/s \(0-5M\) \| 5000 \(partial 2000000\.\.5000000\) \|/);
   assert.match(md, /\| Failed subchunks \| 292 \|/);
   assert.match(md, /\| Retried chunks \| 715 \|/);
   assert.match(md, /\| Surch cores \(p50 \/ p95 \/ max\) \| 1 \/ 1\.2 \/ 1\.2 \|/);
   assert.match(md, /\| Refresh \(s\) \| 61\.7 \|/);
   assert.match(md, /\| Backend peak anon \(MiB\) \| 48332\.8 \|/);
+  assert.match(md, /#### Scaling ratio \(2-5M band — before densify trouble\) \(note: shared observed sub-band 2000000\.\.5000000\)/);
   assert.match(md, /\| 8w \/ 1w \| 20000 \| 10000 \| 2x \|/);
-  assert.match(md, /\| 30w \/ 1w \| 12500 \| 10000 \| 1\.25x \|/);
+  assert.match(md, /\| 30w \/ 1w \| 5000 \| 10000 \| 0\.5x \|/);
+  assert.match(md, /\| 30w \/ 8w \| 5000 \| 20000 \| 0\.25x \|/);
 });

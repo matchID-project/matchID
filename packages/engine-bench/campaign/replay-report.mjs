@@ -1011,73 +1011,109 @@ export function computeAnonPeak(cpuPerMin, rawAnonSummary = null, fallbackEngine
   return { engine_peak_bytes: eng, backend_peak_bytes: be };
 }
 
-export function computeIngestBands(series, bandSize = 5_000_000) {
-  if (!Array.isArray(series) || series.length === 0 || !(bandSize > 0)) return [];
+function buildMonotoneSeries(series) {
+  if (!Array.isArray(series) || series.length === 0) return [];
   const valid = series
     .filter((s) => s && typeof s.elapsed_s === 'number' && Number.isFinite(s.elapsed_s)
       && s.elapsed_s >= 0 && typeof s.count === 'number' && Number.isFinite(s.count)
       && s.count >= 0 && (s.http_code === null || s.http_code === undefined || s.http_code === 200))
     .sort((a, b) => a.elapsed_s - b.elapsed_s);
   if (valid.length === 0) return [];
-  // Build monotone running-max series anchored at (0, 0) for stable crossing interpolation.
-  const pts = valid[0].elapsed_s > 0 ? [{ t: 0, c: 0 }] : [];
-  let maxC = 0;
+  // Anchor strictly at the first real valid sample — never synthesize (0, 0).
+  const pts = [];
+  let maxC = -1;
   for (const s of valid) {
     if (s.count > maxC) maxC = s.count;
-    pts.push({ t: s.elapsed_s, c: maxC });
-  }
-  const peak = pts[pts.length - 1].c;
-  const endT = pts[pts.length - 1].t;
-  if (peak <= 0 || endT <= 0) return [];
-
-  const timeAt = (target) => {
-    if (target <= pts[0].c) return pts[0].t;
-    for (let i = 1; i < pts.length; i++) {
-      const p0 = pts[i - 1];
-      const p1 = pts[i];
-      if (p1.c >= target) {
-        const dc = p1.c - p0.c;
-        if (dc <= 0) return p1.t;
-        return p0.t + ((target - p0.c) / dc) * (p1.t - p0.t);
-      }
+    if (pts.length > 0 && pts[pts.length - 1].t === s.elapsed_s) {
+      pts[pts.length - 1].c = maxC;
+    } else {
+      pts.push({ t: s.elapsed_s, c: maxC });
     }
+  }
+  return pts;
+}
+
+function interpolateTimeAt(pts, target) {
+  if (!Array.isArray(pts) || pts.length === 0) return null;
+  const firstT = pts[0].t;
+  const firstC = pts[0].c;
+  const peak = pts[pts.length - 1].c;
+  if (target < firstC || target > peak) return null;
+  if (target === firstC) return firstT;
+  for (let i = 1; i < pts.length; i++) {
+    const p0 = pts[i - 1];
+    const p1 = pts[i];
+    if (p1.c >= target) {
+      const dc = p1.c - p0.c;
+      if (dc <= 0) return p1.t;
+      return p0.t + ((target - p0.c) / dc) * (p1.t - p0.t);
+    }
+  }
+  return null;
+}
+
+export function computeRateOverDocRange(series, loDocs, hiDocs) {
+  if (typeof loDocs !== 'number' || typeof hiDocs !== 'number'
+    || !Number.isFinite(loDocs) || !Number.isFinite(hiDocs) || hiDocs <= loDocs) {
     return null;
-  };
+  }
+  const pts = buildMonotoneSeries(series);
+  if (pts.length < 2) return null;
+  const tLo = interpolateTimeAt(pts, loDocs);
+  const tHi = interpolateTimeAt(pts, hiDocs);
+  if (tLo === null || tHi === null || tHi <= tLo) return null;
+  return Math.round(((hiDocs - loDocs) / (tHi - tLo)) * 100) / 100;
+}
+
+export function computeIngestBands(series, bandSize = 5_000_000) {
+  if (!Array.isArray(series) || series.length === 0 || !(bandSize > 0)) return [];
+  const pts = buildMonotoneSeries(series);
+  if (pts.length < 2) return [];
+  const firstT = pts[0].t;
+  const firstC = pts[0].c;
+  const endT = pts[pts.length - 1].t;
+  const peak = pts[pts.length - 1].c;
+  if (peak <= firstC || endT <= firstT) return [];
 
   const round2 = (x) => Math.round(x * 100) / 100;
+  const round3 = (x) => Math.round(x * 1000) / 1000;
   const labelN = (n) => (n === 0 ? '0' : `${Math.round(n / 1_000_000)}`);
   const bands = [];
-  for (let lo = 0; lo < peak; lo += bandSize) {
+  const firstBandLo = Math.floor(firstC / bandSize) * bandSize;
+  for (let lo = firstBandLo; lo < peak; lo += bandSize) {
     const hi = lo + bandSize;
-    const tLo = timeAt(lo);
-    if (tLo === null) break;
-    const tHi = hi <= peak ? timeAt(hi) : null;
-    if (tHi !== null && tHi > tLo) {
-      bands.push({
-        label: `${labelN(lo)}-${labelN(hi)}M`,
-        start_docs: lo,
-        end_docs: hi,
-        start_s: Math.round(tLo * 1000) / 1000,
-        end_s: Math.round(tHi * 1000) / 1000,
-        docs_per_s: round2((hi - lo) / (tHi - tLo)),
-        partial: false,
-      });
-    } else if (endT > tLo && peak > lo) {
-      bands.push({
-        label: `${labelN(lo)}-${labelN(hi)}M`,
-        start_docs: lo,
-        end_docs: peak,
-        start_s: Math.round(tLo * 1000) / 1000,
-        end_s: Math.round(endT * 1000) / 1000,
-        docs_per_s: round2((peak - lo) / (endT - tLo)),
-        partial: true,
-      });
-    }
+    const startDocs = Math.max(lo, firstC);
+    const endDocs = Math.min(hi, peak);
+    if (endDocs <= startDocs) continue;
+    const tLo = interpolateTimeAt(pts, startDocs);
+    const tHi = interpolateTimeAt(pts, endDocs);
+    if (tLo === null || tHi === null || tHi <= tLo) continue;
+    const partial = startDocs > lo || endDocs < hi;
+    bands.push({
+      label: `${labelN(lo)}-${labelN(hi)}M`,
+      band_lo: lo,
+      band_hi: hi,
+      start_docs: startDocs,
+      end_docs: endDocs,
+      start_s: round3(tLo),
+      end_s: round3(tHi),
+      docs_per_s: round2((endDocs - startDocs) / (tHi - tLo)),
+      partial,
+    });
   }
   return bands;
 }
 
-function buildWriteScalingSummary(byEngine) {
+function formatBandDocsLabel(lo, hi) {
+  const fmtM = (n) => {
+    if (n === 0) return '0';
+    const m = n / 1_000_000;
+    return Number.isInteger(m) ? `${m}` : `${Number(m.toFixed(2))}`;
+  };
+  return `${fmtM(lo)}-${fmtM(hi)}M`;
+}
+
+function buildWriteScalingSummary(byEngine, bandSize = 5_000_000) {
   const entries = Object.values(byEngine);
   const hasScalingData = entries.some((e) => (
     (e.ingest_counts?.series?.length ?? 0) > 0
@@ -1089,10 +1125,14 @@ function buildWriteScalingSummary(byEngine) {
 
   const slots = [];
   const byWriterKey = {};
+  const seriesByWriterKey = {};
   for (const e of entries) {
-    const bands = computeIngestBands(e.ingest_counts?.series ?? []);
+    const series = e.ingest_counts?.series ?? [];
+    const pts = buildMonotoneSeries(series);
+    const bands = computeIngestBands(series, bandSize);
     const cores = computeCoresSummary(e.cpu_per_min, e.cores_summary);
     const anon = computeAnonPeak(e.cpu_per_min, e.anon_summary, e.rss_anon_bytes);
+    const firstBand = bands.length > 0 && bands[0].band_lo === 0 ? bands[0] : null;
     const rec = {
       slot: e.slot,
       engine: e.engine,
@@ -1102,20 +1142,30 @@ function buildWriteScalingSummary(byEngine) {
       docs: e.docs,
       docs_per_s_mean: e.docs_per_s,
       bands,
-      band_0_5m_docs_per_s: bands.length > 0 && bands[0].start_docs === 0 ? bands[0].docs_per_s : null,
-      band_0_5m_partial: bands.length > 0 && bands[0].start_docs === 0 ? bands[0].partial : null,
+      band_0_5m_docs_per_s: firstBand ? firstBand.docs_per_s : null,
+      band_0_5m_partial: firstBand ? firstBand.partial : null,
       failed_subchunks: e.failed_subchunks,
       retried_chunks: e.retried_chunks,
       cores_summary: cores,
       refresh_s: e.refresh_s,
       engine_anon_peak_bytes: anon.engine_peak_bytes,
       backend_anon_peak_bytes: anon.backend_peak_bytes,
-      samples_count: e.ingest_counts?.series?.length ?? 0,
+      samples_count: series.length,
+      first_sample_elapsed_s: pts.length > 0 ? pts[0].t : null,
+      first_sample_docs: pts.length > 0 ? pts[0].c : null,
+      peak_sample_docs: pts.length > 0 ? pts[pts.length - 1].c : null,
     };
     slots.push(rec);
-    if (e.engine === 'surch-w1' || e.slot === 'm-build-w1') byWriterKey.w1 = rec;
-    else if (e.engine === 'surch-w8' || e.slot === 'm-build-w8') byWriterKey.w8 = rec;
-    else if (e.engine === 'surch-w30' || e.slot === 'm-build-w30') byWriterKey.w30 = rec;
+    if (e.engine === 'surch-w1' || e.slot === 'm-build-w1') {
+      byWriterKey.w1 = rec;
+      seriesByWriterKey.w1 = { series, pts };
+    } else if (e.engine === 'surch-w8' || e.slot === 'm-build-w8') {
+      byWriterKey.w8 = rec;
+      seriesByWriterKey.w8 = { series, pts };
+    } else if (e.engine === 'surch-w30' || e.slot === 'm-build-w30') {
+      byWriterKey.w30 = rec;
+      seriesByWriterKey.w30 = { series, pts };
+    }
   }
 
   const ratio = (num, den) => {
@@ -1124,23 +1174,56 @@ function buildWriteScalingSummary(byEngine) {
     }
     return Math.round((num / den) * 100) / 100;
   };
-  const r1 = byWriterKey.w1?.band_0_5m_docs_per_s ?? null;
-  const r8 = byWriterKey.w8?.band_0_5m_docs_per_s ?? null;
-  const r30 = byWriterKey.w30?.band_0_5m_docs_per_s ?? null;
-  const ratios = (byWriterKey.w1 || byWriterKey.w8 || byWriterKey.w30) ? {
-    band: '0-5M',
-    w1_docs_per_s: r1,
-    w8_docs_per_s: r8,
-    w30_docs_per_s: r30,
-    ratio_8w_1w: ratio(r8, r1),
-    ratio_30w_1w: ratio(r30, r1),
-    ratio_30w_8w: ratio(r30, r8),
-    any_partial: Boolean(
-      byWriterKey.w1?.band_0_5m_partial
-      || byWriterKey.w8?.band_0_5m_partial
-      || byWriterKey.w30?.band_0_5m_partial,
-    ),
-  } : null;
+
+  let ratios = null;
+  if (byWriterKey.w1 || byWriterKey.w8 || byWriterKey.w30) {
+    // Compare all present writer slots on ONE identical observed doc band
+    // (earliest shared band starting at max(first_sample_docs) up to min(bandHi, min(peak_sample_docs))).
+    const active = ['w1', 'w8', 'w30']
+      .filter((k) => byWriterKey[k])
+      .map((k) => ({ key: k, ...seriesByWriterKey[k] }))
+      .filter((a) => a.pts.length >= 2 && a.pts[a.pts.length - 1].c > a.pts[0].c && a.pts[a.pts.length - 1].t > a.pts[0].t);
+
+    let commonLo = null;
+    let commonHi = null;
+    let bandLabel = null;
+    let anyPartial = false;
+    if (active.length > 0) {
+      const maxFirst = Math.max(...active.map((a) => a.pts[0].c));
+      const minPeak = Math.min(...active.map((a) => a.pts[a.pts.length - 1].c));
+      if (minPeak > maxFirst) {
+        const nomLo = Math.floor(maxFirst / bandSize) * bandSize;
+        const nomHi = nomLo + bandSize;
+        commonLo = maxFirst;
+        commonHi = Math.min(nomHi, minPeak);
+        bandLabel = formatBandDocsLabel(commonLo, commonHi);
+        anyPartial = commonLo > nomLo || commonHi < nomHi;
+      }
+    }
+
+    const r1 = commonLo !== null && seriesByWriterKey.w1
+      ? computeRateOverDocRange(seriesByWriterKey.w1.series, commonLo, commonHi)
+      : null;
+    const r8 = commonLo !== null && seriesByWriterKey.w8
+      ? computeRateOverDocRange(seriesByWriterKey.w8.series, commonLo, commonHi)
+      : null;
+    const r30 = commonLo !== null && seriesByWriterKey.w30
+      ? computeRateOverDocRange(seriesByWriterKey.w30.series, commonLo, commonHi)
+      : null;
+
+    ratios = {
+      band: bandLabel,
+      start_docs: commonLo,
+      end_docs: commonHi,
+      w1_docs_per_s: r1,
+      w8_docs_per_s: r8,
+      w30_docs_per_s: r30,
+      ratio_8w_1w: ratio(r8, r1),
+      ratio_30w_1w: ratio(r30, r1),
+      ratio_30w_8w: ratio(r30, r8),
+      any_partial: anyPartial,
+    };
+  }
 
   return { slots, ratios };
 }
@@ -1189,6 +1272,12 @@ function sanitizeIndexingEntry(raw) {
     cores_summary: sanitizeCoresSummary(raw.cores_summary),
     anon_summary: sanitizeAnonSummary(raw.anon_summary),
     timed_out: pickBool(raw.timed_out),
+    cap_elapsed_s: pickNum(raw.cap_elapsed_s),
+    docs_at_cap: pickNum(raw.docs_at_cap),
+    docs_after_stop: pickNum(raw.docs_after_stop),
+    stop_elapsed_s: pickNum(raw.stop_elapsed_s),
+    stop_wall_s: pickNum(raw.stop_wall_s),
+    stop_method: pickStr(raw.stop_method),
     fits_10gi_pod: pickBool(raw.fits_10gi_pod),
     fits_10gi_pod_scope: pickStr(raw.fits_10gi_pod_scope),
     index_disk_bytes: pickNum(raw.index_disk_bytes),
@@ -1749,7 +1838,7 @@ export function renderMarkdown(summary) {
         lines.push(`| docs/s mean | ${s.docs_per_s_mean ?? '-'} |`);
         if (s.bands.length > 0) {
           for (const b of s.bands) {
-            const pNote = b.partial ? ` (partial to ${b.end_docs})` : '';
+            const pNote = b.partial ? ` (partial ${b.start_docs}..${b.end_docs})` : '';
             lines.push(`| docs/s (${b.label}) | ${b.docs_per_s ?? '-'}${pNote} |`);
           }
         } else {
@@ -1766,8 +1855,9 @@ export function renderMarkdown(summary) {
       }
       if (ws.ratios) {
         const r = ws.ratios;
-        const pNote = r.any_partial ? ' (note: partial 0-5M band)' : '';
-        lines.push(`#### Scaling ratio (${r.band} band — before densify trouble)${pNote}`);
+        const bandText = r.band ? `${r.band} band — before densify trouble` : 'no common doc band';
+        const pNote = r.band && r.any_partial ? ` (note: shared observed sub-band ${r.start_docs}..${r.end_docs})` : '';
+        lines.push(`#### Scaling ratio (${bandText})${pNote}`);
         lines.push('');
         lines.push('| Comparison | Numerator docs/s | Denominator docs/s | Ratio |');
         lines.push('|------------|------------------|--------------------|-------|');

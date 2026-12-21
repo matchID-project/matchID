@@ -288,12 +288,12 @@ m_build_slot_configs_json() {
   : > "$ndjson"
   for s in ${M_BUILD_SLOTS_LIST:-}; do
     IFS='|' read -r es_t rec_t rec_q lbl to_s < <(m_build_slot_dataprep_config "$s")
-    jq -nc --arg slot "$s" --argjson es_t "$es_t" --argjson rec_t "$rec_t" --argjson rec_q "$rec_q" \
+    jq -nc --arg slot "$s" --arg es_t "$es_t" --arg rec_t "$rec_t" --arg rec_q "$rec_q" \
       --arg lbl "$lbl" --arg to_s "$to_s" \
       '{key:$slot, value:{
-          esThreads:$es_t,
-          recipeThreads:$rec_t,
-          recipeQueue:$rec_q,
+          esThreads:(if $es_t == "" then null else ($es_t | tonumber) end),
+          recipeThreads:(if $rec_t == "" then null else ($rec_t | tonumber) end),
+          recipeQueue:(if $rec_q == "" then null else ($rec_q | tonumber) end),
           label:(if $lbl == "" then null else $lbl end),
           timeoutS:(if $to_s == "" then null else ($to_s | tonumber) end)
         }}' >> "$ndjson"

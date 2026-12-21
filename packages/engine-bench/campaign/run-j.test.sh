@@ -1736,6 +1736,7 @@ if (
   set -Eeuo pipefail
   eval "$(awk '
     /^m_read_cgroup_anon_bytes\(\) \{/,/^\}/
+    /^m_dataprep_stop_container\(\) \{/,/^\}/
     /^m_dataprep_build_series_json\(\) \{/,/^\}/
     /^m_dataprep_eval_bulk_verdict\(\) \{/,/^\}/
     /^m_engine_snap_subdir\(\) \{/,/^\}/
@@ -1791,8 +1792,73 @@ EOF
   printf 'anon 123456789\nfile 987654321\n' > "$W/cg-fake/memory.stat"
   g_cgroup() { printf '%s\n' "$W/cg-fake"; }
   [ "$(m_read_cgroup_anon_bytes fake)" = "123456789" ]
+
+  # 6) MEDIUM 3: nearest-sample docs_per_s alignment for CPU-only intermediate buckets (e.g. 30s vs 60s)
+  cf_a="$W/m3-align-c.ndjson"; bf_a="$W/m3-align-b.ndjson"
+  cat > "$cf_a" <<'EOF'
+{"ts":"2026-12-22T00:01:00Z","elapsed_s":60.0,"http_code":200,"count":600000,"dur_ms":12,"error_type":null,"during_ingest":true}
+{"ts":"2026-12-22T00:02:00Z","elapsed_s":120.0,"http_code":200,"count":1500000,"dur_ms":18,"error_type":null,"during_ingest":true}
+{"ts":"2026-12-22T00:05:00Z","elapsed_s":300.0,"http_code":200,"count":3300000,"dur_ms":20,"error_type":null,"during_ingest":true}
+EOF
+  cat > "$bf_a" <<'EOF'
+{"ts":"2026-12-22T00:00:30Z","minute":1,"elapsed_s":30.0,"delta_s":30.0,"engine_cpu_s":30.0,"engine_cpu_cores":1.0,"engine_cpu_pct":100.0,"backend_cpu_s":60.0,"backend_cpu_cores":2.0,"backend_cpu_pct":200.0,"engine_mem_bytes":1000,"backend_mem_bytes":2000,"engine_anon_bytes":1000,"backend_anon_bytes":2000,"count":null,"count_http_code":null,"count_dur_ms":null}
+{"ts":"2026-12-22T00:01:30Z","minute":2,"elapsed_s":90.0,"delta_s":30.0,"engine_cpu_s":60.0,"engine_cpu_cores":2.0,"engine_cpu_pct":200.0,"backend_cpu_s":90.0,"backend_cpu_cores":3.0,"backend_cpu_pct":300.0,"engine_mem_bytes":1000,"backend_mem_bytes":2000,"engine_anon_bytes":1000,"backend_anon_bytes":2000,"count":null,"count_http_code":null,"count_dur_ms":null}
+{"ts":"2026-12-22T00:03:30Z","minute":3,"elapsed_s":210.0,"delta_s":30.0,"engine_cpu_s":60.0,"engine_cpu_cores":2.0,"engine_cpu_pct":200.0,"backend_cpu_s":90.0,"backend_cpu_cores":3.0,"backend_cpu_pct":300.0,"engine_mem_bytes":1000,"backend_mem_bytes":2000,"engine_anon_bytes":1000,"backend_anon_bytes":2000,"count":null,"count_http_code":null,"count_dur_ms":null}
+EOF
+  res_a=$(m_dataprep_build_series_json 60 "$cf_a" "$bf_a")
+  jq -e '
+    (.cpu_per_min[0].docs_per_s == 10000)
+    and (.cpu_per_min[1].docs_per_s == 15000)
+    and (.cpu_per_min[2].docs_per_s == null)
+  ' <<< "$res_a" >/dev/null
+
+  # 7) HIGH 1: m_dataprep_stop_container calls /stop API, docker stop, and escalates to docker kill if still running
+  fake_bin="$W/fake-bin"
+  mkdir -p "$fake_bin"
+  stop_log="$W/stop-calls.log"
+  stop_state="$W/stop-state"
+  cat > "$fake_bin/docker" <<EOF
+#!/usr/bin/env bash
+sub=\${1:-}
+shift || true
+printf 'docker %s %s\n' "\$sub" "\$*" >> "$stop_log"
+case "\$sub" in
+  inspect)
+    if [ "\$(cat "$stop_state")" = "running" ]; then echo true; else echo false; fi ;;
+  exec)
+    echo "200" ;;
+  stop)
+    if [ "\${FAKE_STOP_STUCK:-0}" != 1 ]; then echo "stopped" > "$stop_state"; fi
+    exit 0 ;;
+  kill)
+    if [ "\${FAKE_KILL_STUCK:-0}" != 1 ]; then echo "stopped" > "$stop_state"; fi
+    exit 0 ;;
+esac
+EOF
+  chmod +x "$fake_bin/docker"
+
+  : > "$stop_log"; echo "running" > "$stop_state"
+  r1=$(PATH="$fake_bin:$PATH" m_dataprep_stop_container fake-be 8080 deces 10)
+  [ "$r1" = "api=200;docker_stop" ]
+  grep -q '/recipes/deces/stop' "$stop_log"
+  grep -q '^docker stop --time 10 fake-be$' "$stop_log"
+
+  : > "$stop_log"; echo "running" > "$stop_state"
+  r2=$(PATH="$fake_bin:$PATH" FAKE_STOP_STUCK=1 m_dataprep_stop_container fake-be 8080 deces 10)
+  [ "$r2" = "api=200;docker_kill" ]
+  grep -q '^docker kill fake-be$' "$stop_log"
+
+  : > "$stop_log"; echo "running" > "$stop_state"
+  r3=$(PATH="$fake_bin:$PATH" FAKE_STOP_STUCK=1 FAKE_KILL_STUCK=1 m_dataprep_stop_container fake-be 8080 deces 10)
+  [ "$r3" = "api=200;still_running" ]
+
+  # Static guard: m_dataprep_run records cap + post-stop counts and stops backend before final count / snapshot
+  grep -q 'docs_at_cap' "$B/run-j.sh"
+  grep -q 'docs_after_stop' "$B/run-j.sh"
+  grep -q 'm_dataprep_stop_container' "$B/run-j.sh"
+  grep -q 'refusing to refresh or snapshot' "$B/run-j.sh"
 ) > "$W/m5mm3.log" 2>&1; then
-  ok "M5mm3: full _count series, aligned CPU/anon buckets, cores p50/p95/max (stub filtered), \$engine_cpu_s fix, timeout verdict, surch-w* subdirs"
+  ok "M5mm3: full _count series, aligned CPU/anon buckets, cores p50/p95/max (stub filtered), \$engine_cpu_s fix, timeout stop/cap+post-stop counts, nearest alignment, surch-w* subdirs"
 else
   fail "M5mm3: M3 series/scaling check failed ($(cat "$W/m5mm3.log" 2>/dev/null || true))"
 fi
