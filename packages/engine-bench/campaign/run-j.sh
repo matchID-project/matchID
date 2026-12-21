@@ -111,6 +111,10 @@ M_DATAPREP_PROJECTS_DIR=${M_DATAPREP_PROJECTS_DIR:-}
 M_DATAPREP_UPLOAD_DIR=${M_DATAPREP_UPLOAD_DIR:-}
 M_DATAPREP_PORT=${M_DATAPREP_PORT:-8081}
 M_DATAPREP_TIMEOUT_S=${M_DATAPREP_TIMEOUT_S:-2520}
+M_DATAPREP_COUNT_START_S=${M_DATAPREP_COUNT_START_S:-60}
+M_DATAPREP_COUNT_INTERVAL_S=${M_DATAPREP_COUNT_INTERVAL_S:-60}
+M_DATAPREP_CPU_INTERVAL_S=${M_DATAPREP_CPU_INTERVAL_S:-60}
+M_REQUIRE_PEAK_RSS=${M_REQUIRE_PEAK_RSS:-0}
 M_SALT_FILE=
 M_ABORT_WATCH_PID=
 M_TMP_ROOT=
@@ -1160,15 +1164,31 @@ m_read_cgroup_cpu_usec() {
   fi
 }
 
-m_index_disk_bytes() {
-  local name=$1 kind=$2 vol=${3:-} path bytes
+m_index_disk_stats() {
+  local name=$1 kind=$2 vol=${3:-} path raw="" bytes=null files=null unique=null
   if [ "$kind" = es ]; then path=/usr/share/elasticsearch/data; else path=/data; fi
-  bytes=$(docker exec "$name" du -sb "$path" 2>/dev/null | awk '{print $1}' || echo "")
-  if ! [[ "$bytes" =~ ^[0-9]+$ ]] && [ -n "$vol" ] && docker image inspect "${CHOWN_IMAGE:-alpine:3}" >/dev/null 2>&1; then
-    bytes=$(docker run --rm --pull=never -v "$vol:/data:ro" "${CHOWN_IMAGE:-alpine:3}" \
-      sh -c 'find /data -type f -exec stat -c "%i %s" {} + 2>/dev/null | awk "!seen[\$1]++ {s+=\$2} END{print s+0}"' 2>/dev/null || echo "")
+  raw=$(docker exec "$name" sh -c 'b=$(du -sb "$1" 2>/dev/null | awk "{print \$1}"); f=$(find "$1" -type f 2>/dev/null | wc -l | tr -d " "); u=$(find "$1" -type f -exec stat -c "%i" {} + 2>/dev/null | sort -u | wc -l | tr -d " "); printf "%s %s %s\n" "${b:-}" "${f:-}" "${u:-}"' _ "$path" 2>/dev/null || echo "")
+  if [ -n "$raw" ]; then
+    read -r bytes files unique <<< "$raw"
   fi
-  [[ "$bytes" =~ ^[0-9]+$ ]] && printf '%s\n' "$bytes" || printf 'null\n'
+  if { ! [[ "$bytes" =~ ^[0-9]+$ ]] || ! [[ "$files" =~ ^[0-9]+$ ]]; } && [ -n "$vol" ] && docker image inspect "${CHOWN_IMAGE:-alpine:3}" >/dev/null 2>&1; then
+    raw=$(docker run --rm --pull=never -v "$vol:/data:ro" "${CHOWN_IMAGE:-alpine:3}" \
+      sh -c 'b=$(du -sb /data 2>/dev/null | awk "{print \$1}"); f=$(find /data -type f 2>/dev/null | wc -l | tr -d " "); st=$(find /data -type f -exec stat -c "%i %s" {} + 2>/dev/null | awk "!seen[\$1]++ {s+=\$2; u++} END{print s+0, u+0}"); read -r sb su <<< "$st"; case "$b" in ""|*[!0-9]*) b="$sb" ;; esac; printf "%s %s %s\n" "$b" "$f" "$su"' 2>/dev/null || echo "")
+    if [ -n "$raw" ]; then
+      read -r bytes files unique <<< "$raw"
+    fi
+  fi
+  [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=null
+  [[ "$files" =~ ^[0-9]+$ ]] || files=null
+  [[ "$unique" =~ ^[0-9]+$ ]] || unique=null
+  jq -nc --argjson bytes "$bytes" --argjson files "$files" --argjson unique "$unique" \
+    '{disk_bytes:$bytes, disk_file_count:$files, disk_unique_inodes:$unique}'
+}
+
+m_index_disk_bytes() {
+  local stats
+  stats=$(m_index_disk_stats "$@")
+  jq -r '.disk_bytes // "null"' <<< "$stats" 2>/dev/null || printf 'null\n'
 }
 
 m_engine_snap_subdir() {
@@ -1406,6 +1426,67 @@ m_surch_strip_memory_limit_env() {
     SURCH_MANIFEST_ENV+=("$kv")
   done
   SURCH_MANIFEST_ENV+=(SURCH_SEARCH_QUEUE_CAPACITY=1000 SURCH_SEARCH_QUEUE_BYTES=104857600)
+}
+
+m_surch_ensure_dataprep_rust_log() {
+  # Force RUST_LOG=warn,surch_api=info on surch builders in dataprep mode so
+  # container logs remain compact and informative without debug doc noise.
+  local -a inherited=("${SURCH_MANIFEST_ENV[@]}")
+  local kv
+  SURCH_MANIFEST_ENV=()
+  for kv in "${inherited[@]}"; do
+    case "${kv%%=*}" in
+      RUST_LOG) continue ;;
+    esac
+    SURCH_MANIFEST_ENV+=("$kv")
+  done
+  SURCH_MANIFEST_ENV+=("RUST_LOG=warn,surch_api=info")
+}
+
+m_capture_surch_logs() {
+  local name=$1 label=$2 out_json=$3
+  local sanitizer="$J_DIR/surch-log-sanitize.mjs"
+  if [ ! -s "$sanitizer" ]; then
+    log "WARNING build-$label: surch-log-sanitize.mjs missing at $sanitizer; writing empty surch-logs summary"
+    jq -nc --arg engine "$label" \
+      '{schema:"campaign-v1/surch-logs", engine:$engine, rust_log:"warn,surch_api=info", value_free:true, total_lines:0, unique_patterns:0, top_lines:[], last_200_lines:[], error:"sanitizer_missing"}' \
+      > "$out_json"
+    return 0
+  fi
+  if docker logs "$name" 2>&1 | node "$sanitizer" --engine="$label" --rust-log="warn,surch_api=info" --top=50 --tail=200 --out="$out_json"; then
+    local total uniq
+    total=$(jq -r '.total_lines // 0' "$out_json" 2>/dev/null || echo 0)
+    uniq=$(jq -r '.unique_patterns // 0' "$out_json" 2>/dev/null || echo 0)
+    log "build-$label: captured value-free surch logs ($total lines, $uniq unique patterns) -> $(basename "$out_json")"
+  else
+    log "WARNING build-$label: failed to capture/sanitize surch logs for $name"
+    jq -nc --arg engine "$label" \
+      '{schema:"campaign-v1/surch-logs", engine:$engine, rust_log:"warn,surch_api=info", value_free:true, total_lines:0, unique_patterns:0, top_lines:[], last_200_lines:[], error:"capture_failed"}' \
+      > "$out_json"
+  fi
+}
+
+m_dataprep_count_probe() {
+  local url=$1 index=$2 elapsed_s=$3 during_ingest=$4
+  local ts resp code body count=null err_type=null
+  ts=$(date -u +%FT%TZ)
+  resp=$(timeout 30 curl -sS --noproxy '*' -w '\n%{http_code}' "$url/$index/_count" 2>/dev/null || printf '\nerr\n')
+  code=$(printf '%s\n' "$resp" | tail -n 1)
+  body=$(printf '%s\n' "$resp" | sed '$d')
+  if [ -n "$body" ]; then
+    count=$(jq -c '.count // null' <<< "$body" 2>/dev/null || echo null)
+    err_type=$(jq -c '.error.type // null' <<< "$body" 2>/dev/null || echo null)
+    [[ "$count" =~ ^[0-9]+$ ]] || count=null
+  fi
+  [[ "$code" =~ ^[0-9]{3}$ ]] || code=0
+  jq -nc --arg ts "$ts" --argjson elapsed_s "$elapsed_s" --argjson http_code "$code" \
+    --argjson count "$count" --argjson error_type "$err_type" --argjson during_ingest "$during_ingest" \
+    '{ts:$ts, elapsed_s:$elapsed_s, http_code:$http_code, count:$count, error_type:$error_type, during_ingest:$during_ingest}'
+}
+
+m_sample_docker_stats_pair() {
+  local eng=$1 be=$2
+  docker stats --no-stream --format '{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}' "$eng" "$be" 2>/dev/null || true
 }
 
 m_verify_value_free_ndjson() {
@@ -1780,7 +1861,15 @@ m_dataprep_run() {
   local recipe_index_settings_sha256=null
   local be_cpu0=null be_cpu1=null be_cpu_s=null eng_cpu0=null eng_cpu1=null eng_cpu_s=null
   local total_cpu_s=null be_cg_json='{}' be_mem_sample=null be_docker_mem_peak_bytes=null
+  local eng_mem_sample=null eng_docker_mem_peak_bytes=null
+  local count_start_s=${M_DATAPREP_COUNT_START_S:-60}
+  local count_interval_s=${M_DATAPREP_COUNT_INTERVAL_S:-60}
+  local cpu_interval_s=${M_DATAPREP_CPU_INTERVAL_S:-60}
+  local count_sample_1=null count_sample_2=null count_1_elapsed_s=-1
+  local cpu_buckets_file="$RUN/.cpu-per-min-$label.ndjson"
+  local prev_cpu_ms=0 prev_eng_cpu=null prev_be_cpu=null cpu_minute=0 cpu_source=unavailable
   local -a extra_mounts=()
+  : > "$cpu_buckets_file"
 
   projects_dir=$(m_dataprep_resolve_projects_dir) \
     || die "dataprep project '$M_EFF_DP_PROJECT_NAME' not found (set M_DATAPREP_PROJECTS_DIR or ship in bundle)"
@@ -1880,25 +1969,115 @@ YAML
   # Capture wall clock and both containers' CPU over the exact same [trigger, poll_end] window.
   eng_cpu0=$(m_read_cgroup_cpu_usec "$target_host")
   be_cpu0=$(m_read_cgroup_cpu_usec "$be_name")
+  prev_eng_cpu=$eng_cpu0
+  prev_be_cpu=$be_cpu0
+  if [[ "$eng_cpu0" =~ ^[0-9]+$ ]] && [[ "$be_cpu0" =~ ^[0-9]+$ ]]; then
+    cpu_source=cgroup
+  else
+    cpu_source=docker_stats_fallback
+  fi
   start_ms=$(now_ms)
+  prev_cpu_ms=$start_ms
   trigger_code=$(docker exec "$be_name" curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' \
     -XPUT "http://localhost:$M_DATAPREP_PORT/matchID/api/v0/recipes/$M_EFF_DP_RECIPE/run" || echo curl_err)
   if [[ ! "$trigger_code" =~ ^2[0-9][0-9]$ ]]; then
     log "ERROR dataprep($label) trigger HTTP $trigger_code"
     docker logs --tail=100 "$be_name" >&2 2>&1 || true
     docker rm -f "$be_name" >/dev/null 2>&1 || true
-    rm -f -- "$env_file"
+    rm -f -- "$env_file" "$cpu_buckets_file"
     rm -rf -- "$staged_projects_dir" "$staged_upload_dir"
     die "dataprep($label): recipe PUT /run failed (HTTP $trigger_code)"
   fi
 
-  while [ "$waited" -lt "$M_EFF_DP_TIMEOUT_S" ]; do
-    be_mem_sample=$(m_sample_docker_mem_bytes "$be_name")
-    if [[ "$be_mem_sample" =~ ^[0-9]+$ ]]; then
-      if [ "$be_docker_mem_peak_bytes" = null ] || [ "$be_mem_sample" -gt "$be_docker_mem_peak_bytes" ]; then
-        be_docker_mem_peak_bytes=$be_mem_sample
-      fi
+  local _record_cpu_bucket
+  _record_cpu_bucket() {
+    local now_t=$1 eng_now=$2 be_now=$3 eng_pct_fb=${4:-null} be_pct_fb=${5:-null}
+    local eng_mem_b=${6:-null} be_mem_b=${7:-null}
+    local delta_ms=$(( now_t - prev_cpu_ms ))
+    [ "$delta_ms" -le 0 ] && return 0
+    local elapsed_s_b delta_s_b d_eng_s=null d_be_s=null eng_cores=null be_cores=null eng_pct=null be_pct=null
+    elapsed_s_b=$(awk -v ms="$(( now_t - start_ms ))" 'BEGIN{printf "%.3f", ms / 1000}')
+    delta_s_b=$(awk -v ms="$delta_ms" 'BEGIN{printf "%.3f", ms / 1000}')
+    if [[ "$prev_eng_cpu" =~ ^[0-9]+$ ]] && [[ "$eng_now" =~ ^[0-9]+$ ]] && [ "$eng_now" -ge "$prev_eng_cpu" ]; then
+      d_eng_s=$(awk -v d="$(( eng_now - prev_eng_cpu ))" 'BEGIN{printf "%.4f", d / 1000000}')
+      eng_cores=$(awk -v c="$d_eng_s" -v w="$delta_s_b" 'BEGIN{if(w>0) printf "%.3f", c / w; else print "null"}')
+      eng_pct=$(awk -v c="$d_eng_s" -v w="$delta_s_b" 'BEGIN{if(w>0) printf "%.2f", (c / w) * 100; else print "null"}')
+    elif [[ "$eng_pct_fb" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      eng_pct=$eng_pct_fb
+      eng_cores=$(awk -v p="$eng_pct_fb" 'BEGIN{printf "%.3f", p / 100}')
     fi
+    if [[ "$prev_be_cpu" =~ ^[0-9]+$ ]] && [[ "$be_now" =~ ^[0-9]+$ ]] && [ "$be_now" -ge "$prev_be_cpu" ]; then
+      d_be_s=$(awk -v d="$(( be_now - prev_be_cpu ))" 'BEGIN{printf "%.4f", d / 1000000}')
+      be_cores=$(awk -v c="$d_be_s" -v w="$delta_s_b" 'BEGIN{if(w>0) printf "%.3f", c / w; else print "null"}')
+      be_pct=$(awk -v c="$d_be_s" -v w="$delta_s_b" 'BEGIN{if(w>0) printf "%.2f", (c / w) * 100; else print "null"}')
+    elif [[ "$be_pct_fb" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      be_pct=$be_pct_fb
+      be_cores=$(awk -v p="$be_pct_fb" 'BEGIN{printf "%.3f", p / 100}')
+    fi
+    cpu_minute=$(( cpu_minute + 1 ))
+    jq -nc --arg ts "$(date -u +%FT%TZ)" --argjson minute "$cpu_minute" \
+      --argjson elapsed_s "$elapsed_s_b" --argjson delta_s "$delta_s_b" \
+      --argjson engine_cpu_s "$d_eng_s" --argjson engine_cpu_cores "$eng_cores" --argjson engine_cpu_pct "$eng_pct" \
+      --argjson backend_cpu_s "$d_be_s" --argjson backend_cpu_cores "$be_cores" --argjson backend_cpu_pct "$be_pct" \
+      --argjson engine_mem_bytes "$eng_mem_b" --argjson backend_mem_bytes "$be_mem_b" \
+      '{ts:$ts, minute:$minute, elapsed_s:$elapsed_s, delta_s:$delta_s,
+        engine_cpu_s:$engine_cpu_s, engine_cpu_cores:$engine_cpu_cores, engine_cpu_pct:$engine_cpu_pct,
+        backend_cpu_s:$backend_cpu_s, backend_cpu_cores:$backend_cpu_cores, backend_cpu_pct:$backend_cpu_pct,
+        engine_mem_bytes:$engine_mem_bytes, backend_mem_bytes:$backend_mem_bytes}' >> "$cpu_buckets_file"
+    prev_cpu_ms=$now_t
+    prev_eng_cpu=$eng_now
+    prev_be_cpu=$be_now
+  }
+
+  local stats_raw s_name s_cpup s_memu s_pct_num s_mem_num
+  local last_eng_pct_fb=null last_be_pct_fb=null
+  local cur_ms cur_elapsed_s
+  while [ "$waited" -lt "$M_EFF_DP_TIMEOUT_S" ]; do
+    eng_mem_sample=null
+    be_mem_sample=null
+    stats_raw=$(m_sample_docker_stats_pair "$target_host" "$be_name")
+    while IFS=$'\t' read -r s_name s_cpup s_memu; do
+      [ -n "$s_name" ] || continue
+      s_pct_num=${s_cpup%%%}
+      [[ "$s_pct_num" =~ ^[0-9]+(\.[0-9]+)?$ ]] || s_pct_num=null
+      s_mem_num=$(m_parse_mem_bytes "$s_memu")
+      if [ "$s_name" = "$target_host" ]; then
+        last_eng_pct_fb=$s_pct_num
+        eng_mem_sample=$s_mem_num
+        if [[ "$eng_mem_sample" =~ ^[0-9]+$ ]]; then
+          if [ "$eng_docker_mem_peak_bytes" = null ] || [ "$eng_mem_sample" -gt "$eng_docker_mem_peak_bytes" ]; then
+            eng_docker_mem_peak_bytes=$eng_mem_sample
+          fi
+        fi
+      elif [ "$s_name" = "$be_name" ]; then
+        last_be_pct_fb=$s_pct_num
+        be_mem_sample=$s_mem_num
+        if [[ "$be_mem_sample" =~ ^[0-9]+$ ]]; then
+          if [ "$be_docker_mem_peak_bytes" = null ] || [ "$be_mem_sample" -gt "$be_docker_mem_peak_bytes" ]; then
+            be_docker_mem_peak_bytes=$be_mem_sample
+          fi
+        fi
+      fi
+    done <<< "$stats_raw"
+
+    cur_ms=$(now_ms)
+    cur_elapsed_s=$(( (cur_ms - start_ms) / 1000 ))
+    # Two _count probes spaced by count_interval_s during ingest.
+    if [ "$count_sample_1" = null ] && [ "$cur_elapsed_s" -ge "$count_start_s" ]; then
+      count_sample_1=$(m_dataprep_count_probe "$target_url" "$INDEX" "$(awk -v ms="$(( cur_ms - start_ms ))" 'BEGIN{printf "%.3f", ms/1000}')" true)
+      count_1_elapsed_s=$cur_elapsed_s
+      log "dataprep($label): ingest _count #1 at ${cur_elapsed_s}s: $count_sample_1"
+    elif [ "$count_sample_1" != null ] && [ "$count_sample_2" = null ] && [ "$(( cur_elapsed_s - count_1_elapsed_s ))" -ge "$count_interval_s" ]; then
+      count_sample_2=$(m_dataprep_count_probe "$target_url" "$INDEX" "$(awk -v ms="$(( cur_ms - start_ms ))" 'BEGIN{printf "%.3f", ms/1000}')" true)
+      log "dataprep($label): ingest _count #2 at ${cur_elapsed_s}s: $count_sample_2"
+    fi
+
+    # Per-minute CPU buckets for both engine and dataprep-backend.
+    if [ "$(( (cur_ms - prev_cpu_ms) / 1000 ))" -ge "$cpu_interval_s" ]; then
+      _record_cpu_bucket "$cur_ms" "$(m_read_cgroup_cpu_usec "$target_host")" "$(m_read_cgroup_cpu_usec "$be_name")" \
+        "$last_eng_pct_fb" "$last_be_pct_fb" "$eng_mem_sample" "$be_mem_sample"
+    fi
+
     log_file=$(find "$be_log_dir" -maxdepth 2 -type f -iname "*${M_EFF_DP_RECIPE}*" 2>/dev/null | sort | tail -n 1 || true)
     if [ -n "$log_file" ] && grep -q 'end of all' "$log_file" 2>/dev/null; then
       break
@@ -1911,16 +2090,56 @@ YAML
     waited=$(( waited + poll_s ))
   done
 
-  elapsed_ms=$(( $(now_ms) - start_ms ))
+  local end_ms
+  end_ms=$(now_ms)
+  elapsed_ms=$(( end_ms - start_ms ))
   eng_cpu1=$(m_read_cgroup_cpu_usec "$target_host")
   be_cpu1=$(m_read_cgroup_cpu_usec "$be_name")
   be_cg_json=$(j_read_cgroup_mem "$be_name")
-  be_mem_sample=$(m_sample_docker_mem_bytes "$be_name")
-  if [[ "$be_mem_sample" =~ ^[0-9]+$ ]]; then
-    if [ "$be_docker_mem_peak_bytes" = null ] || [ "$be_mem_sample" -gt "$be_docker_mem_peak_bytes" ]; then
-      be_docker_mem_peak_bytes=$be_mem_sample
+  stats_raw=$(m_sample_docker_stats_pair "$target_host" "$be_name")
+  while IFS=$'\t' read -r s_name s_cpup s_memu; do
+    [ -n "$s_name" ] || continue
+    s_pct_num=${s_cpup%%%}
+    [[ "$s_pct_num" =~ ^[0-9]+(\.[0-9]+)?$ ]] || s_pct_num=null
+    s_mem_num=$(m_parse_mem_bytes "$s_memu")
+    if [ "$s_name" = "$target_host" ]; then
+      last_eng_pct_fb=$s_pct_num
+      eng_mem_sample=$s_mem_num
+      if [[ "$eng_mem_sample" =~ ^[0-9]+$ ]] && { [ "$eng_docker_mem_peak_bytes" = null ] || [ "$eng_mem_sample" -gt "$eng_docker_mem_peak_bytes" ]; }; then
+        eng_docker_mem_peak_bytes=$eng_mem_sample
+      fi
+    elif [ "$s_name" = "$be_name" ]; then
+      last_be_pct_fb=$s_pct_num
+      be_mem_sample=$s_mem_num
+      if [[ "$be_mem_sample" =~ ^[0-9]+$ ]] && { [ "$be_docker_mem_peak_bytes" = null ] || [ "$be_mem_sample" -gt "$be_docker_mem_peak_bytes" ]; }; then
+        be_docker_mem_peak_bytes=$be_mem_sample
+      fi
     fi
+  done <<< "$stats_raw"
+  _record_cpu_bucket "$end_ms" "$eng_cpu1" "$be_cpu1" "$last_eng_pct_fb" "$last_be_pct_fb" "$eng_mem_sample" "$be_mem_sample"
+
+  # If the run finished faster than the 60s schedule, still record post-poll _count(s) so fields are never silently empty.
+  if [ "$count_sample_1" = null ]; then
+    count_sample_1=$(m_dataprep_count_probe "$target_url" "$INDEX" "$(awk -v ms="$elapsed_ms" 'BEGIN{printf "%.3f", ms/1000}')" false)
   fi
+  if [ "$count_sample_2" = null ]; then
+    count_sample_2=$(m_dataprep_count_probe "$target_url" "$INDEX" "$(awk -v ms="$elapsed_ms" 'BEGIN{printf "%.3f", ms/1000}')" false)
+  fi
+  local ingest_counts_json cpu_per_min_json
+  ingest_counts_json=$(jq -nc --argjson target_s "$count_interval_s" --argjson s1 "$count_sample_1" --argjson s2 "$count_sample_2" '
+    ($s2.elapsed_s - $s1.elapsed_s) as $ds |
+    (if ($s1.count != null and $s2.count != null) then ($s2.count - $s1.count) else null end) as $dd |
+    {
+      interval_target_s: $target_s,
+      sample_1: $s1,
+      sample_2: $s2,
+      delta_s: (if $ds >= 0 then (($ds * 1000 | round) / 1000) else null end),
+      delta_docs: $dd,
+      docs_per_s_interval: (if ($dd != null and $ds > 0) then ((($dd / $ds) * 100 | round) / 100) else null end)
+    }')
+  cpu_per_min_json=$(jq -sc '.' "$cpu_buckets_file" 2>/dev/null || echo '[]')
+  rm -f -- "$cpu_buckets_file"
+
   if [[ "$eng_cpu0" =~ ^[0-9]+$ ]] && [[ "$eng_cpu1" =~ ^[0-9]+$ ]] && [ "$eng_cpu1" -ge "$eng_cpu0" ]; then
     eng_cpu_s=$(awk -v d="$(( eng_cpu1 - eng_cpu0 ))" 'BEGIN{printf "%.4f", d / 1000000}')
   fi
@@ -1947,16 +2166,24 @@ YAML
     --argjson backend_memory_peak_readable "$be_peak_ok" \
     --argjson backend_memory_peak_error "$be_peak_err" \
     --argjson backend_docker_mem_peak_bytes "$be_docker_mem_peak_bytes" \
+    --argjson engine_docker_mem_peak_bytes "$eng_docker_mem_peak_bytes" \
+    --argjson ingest_counts "$ingest_counts_json" \
+    --argjson cpu_per_min "$cpu_per_min_json" \
+    --arg cpu_per_min_source "$cpu_source" \
     --arg recipe_sha "$recipe_index_settings_sha256" \
     '. + {
       sync_wall_s: $sync_wall_s,
-      engine_cpu_s: $engine_cpu_s,
+      engine_cpu_s: $eng_cpu_s,
       backend_cpu_s: $backend_cpu_s,
       total_cpu_s: $total_cpu_s,
       backend_memory_peak_bytes: $backend_memory_peak_bytes,
       backend_memory_peak_readable: $backend_memory_peak_readable,
       backend_memory_peak_error: $backend_memory_peak_error,
       backend_docker_mem_peak_bytes: $backend_docker_mem_peak_bytes,
+      engine_docker_mem_peak_bytes: $engine_docker_mem_peak_bytes,
+      ingest_counts: $ingest_counts,
+      cpu_per_min: $cpu_per_min,
+      cpu_per_min_source: $cpu_per_min_source,
       recipe_index_settings_sha256: (if $recipe_sha == "null" or $recipe_sha == "" then null else $recipe_sha end)
     }' "$out_json" > "$tmp_dp" && mv -f -- "$tmp_dp" "$out_json"
   if [ "$be_peak_ok" != true ]; then
@@ -1967,15 +2194,19 @@ YAML
   docker rm -f "$be_name" >/dev/null 2>&1 || true
   rm -f -- "$env_file"
   rm -rf -- "$be_log_dir" "$staged_projects_dir" "$staged_upload_dir"
-  log "dataprep($label): finished in ${wall_s}s ($(jq -c '{inserted_chunks,inserted_lines,retried_chunks,failed_subchunks,http_429_count,item_errors,ooops_count,connection_timeouts,completed,succeeded,backend_cpu_s,backend_memory_peak_bytes,backend_docker_mem_peak_bytes}' "$out_json"))"
+  log "dataprep($label): finished in ${wall_s}s ($(jq -c '{inserted_chunks,inserted_lines,retried_chunks,failed_subchunks,http_429_count,item_errors,ooops_count,connection_timeouts,completed,succeeded,backend_cpu_s,backend_memory_peak_bytes,backend_docker_mem_peak_bytes,engine_docker_mem_peak_bytes,cpu_per_min_source}' "$out_json"))"
 }
 
 m_build_one_engine() {
   local label=$1 kind=$2 image_override=${3:-}
   local name vol port cpuset snap_subdir snap_name base_path
   local saved_surch_image=$SURCH_IMAGE saved_surch_volume=$SURCH_VOLUME
+  local -a saved_surch_manifest_env=("${SURCH_MANIFEST_ENV[@]+"${SURCH_MANIFEST_ENV[@]}"}")
   local cpu0=null cpu1=null cpu_s=null cpu_s_per_doc=null cpu_s_per_1m_docs=null cg_json disk_bytes=null
+  local disk_stats_json='{}' disk_file_count=null disk_unique_inodes=null
   local engine_cpu_s=null backend_cpu_s=null total_cpu_s=null total_cpu_s_per_doc=null
+  local eng_docker_peak=null ingest_counts_json=null cpu_per_min_json='[]' cpu_per_min_source=null
+  local peak_rss_ok=true peak_rss_failures_json='[]' surch_logs_file=null
   local bulk_file bulk_ok=false docs=null docs_s=null wall_s=null refresh_s=null flush_s=null item_err=null hard_fail=null errs=null
   local http_429_count=null retried_chunks=null failed_subchunks=null inserted_chunks=null inserted_lines=null
   local data_loss_docs=null data_loss_pct=null recipe_log_wall_s=null sync_wall_s=null
@@ -2049,6 +2280,9 @@ m_build_one_engine() {
   else
     prepare_surch_volume "$vol"
     m_surch_strip_memory_limit_env
+    if [ "$M_EFF_BUILD_METHOD" = dataprep ]; then
+      m_surch_ensure_dataprep_rust_log
+    fi
     transition_begin start "$name" "build-$label"
     surch_docker_run "$name" "$vol" "$port" "$cpuset" "$M_EFF_BUILD_MEM" "${build_limits[@]}"
     wait_http "http://127.0.0.1:$port" "$name" 300
@@ -2092,6 +2326,10 @@ m_build_one_engine() {
     be_peak_ok=$(jq -c '.backend_memory_peak_readable // false' "$dp_file" 2>/dev/null || echo false)
     be_peak_err=$(jq -c '.backend_memory_peak_error // null' "$dp_file" 2>/dev/null || echo null)
     be_docker_peak=$(jq -c '.backend_docker_mem_peak_bytes // null' "$dp_file" 2>/dev/null || echo null)
+    eng_docker_peak=$(jq -c '.engine_docker_mem_peak_bytes // null' "$dp_file" 2>/dev/null || echo null)
+    ingest_counts_json=$(jq -c '.ingest_counts // null' "$dp_file" 2>/dev/null || echo null)
+    cpu_per_min_json=$(jq -c '.cpu_per_min // []' "$dp_file" 2>/dev/null || echo '[]')
+    cpu_per_min_source=$(jq -r '.cpu_per_min_source // "unavailable"' "$dp_file" 2>/dev/null || echo unavailable)
 
     # Read actual index settings from the engine (never assume recipe YAML or hardcode values).
     observed_settings_json=$(m_read_index_settings "$engine_url" "$INDEX")
@@ -2180,6 +2418,10 @@ m_build_one_engine() {
       --argjson backend_memory_peak_readable "$be_peak_ok" \
       --argjson backend_memory_peak_error "$be_peak_err" \
       --argjson backend_docker_mem_peak_bytes "$be_docker_peak" \
+      --argjson engine_docker_mem_peak_bytes "$eng_docker_peak" \
+      --argjson ingest_counts "$ingest_counts_json" \
+      --argjson cpu_per_min "$cpu_per_min_json" \
+      --arg cpu_per_min_source "$cpu_per_min_source" \
       --arg recipe_sha "$recipe_index_settings_sha256" \
       '{build_method:$build_method, dataprep_backend_image:$dataprep_backend_image,
         dataprep_connector:$dataprep_connector, dataprep_input_prefix:$dataprep_input_prefix,
@@ -2197,6 +2439,10 @@ m_build_one_engine() {
         backend_memory_peak_readable:$backend_memory_peak_readable,
         backend_memory_peak_error:$backend_memory_peak_error,
         backend_docker_mem_peak_bytes:$backend_docker_mem_peak_bytes,
+        engine_docker_mem_peak_bytes:$engine_docker_mem_peak_bytes,
+        ingest_counts:$ingest_counts,
+        cpu_per_min:$cpu_per_min,
+        cpu_per_min_source:$cpu_per_min_source,
         recipe_index_settings_sha256:(if $recipe_sha == "null" or $recipe_sha == "" then null else $recipe_sha end)}')
   else
     eff_expected=$EXPECT_COUNT
@@ -2250,13 +2496,46 @@ m_build_one_engine() {
   cpu1=$(m_read_cgroup_cpu_usec "$name")
   cg_json=$(j_read_cgroup_mem "$name")
   peak_rss_bytes=$(jq -c '.memory_peak_bytes // null' <<< "$cg_json" 2>/dev/null || echo null)
-  if [ "$(jq -r '.memory_peak_readable // false' <<< "$cg_json" 2>/dev/null || echo false)" != true ]; then
-    log "ERROR build-$label: engine memory.peak unreadable for $name (error=$(jq -r '.memory_peak_error // "unknown"' <<< "$cg_json" 2>/dev/null || echo unknown))"
+  local eng_peak_ok eng_peak_err
+  eng_peak_ok=$(jq -r '.memory_peak_readable // false' <<< "$cg_json" 2>/dev/null || echo false)
+  eng_peak_err=$(jq -r '.memory_peak_error // "unknown"' <<< "$cg_json" 2>/dev/null || echo unknown)
+  local -a peak_failures=()
+  if [ "$eng_peak_ok" != true ]; then
+    peak_rss_ok=false
+    peak_failures+=("engine:$eng_peak_err")
+    log "ERROR build-$label: engine memory.peak unreadable for $name (error=$eng_peak_err, docker_stats_peak_bytes=$eng_docker_peak)"
+  fi
+  if [ "$M_EFF_BUILD_METHOD" = dataprep ]; then
+    if [ "${be_peak_ok:-false}" != true ]; then
+      peak_rss_ok=false
+      peak_failures+=("backend:${be_peak_err:-unknown}")
+      log "ERROR build-$label: dataprep-backend memory.peak unreadable (error=${be_peak_err:-unknown}, docker_stats_peak_bytes=${be_docker_peak:-null})"
+    fi
+  fi
+  if [ "${#peak_failures[@]}" -gt 0 ]; then
+    peak_rss_failures_json=$(printf '%s\n' "${peak_failures[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')
+    if [ "$M_EFF_BUILD_METHOD" = dataprep ]; then
+      log "ERROR build-$label: peak RSS unreadable (${peak_failures[*]}) — failing loudly (J_MARKER=PARTIAL)"
+      J_MARKER=PARTIAL
+      if [ "${M_REQUIRE_PEAK_RSS:-0}" = "1" ]; then
+        SURCH_IMAGE=$saved_surch_image; SURCH_VOLUME=$saved_surch_volume
+        SURCH_MANIFEST_ENV=("${saved_surch_manifest_env[@]+"${saved_surch_manifest_env[@]}"}")
+        die "build-$label: peak RSS unreadable (${peak_failures[*]})"
+      fi
+    fi
   fi
   if [[ "$peak_rss_bytes" =~ ^[0-9]+$ ]]; then
     if [ "$peak_rss_bytes" -le 10737418240 ]; then fits_10gi_pod=true; else fits_10gi_pod=false; fi
   fi
-  disk_bytes=$(m_index_disk_bytes "$name" "$kind" "$vol")
+  disk_stats_json=$(m_index_disk_stats "$name" "$kind" "$vol")
+  disk_bytes=$(jq -r '.disk_bytes // "null"' <<< "$disk_stats_json" 2>/dev/null || echo null)
+  disk_file_count=$(jq -r '.disk_file_count // "null"' <<< "$disk_stats_json" 2>/dev/null || echo null)
+  disk_unique_inodes=$(jq -r '.disk_unique_inodes // "null"' <<< "$disk_stats_json" 2>/dev/null || echo null)
+
+  if [ "$kind" = surch ] && [ "$M_EFF_BUILD_METHOD" = dataprep ]; then
+    surch_logs_file="surch-logs-$label.json"
+    m_capture_surch_logs "$name" "$label" "$OUT/$surch_logs_file"
+  fi
 
   local load_settings_json restored_settings_json=null
   if [ "$M_EFF_BUILD_METHOD" = dataprep ]; then
@@ -2308,7 +2587,13 @@ m_build_one_engine() {
     --argjson cpu_s_per_1m_docs "$cpu_s_per_1m_docs" \
     --argjson engine_cpu_s "$engine_cpu_s" --argjson backend_cpu_s "$backend_cpu_s" \
     --argjson total_cpu_s "$total_cpu_s" --argjson total_cpu_s_per_doc "$total_cpu_s_per_doc" \
-    --argjson disk_bytes "$disk_bytes" --argjson snap_wall_s "$snap_wall_s" \
+    --argjson disk_bytes "$disk_bytes" \
+    --argjson disk_file_count "$disk_file_count" \
+    --argjson disk_unique_inodes "$disk_unique_inodes" \
+    --argjson peak_rss_ok "$peak_rss_ok" \
+    --argjson peak_rss_failures "$peak_rss_failures_json" \
+    --arg surch_logs_file "${surch_logs_file:-}" \
+    --argjson snap_wall_s "$snap_wall_s" \
     --argjson snap_bytes "$snap_bytes" --argjson errs "${errs:-null}" \
     --argjson item_err "${item_err:-null}" --argjson hard_fail "${hard_fail:-null}" \
     --argjson workers "$M_EFF_BUILD_WORKERS" --argjson concurrency "$M_EFF_BUILD_CONCURRENCY" \
@@ -2332,7 +2617,11 @@ m_build_one_engine() {
       cpu_s_per_1m_docs:$cpu_s_per_1m_docs,
       engine_cpu_s:$engine_cpu_s, backend_cpu_s:$backend_cpu_s,
       total_cpu_s:$total_cpu_s, total_cpu_s_per_doc:$total_cpu_s_per_doc,
-      index_disk_bytes:$disk_bytes, snapshot_wall_s:$snap_wall_s, snapshot_bytes:$snap_bytes,
+      index_disk_bytes:$disk_bytes, index_disk_file_count:$disk_file_count,
+      index_disk_unique_inodes:$disk_unique_inodes,
+      peak_rss_ok:$peak_rss_ok, peak_rss_failures:$peak_rss_failures,
+      surch_logs_file:(if $surch_logs_file == "" then null else $surch_logs_file end),
+      snapshot_wall_s:$snap_wall_s, snapshot_bytes:$snap_bytes,
       errors:$errs, item_errors:$item_err, hard_failures:$hard_fail,
       workers:$workers, concurrency:$concurrency, docs_per_request:$docs_per_request,
       max_bytes_per_request:$max_bytes_per_request, loader_mode:$loader_mode,
@@ -2370,6 +2659,7 @@ m_build_one_engine() {
   if [ "$kind" = es ]; then es_cleanup_s3_keystore; fi
   SURCH_IMAGE=$saved_surch_image
   SURCH_VOLUME=$saved_surch_volume
+  SURCH_MANIFEST_ENV=("${saved_surch_manifest_env[@]+"${saved_surch_manifest_env[@]}"}")
 }
 
 m_build_snapshots() {
@@ -3014,9 +3304,18 @@ missing_expected() {
       build)
         case "${M_ENGINE:-all}" in
           es) req+=(indexing-es.json snap-manifest-part.json) ;;
-          surch-candidate|candidate) req+=(indexing-surch-candidate.json snap-manifest-part.json) ;;
-          surch-baseline|baseline) req+=(indexing-surch-baseline.json snap-manifest-part.json) ;;
-          all) req+=(indexing-es.json indexing-surch-candidate.json indexing-surch-baseline.json snap-manifest-part.json) ;;
+          surch-candidate|candidate)
+            req+=(indexing-surch-candidate.json snap-manifest-part.json)
+            [ "${M_BUILD_METHOD:-dataprep}" = dataprep ] && req+=(surch-logs-surch-candidate.json)
+            ;;
+          surch-baseline|baseline)
+            req+=(indexing-surch-baseline.json snap-manifest-part.json)
+            [ "${M_BUILD_METHOD:-dataprep}" = dataprep ] && req+=(surch-logs-surch-baseline.json)
+            ;;
+          all)
+            req+=(indexing-es.json indexing-surch-candidate.json indexing-surch-baseline.json snap-manifest-part.json)
+            [ "${M_BUILD_METHOD:-dataprep}" = dataprep ] && req+=(surch-logs-surch-candidate.json surch-logs-surch-baseline.json)
+            ;;
         esac
         ;;
       serve)

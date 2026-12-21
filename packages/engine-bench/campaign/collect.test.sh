@@ -451,6 +451,26 @@ else
   fail "cas 10b2 : supervise-m.sh cross-prefix part ($(cat "$W/sup0-b2.log" 2>/dev/null || true))"
 fi
 
+# 10b3. supervise-m.sh Stage 0 with --build-slots=m-build-cand,m-build-base (2 surch slots only)
+FS10B3="$W/fake-s3-s0-2surch"
+mkdir -p "$FS10B3/results" "$FS10B3/sync" "$FS10B3/snap/parts" "$W/sup0-b3"
+make_slot_done "$FS10B3" m-build-cand DONE
+make_slot_done "$FS10B3" m-build-base DONE
+jq -nc '{schema:"campaign-v1/snap-manifest-part", prefix:"campaign-v1-mi", slot:"m-build-cand", engine:"surch-candidate", snap_subdir:"m-surch-lotb123", snap_name:"snap-m-surch-lotb123", base_path:"campaign-v1-mi/snap/m-surch-lotb123", image:"img", docs:20, bytes:2, snapshot_wall_s:0.2, ok:true, indexing:{engine:"surch-candidate", docs:20, wall_s:0.2, docs_per_s:100}}' \
+  > "$FS10B3/snap/parts/m-build-cand.json"
+jq -nc '{schema:"campaign-v1/snap-manifest-part", prefix:"campaign-v1-mi", slot:"m-build-base", engine:"surch-baseline", snap_subdir:"m-surch-3dbf467", snap_name:"snap-m-surch-3dbf467", base_path:"campaign-v1-mi/snap/m-surch-3dbf467", image:"img", docs:20, bytes:2, snapshot_wall_s:0.2, ok:true, indexing:{engine:"surch-baseline", docs:20, wall_s:0.2, docs_per_s:100}}' \
+  > "$FS10B3/snap/parts/m-build-base.json"
+if bash "$B/supervise-m.sh" --stage=0 --build-slots=m-build-cand,m-build-base --prefix=campaign-v1-mi --source "local:$FS10B3" --out "$W/sup0-b3" \
+   --since "2026-12-20T11:00:00Z" --poll-s=0 --max-wait-s=10 > "$W/sup0-b3.log" 2>&1 \
+   && ! grep -q 'missing snap-manifest part for m-build-es' "$W/sup0-b3.log" \
+   && jq -e '(.builders | length) == 2 and ([.builders[].slot] == ["m-build-cand","m-build-base"])' "$FS10B3/snap/snap-manifest.json" >/dev/null \
+   && ! bash "$B/supervise-m.sh" --stage=0 --build-slots=m-build-bad --out "$W/sup0-bad" --dry-run 2>/dev/null \
+   && ! bash "$B/supervise-m.sh" --stage=0 --build-slots=m-build-cand,m-build-cand --out "$W/sup0-dup" --dry-run 2>/dev/null; then
+  ok "cas 10b3 : supervise-m.sh stage 0 --build-slots=m-build-cand,m-build-base fusionne les 2 slots surch sans alerte ES"
+else
+  fail "cas 10b3 : supervise-m.sh --build-slots ($(cat "$W/sup0-b3.log" 2>/dev/null || true))"
+fi
+
 # 10c. supervise-m.sh Stage 1: parallel SSH key push via stdin + atomic rename + READY->GO + local report + batched destroy order
 FS10C="$W/fake-s3-s1"
 mkdir -p "$FS10C/results" "$FS10C/sync" "$W/drops" "$W/sup1"

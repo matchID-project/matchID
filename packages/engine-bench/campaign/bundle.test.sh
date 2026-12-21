@@ -1016,6 +1016,56 @@ else
   fail "top-level RUN_J_VARIANT=m flow failed (rc=$rc_mt: $(tail -5 "$W2/run-m-top.log"))"
 fi
 
+# ---- PREP-LOTB: M_BUILD_SLOTS + one-variable candidate switch --------------
+log "PREP-LOTB: M_BUILD_SLOTS & one-variable candidate switch"
+if (
+  set -Eeuo pipefail
+  die() { echo "DIE: $*" >&2; exit 1; }
+  eval "$(awk '/^m_validate_build_slots\(\) \{/,/^\}/; /^m_build_slot_enabled\(\) \{/,/^\}/; /^m_fleet_slot_specs\(\) \{/,/^\}/' "$BUNDLE_SH")"
+  SURCH_IMAGE_COMMIT=1111111111111111111111111111111111111111
+  SURCH_BASELINE_COMMIT=3dbf467b6cbde9339c3201a989d9e36026acdce8
+  RUN_MAX_BUILD_M=4800
+  RUN_MAX_M=2400
+  M_BUILDERS_ONLY=1
+  M_BUILD_SLOTS=m-build-cand,m-build-base
+  specs=$(m_fleet_slot_specs)
+  [ "$(printf '%s\n' "$specs" | wc -l)" -eq 2 ]
+  printf '%s\n' "$specs" | grep -q '^m-build-cand|.*|m-surch-1111111|'
+  printf '%s\n' "$specs" | grep -q '^m-build-base|.*|m-surch-3dbf467|'
+  ! printf '%s\n' "$specs" | grep -q '^m-build-es|'
+  ! (M_BUILD_SLOTS=m-build-bogus m_validate_build_slots) 2>/dev/null
+  ! (M_BUILD_SLOTS=m-build-cand,m-build-cand m_validate_build_slots) 2>/dev/null
+  ! (M_BUILD_SLOTS="" m_validate_build_slots) 2>/dev/null
+) > "$W2/lotb-slots.log" 2>&1; then
+  ok "PREP-LOTB: M_BUILD_SLOTS filters builder slots to 2 surch slots and rejects invalid/dup/empty"
+else
+  fail "PREP-LOTB: M_BUILD_SLOTS check failed ($(cat "$W2/lotb-slots.log" 2>/dev/null || true))"
+fi
+
+# One-variable candidate switch validation (digest without commit, invalid digest, short commit)
+if ! (RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mi M_CAND_DIGEST="sha256:$(printf 'a%.0s' {1..64})" BUNDLE="$W2/lotb-no-commit" \
+        timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/lotb-nc.log" 2>&1) \
+   && grep -q 'M_CAND_COMMIT must be a 40-hex OCI revision commit' "$W2/lotb-nc.log" \
+   && ! (RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mi M_CAND_COMMIT="$(printf 'b%.0s' {1..40})" BUNDLE="$W2/lotb-no-digest" \
+        timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/lotb-nd.log" 2>&1) \
+   && grep -q 'M_CAND_DIGEST must be sha256:<64 hex>' "$W2/lotb-nd.log" \
+   && ! (RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mi-lotb M_CAND_DIGEST="sha256:$(printf 'a%.0s' {1..64})" M_CAND_COMMIT="abc1234" BUNDLE="$W2/lotb-short" \
+        timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/lotb-sh.log" 2>&1) \
+   && grep -q 'M_CAND_COMMIT must be a 40-hex OCI revision commit' "$W2/lotb-sh.log"; then
+  ok "PREP-LOTB: bundle.sh validates M_CAND_DIGEST + M_CAND_COMMIT pair and allows campaign-v1-mi-* prefixes"
+else
+  fail "PREP-LOTB: M_CAND_DIGEST/COMMIT validation failed"
+fi
+
+# Static check: rehearse-dataprep-proxy.mjs excluded from bundle, surch-log-sanitize.mjs included
+if grep -q 'rehearse-dataprep-proxy.mjs' "$BUNDLE_SH" \
+   && ! grep -q 'surch-log-sanitize.mjs' "$BUNDLE_SH" \
+   && [ -f "$B/surch-log-sanitize.mjs" ]; then
+  ok "PREP-LOTB: surch-log-sanitize.mjs ships in bundle; rehearse-dataprep-proxy.mjs excluded"
+else
+  fail "PREP-LOTB: bundle script inclusion mismatch"
+fi
+
 if [ "$RC" -eq 0 ]; then
   printf 'PASS bundle.test.sh (%s)\n' "$W"
 else
