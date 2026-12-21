@@ -11,7 +11,30 @@ import { pathToFileURL } from 'node:url';
 
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const ISO_TS_PREFIX_RE = /^\s*\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s*/;
+const ISO_TS_ANY_RE = /\b\d{4}[/-]\d{2}[/-]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g;
+const CLF_TS_ANY_RE = /\b\d{2}\/[A-Za-z]{3}\/\d{4}:\d{2}:\d{2}:\d{2}(?:\s+[+-]\d{4})?\b/g;
+const IPV6_BRACKET_RE = /\[(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?:%[A-Za-z0-9_.-]+)?\](?::\d{1,5})?/g;
+const IPV4_MAPPED_BRACKET_RE = /\[(?:[0-9a-fA-F]{1,4}:){0,4}:{1,2}(?:ffff(?::0{1,4})?:)?(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?:%[A-Za-z0-9_.-]+)?\](?::\d{1,5})?/gi;
+const IPV4_MAPPED_BARE_RE = /(?<![A-Za-z0-9_:])(?:[0-9a-fA-F]{1,4}:){0,4}:{1,2}(?:ffff(?::0{1,4})?:)(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?::\d{1,5})?(?![0-9.A-Za-z_])/gi;
+const IPV6_BARE_RE = /(?<![A-Za-z0-9_:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?:(?::[0-9a-fA-F]{1,4}){1,6})|:(?::[0-9a-fA-F]{1,4}){1,7})(?:%[A-Za-z0-9_.-]+)?(?![A-Za-z0-9_:.])/g;
+const IPV4_RE = /(?<![0-9.])(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?::\d{1,5})?(?![0-9.])/g;
 const SAFE_URI_PATH_RE = /\/[A-Za-z0-9._-]+/g;
+
+function normalizeTimestamps(line) {
+  return line
+    .replace(ISO_TS_PREFIX_RE, '<ts> ')
+    .replace(ISO_TS_ANY_RE, '<ts>')
+    .replace(CLF_TS_ANY_RE, '<ts>');
+}
+
+function redactIpAddresses(line) {
+  return line
+    .replace(IPV4_MAPPED_BRACKET_RE, '<ip>')
+    .replace(IPV6_BRACKET_RE, '<ip>')
+    .replace(IPV4_MAPPED_BARE_RE, '<ip>')
+    .replace(IPV6_BARE_RE, '<ip>')
+    .replace(IPV4_RE, '<ip>');
+}
 
 function sanitizeUri(rawUri) {
   const noQuery = rawUri.split('?')[0].split('#')[0];
@@ -41,11 +64,10 @@ export function sanitizeLogLine(rawLine, { normalizeForFreq = false } = {}) {
   let line = String(rawLine ?? '').replace(/\r/g, '').replace(ANSI_RE, '').trim();
   if (!line) return '';
 
-  // Normalize leading ISO/RFC3339 timestamps before generic ID/hex redaction so
-  // date prefixes like `2026-12-21T01:02:03Z` group cleanly in frequency tables.
-  if (normalizeForFreq) {
-    line = line.replace(ISO_TS_PREFIX_RE, '<ts> ');
-  }
+  // Always normalize timestamps and redact IPv4/IPv6 addresses before generic
+  // ID/hex redaction so ALL emitted lines (including last_200_lines) are safe.
+  line = normalizeTimestamps(line);
+  line = redactIpAddresses(line);
 
   // Drop or collapse raw JSON lines (could contain _source / document payloads).
   if (line.startsWith('{') && line.endsWith('}')) {
@@ -114,8 +136,10 @@ export function sanitizeLogLine(rawLine, { normalizeForFreq = false } = {}) {
     return tok;
   });
 
+  // Re-run IP/timestamp cleanup after URI/JSON/assignment passes in case redaction exposed boundaries.
+  line = normalizeTimestamps(redactIpAddresses(line));
+
   if (normalizeForFreq) {
-    line = line.replace(ISO_TS_PREFIX_RE, '<ts> ');
     line = line.replace(/\blatency=\d+(?:\.\d+)?\s*ms\b/g, 'latency=<N> ms');
     line = line.replace(/\bstatus=\d{3}\b/g, 'status=<S>');
     line = line.replace(/\b\d+(?:\.\d+)?\b/g, '<N>');

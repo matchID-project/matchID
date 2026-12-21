@@ -328,12 +328,34 @@ merge_snap_manifest() {
   [ "${#part_files[@]}" -gt 0 ] || return 1
   jq -s --arg prefix "$S3_PREFIX" --arg at "$(date -u +%FT%TZ)" \
     '{schema:"campaign-v1/snap-manifest", prefix:$prefix, generatedAt:$at,
+      verdict:(if (length > 0 and all(.[]; .ok == true and (.bulk_ok // .ok) == true)) then "PASS" else "FAIL" end),
       parts:(map({(.engine): .}) | add),
-      builders:map({slot, engine, prefix:(.prefix // null), snap_subdir, snap_name, base_path, image, docs, bytes, snapshot_wall_s, ok}),
+      builders:map({
+        slot, engine, prefix:(.prefix // null), snap_subdir, snap_name, base_path, image,
+        docs,
+        expected:(.expected // .indexing.expected // null),
+        count_match:(.count_match // .indexing.count_match // null),
+        data_loss_docs:(.data_loss_docs // .indexing.data_loss_docs // null),
+        failed_subchunks:(.failed_subchunks // .indexing.failed_subchunks // null),
+        bytes, snapshot_wall_s, ok,
+        bulk_ok:(.bulk_ok // .ok),
+        verdict:(.verdict // (if (.ok == true and (.bulk_ok // .ok) == true) then "PASS" else "FAIL" end)),
+        bulk_fail_reasons:(.bulk_fail_reasons // .indexing.bulk_fail_reasons // [])
+      }),
       indexing:map(.indexing)}' \
     "${part_files[@]}" > "$OUT/snap-manifest.json"
+  local overall_verdict
+  overall_verdict=$(jq -r '.verdict' "$OUT/snap-manifest.json" 2>/dev/null || echo FAIL)
+  while IFS= read -r summary_line; do
+    [ -n "$summary_line" ] && log "$summary_line"
+  done < <(jq -r '.builders[] | "builder \(.slot) (\(.engine)): verdict=\(.verdict) bulk_ok=\(.bulk_ok) docs=\(.docs // "null") expected=\(.expected // "null") data_loss_docs=\(.data_loss_docs // "null") failed_subchunks=\(.failed_subchunks // "null") reasons=\(.bulk_fail_reasons | @json)"' "$OUT/snap-manifest.json")
+  if [ "$overall_verdict" != PASS ]; then
+    log "ERROR: Stage 0 builder verdict=FAIL (one or more builders failed bulk_ok/data_loss/count gate)"
+  else
+    log "Stage 0 builder verdict=PASS (${#part_files[@]} parts)"
+  fi
   store_put "$OUT/snap-manifest.json" "snap/snap-manifest.json" \
-    && log "snap-manifest.json merged and uploaded (${#part_files[@]} parts)" \
+    && log "snap-manifest.json merged and uploaded (${#part_files[@]} parts, verdict=$overall_verdict)" \
     || log "WARNING: failed to upload snap/snap-manifest.json"
 }
 
@@ -484,15 +506,19 @@ write_batched_destroy_order() {
     printf '2. k8s deletes every server below with `with-volumes=all` and `with-ip=true` and returns empty listings.\n'
     printf '3. Verify receipt within 30 min of this order.\n\n'
     printf '## Resources to destroy\n\n'
-    printf '| Slot | Server | Flavor | Disk | Zone | Marker | Evidence complete |\n'
-    printf '|---|---|---|---|---|---|---|\n'
+    printf '| Slot | Server | Flavor | Disk | Zone | Marker | Builder verdict | Evidence complete |\n'
+    printf '|---|---|---|---|---|---|---|---|\n'
     for slot in "${SLOTS[@]}"; do
       flavor=$(slot_flavor "$slot")
       disk="$(slot_disk_gb "$slot") GB sbs_5k"
       marker=$(jq -r --arg s "$slot" '.[$s].marker // "NONE"' <<< "$status_map_ref")
       complete=$(jq -r --arg s "$slot" '.[$s].evidence_complete // "no"' <<< "$status_map_ref")
-      printf '| `%s` | `bench-engine-2026-12-%s` | %s | %s | `%s` | `%s` | %s |\n' \
-        "$slot" "$slot" "$flavor" "$disk" "$ZONE" "$marker" "$complete"
+      bverdict="-"
+      if [ "$STAGE" = 0 ] && [ -s "$OUT/snap-manifest.json" ]; then
+        bverdict=$(jq -r --arg s "$slot" '(.builders[] | select(.slot == $s) | if .verdict == "PASS" then "PASS" else "FAIL (\((.bulk_fail_reasons // []) | join(",")))" end) // "MISSING"' "$OUT/snap-manifest.json" 2>/dev/null || echo "-")
+      fi
+      printf '| `%s` | `bench-engine-2026-12-%s` | %s | %s | `%s` | `%s` | %s | %s |\n' \
+        "$slot" "$slot" "$flavor" "$disk" "$ZONE" "$marker" "$bverdict" "$complete"
     done
     printf '\nThen confirm empty listings in project `tests`, zone `%s`:\n\n' "$ZONE"
     printf '```bash\n'

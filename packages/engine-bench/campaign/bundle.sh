@@ -186,6 +186,7 @@ M_CAND_DIGEST=${M_CAND_DIGEST:-}
 M_CAND_COMMIT=${M_CAND_COMMIT:-}
 M_CAND_REPO=${M_CAND_REPO:-ghcr.io/rhanka/surch}
 M_CAND_CUSTOM=0
+M_EXPECTED_DOCS=${M_EXPECTED_DOCS:-}
 REPLAY_PACK_KEY=${REPLAY_PACK_KEY:-replay/pack.sealed}
 REPLAY_PACK_SHA256=${REPLAY_PACK_SHA256:-}
 REPLAY_WORKLOADS=${REPLAY_WORKLOADS:-warmup,S1,S2}
@@ -407,10 +408,14 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
           SURCH_BASELINE_DIGEST=sha256:b5aacb78363de4e66c949b3e6f1591d7b91b16e9751134f16f3f5715b5bb14d9
           SURCH_BASELINE_CONFIG=sha256:5c3b6dd37e3cba187fd2c6a72d45213244dea1e9176655d0fc3228ece1bd11de
           ;;
-        campaign-v1-mi|campaign-v1-mi-*)
+        campaign-v1-mi|campaign-v1-mi-*|campaign-v1-mlb|campaign-v1-mlb-*)
           mi_prefix=${S3_PREFIX_GIVEN:-campaign-v1-mi}
-          [[ "$mi_prefix" =~ ^campaign-v1-mi(-[a-z0-9][a-z0-9-]*)?$ ]] \
+          [[ "$mi_prefix" =~ ^campaign-v1-m(i|lb)(-[a-z0-9][a-z0-9-]*)?$ ]] \
             || die "Unexpected Run M indexing prefix: $mi_prefix"
+          if [ -n "$M_EXPECTED_DOCS" ]; then
+            [[ "$M_EXPECTED_DOCS" =~ ^[1-9][0-9]*$ ]] \
+              || die "M_EXPECTED_DOCS must be a positive integer (got '$M_EXPECTED_DOCS')"
+          fi
           S3_PREFIX=$mi_prefix
           M_BUILDERS_ONLY=1
           # One-variable candidate switch: pass M_CAND_DIGEST + M_CAND_COMMIT (OCI revision)
@@ -742,7 +747,7 @@ check_surch_revision() {
       SURCH_BASELINE_REVISION_LABEL=$brev
       if [ -z "$brev" ]; then
         case "$S3_PREFIX" in
-          campaign-v1-mi|campaign-v1-mi-*)
+          campaign-v1-mi|campaign-v1-mi-*|campaign-v1-mlb|campaign-v1-mlb-*)
             die "étiquette OCI org.opencontainers.image.revision absente de la baseline $bsrc ($SURCH_BASELINE_COMMIT)"
             ;;
         esac
@@ -1496,6 +1501,7 @@ write_manifest() {
     --argjson mBuildersOnly "${M_BUILDERS_ONLY:-0}" \
     --argjson mBuildSlots "${M_BUILD_SLOTS_JSON:-[]}" \
     --arg mCandConfig "${H_SURCH_CONFIG:-}" \
+    --arg mExpectedDocs "${M_EXPECTED_DOCS:-}" \
     --arg mDpInputPrefix "${M_DATAPREP_INPUT_PREFIX:-${S3_PREFIX:-campaign-v1-m}/dataprep-input}" \
     --argjson hMissing "$(printf '%s\n' "${H_MISSING[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')" \
     --arg surchImageCommit "$SURCH_IMAGE_COMMIT" \
@@ -1545,6 +1551,7 @@ write_manifest() {
           buildersOnly:($mBuildersOnly == 1),
           buildSlots:$mBuildSlots,
           dataprepInputPrefix:$mDpInputPrefix,
+          expectedDocs:(if $mExpectedDocs == "" then null else ($mExpectedDocs | tonumber) end),
           candidateTag:$surchTag, candidateCommit:$surchImageCommit, candidateDigest:$surchPinnedDigest,
           candidateConfig:(if $mCandConfig == "" or $mCandConfig == "auto" then null else $mCandConfig end),
           candidateRevision:(if $surchRevision == "" then null else $surchRevision end),
@@ -1886,6 +1893,7 @@ write_m_fleet_user_data() {
         printf 'export M_DATAPREP_CONNECTOR=%q\n' "${M_DATAPREP_CONNECTOR:-upload}"
         printf 'export M_DATAPREP_INPUT_PREFIX=%q\n' "${M_DATAPREP_INPUT_PREFIX:-$S3_PREFIX/dataprep-input}"
         printf 'export M_DATAPREP_BUCKET=%q\n' "${M_DATAPREP_BUCKET:-}"
+        if [ -n "${M_EXPECTED_DOCS:-}" ]; then printf 'export M_EXPECTED_DOCS=%q\n' "$M_EXPECTED_DOCS"; fi
         if [ -n "${M_DATAPREP_TIMEOUT_S:-}" ]; then printf 'export M_DATAPREP_TIMEOUT_S=%q\n' "$M_DATAPREP_TIMEOUT_S"; fi
       fi
       if [ "$role_mode" != build ]; then

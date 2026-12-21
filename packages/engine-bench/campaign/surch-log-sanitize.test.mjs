@@ -35,7 +35,38 @@ test('summarizeSurchLogs ranks frequency with normalized numbers and caps tail a
   assert.equal(out.last_200_lines.length, 200);
   assert.equal(out.top_lines[0].count, 230);
   assert.ok(out.top_lines[0].line.includes('latency=<N> ms'));
+  assert.ok(out.top_lines[0].line.startsWith('<ts> '));
+  assert.ok(out.last_200_lines[0].startsWith('<ts> '), `expected normalized ts in last_200_lines, got: ${out.last_200_lines[0]}`);
+  assert.ok(!out.last_200_lines[0].includes('2026-12-21'), `leaked date in last_200_lines: ${out.last_200_lines[0]}`);
   assert.ok(out.last_200_lines[199].includes('slow merge detected'));
+});
+
+test('sanitizeLogLine and summarizeSurchLogs strip IPv4/IPv6 and normalize timestamps in ALL emitted lines', () => {
+  const adversarial = [
+    '2026-12-21T01:02:03.456Z ERROR surch_api::bulk: ConnectionTimeout host=10.0.0.5:9200 from=192.168.1.42',
+    '2026-12-21 04:05:06+01:00 WARN peer=[2001:db8::1]:9200 alt=[::ffff:172.17.0.2]:54321 failed',
+    'WARN client=2001:0db8:85a3:0000:0000:8a2e:0370:7334 local=fe80::1%eth0 loopback=::1 mapped=::ffff:10.20.30.40:8080',
+    '{"timestamp":"2026-12-21T09:10:11Z","level":"ERROR","message":"timeout http://10.9.8.7:9200/_bulk at 2026/12/21 09:10:11"}',
+    'INFO request at 21/Dec/2026:01:02:03 +0000 engine=8.6.1 module=surch_api::bulk done',
+  ];
+  const out = summarizeSurchLogs(adversarial.join('\n'), { engine: 'surch-candidate' });
+  const leakedTokens = [
+    '10.0.0.5', '192.168.1.42', '2001:db8::1', '172.17.0.2',
+    '2001:0db8:85a3:0000:0000:8a2e:0370:7334', 'fe80::1', 'eth0', '::1',
+    '10.20.30.40', '10.9.8.7', '2026-12-21', '2026/12/21', '21/Dec/2026',
+    ':9200', ':54321', ':8080', '01:02:03', '04:05:06', '09:10:11',
+  ];
+  for (const bucket of ['last_200_lines', 'top_lines']) {
+    const joined = JSON.stringify(out[bucket]);
+    for (const tok of leakedTokens) {
+      assert.ok(!joined.includes(tok), `${bucket} leaked '${tok}': ${joined}`);
+    }
+    assert.ok(joined.includes('<ip>'), `${bucket} missing <ip>: ${joined}`);
+    assert.ok(joined.includes('<ts>'), `${bucket} missing <ts>: ${joined}`);
+  }
+  const lastJoined = out.last_200_lines.join('\n');
+  assert.ok(lastJoined.includes('surch_api::bulk'), `expected Rust module path preserved: ${lastJoined}`);
+  assert.ok(lastJoined.includes('8.6.1'), `expected semver preserved: ${lastJoined}`);
 });
 
 test('rehearse-dataprep-proxy captures value-free stats and runs 2x500 dup-_id probe once', async () => {
