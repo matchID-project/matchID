@@ -879,6 +879,272 @@ function sanitizeIndexSettings(raw) {
   return Object.keys(out).length > 0 ? out : null;
 }
 
+function sanitizeCountSample(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const pickNum = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const pickStr = (v) => (typeof v === 'string' ? v : null);
+  const pickBool = (v) => (typeof v === 'boolean' ? v : null);
+  return {
+    ts: pickStr(raw.ts),
+    elapsed_s: pickNum(raw.elapsed_s),
+    count: pickNum(raw.count),
+    http_code: pickNum(raw.http_code),
+    dur_ms: pickNum(raw.dur_ms),
+    delta_s: pickNum(raw.delta_s),
+    delta_docs: pickNum(raw.delta_docs),
+    docs_per_s: pickNum(raw.docs_per_s),
+    during_ingest: pickBool(raw.during_ingest),
+    error_type: pickStr(raw.error_type),
+  };
+}
+
+function sanitizeIngestCounts(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const pickNum = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const series = Array.isArray(raw.series)
+    ? raw.series.map(sanitizeCountSample).filter(Boolean)
+    : [];
+  return {
+    interval_target_s: pickNum(raw.interval_target_s),
+    sample_1: sanitizeCountSample(raw.sample_1),
+    sample_2: sanitizeCountSample(raw.sample_2),
+    delta_s: pickNum(raw.delta_s),
+    delta_docs: pickNum(raw.delta_docs),
+    docs_per_s_interval: pickNum(raw.docs_per_s_interval),
+    series,
+  };
+}
+
+function sanitizeCpuBucket(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const pickNum = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const pickStr = (v) => (typeof v === 'string' ? v : null);
+  return {
+    ts: pickStr(raw.ts),
+    minute: pickNum(raw.minute),
+    elapsed_s: pickNum(raw.elapsed_s),
+    delta_s: pickNum(raw.delta_s),
+    engine_cpu_s: pickNum(raw.engine_cpu_s),
+    engine_cpu_cores: pickNum(raw.engine_cpu_cores),
+    engine_cpu_pct: pickNum(raw.engine_cpu_pct),
+    backend_cpu_s: pickNum(raw.backend_cpu_s),
+    backend_cpu_cores: pickNum(raw.backend_cpu_cores),
+    backend_cpu_pct: pickNum(raw.backend_cpu_pct),
+    engine_mem_bytes: pickNum(raw.engine_mem_bytes),
+    backend_mem_bytes: pickNum(raw.backend_mem_bytes),
+    engine_anon_bytes: pickNum(raw.engine_anon_bytes),
+    backend_anon_bytes: pickNum(raw.backend_anon_bytes),
+    count: pickNum(raw.count),
+    count_http_code: pickNum(raw.count_http_code),
+    count_dur_ms: pickNum(raw.count_dur_ms),
+    docs_per_s: pickNum(raw.docs_per_s),
+  };
+}
+
+function sanitizeCoreStatsBlock(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const pickNum = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return {
+    count: pickNum(raw.count) ?? 0,
+    p50: pickNum(raw.p50),
+    p95: pickNum(raw.p95),
+    max: pickNum(raw.max),
+  };
+}
+
+function sanitizeCoresSummary(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    filter_min_delta_s: typeof raw.filter_min_delta_s === 'number' && Number.isFinite(raw.filter_min_delta_s)
+      ? raw.filter_min_delta_s : 0,
+    engine: sanitizeCoreStatsBlock(raw.engine),
+    backend: sanitizeCoreStatsBlock(raw.backend),
+  };
+}
+
+function sanitizeAnonSummary(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const pickNum = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return {
+    engine_peak_bytes: pickNum(raw.engine_peak_bytes),
+    backend_peak_bytes: pickNum(raw.backend_peak_bytes),
+  };
+}
+
+function coreStatsFromValues(values) {
+  const sorted = values
+    .filter((v) => typeof v === 'number' && Number.isFinite(v))
+    .sort((a, b) => a - b);
+  if (sorted.length === 0) return { count: 0, p50: null, p95: null, max: null };
+  const round3 = (x) => (x === null ? null : Math.round(x * 1000) / 1000);
+  return {
+    count: sorted.length,
+    p50: round3(percentile(sorted, 50)),
+    p95: round3(percentile(sorted, 95)),
+    max: round3(sorted[sorted.length - 1]),
+  };
+}
+
+export function computeCoresSummary(cpuPerMin, rawSummary = null) {
+  if (rawSummary?.engine && rawSummary?.backend && (rawSummary.engine.count > 0 || rawSummary.backend.count > 0)) {
+    return rawSummary;
+  }
+  const rows = Array.isArray(cpuPerMin) ? cpuPerMin : [];
+  if (rows.length === 0) return null;
+  const full = rows.filter((r) => typeof r.delta_s === 'number' && r.delta_s >= 5);
+  const use = full.length > 0 ? full : rows;
+  return {
+    filter_min_delta_s: full.length > 0 ? 5 : 0,
+    engine: coreStatsFromValues(use.map((r) => r.engine_cpu_cores)),
+    backend: coreStatsFromValues(use.map((r) => r.backend_cpu_cores)),
+  };
+}
+
+export function computeAnonPeak(cpuPerMin, rawAnonSummary = null, fallbackEngineAnon = null) {
+  const rows = Array.isArray(cpuPerMin) ? cpuPerMin : [];
+  const maxOf = (arr) => {
+    const nums = arr.filter((v) => typeof v === 'number' && Number.isFinite(v));
+    return nums.length > 0 ? Math.max(...nums) : null;
+  };
+  const eng = rawAnonSummary?.engine_peak_bytes ?? maxOf(rows.map((r) => r.engine_anon_bytes)) ?? fallbackEngineAnon ?? null;
+  const be = rawAnonSummary?.backend_peak_bytes ?? maxOf(rows.map((r) => r.backend_anon_bytes)) ?? null;
+  return { engine_peak_bytes: eng, backend_peak_bytes: be };
+}
+
+export function computeIngestBands(series, bandSize = 5_000_000) {
+  if (!Array.isArray(series) || series.length === 0 || !(bandSize > 0)) return [];
+  const valid = series
+    .filter((s) => s && typeof s.elapsed_s === 'number' && Number.isFinite(s.elapsed_s)
+      && s.elapsed_s >= 0 && typeof s.count === 'number' && Number.isFinite(s.count)
+      && s.count >= 0 && (s.http_code === null || s.http_code === undefined || s.http_code === 200))
+    .sort((a, b) => a.elapsed_s - b.elapsed_s);
+  if (valid.length === 0) return [];
+  // Build monotone running-max series anchored at (0, 0) for stable crossing interpolation.
+  const pts = valid[0].elapsed_s > 0 ? [{ t: 0, c: 0 }] : [];
+  let maxC = 0;
+  for (const s of valid) {
+    if (s.count > maxC) maxC = s.count;
+    pts.push({ t: s.elapsed_s, c: maxC });
+  }
+  const peak = pts[pts.length - 1].c;
+  const endT = pts[pts.length - 1].t;
+  if (peak <= 0 || endT <= 0) return [];
+
+  const timeAt = (target) => {
+    if (target <= pts[0].c) return pts[0].t;
+    for (let i = 1; i < pts.length; i++) {
+      const p0 = pts[i - 1];
+      const p1 = pts[i];
+      if (p1.c >= target) {
+        const dc = p1.c - p0.c;
+        if (dc <= 0) return p1.t;
+        return p0.t + ((target - p0.c) / dc) * (p1.t - p0.t);
+      }
+    }
+    return null;
+  };
+
+  const round2 = (x) => Math.round(x * 100) / 100;
+  const labelN = (n) => (n === 0 ? '0' : `${Math.round(n / 1_000_000)}`);
+  const bands = [];
+  for (let lo = 0; lo < peak; lo += bandSize) {
+    const hi = lo + bandSize;
+    const tLo = timeAt(lo);
+    if (tLo === null) break;
+    const tHi = hi <= peak ? timeAt(hi) : null;
+    if (tHi !== null && tHi > tLo) {
+      bands.push({
+        label: `${labelN(lo)}-${labelN(hi)}M`,
+        start_docs: lo,
+        end_docs: hi,
+        start_s: Math.round(tLo * 1000) / 1000,
+        end_s: Math.round(tHi * 1000) / 1000,
+        docs_per_s: round2((hi - lo) / (tHi - tLo)),
+        partial: false,
+      });
+    } else if (endT > tLo && peak > lo) {
+      bands.push({
+        label: `${labelN(lo)}-${labelN(hi)}M`,
+        start_docs: lo,
+        end_docs: peak,
+        start_s: Math.round(tLo * 1000) / 1000,
+        end_s: Math.round(endT * 1000) / 1000,
+        docs_per_s: round2((peak - lo) / (endT - tLo)),
+        partial: true,
+      });
+    }
+  }
+  return bands;
+}
+
+function buildWriteScalingSummary(byEngine) {
+  const entries = Object.values(byEngine);
+  const hasScalingData = entries.some((e) => (
+    (e.ingest_counts?.series?.length ?? 0) > 0
+    || e.cores_summary !== null
+    || /^surch-w(1|8|30)$/.test(e.engine ?? '')
+    || /^m-build-w(1|8|30)$/.test(e.slot ?? '')
+  ));
+  if (!hasScalingData) return null;
+
+  const slots = [];
+  const byWriterKey = {};
+  for (const e of entries) {
+    const bands = computeIngestBands(e.ingest_counts?.series ?? []);
+    const cores = computeCoresSummary(e.cpu_per_min, e.cores_summary);
+    const anon = computeAnonPeak(e.cpu_per_min, e.anon_summary, e.rss_anon_bytes);
+    const rec = {
+      slot: e.slot,
+      engine: e.engine,
+      label: e.display_label || e.engine,
+      verdict: e.verdict,
+      timed_out: e.timed_out ?? false,
+      docs: e.docs,
+      docs_per_s_mean: e.docs_per_s,
+      bands,
+      band_0_5m_docs_per_s: bands.length > 0 && bands[0].start_docs === 0 ? bands[0].docs_per_s : null,
+      band_0_5m_partial: bands.length > 0 && bands[0].start_docs === 0 ? bands[0].partial : null,
+      failed_subchunks: e.failed_subchunks,
+      retried_chunks: e.retried_chunks,
+      cores_summary: cores,
+      refresh_s: e.refresh_s,
+      engine_anon_peak_bytes: anon.engine_peak_bytes,
+      backend_anon_peak_bytes: anon.backend_peak_bytes,
+      samples_count: e.ingest_counts?.series?.length ?? 0,
+    };
+    slots.push(rec);
+    if (e.engine === 'surch-w1' || e.slot === 'm-build-w1') byWriterKey.w1 = rec;
+    else if (e.engine === 'surch-w8' || e.slot === 'm-build-w8') byWriterKey.w8 = rec;
+    else if (e.engine === 'surch-w30' || e.slot === 'm-build-w30') byWriterKey.w30 = rec;
+  }
+
+  const ratio = (num, den) => {
+    if (typeof num !== 'number' || typeof den !== 'number' || !Number.isFinite(num) || !Number.isFinite(den) || den <= 0) {
+      return null;
+    }
+    return Math.round((num / den) * 100) / 100;
+  };
+  const r1 = byWriterKey.w1?.band_0_5m_docs_per_s ?? null;
+  const r8 = byWriterKey.w8?.band_0_5m_docs_per_s ?? null;
+  const r30 = byWriterKey.w30?.band_0_5m_docs_per_s ?? null;
+  const ratios = (byWriterKey.w1 || byWriterKey.w8 || byWriterKey.w30) ? {
+    band: '0-5M',
+    w1_docs_per_s: r1,
+    w8_docs_per_s: r8,
+    w30_docs_per_s: r30,
+    ratio_8w_1w: ratio(r8, r1),
+    ratio_30w_1w: ratio(r30, r1),
+    ratio_30w_8w: ratio(r30, r8),
+    any_partial: Boolean(
+      byWriterKey.w1?.band_0_5m_partial
+      || byWriterKey.w8?.band_0_5m_partial
+      || byWriterKey.w30?.band_0_5m_partial,
+    ),
+  } : null;
+
+  return { slots, ratios };
+}
+
 function sanitizeIndexingEntry(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const pickNum = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
@@ -911,12 +1177,18 @@ function sanitizeIndexingEntry(raw) {
     total_cpu_s: pickNum(raw.total_cpu_s),
     total_cpu_s_per_doc: pickNum(raw.total_cpu_s_per_doc),
     rss_peak_bytes: pickNum(raw.rss_peak_bytes ?? raw.memory_peak_bytes),
+    rss_anon_bytes: pickNum(raw.rss_anon_bytes),
     memory_peak_readable: pickBool(raw.memory_peak_readable),
     memory_peak_error: pickStr(raw.memory_peak_error),
     backend_memory_peak_bytes: pickNum(raw.backend_memory_peak_bytes),
     backend_memory_peak_readable: pickBool(raw.backend_memory_peak_readable),
     backend_memory_peak_error: pickStr(raw.backend_memory_peak_error),
     backend_docker_mem_peak_bytes: pickNum(raw.backend_docker_mem_peak_bytes),
+    ingest_counts: sanitizeIngestCounts(raw.ingest_counts),
+    cpu_per_min: Array.isArray(raw.cpu_per_min) ? raw.cpu_per_min.map(sanitizeCpuBucket).filter(Boolean) : [],
+    cores_summary: sanitizeCoresSummary(raw.cores_summary),
+    anon_summary: sanitizeAnonSummary(raw.anon_summary),
+    timed_out: pickBool(raw.timed_out),
     fits_10gi_pod: pickBool(raw.fits_10gi_pod),
     fits_10gi_pod_scope: pickStr(raw.fits_10gi_pod_scope),
     index_disk_bytes: pickNum(raw.index_disk_bytes),
@@ -1007,6 +1279,7 @@ export function buildIndexingSummary(indexingRecords) {
   const docCountConsistent = positiveCounts.length >= 2
     ? positiveCounts.every((c) => c === positiveCounts[0])
     : null;
+  const writeScaling = buildWriteScalingSummary(byEngine);
   return {
     reportOnly: true,
     note: 'AMEND2 indexing benchmark on PRO2-L (report only; gates owner-defined later).',
@@ -1016,6 +1289,7 @@ export function buildIndexingSummary(indexingRecords) {
     candidateLabel: cand?.display_label ?? null,
     baselineLabel: base?.display_label ?? null,
     candidateVsBaselineDeltaPct: g5Delta,
+    ...(writeScaling ? { writeScaling } : {}),
   };
 }
 
@@ -1458,6 +1732,50 @@ export function renderMarkdown(summary) {
         lines.push(`| ${k} | ${v ?? '-'} |`);
       }
       lines.push('');
+    }
+    if (summary.indexing.writeScaling?.slots?.length > 0) {
+      const ws = summary.indexing.writeScaling;
+      const fmtCores = (c) => (c && c.count > 0 ? `${c.p50 ?? '-'} / ${c.p95 ?? '-'} / ${c.max ?? '-'}` : '-');
+      lines.push('### Write scaling (M3 — PRO2-L)');
+      lines.push('');
+      for (const s of ws.slots) {
+        const heading = s.slot ? `${s.label} (\`${s.slot}\`)` : `${s.label}`;
+        const statusNote = s.timed_out ? ' — wall cap reached (partial)' : (s.verdict && s.verdict !== 'PASS' ? ` — ${s.verdict}` : '');
+        lines.push(`#### ${heading}${statusNote}`);
+        lines.push('');
+        lines.push('| Metric | Value |');
+        lines.push('|--------|-------|');
+        lines.push(`| Docs | ${s.docs ?? '-'} |`);
+        lines.push(`| docs/s mean | ${s.docs_per_s_mean ?? '-'} |`);
+        if (s.bands.length > 0) {
+          for (const b of s.bands) {
+            const pNote = b.partial ? ` (partial to ${b.end_docs})` : '';
+            lines.push(`| docs/s (${b.label}) | ${b.docs_per_s ?? '-'}${pNote} |`);
+          }
+        } else {
+          lines.push('| docs/s by 5M-doc band | - |');
+        }
+        lines.push(`| Failed subchunks | ${s.failed_subchunks ?? '-'} |`);
+        lines.push(`| Retried chunks | ${s.retried_chunks ?? '-'} |`);
+        lines.push(`| Surch cores (p50 / p95 / max) | ${fmtCores(s.cores_summary?.engine)} |`);
+        lines.push(`| Backend cores (p50 / p95 / max) | ${fmtCores(s.cores_summary?.backend)} |`);
+        lines.push(`| Refresh (s) | ${s.refresh_s ?? '-'} |`);
+        lines.push(`| Surch peak anon (MiB) | ${mib(s.engine_anon_peak_bytes)} |`);
+        lines.push(`| Backend peak anon (MiB) | ${mib(s.backend_anon_peak_bytes)} |`);
+        lines.push('');
+      }
+      if (ws.ratios) {
+        const r = ws.ratios;
+        const pNote = r.any_partial ? ' (note: partial 0-5M band)' : '';
+        lines.push(`#### Scaling ratio (${r.band} band — before densify trouble)${pNote}`);
+        lines.push('');
+        lines.push('| Comparison | Numerator docs/s | Denominator docs/s | Ratio |');
+        lines.push('|------------|------------------|--------------------|-------|');
+        lines.push(`| 8w / 1w | ${r.w8_docs_per_s ?? '-'} | ${r.w1_docs_per_s ?? '-'} | ${r.ratio_8w_1w !== null ? `${r.ratio_8w_1w}x` : '-'} |`);
+        lines.push(`| 30w / 1w | ${r.w30_docs_per_s ?? '-'} | ${r.w1_docs_per_s ?? '-'} | ${r.ratio_30w_1w !== null ? `${r.ratio_30w_1w}x` : '-'} |`);
+        lines.push(`| 30w / 8w | ${r.w30_docs_per_s ?? '-'} | ${r.w8_docs_per_s ?? '-'} | ${r.ratio_30w_8w !== null ? `${r.ratio_30w_8w}x` : '-'} |`);
+        lines.push('');
+      }
     }
   }
 

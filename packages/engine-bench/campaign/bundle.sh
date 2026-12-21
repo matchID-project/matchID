@@ -182,6 +182,9 @@ M_BUILD_MARGIN_S=${M_BUILD_MARGIN_S:-300}
 RUN_J_VARIANT=${RUN_J_VARIANT:-j}
 M_BUILDERS_ONLY=${M_BUILDERS_ONLY:-0}
 M_BUILD_SLOTS=${M_BUILD_SLOTS-m-build-es,m-build-cand,m-build-base}
+M_DATAPREP_TIMEOUT_S_W1=${M_DATAPREP_TIMEOUT_S_W1:-}
+M_DATAPREP_TIMEOUT_S_W8=${M_DATAPREP_TIMEOUT_S_W8:-}
+M_DATAPREP_TIMEOUT_S_W30=${M_DATAPREP_TIMEOUT_S_W30:-}
 M_CAND_DIGEST=${M_CAND_DIGEST:-}
 M_CAND_COMMIT=${M_CAND_COMMIT:-}
 M_CAND_REPO=${M_CAND_REPO:-ghcr.io/rhanka/surch}
@@ -245,8 +248,62 @@ m_fleet_workload_seconds() {
   printf '%s\n' "$total"
 }
 
+m_build_slot_timeout_s() {
+  local slot=${1:-} default_s=${2:-2520} v=
+  case "$slot" in
+    m-build-w1) v=${M_DATAPREP_TIMEOUT_S_W1:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
+    m-build-w8) v=${M_DATAPREP_TIMEOUT_S_W8:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
+    m-build-w30) v=${M_DATAPREP_TIMEOUT_S_W30:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
+    *) v=${M_DATAPREP_TIMEOUT_S:-$default_s} ;;
+  esac
+  printf '%s\n' "$v"
+}
+
+m_build_slot_dataprep_config() {
+  # Output: es_threads|recipe_threads|recipe_queue|slot_label|timeout_s
+  # Monthly formula: RECIPE_THREADS = ES_THREADS + 2, RECIPE_QUEUE = ES_THREADS + 4.
+  local slot=${1:-}
+  case "$slot" in
+    m-build-w1)  printf '1|3|5|M3 1w|%s\n' "$(m_build_slot_timeout_s m-build-w1 2700)" ;;
+    m-build-w8)  printf '8|10|12|M3 8w|%s\n' "$(m_build_slot_timeout_s m-build-w8 2700)" ;;
+    m-build-w30) printf '30|32|34|M3 30w|%s\n' "$(m_build_slot_timeout_s m-build-w30 2700)" ;;
+    *) printf '%s|%s|%s||%s\n' \
+         "${M_DATAPREP_ES_THREADS:-30}" "${M_DATAPREP_RECIPE_THREADS:-32}" \
+         "${M_DATAPREP_RECIPE_QUEUE:-34}" "${M_DATAPREP_TIMEOUT_S:-}" ;;
+  esac
+}
+
+m_needs_baseline_image() {
+  if [ "${M_BUILDERS_ONLY:-0}" = 1 ] && ! m_build_slot_enabled m-build-base \
+     && ! m_build_slot_enabled m-build-cand && ! m_build_slot_enabled m-build-es; then
+    return 1
+  fi
+  return 0
+}
+
+m_build_slot_configs_json() {
+  local s es_t rec_t rec_q lbl to_s
+  local ndjson=$BENCH_CACHE/campaign-v1/m-build-slot-configs.jsonl
+  mkdir -p "$BENCH_CACHE/campaign-v1"
+  : > "$ndjson"
+  for s in ${M_BUILD_SLOTS_LIST:-}; do
+    IFS='|' read -r es_t rec_t rec_q lbl to_s < <(m_build_slot_dataprep_config "$s")
+    jq -nc --arg slot "$s" --argjson es_t "$es_t" --argjson rec_t "$rec_t" --argjson rec_q "$rec_q" \
+      --arg lbl "$lbl" --arg to_s "$to_s" \
+      '{key:$slot, value:{
+          esThreads:$es_t,
+          recipeThreads:$rec_t,
+          recipeQueue:$rec_q,
+          label:(if $lbl == "" then null else $lbl end),
+          timeoutS:(if $to_s == "" then null else ($to_s | tonumber) end)
+        }}' >> "$ndjson"
+  done
+  jq -sc 'from_entries' "$ndjson"
+  rm -f "$ndjson"
+}
+
 m_fleet_slot_budget() {
-  local role_mode=$1 workloads=$2 sync_barrier=$3 run_max_s=$4
+  local role_mode=$1 workloads=$2 sync_barrier=$3 run_max_s=$4 slot=${5:-}
   local boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s
   local usable_s required_replay_s required_total_s surplus_s
   case "$role_mode" in
@@ -257,9 +314,10 @@ m_fleet_slot_budget() {
       barrier_s=0
       workload_s=${M_BUILD_INGEST_SNAP_S:-1500}
       if [ "${M_BUILD_METHOD:-dataprep}" = dataprep ]; then
-        local dp_timeout_s=${M_DATAPREP_TIMEOUT_S:-2520}
+        local dp_timeout_s
+        dp_timeout_s=$(m_build_slot_timeout_s "$slot" 2520)
         local dp_post_s=${M_BUILD_DP_POST_ALLOWANCE_S:-300}
-        [[ "$dp_timeout_s" =~ ^[0-9]+$ ]] || die "Run M fleet budget: M_DATAPREP_TIMEOUT_S must be a non-negative integer (got '$dp_timeout_s')"
+        [[ "$dp_timeout_s" =~ ^[0-9]+$ ]] || die "Run M fleet budget: M_DATAPREP_TIMEOUT_S for slot '${slot:-default}' must be a non-negative integer (got '$dp_timeout_s')"
         [[ "$dp_post_s" =~ ^[0-9]+$ ]] || die "Run M fleet budget: M_BUILD_DP_POST_ALLOWANCE_S must be a non-negative integer (got '$dp_post_s')"
         local dp_required_s=$(( dp_timeout_s + dp_post_s ))
         if [ "$dp_required_s" -gt "$workload_s" ]; then
@@ -304,8 +362,8 @@ m_validate_build_slots() {
   local -a parsed=()
   for s in ${raw//,/ }; do
     case "$s" in
-      m-build-es|m-build-cand|m-build-base) ;;
-      *) die "Run M fleet: invalid builder slot '$s' in M_BUILD_SLOTS='$raw' (allowed: m-build-es,m-build-cand,m-build-base)" ;;
+      m-build-es|m-build-cand|m-build-base|m-build-w1|m-build-w8|m-build-w30) ;;
+      *) die "Run M fleet: invalid builder slot '$s' in M_BUILD_SLOTS='$raw' (allowed: m-build-es,m-build-cand,m-build-base,m-build-w1,m-build-w8,m-build-w30)" ;;
     esac
     case "$seen" in
       *",$s,"*) die "Run M fleet: duplicate builder slot '$s' in M_BUILD_SLOTS='$raw'" ;;
@@ -347,6 +405,15 @@ m_fleet_slot_specs() {
   if m_build_slot_enabled m-build-base; then
     printf 'm-build-base|0|PRO2-L|150|build|surch-baseline|m-surch-%s|1|surch-baseline|ingest|0||%s\n' "$base_short" "$RUN_MAX_BUILD_M"
   fi
+  if m_build_slot_enabled m-build-w1; then
+    printf 'm-build-w1|0|PRO2-L|150|build|surch-w1|m-surch-%s-w1|1|surch-w1|ingest|0||%s\n' "$cand_short" "$RUN_MAX_BUILD_M"
+  fi
+  if m_build_slot_enabled m-build-w8; then
+    printf 'm-build-w8|0|PRO2-L|150|build|surch-w8|m-surch-%s-w8|1|surch-w8|ingest|0||%s\n' "$cand_short" "$RUN_MAX_BUILD_M"
+  fi
+  if m_build_slot_enabled m-build-w30; then
+    printf 'm-build-w30|0|PRO2-L|150|build|surch-w30|m-surch-%s-w30|1|surch-w30|ingest|0||%s\n' "$cand_short" "$RUN_MAX_BUILD_M"
+  fi
   if [ "${M_BUILDERS_ONLY:-0}" != 1 ]; then
     cat <<EOF
 m-es|1|BASIC3-X4C-16G|100|serve|es|m-es|0|es|snapshot|1|warmup,S1,S2|$RUN_MAX_M
@@ -364,7 +431,7 @@ m_fleet_budget_check() {
   while IFS='|' read -r slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max; do
     [ -n "$slot" ] || continue
     IFS='|' read -r boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s usable_s required_replay_s required_total_s surplus_s \
-      < <(m_fleet_slot_budget "$role_mode" "$workloads" "$sync_barrier" "$run_max")
+      < <(m_fleet_slot_budget "$role_mode" "$workloads" "$sync_barrier" "$run_max" "$slot")
     if [ "$usable_s" -lt "$required_replay_s" ] || [ "$surplus_s" -lt 0 ]; then
       die "Run M fleet budget insufficient for $slot ($role_mode): RUN_MAX=${run_max}s < required=${required_total_s}s (boot=${boot_margin_s}s + restore=${restore_s}s + barrier=${barrier_s}s + workloads=${workload_s}s + margin=${margin_s}s + pack_reserve=${pack_reserve_s}s; usable=${usable_s}s < required_replay=${required_replay_s}s)"
     fi
@@ -415,9 +482,9 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
           SURCH_BASELINE_DIGEST=sha256:b5aacb78363de4e66c949b3e6f1591d7b91b16e9751134f16f3f5715b5bb14d9
           SURCH_BASELINE_CONFIG=sha256:5c3b6dd37e3cba187fd2c6a72d45213244dea1e9176655d0fc3228ece1bd11de
           ;;
-        campaign-v1-mi|campaign-v1-mi-*|campaign-v1-mlb|campaign-v1-mlb-*|campaign-v1-mlc|campaign-v1-mlc-*)
+        campaign-v1-mi|campaign-v1-mi-*|campaign-v1-mlb|campaign-v1-mlb-*|campaign-v1-mlc|campaign-v1-mlc-*|campaign-v1-mm3|campaign-v1-mm3-*)
           mi_prefix=${S3_PREFIX_GIVEN:-campaign-v1-mi}
-          [[ "$mi_prefix" =~ ^campaign-v1-m(i|lb|lc)(-[a-z0-9][a-z0-9-]*)?$ ]] \
+          [[ "$mi_prefix" =~ ^campaign-v1-m(i|lb|lc|m3)(-[a-z0-9][a-z0-9-]*)?$ ]] \
             || die "Unexpected Run M indexing prefix: $mi_prefix"
           if [ -n "$M_EXPECTED_DOCS" ]; then
             [[ "$M_EXPECTED_DOCS" =~ ^[1-9][0-9]*$ ]] \
@@ -776,7 +843,7 @@ check_surch_revision() {
   [ "$rev" = "$SURCH_IMAGE_COMMIT" ] \
     || die "image surch $src : révision OCI $rev ≠ SURCH_IMAGE_COMMIT $SURCH_IMAGE_COMMIT (digest et commit ne désignent pas la même image)"
   log "révision surch : $rev = SURCH_IMAGE_COMMIT ($src)"
-  if [ "$BUILD_J" = 1 ] && [ "${RUN_J_VARIANT:-j}" = m ] && [ -n "${SURCH_BASELINE_REF:-}" ]; then
+  if [ "$BUILD_J" = 1 ] && [ "${RUN_J_VARIANT:-j}" = m ] && [ -n "${SURCH_BASELINE_REF:-}" ] && m_needs_baseline_image; then
     local bsrc brev
     bsrc=$(image_source "$SURCH_BASELINE_REF" "$SURCH_BASELINE_TAG" 2>/dev/null || true)
     if [ -n "$bsrc" ]; then
@@ -785,7 +852,7 @@ check_surch_revision() {
       SURCH_BASELINE_REVISION_LABEL=$brev
       if [ -z "$brev" ]; then
         case "$S3_PREFIX" in
-          campaign-v1-mi|campaign-v1-mi-*|campaign-v1-mlb|campaign-v1-mlb-*|campaign-v1-mlc|campaign-v1-mlc-*)
+          campaign-v1-mi|campaign-v1-mi-*|campaign-v1-mlb|campaign-v1-mlb-*|campaign-v1-mlc|campaign-v1-mlc-*|campaign-v1-mm3|campaign-v1-mm3-*)
             die "étiquette OCI org.opencontainers.image.revision absente de la baseline $bsrc ($SURCH_BASELINE_COMMIT)"
             ;;
         esac
@@ -1315,6 +1382,7 @@ collect_images_reuse() {
       || die "--new-surch : entrée d'image illisible"
     log "image surch nouvelle : $SURCH_TAG ← $SURCH_IMAGE_REF ($(stat -c %s "$file") octets, config $(jq -r '.config_digest' <<< "$info"))"
     if [ "${RUN_J_VARIANT:-j}" = m ]; then
+      if m_needs_baseline_image; then
       local b_src b_file b_info
       b_src=$(image_source "$SURCH_BASELINE_REF" "$SURCH_BASELINE_TAG" 2>/dev/null) \
         || die "Run M baseline image absent: $SURCH_BASELINE_REF ni $SURCH_BASELINE_TAG"
@@ -1343,6 +1411,9 @@ collect_images_reuse() {
                         manifest_digest:$info.manifest_digest, diff_ids:$info.diff_ids}}]' <<< "$IMAGES_JSON") \
         || die "Run M baseline image entry failed"
       log "image surch baseline (Run L) : $SURCH_BASELINE_TAG ← $SURCH_BASELINE_REF ($(stat -c %s "$b_file") octets)"
+      else
+        log "Run M scaling run ($M_BUILD_SLOTS_LIST): baseline surch image skipped (single-image scaling)"
+      fi
       local dp_src dp_file dp_info
       dp_src=$(image_source "$DATAPREP_BACKEND_IMAGE" "$DATAPREP_BACKEND_IMAGE" 2>/dev/null || true)
       if [ -n "$dp_src" ]; then
@@ -1546,6 +1617,8 @@ write_manifest() {
     --arg mS3Prefix "${S3_PREFIX:-}" \
     --argjson mBuildersOnly "${M_BUILDERS_ONLY:-0}" \
     --argjson mBuildSlots "${M_BUILD_SLOTS_JSON:-[]}" \
+    --argjson mBuildSlotConfigs "$(if [ "$BUILD_J" = 1 ] && [ "${RUN_J_VARIANT:-j}" = m ]; then m_build_slot_configs_json; else echo '{}'; fi)" \
+    --argjson mNeedsBaseline "$(if [ "$BUILD_J" = 1 ] && [ "${RUN_J_VARIANT:-j}" = m ] && m_needs_baseline_image; then echo true; else echo false; fi)" \
     --arg mCandConfig "${H_SURCH_CONFIG:-}" \
     --arg mCandLabel "${M_CAND_LABEL:-}" \
     --arg mBaseLabel "${M_BASE_LABEL:-}" \
@@ -1598,16 +1671,19 @@ write_manifest() {
           s3Prefix:$mS3Prefix,
           buildersOnly:($mBuildersOnly == 1),
           buildSlots:$mBuildSlots,
+          buildSlotConfigs:$mBuildSlotConfigs,
           dataprepInputPrefix:$mDpInputPrefix,
           expectedDocs:(if $mExpectedDocs == "" then null else ($mExpectedDocs | tonumber) end),
           candidateTag:$surchTag, candidateCommit:$surchImageCommit, candidateDigest:$surchPinnedDigest,
           candidateConfig:(if $mCandConfig == "" or $mCandConfig == "auto" then null else $mCandConfig end),
           candidateRevision:(if $surchRevision == "" then null else $surchRevision end),
           candidateLabel:(if $mCandLabel == "" then null else $mCandLabel end),
-          baselineTag:$mBaseTag, baselineCommit:$mBaseCommit, baselineDigest:$mBaseDigest,
-          baselineConfig:$mBaseConfig,
-          baselineRevision:(if $mBaseRevision == "" then null else $mBaseRevision end),
-          baselineLabel:(if $mBaseLabel == "" then null else $mBaseLabel end)
+          baselineTag:(if $mNeedsBaseline then $mBaseTag else null end),
+          baselineCommit:(if $mNeedsBaseline then $mBaseCommit else null end),
+          baselineDigest:(if $mNeedsBaseline then $mBaseDigest else null end),
+          baselineConfig:(if $mNeedsBaseline then $mBaseConfig else null end),
+          baselineRevision:(if $mNeedsBaseline and $mBaseRevision != "" then $mBaseRevision else null end),
+          baselineLabel:(if $mNeedsBaseline and $mBaseLabel != "" then $mBaseLabel else null end)
         }} else {} end)' > "$BUNDLE/manifest.json"
   if [ "$BUILD_H" = 1 ] || [ "$BUILD_I" = 1 ] || [ "$BUILD_J" = 1 ]; then
     jq --slurpfile prev "$REUSE_DIR/manifest.json" --argjson is_i "$BUILD_I" --argjson is_j "$BUILD_J" --arg basePrefix "$S3_BASE_PREFIX" '
@@ -1898,7 +1974,7 @@ write_m_fleet_user_data() {
   while IFS='|' read -r slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max; do
     [ -n "$slot" ] || continue
     IFS='|' read -r boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s usable_s required_replay_s required_total_s surplus_s \
-      < <(m_fleet_slot_budget "$role_mode" "$workloads" "$sync_barrier" "$run_max")
+      < <(m_fleet_slot_budget "$role_mode" "$workloads" "$sync_barrier" "$run_max" "$slot")
     body=$BUNDLE/user-data-$slot.sh
     {
       printf '#!/usr/bin/env bash\n'
@@ -1932,12 +2008,14 @@ write_m_fleet_user_data() {
       printf 'export M_SYNC_BARRIER=%q\n' "$sync_barrier"
       if [ -n "$snap_subdir" ]; then printf 'export M_SNAP_SUBDIR=%q\n' "$snap_subdir"; fi
       if [ "$role_mode" = build ]; then
+        local _dp_es_t _dp_rec_t _dp_rec_q _dp_slot_lbl _dp_timeout_s
+        IFS='|' read -r _dp_es_t _dp_rec_t _dp_rec_q _dp_slot_lbl _dp_timeout_s < <(m_build_slot_dataprep_config "$slot")
         printf 'export M_BUILD_METHOD=%q\n' "${M_BUILD_METHOD:-dataprep}"
         printf 'export M_DATAPREP_BACKEND_IMAGE=%q\n' "${M_DATAPREP_BACKEND_IMAGE:-${DATAPREP_BACKEND_IMAGE:-matchid/matchid-backend:0.4.0-300ef7}}"
         printf 'export M_DATAPREP_CHUNK_SIZE=%q\n' "${M_DATAPREP_CHUNK_SIZE:-75000}"
-        printf 'export M_DATAPREP_ES_THREADS=%q\n' "${M_DATAPREP_ES_THREADS:-30}"
-        printf 'export M_DATAPREP_RECIPE_THREADS=%q\n' "${M_DATAPREP_RECIPE_THREADS:-32}"
-        printf 'export M_DATAPREP_RECIPE_QUEUE=%q\n' "${M_DATAPREP_RECIPE_QUEUE:-34}"
+        printf 'export M_DATAPREP_ES_THREADS=%q\n' "$_dp_es_t"
+        printf 'export M_DATAPREP_RECIPE_THREADS=%q\n' "$_dp_rec_t"
+        printf 'export M_DATAPREP_RECIPE_QUEUE=%q\n' "$_dp_rec_q"
         printf 'export M_DATAPREP_ES_CHUNK=%q\n' "${M_DATAPREP_ES_CHUNK:-500}"
         printf 'export M_DATAPREP_ES_MAX_TRIES=%q\n' "${M_DATAPREP_ES_MAX_TRIES:-3}"
         printf 'export M_DATAPREP_ES_PRELOAD=%q\n' "${M_DATAPREP_ES_PRELOAD:-[]}"
@@ -1946,8 +2024,9 @@ write_m_fleet_user_data() {
         printf 'export M_DATAPREP_CONNECTOR=%q\n' "${M_DATAPREP_CONNECTOR:-upload}"
         printf 'export M_DATAPREP_INPUT_PREFIX=%q\n' "${M_DATAPREP_INPUT_PREFIX:-$S3_PREFIX/dataprep-input}"
         printf 'export M_DATAPREP_BUCKET=%q\n' "${M_DATAPREP_BUCKET:-}"
+        if [ -n "$_dp_slot_lbl" ]; then printf 'export M_SLOT_LABEL=%q\n' "$_dp_slot_lbl"; fi
         if [ -n "${M_EXPECTED_DOCS:-}" ]; then printf 'export M_EXPECTED_DOCS=%q\n' "$M_EXPECTED_DOCS"; fi
-        if [ -n "${M_DATAPREP_TIMEOUT_S:-}" ]; then printf 'export M_DATAPREP_TIMEOUT_S=%q\n' "$M_DATAPREP_TIMEOUT_S"; fi
+        if [ -n "$_dp_timeout_s" ]; then printf 'export M_DATAPREP_TIMEOUT_S=%q\n' "$_dp_timeout_s"; fi
       fi
       if [ "$role_mode" != build ]; then
         printf 'export REPLAY_PACK_KEY=%q\n' "$REPLAY_PACK_KEY"
@@ -1969,10 +2048,12 @@ write_m_fleet_user_data() {
       printf 'export SURCH_DIGEST=%q\n' "$SURCH_DIGEST"
       if [ -n "${M_CAND_LABEL:-}" ]; then printf 'export M_CAND_LABEL=%q\n' "$M_CAND_LABEL"; fi
       if [ -n "${M_BASE_LABEL:-}" ]; then printf 'export M_BASE_LABEL=%q\n' "$M_BASE_LABEL"; fi
-      printf 'export SURCH_BASELINE_IMAGE=%q\n' "$SURCH_BASELINE_TAG"
-      printf 'export SURCH_BASELINE_COMMIT=%q\n' "$SURCH_BASELINE_COMMIT"
-      printf 'export SURCH_BASELINE_DIGEST=%q\n' "$SURCH_BASELINE_DIGEST"
-      printf 'export SURCH_BASELINE_CONFIG=%q\n' "$SURCH_BASELINE_CONFIG"
+      if m_needs_baseline_image; then
+        printf 'export SURCH_BASELINE_IMAGE=%q\n' "$SURCH_BASELINE_TAG"
+        printf 'export SURCH_BASELINE_COMMIT=%q\n' "$SURCH_BASELINE_COMMIT"
+        printf 'export SURCH_BASELINE_DIGEST=%q\n' "$SURCH_BASELINE_DIGEST"
+        printf 'export SURCH_BASELINE_CONFIG=%q\n' "$SURCH_BASELINE_CONFIG"
+      fi
       printf '# --- run-m-end ---\n'
       printf '\nwrite_h_verifier() {\nbase64 -d <<\x27VERIFIER\x27 | zstd -dqc\n'
       zstd -qc "$B/manifest-verify.mjs" | base64
@@ -1998,7 +2079,7 @@ write_m_fleet_collector() {
   while IFS='|' read -r slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max; do
     [ -n "$slot" ] || continue
     IFS='|' read -r boot_margin_s pack_reserve_s restore_s barrier_s workload_s margin_s usable_s required_replay_s required_total_s surplus_s \
-      < <(m_fleet_slot_budget "$role_mode" "$workloads" "$sync_barrier" "$run_max")
+      < <(m_fleet_slot_budget "$role_mode" "$workloads" "$sync_barrier" "$run_max" "$slot")
     ud_sha=$(cat "$BUNDLE/user-data-$slot.sh.sha256" 2>/dev/null || echo "")
     jq -nc \
       --arg slot "$slot" --arg host "bench-engine-2026-12-$slot" \
