@@ -39,6 +39,7 @@ DRY=0
 ABORT_NOW=0
 ABORT_REASON="manual abort"
 ALLOW_DROP_PREFIX=${SUPERVISE_ALLOW_DROP_PREFIX:-}
+BUILD_SLOTS=${M_BUILD_SLOTS-m-build-es,m-build-cand,m-build-base}
 
 log() { printf '[supervise-m %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die() { log "FAIL: $*"; exit 1; }
@@ -84,6 +85,8 @@ while [ $# -gt 0 ]; do
     --abort-now) ABORT_NOW=1; shift ;;
     --abort-reason) ABORT_REASON=${2:?}; shift 2 ;;
     --abort-reason=*) ABORT_REASON=${arg#*=}; shift ;;
+    --build-slots) BUILD_SLOTS=${2:?}; shift 2 ;;
+    --build-slots=*) BUILD_SLOTS=${arg#*=}; shift ;;
     --dry-run) DRY=1; shift ;;
     -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $arg" ;;
@@ -99,7 +102,20 @@ done
 [ -n "$SINCE" ] || SINCE=$(date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
 
 mkdir -p "$OUT"
-STAGE0_SLOTS=(m-build-es m-build-cand m-build-base)
+STAGE0_SLOTS=()
+_seen_bs=,
+for _bs in ${BUILD_SLOTS//,/ }; do
+  case "$_bs" in
+    m-build-es|m-build-cand|m-build-base) ;;
+    *) die "invalid builder slot '$_bs' in --build-slots='$BUILD_SLOTS' (allowed: m-build-es,m-build-cand,m-build-base)" ;;
+  esac
+  case "$_seen_bs" in
+    *",$_bs,"*) die "duplicate builder slot '$_bs' in --build-slots='$BUILD_SLOTS'" ;;
+  esac
+  _seen_bs="$_seen_bs$_bs,"
+  STAGE0_SLOTS+=("$_bs")
+done
+[ "${#STAGE0_SLOTS[@]}" -gt 0 ] || die "--build-slots must select at least one builder slot"
 SYNC_SLOTS=(m-es m-cand-a m-cand-b m-base)
 STAGE1_SLOTS=(m-es m-cand-a m-cand-b m-base m-g1)
 if [ "$STAGE" = 0 ]; then

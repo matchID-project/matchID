@@ -181,6 +181,11 @@ M_BUILD_MARGIN_S=${M_BUILD_MARGIN_S:-300}
 # Runs K, L and M reuse the Run J harness with their own image, prefix and collector.
 RUN_J_VARIANT=${RUN_J_VARIANT:-j}
 M_BUILDERS_ONLY=${M_BUILDERS_ONLY:-0}
+M_BUILD_SLOTS=${M_BUILD_SLOTS-m-build-es,m-build-cand,m-build-base}
+M_CAND_DIGEST=${M_CAND_DIGEST:-}
+M_CAND_COMMIT=${M_CAND_COMMIT:-}
+M_CAND_REPO=${M_CAND_REPO:-ghcr.io/rhanka/surch}
+M_CAND_CUSTOM=0
 REPLAY_PACK_KEY=${REPLAY_PACK_KEY:-replay/pack.sealed}
 REPLAY_PACK_SHA256=${REPLAY_PACK_SHA256:-}
 REPLAY_WORKLOADS=${REPLAY_WORKLOADS:-warmup,S1,S2}
@@ -285,6 +290,35 @@ m_fleet_slot_budget() {
     "$usable_s" "$required_replay_s" "$required_total_s" "$surplus_s"
 }
 
+m_validate_build_slots() {
+  local raw=${M_BUILD_SLOTS-m-build-es,m-build-cand,m-build-base}
+  local s seen=, count=0
+  local -a parsed=()
+  for s in ${raw//,/ }; do
+    case "$s" in
+      m-build-es|m-build-cand|m-build-base) ;;
+      *) die "Run M fleet: invalid builder slot '$s' in M_BUILD_SLOTS='$raw' (allowed: m-build-es,m-build-cand,m-build-base)" ;;
+    esac
+    case "$seen" in
+      *",$s,"*) die "Run M fleet: duplicate builder slot '$s' in M_BUILD_SLOTS='$raw'" ;;
+    esac
+    seen="$seen$s,"
+    parsed+=("$s")
+    count=$(( count + 1 ))
+  done
+  [ "$count" -gt 0 ] || die "Run M fleet: M_BUILD_SLOTS must select at least one builder slot"
+  M_BUILD_SLOTS_LIST="${parsed[*]}"
+  M_BUILD_SLOTS_JSON=$(printf '%s\n' "${parsed[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')
+}
+
+m_build_slot_enabled() {
+  local slot=$1
+  case " ${M_BUILD_SLOTS_LIST:-m-build-es m-build-cand m-build-base} " in
+    *" $slot "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 m_fleet_slot_specs() {
   # Format: slot|stage|flavor|disk_gb|role_mode|engine|snap_subdir|needs_corpus|engine_filter|source|sync_barrier|workloads|run_max
   local cand_short=${SURCH_IMAGE_COMMIT:-}
@@ -295,11 +329,16 @@ m_fleet_slot_specs() {
     || die "Run M fleet: SURCH_BASELINE_COMMIT must be a 7-40 hex commit (got '${base_short:-<empty>}')"
   cand_short=${cand_short:0:7}
   base_short=${base_short:0:7}
-  cat <<EOF
-m-build-es|0|PRO2-L|150|build|es|m-es|1|es|ingest|0||$RUN_MAX_BUILD_M
-m-build-cand|0|PRO2-L|150|build|surch-candidate|m-surch-$cand_short|1|surch-candidate|ingest|0||$RUN_MAX_BUILD_M
-m-build-base|0|PRO2-L|150|build|surch-baseline|m-surch-$base_short|1|surch-baseline|ingest|0||$RUN_MAX_BUILD_M
-EOF
+  m_validate_build_slots
+  if m_build_slot_enabled m-build-es; then
+    printf 'm-build-es|0|PRO2-L|150|build|es|m-es|1|es|ingest|0||%s\n' "$RUN_MAX_BUILD_M"
+  fi
+  if m_build_slot_enabled m-build-cand; then
+    printf 'm-build-cand|0|PRO2-L|150|build|surch-candidate|m-surch-%s|1|surch-candidate|ingest|0||%s\n' "$cand_short" "$RUN_MAX_BUILD_M"
+  fi
+  if m_build_slot_enabled m-build-base; then
+    printf 'm-build-base|0|PRO2-L|150|build|surch-baseline|m-surch-%s|1|surch-baseline|ingest|0||%s\n' "$base_short" "$RUN_MAX_BUILD_M"
+  fi
   if [ "${M_BUILDERS_ONLY:-0}" != 1 ]; then
     cat <<EOF
 m-es|1|BASIC3-X4C-16G|100|serve|es|m-es|0|es|snapshot|1|warmup,S1,S2|$RUN_MAX_M
@@ -368,15 +407,38 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
           SURCH_BASELINE_DIGEST=sha256:b5aacb78363de4e66c949b3e6f1591d7b91b16e9751134f16f3f5715b5bb14d9
           SURCH_BASELINE_CONFIG=sha256:5c3b6dd37e3cba187fd2c6a72d45213244dea1e9176655d0fc3228ece1bd11de
           ;;
-        campaign-v1-mi)
-          S3_PREFIX=campaign-v1-mi
+        campaign-v1-mi|campaign-v1-mi-*)
+          mi_prefix=${S3_PREFIX_GIVEN:-campaign-v1-mi}
+          [[ "$mi_prefix" =~ ^campaign-v1-mi(-[a-z0-9][a-z0-9-]*)?$ ]] \
+            || die "Unexpected Run M indexing prefix: $mi_prefix"
+          S3_PREFIX=$mi_prefix
           M_BUILDERS_ONLY=1
-          # Indexing bundle (escompat): candidate = 30c85e8 + ES root, baseline = 6f21b85 + ES root.
-          SURCH_IMAGE_COMMIT=afbd850364084b422722292f4aa943c5c1d249df
-          SURCH_DIGEST=sha256:8e877cc5ef8c5c54e58d77b33ac62a5fa97831d7898281f662d0f5c6f0ea77f4
-          H_SURCH_CONFIG=${M_SURCH_CONFIG:-sha256:1325d4e8852d4cec3daf8607b6c8df9fc8943739a2059ed4e0435608b9c88a13}
-          [[ "$H_SURCH_CONFIG" =~ ^sha256:[0-9a-f]{64}$ ]] \
-            || die "Run M indexing requires valid sha256 H_SURCH_CONFIG"
+          # One-variable candidate switch: pass M_CAND_DIGEST + M_CAND_COMMIT (OCI revision)
+          # (and optionally M_SURCH_CONFIG) without editing bundle.sh. Baseline stays 3dbf467 escompat.
+          if [ -n "$M_CAND_DIGEST" ] || [ -n "$M_CAND_COMMIT" ]; then
+            [[ "$M_CAND_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] \
+              || die "Run M indexing: M_CAND_DIGEST must be sha256:<64 hex> (got '${M_CAND_DIGEST:-<empty>}')"
+            [[ "$M_CAND_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
+              || die "Run M indexing: M_CAND_COMMIT must be a 40-hex OCI revision commit (got '${M_CAND_COMMIT:-<empty>}')"
+            M_CAND_CUSTOM=1
+            SURCH_IMAGE_COMMIT=$M_CAND_COMMIT
+            SURCH_DIGEST=$M_CAND_DIGEST
+            if [ -n "$M_SURCH_CONFIG" ]; then
+              [[ "$M_SURCH_CONFIG" =~ ^sha256:[0-9a-f]{64}$ ]] \
+                || die "Run M indexing: M_SURCH_CONFIG must be sha256:<64 hex> (got '$M_SURCH_CONFIG')"
+              H_SURCH_CONFIG=$M_SURCH_CONFIG
+            else
+              # Resolved from the verified linux/amd64 archive config digest after docker save of the @sha256: ref.
+              H_SURCH_CONFIG=auto
+            fi
+          else
+            # Default indexing bundle (escompat): candidate = 30c85e8 + ES root, baseline = 6f21b85 + ES root.
+            SURCH_IMAGE_COMMIT=afbd850364084b422722292f4aa943c5c1d249df
+            SURCH_DIGEST=sha256:8e877cc5ef8c5c54e58d77b33ac62a5fa97831d7898281f662d0f5c6f0ea77f4
+            H_SURCH_CONFIG=${M_SURCH_CONFIG:-sha256:1325d4e8852d4cec3daf8607b6c8df9fc8943739a2059ed4e0435608b9c88a13}
+            [[ "$H_SURCH_CONFIG" =~ ^sha256:[0-9a-f]{64}$ ]] \
+              || die "Run M indexing requires valid sha256 H_SURCH_CONFIG"
+          fi
           SURCH_BASELINE_COMMIT=3dbf467b6cbde9339c3201a989d9e36026acdce8
           SURCH_BASELINE_DIGEST=sha256:360bb1acfc4a458b62990bf222c2b2f9a54599abf41de913fd1613c6dbd5fdb1
           SURCH_BASELINE_CONFIG=sha256:ac19496e315d064b4d5a39fab895c1829479a7f54624a1aab241007b52b45b33
@@ -392,11 +454,16 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
       SURCH_DIGEST=sha256:8b6074ae542d435e54529d771ad1ca2d5ca3c756eff2804af2cad672a236885c
       H_SURCH_CONFIG=sha256:8f35eed2da7402874619cae941757c6598d0fa5a8e5dd0d010f5fbdcc85b250f
     fi
-    SURCH_IMAGE_REF=ghcr.io/rhanka/surch:sha-$SURCH_IMAGE_COMMIT@$SURCH_DIGEST
+    if [ "$M_CAND_CUSTOM" = 1 ]; then
+      SURCH_IMAGE_REF="${M_CAND_REPO}@${SURCH_DIGEST}"
+    else
+      SURCH_IMAGE_REF=ghcr.io/rhanka/surch:sha-$SURCH_IMAGE_COMMIT@$SURCH_DIGEST
+    fi
     SURCH_TAG=campaign-v1/surch:sha-${SURCH_IMAGE_COMMIT:0:7}
     if [ "$RUN_J_VARIANT" = m ]; then
       [[ "$RUN_MAX_M" =~ ^[1-9][0-9]{0,5}$ ]] && [ "$RUN_MAX_M" -le 43200 ] || die "Run M timer exceeds 43200 seconds"
       [[ "$RUN_MAX_BUILD_M" =~ ^[1-9][0-9]{0,5}$ ]] && [ "$RUN_MAX_BUILD_M" -le 43200 ] || die "Run M build timer exceeds 43200 seconds"
+      m_validate_build_slots
       m_fleet_budget_check
     else
       [ "$(stat -c %a -- "$G_BODIES_FILE" 2>/dev/null)" = 600 ] || die "Run J requires the Run G bodies in a mode-600 file"
@@ -674,9 +741,11 @@ check_surch_revision() {
       [ "$brev" = "<no value>" ] && brev=
       SURCH_BASELINE_REVISION_LABEL=$brev
       if [ -z "$brev" ]; then
-        if [ "$S3_PREFIX" = campaign-v1-mi ]; then
-          die "étiquette OCI org.opencontainers.image.revision absente de la baseline $bsrc ($SURCH_BASELINE_COMMIT)"
-        fi
+        case "$S3_PREFIX" in
+          campaign-v1-mi|campaign-v1-mi-*)
+            die "étiquette OCI org.opencontainers.image.revision absente de la baseline $bsrc ($SURCH_BASELINE_COMMIT)"
+            ;;
+        esac
         log "révision surch baseline : étiquette OCI absente de $bsrc"
       else
         [ "$brev" = "$SURCH_BASELINE_COMMIT" ] \
@@ -737,7 +806,7 @@ collect_scripts() {
     case "$(basename "$f")" in
       bundle.sh) continue ;;  # le constructeur du bundle ne part pas dans le bundle
       # W1-14 : les recettes et le banc de répétition restent sur la station.
-      *.test.sh|*.test.mjs|*.rehearsal.sh|fake-s3.mjs|test-fakes.sh) continue ;;
+      *.test.sh|*.test.mjs|*.rehearsal.sh|fake-s3.mjs|test-fakes.sh|rehearse-dataprep-proxy.mjs) continue ;;
       *) install -m 755 "$f" "$BUNDLE/inputs/scripts/$(basename "$f")" ;;
     esac
   done
@@ -1172,10 +1241,18 @@ collect_images_reuse() {
       if [ "${RUN_J_VARIANT:-j}" = m ] && [ -z "$H_SURCH_CONFIG" ]; then
         die "Run M requires M_SURCH_CONFIG (linux/amd64 image config sha256 for surch 30c85e8)"
       fi
-      jq -e --arg config "$H_SURCH_CONFIG" '
-        .platform == {os:"linux", architecture:"amd64"}
-        and .config_digest == $config and .config_sha256 == $config
-      ' <<< "$info" >/dev/null || die "Run H archive config differs from the pinned image"
+      if [ "$H_SURCH_CONFIG" = auto ]; then
+        H_SURCH_CONFIG=$(jq -er '
+          select(.platform == {os:"linux", architecture:"amd64"} and .config_digest == .config_sha256)
+          | .config_digest
+        ' <<< "$info") || die "Run M indexing: cannot derive verified linux/amd64 config digest from saved archive"
+        log "Run M indexing: resolved candidate config digest from archive: $H_SURCH_CONFIG"
+      else
+        jq -e --arg config "$H_SURCH_CONFIG" '
+          .platform == {os:"linux", architecture:"amd64"}
+          and .config_digest == $config and .config_sha256 == $config
+        ' <<< "$info" >/dev/null || die "Run H archive config differs from the pinned image"
+      fi
     fi
     if [ "${#archive_options[@]}" -ne 0 ]; then
       layers=$(docker image inspect --format '{{json .RootFS.Layers}}' "$src") || die "Pinned image layers unavailable"
@@ -1417,6 +1494,8 @@ write_manifest() {
     --arg mBaseRevision "${SURCH_BASELINE_REVISION_LABEL:-}" \
     --arg mS3Prefix "${S3_PREFIX:-}" \
     --argjson mBuildersOnly "${M_BUILDERS_ONLY:-0}" \
+    --argjson mBuildSlots "${M_BUILD_SLOTS_JSON:-[]}" \
+    --arg mCandConfig "${H_SURCH_CONFIG:-}" \
     --arg mDpInputPrefix "${M_DATAPREP_INPUT_PREFIX:-${S3_PREFIX:-campaign-v1-m}/dataprep-input}" \
     --argjson hMissing "$(printf '%s\n' "${H_MISSING[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')" \
     --arg surchImageCommit "$SURCH_IMAGE_COMMIT" \
@@ -1464,8 +1543,10 @@ write_manifest() {
       + (if $j == 1 and $runJVariant == "m" then {runM:{
           s3Prefix:$mS3Prefix,
           buildersOnly:($mBuildersOnly == 1),
+          buildSlots:$mBuildSlots,
           dataprepInputPrefix:$mDpInputPrefix,
           candidateTag:$surchTag, candidateCommit:$surchImageCommit, candidateDigest:$surchPinnedDigest,
+          candidateConfig:(if $mCandConfig == "" or $mCandConfig == "auto" then null else $mCandConfig end),
           candidateRevision:(if $surchRevision == "" then null else $surchRevision end),
           baselineTag:$mBaseTag, baselineCommit:$mBaseCommit, baselineDigest:$mBaseDigest,
           baselineConfig:$mBaseConfig,

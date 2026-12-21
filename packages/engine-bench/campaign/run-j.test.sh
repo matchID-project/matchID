@@ -1604,5 +1604,83 @@ else
   fail "M5k (F4): budget preflight check failed ($(cat "$W/m5k.log"))"
 fi
 
+# M5lotb: dataprep lot-B diagnostics (RUST_LOG, value-free surch logs, disk stats, _count probe, loud peak RSS, rehearsal dry-run)
+if (
+  set -Eeuo pipefail
+  log() { printf '%s\n' "$*" >&2; }; die() { echo "die: $*" >&2; exit 1; }
+  J_DIR="$B"
+  eval "$(awk '
+    /^m_surch_ensure_dataprep_rust_log\(\) \{/,/^\}/
+    /^m_capture_surch_logs\(\) \{/,/^\}/
+    /^m_index_disk_stats\(\) \{/,/^\}/
+    /^m_index_disk_bytes\(\) \{/,/^\}/
+    /^m_dataprep_count_probe\(\) \{/,/^\}/
+  ' "$B/run-j.sh")"
+
+  # 1) m_surch_ensure_dataprep_rust_log replaces any existing RUST_LOG with warn,surch_api=info
+  SURCH_MANIFEST_ENV=(SURCH_IDMAP_DISK=1 RUST_LOG=debug SURCH_PREFIX_DISK=1)
+  m_surch_ensure_dataprep_rust_log
+  [ "$(printf '%s\n' "${SURCH_MANIFEST_ENV[@]}" | grep -c '^RUST_LOG=')" = 1 ]
+  [ "$(printf '%s\n' "${SURCH_MANIFEST_ENV[@]}" | grep '^RUST_LOG=')" = "RUST_LOG=warn,surch_api=info" ]
+
+  # 2) m_capture_surch_logs sanitizes doc values and produces top_lines + last_200_lines
+  docker() {
+    if [ "$1" = logs ]; then
+      printf '2026-12-21T01:02:03Z INFO surch_api: index opened\n'
+      printf 'WARN surch_api: bad doc {"nom":"DUPONT"} _id=AbCd1234EfGh\n'
+    elif [ "$1" = exec ]; then
+      printf '21522034 13 10\n'
+    fi
+  }
+  m_capture_surch_logs fake-surch surch-candidate "$W/lotb-surch-logs.json" >/dev/null 2>&1
+  jq -e '.schema == "campaign-v1/surch-logs" and .rust_log == "warn,surch_api=info" and .value_free == true and .total_lines == 2 and (.top_lines | length == 2) and (.last_200_lines | length == 2)' "$W/lotb-surch-logs.json" >/dev/null
+  ! grep -q 'DUPONT' "$W/lotb-surch-logs.json"
+  ! grep -q 'AbCd1234EfGh' "$W/lotb-surch-logs.json"
+
+  # 3) m_index_disk_stats returns du -sb bytes, file count, unique inodes (and distroless fallback)
+  ds=$(m_index_disk_stats fake-es es vol-es)
+  jq -e '.disk_bytes == 21522034 and .disk_file_count == 13 and .disk_unique_inodes == 10' <<< "$ds" >/dev/null
+  [ "$(m_index_disk_bytes fake-es es vol-es)" = 21522034 ]
+
+  docker() {
+    case "$1" in
+      exec) return 1 ;; # distroless surch
+      image) return 0 ;;
+      run) printf '21505650 13 10\n' ;;
+    esac
+  }
+  ds_fb=$(m_index_disk_stats fake-surch surch vol-surch)
+  jq -e '.disk_bytes == 21505650 and .disk_file_count == 13 and .disk_unique_inodes == 10' <<< "$ds_fb" >/dev/null
+
+  # 4) m_dataprep_count_probe emits value-free count metadata
+  timeout() { shift; "$@"; }
+  curl() { printf '{"count":12345,"nom":"SHOULD_NOT_APPEAR"}\n200\n'; }
+  cp_out=$(m_dataprep_count_probe http://127.0.0.1:9200 deces 60.5 true)
+  jq -e '.http_code == 200 and .count == 12345 and .during_ingest == true and .elapsed_s == 60.5' <<< "$cp_out" >/dev/null
+  ! grep -q 'SHOULD_NOT_APPEAR' <<< "$cp_out"
+
+  # 5) Static wiring checks in run-j.sh for dataprep mode captures + loud peak RSS failure
+  grep -q 'm_surch_ensure_dataprep_rust_log' "$B/run-j.sh"
+  grep -q 'm_capture_surch_logs "\$name" "\$label" "\$OUT/\$surch_logs_file"' "$B/run-j.sh"
+  grep -q 'peak_rss_ok:\$peak_rss_ok, peak_rss_failures:\$peak_rss_failures' "$B/run-j.sh"
+  grep -q 'J_MARKER=PARTIAL' "$B/run-j.sh"
+  grep -q 'ingest_counts:\$ingest_counts' "$B/run-j.sh"
+  grep -q 'cpu_per_min:\$cpu_per_min' "$B/run-j.sh"
+  grep -q 'index_disk_file_count:\$disk_file_count' "$B/run-j.sh"
+  grep -q 'surch-logs-surch-candidate.json' "$B/run-j.sh"
+  grep -q 'surch-logs-surch-baseline.json' "$B/run-j.sh"
+
+  # 6) dataprep-surch.rehearsal.sh --dry-run and /tmp refusal
+  bash "$B/dataprep-surch.rehearsal.sh" campaign-v1/surch:sha-afbd850 --dry-run > "$W/reh-dry.log" 2>&1
+  grep -q 'context=kiri' "$W/reh-dry.log"
+  grep -q 'RUST_LOG=warn,surch_api=info' "$W/reh-dry.log"
+  grep -q 'dup_probe=2x500' "$W/reh-dry.log"
+  ! bash "$B/dataprep-surch.rehearsal.sh" campaign-v1/surch:sha-afbd850 --out=/tmp/forbidden --dry-run 2>/dev/null
+) > "$W/m5lotb.log" 2>&1; then
+  ok "M5lotb: dataprep lot-B diagnostics (RUST_LOG, value-free logs, disk stats, _count probe, loud peak RSS, rehearsal dry-run)"
+else
+  fail "M5lotb: dataprep lot-B diagnostics failed ($(cat "$W/m5lotb.log" 2>/dev/null || true))"
+fi
+
 printf 'run-j.test.sh: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
