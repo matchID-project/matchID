@@ -1117,6 +1117,9 @@ if (
   jq -e '."m-build-w1".esThreads==1 and ."m-build-w1".recipeThreads==3 and ."m-build-w1".recipeQueue==5 and ."m-build-w1".label=="M3 1w" and ."m-build-w1".timeoutS==2700
     and ."m-build-w8".esThreads==8 and ."m-build-w8".recipeThreads==10 and ."m-build-w8".recipeQueue==12 and ."m-build-w8".label=="M3 8w" and ."m-build-w8".timeoutS==2700
     and ."m-build-w30".esThreads==30 and ."m-build-w30".recipeThreads==32 and ."m-build-w30".recipeQueue==34 and ."m-build-w30".label=="M3 30w" and ."m-build-w30".timeoutS==2700' <<< "$cfgs" >/dev/null
+  # LOW 4: empty numeric fields in m_build_slot_configs_json serialize cleanly to null via --arg
+  cfgs_empty=$(m_build_slot_dataprep_config() { printf '|||empty-test|\n'; }; M_BUILD_SLOTS_LIST="m-build-cand" m_build_slot_configs_json)
+  jq -e '."m-build-cand".esThreads==null and ."m-build-cand".recipeThreads==null and ."m-build-cand".recipeQueue==null and ."m-build-cand".label=="empty-test" and ."m-build-cand".timeoutS==null' <<< "$cfgs_empty" >/dev/null
   # Per-slot timeout override validated by budget check
   M_DATAPREP_TIMEOUT_S_W1=2000
   [ "$(m_build_slot_timeout_s m-build-w1 2700)" = "2000" ]

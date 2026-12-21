@@ -1502,11 +1502,11 @@ m_capture_surch_logs() {
 }
 
 m_dataprep_count_probe() {
-  local url=$1 index=$2 elapsed_s=$3 during_ingest=$4
+  local url=$1 index=$2 elapsed_s=$3 during_ingest=$4 timeout_s=${5:-30}
   local ts resp code body count=null err_type=null t0 t1 dur_ms=0
   ts=$(date -u +%FT%TZ)
   t0=$(now_ms)
-  resp=$(timeout 30 curl -sS --noproxy '*' -w '\n%{http_code}' "$url/$index/_count" 2>/dev/null || printf '\nerr\n')
+  resp=$(timeout "$timeout_s" curl -sS --noproxy '*' -w '\n%{http_code}' "$url/$index/_count" 2>/dev/null || printf '\nerr\n')
   t1=$(now_ms)
   dur_ms=$(( t1 - t0 ))
   [ "$dur_ms" -lt 0 ] && dur_ms=0
@@ -1524,6 +1524,36 @@ m_dataprep_count_probe() {
   jq -nc --arg ts "$ts" --argjson elapsed_s "$elapsed_s" --argjson http_code "$code" \
     --argjson count "$count" --argjson dur_ms "$dur_ms" --argjson error_type "$err_type" --argjson during_ingest "$during_ingest" \
     '{ts:$ts, elapsed_s:$elapsed_s, http_code:$http_code, count:$count, dur_ms:$dur_ms, error_type:$error_type, during_ingest:$during_ingest}'
+}
+
+# Stop a running dataprep backend recipe/container on wall-clock timeout.
+# Tries the backend API PUT /recipes/<recipe>/stop first (best effort), then ALWAYS
+# stops (and kills if still running) the container because forked write_queue child
+# processes in dataprep-backend can outlive job.terminate().
+m_dataprep_stop_container() {
+  local be_name=$1 port=$2 recipe=$3 stop_timeout_s=${4:-10}
+  local api_code="skip" docker_res="not_running" still_running=""
+  if docker inspect -f '{{.State.Running}}' "$be_name" 2>/dev/null | grep -qx true; then
+    api_code=$(timeout 12 docker exec "$be_name" curl -sS --max-time 10 --noproxy '*' \
+      -o /dev/null -w '%{http_code}' \
+      -XPUT "http://localhost:$port/matchID/api/v0/recipes/$recipe/stop" 2>/dev/null || echo curl_err)
+    if docker stop --time "$stop_timeout_s" "$be_name" >/dev/null 2>&1; then
+      docker_res="docker_stop"
+    else
+      docker_res="docker_stop_err"
+    fi
+    still_running=$(docker inspect -f '{{.State.Running}}' "$be_name" 2>/dev/null || echo false)
+    if [ "$still_running" = true ]; then
+      docker kill "$be_name" >/dev/null 2>&1 || true
+      still_running=$(docker inspect -f '{{.State.Running}}' "$be_name" 2>/dev/null || echo false)
+      if [ "$still_running" = true ]; then
+        docker_res="still_running"
+      else
+        docker_res="docker_kill"
+      fi
+    fi
+  fi
+  printf 'api=%s;%s\n' "$api_code" "$docker_res"
 }
 
 # Build enriched ingest_counts (full _count series + per-interval docs/s),
@@ -1585,17 +1615,26 @@ m_dataprep_build_series_json() {
     | (if ($dd12 != null and $ds12 != null and $ds12 > 0)
        then (($dd12 / $ds12) | round2) else null end) as $dps12
 
-    # Align docs_per_s onto cpu_per_min rows (same index / elapsed_s when recorded on aligned ticks).
+    # Align docs_per_s onto cpu_per_min rows: exact elapsed_s match first, else nearest
+    # non-null docs_per_s within half a target interval (handles M_DATAPREP_CPU_INTERVAL_S < count_interval_s).
+    | (($target_s / 2)) as $align_tol_s
     | (reduce range(0; ($raw_cpu | length)) as $i (
         [];
-        . + [$raw_cpu[$i] + {
-          docs_per_s: (
-            if $raw_cpu[$i].docs_per_s != null then $raw_cpu[$i].docs_per_s
-            else
-              ($series | map(select(.elapsed_s == $raw_cpu[$i].elapsed_s)) | .[0].docs_per_s // null)
-            end
-          )
-        }]
+        ($raw_cpu[$i]) as $row
+        | . + [$row + {
+            docs_per_s: (
+              if $row.docs_per_s != null then $row.docs_per_s
+              else
+                (($series | map(select(.elapsed_s == $row.elapsed_s and .docs_per_s != null)) | .[0].docs_per_s)
+                 // (if ($row.elapsed_s | type) == "number" then
+                       ($series
+                        | map(select(.docs_per_s != null and (.elapsed_s | type) == "number" and ((.elapsed_s - $row.elapsed_s) | fabs) <= $align_tol_s))
+                        | sort_by([((.elapsed_s - $row.elapsed_s) | fabs), (if .elapsed_s >= $row.elapsed_s then 0 else 1 end)])
+                        | .[0].docs_per_s // null)
+                     else null end))
+              end
+            )
+          }]
       )) as $cpu_per_min
 
     # Filter out tiny trailing stub (< 5s) when full buckets exist so p95/max stay clean.
@@ -2091,7 +2130,15 @@ m_dataprep_run() {
     count_interval_s=60
   fi
   local cpu_interval_s=${M_DATAPREP_CPU_INTERVAL_S:-60}
+  if ! [[ "$cpu_interval_s" =~ ^[1-9][0-9]*$ ]]; then
+    log "WARNING: invalid M_DATAPREP_CPU_INTERVAL_S='$cpu_interval_s'; defaulting to 60s"
+    cpu_interval_s=60
+  elif [ "$cpu_interval_s" -lt "$count_interval_s" ]; then
+    log "INFO: M_DATAPREP_CPU_INTERVAL_S=${cpu_interval_s}s < count_interval_s=${count_interval_s}s; intermediate CPU buckets will align docs_per_s to nearest _count sample within $(( count_interval_s / 2 ))s"
+  fi
   local next_sample_s=$count_start_s count_sample_idx=0 timed_out=false
+  local cap_ms="" cap_elapsed_s=null docs_at_cap=null docs_after_stop=null
+  local stop_elapsed_s=null stop_wall_s=null stop_method=null
   local count_series_file="$RUN/.count-series-$label.ndjson"
   local cpu_buckets_file="$RUN/.cpu-per-min-$label.ndjson"
   local prev_cpu_ms=0 prev_eng_cpu=null prev_be_cpu=null cpu_minute=0 cpu_source=unavailable
@@ -2338,7 +2385,9 @@ YAML
     fi
     if [ "$cur_elapsed_s" -ge "$M_EFF_DP_TIMEOUT_S" ]; then
       timed_out=true
-      log "WARNING dataprep($label): reached wall cap M_DATAPREP_TIMEOUT_S=${M_EFF_DP_TIMEOUT_S}s (elapsed=${cur_elapsed_s}s); recording partial run"
+      cap_ms=$cur_ms
+      cap_elapsed_s=$(awk -v ms="$(( cap_ms - start_ms ))" 'BEGIN{printf "%.3f", ms / 1000}')
+      log "WARNING dataprep($label): reached wall cap M_DATAPREP_TIMEOUT_S=${M_EFF_DP_TIMEOUT_S}s (elapsed=${cur_elapsed_s}s); stopping ingestion and recording partial run"
       break
     fi
     sleep "$poll_s"
@@ -2346,8 +2395,13 @@ YAML
   done
 
   local end_ms end_elapsed_s final_sample final_count final_http final_dur
+  local cap_sample cap_count cap_http cap_dur stop_t0 stop_t1
   local eng_anon1 be_anon1
-  end_ms=$(now_ms)
+  if [ "$timed_out" = true ] && [ -n "$cap_ms" ]; then
+    end_ms=$cap_ms
+  else
+    end_ms=$(now_ms)
+  fi
   elapsed_ms=$(( end_ms - start_ms ))
   end_elapsed_s=$(awk -v ms="$elapsed_ms" 'BEGIN{printf "%.3f", ms / 1000}')
   eng_cpu1=$(m_read_cgroup_cpu_usec "$target_host")
@@ -2376,14 +2430,46 @@ YAML
     fi
   done <<< "$stats_raw"
 
-  # Final aligned end-of-ingest _count sample (still no refresh triggered).
-  final_sample=$(m_dataprep_count_probe "$target_url" "$INDEX" "$end_elapsed_s" false)
-  printf '%s\n' "$final_sample" >> "$count_series_file"
-  final_count=$(jq -c '.count // null' <<< "$final_sample" 2>/dev/null || echo null)
-  final_http=$(jq -c '.http_code // null' <<< "$final_sample" 2>/dev/null || echo null)
-  final_dur=$(jq -c '.dur_ms // null' <<< "$final_sample" 2>/dev/null || echo null)
-  _record_cpu_bucket "$end_ms" "$eng_cpu1" "$be_cpu1" "$last_eng_pct_fb" "$last_be_pct_fb" "$eng_mem_sample" "$be_mem_sample" \
-    "$eng_anon1" "$be_anon1" "$end_elapsed_s" "$final_count" "$final_http" "$final_dur"
+  if [ "$timed_out" = true ]; then
+    # Record docs at the cap moment (short timeout so writers are stopped promptly),
+    # then really stop the recipe/container, abort if it refuses to stop, and record
+    # docs again after stop (still no refresh triggered).
+    cap_sample=$(m_dataprep_count_probe "$target_url" "$INDEX" "$end_elapsed_s" true 5)
+    printf '%s\n' "$cap_sample" >> "$count_series_file"
+    cap_count=$(jq -c '.count // null' <<< "$cap_sample" 2>/dev/null || echo null)
+    cap_http=$(jq -c '.http_code // null' <<< "$cap_sample" 2>/dev/null || echo null)
+    cap_dur=$(jq -c '.dur_ms // null' <<< "$cap_sample" 2>/dev/null || echo null)
+    docs_at_cap=$cap_count
+    cap_elapsed_s=$end_elapsed_s
+    _record_cpu_bucket "$end_ms" "$eng_cpu1" "$be_cpu1" "$last_eng_pct_fb" "$last_be_pct_fb" "$eng_mem_sample" "$be_mem_sample" \
+      "$eng_anon1" "$be_anon1" "$end_elapsed_s" "$cap_count" "$cap_http" "$cap_dur"
+    log "dataprep($label): cap-moment _count at ${end_elapsed_s}s: $cap_sample"
+
+    stop_t0=$(now_ms)
+    stop_method=$(m_dataprep_stop_container "$be_name" "$M_DATAPREP_PORT" "$M_EFF_DP_RECIPE" 10)
+    stop_t1=$(now_ms)
+    stop_wall_s=$(awk -v ms="$(( stop_t1 - stop_t0 ))" 'BEGIN{printf "%.3f", ms / 1000}')
+    stop_elapsed_s=$(awk -v ms="$(( stop_t1 - start_ms ))" 'BEGIN{printf "%.3f", ms / 1000}')
+    log "dataprep($label): stopped backend after timeout ($stop_method) in ${stop_wall_s}s"
+    if [[ "$stop_method" == *"still_running"* ]]; then
+      rm -f -- "$env_file" "$cpu_buckets_file" "$count_series_file"
+      die "dataprep($label): backend container $be_name still running after timeout stop ($stop_method); refusing to continue or snapshot"
+    fi
+
+    final_sample=$(m_dataprep_count_probe "$target_url" "$INDEX" "$stop_elapsed_s" false 30)
+    printf '%s\n' "$final_sample" >> "$count_series_file"
+    docs_after_stop=$(jq -c '.count // null' <<< "$final_sample" 2>/dev/null || echo null)
+    log "dataprep($label): post-stop _count at ${stop_elapsed_s}s: $final_sample"
+  else
+    # Final aligned end-of-ingest _count sample (still no refresh triggered).
+    final_sample=$(m_dataprep_count_probe "$target_url" "$INDEX" "$end_elapsed_s" false 30)
+    printf '%s\n' "$final_sample" >> "$count_series_file"
+    final_count=$(jq -c '.count // null' <<< "$final_sample" 2>/dev/null || echo null)
+    final_http=$(jq -c '.http_code // null' <<< "$final_sample" 2>/dev/null || echo null)
+    final_dur=$(jq -c '.dur_ms // null' <<< "$final_sample" 2>/dev/null || echo null)
+    _record_cpu_bucket "$end_ms" "$eng_cpu1" "$be_cpu1" "$last_eng_pct_fb" "$last_be_pct_fb" "$eng_mem_sample" "$be_mem_sample" \
+      "$eng_anon1" "$be_anon1" "$end_elapsed_s" "$final_count" "$final_http" "$final_dur"
+  fi
 
   local series_bundle_file="$RUN/.dp-series-bundle-$label.json"
   if ! m_dataprep_build_series_json "$count_interval_s" "$count_series_file" "$cpu_buckets_file" > "$series_bundle_file"; then
@@ -2412,6 +2498,12 @@ YAML
   if ! jq -c \
     --argjson sync_wall_s "$sync_wall_s" \
     --argjson timed_out "$timed_out" \
+    --argjson cap_elapsed_s "$cap_elapsed_s" \
+    --argjson docs_at_cap "$docs_at_cap" \
+    --argjson docs_after_stop "$docs_after_stop" \
+    --argjson stop_elapsed_s "$stop_elapsed_s" \
+    --argjson stop_wall_s "$stop_wall_s" \
+    --arg stop_method "$stop_method" \
     --argjson engine_cpu_s "$eng_cpu_s" \
     --argjson backend_cpu_s "$be_cpu_s" \
     --argjson total_cpu_s "$total_cpu_s" \
@@ -2426,6 +2518,12 @@ YAML
     '. + {
       sync_wall_s: $sync_wall_s,
       timed_out: $timed_out,
+      cap_elapsed_s: $cap_elapsed_s,
+      docs_at_cap: $docs_at_cap,
+      docs_after_stop: $docs_after_stop,
+      stop_elapsed_s: $stop_elapsed_s,
+      stop_wall_s: $stop_wall_s,
+      stop_method: (if $stop_method == "null" or $stop_method == "" then null else $stop_method end),
       engine_cpu_s: $engine_cpu_s,
       backend_cpu_s: $backend_cpu_s,
       total_cpu_s: $total_cpu_s,
@@ -2467,6 +2565,8 @@ m_build_one_engine() {
   local engine_cpu_s=null backend_cpu_s=null total_cpu_s=null total_cpu_s_per_doc=null
   local eng_docker_peak=null ingest_counts_json=null cpu_per_min_json='[]' cpu_per_min_source=null
   local cores_summary_json=null anon_summary_json=null dp_timed_out=false
+  local dp_cap_elapsed_s=null dp_docs_at_cap=null dp_docs_after_stop=null
+  local dp_stop_elapsed_s=null dp_stop_wall_s=null dp_stop_method=null
   local peak_rss_ok=true peak_rss_failures_json='[]' surch_logs_file=null
   local bulk_file bulk_ok=false bulk_verdict=FAIL bulk_fail_reasons_json='[]'
   local docs=null docs_s=null wall_s=null refresh_s=null flush_s=null item_err=null hard_fail=null errs=null
@@ -2587,6 +2687,16 @@ m_build_one_engine() {
     local dp_completed
     dp_completed=$(jq -r '.completed // false' "$dp_file" 2>/dev/null || echo false)
     dp_timed_out=$(jq -r '.timed_out // false' "$dp_file" 2>/dev/null || echo false)
+    dp_cap_elapsed_s=$(jq -c '.cap_elapsed_s // null' "$dp_file" 2>/dev/null || echo null)
+    dp_docs_at_cap=$(jq -c '.docs_at_cap // null' "$dp_file" 2>/dev/null || echo null)
+    dp_docs_after_stop=$(jq -c '.docs_after_stop // null' "$dp_file" 2>/dev/null || echo null)
+    dp_stop_elapsed_s=$(jq -c '.stop_elapsed_s // null' "$dp_file" 2>/dev/null || echo null)
+    dp_stop_wall_s=$(jq -c '.stop_wall_s // null' "$dp_file" 2>/dev/null || echo null)
+    dp_stop_method=$(jq -r '.stop_method // empty' "$dp_file" 2>/dev/null || true)
+    # Defense in depth: never refresh, count, or snapshot while dataprep backend is still running.
+    if docker inspect -f '{{.State.Running}}' "bench-dataprep-$label" 2>/dev/null | grep -qx true; then
+      die "build-$label: dataprep container bench-dataprep-$label is still running after m_dataprep_run; refusing to refresh or snapshot"
+    fi
     local be_peak_rss be_peak_ok be_peak_err be_docker_peak
     be_peak_rss=$(jq -c '.backend_memory_peak_bytes // null' "$dp_file" 2>/dev/null || echo null)
     be_peak_ok=$(jq -c '.backend_memory_peak_readable // false' "$dp_file" 2>/dev/null || echo false)
@@ -2667,6 +2777,12 @@ m_build_one_engine() {
       --argjson recipe_log_wall_s "$recipe_log_wall_s" \
       --argjson sync_wall_s "$sync_wall_s" \
       --argjson timed_out "$dp_timed_out" \
+      --argjson cap_elapsed_s "$dp_cap_elapsed_s" \
+      --argjson docs_at_cap "$dp_docs_at_cap" \
+      --argjson docs_after_stop "$dp_docs_after_stop" \
+      --argjson stop_elapsed_s "$dp_stop_elapsed_s" \
+      --argjson stop_wall_s "$dp_stop_wall_s" \
+      --arg stop_method "$dp_stop_method" \
       --argjson inserted_chunks "${inserted_chunks:-0}" \
       --argjson inserted_lines "${inserted_lines:-0}" \
       --argjson http_429_count "${http_429_count:-0}" \
@@ -2696,6 +2812,12 @@ m_build_one_engine() {
         recipe_queue:$recipe_queue, es_chunk:$es_chunk, es_max_tries:$es_max_tries,
         flush_s:$flush_s, recipe_log_wall_s:$recipe_log_wall_s, sync_wall_s:$sync_wall_s,
         timed_out:$timed_out,
+        cap_elapsed_s:$cap_elapsed_s,
+        docs_at_cap:$docs_at_cap,
+        docs_after_stop:$docs_after_stop,
+        stop_elapsed_s:$stop_elapsed_s,
+        stop_wall_s:$stop_wall_s,
+        stop_method:(if $stop_method == "" then null else $stop_method end),
         inserted_chunks:$inserted_chunks, inserted_lines:$inserted_lines,
         http_429_count:$http_429_count, retried_chunks:$retried_chunks,
         failed_subchunks:$failed_subchunks, data_loss_docs:$data_loss_docs,
