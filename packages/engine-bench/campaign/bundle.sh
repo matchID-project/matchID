@@ -1154,6 +1154,26 @@ collect_images_reuse() {
                         manifest_digest:$info.manifest_digest, diff_ids:$info.diff_ids}}]' <<< "$IMAGES_JSON") \
         || die "Run M baseline image entry failed"
       log "image surch baseline (Run L) : $SURCH_BASELINE_TAG ← $SURCH_BASELINE_REF ($(stat -c %s "$b_file") octets)"
+      local dp_src dp_file dp_info
+      dp_src=$(image_source "$DATAPREP_BACKEND_IMAGE" "$DATAPREP_BACKEND_IMAGE" 2>/dev/null || true)
+      if [ -n "$dp_src" ]; then
+        dp_file="$BUNDLE/inputs/images/$(printf '%s' "$DATAPREP_BACKEND_IMAGE" | tr '/:@' '___').tar"
+        timeout 1800 docker save "${save_platform[@]}" -o "$dp_file" "$DATAPREP_BACKEND_IMAGE" \
+          || die "docker save en échec : $DATAPREP_BACKEND_IMAGE"
+        dp_info=$(node "$B/image-digests.mjs" "$dp_file" "${archive_options[@]}") \
+          || die "identité illisible dans l'archive de $DATAPREP_BACKEND_IMAGE (image-digests.mjs)"
+        record "$dp_file"
+        IMAGES_JSON=$(jq -c --arg ref "$DATAPREP_BACKEND_IMAGE" --arg tag "$DATAPREP_BACKEND_IMAGE" \
+          --arg id "$(docker image inspect --format '{{.Id}}' "$dp_src")" --arg file "images/$(basename "$dp_file")" \
+          --argjson bytes "$(stat -c %s "$dp_file")" --arg sha256 "$(sha "$dp_file")" --argjson info "$dp_info" \
+          '. + [{ref:$ref, tag:$tag, digest:null, id:$id, file:$file, roles:["j-dataprep"], bytes:$bytes, sha256:$sha256,
+                 archive:{layout:$info.layout, platform:$info.platform, config_digest:$info.config_digest,
+                          manifest_digest:$info.manifest_digest, diff_ids:$info.diff_ids}}]' <<< "$IMAGES_JSON") \
+          || die "Run M dataprep image entry failed"
+        log "image dataprep backend : $DATAPREP_BACKEND_IMAGE ($(stat -c %s "$dp_file") octets, roles=[j-dataprep])"
+      else
+        log "WARNING: $DATAPREP_BACKEND_IMAGE absent locally — m-build-* VMs will docker pull it from Docker Hub (ops path)"
+      fi
     fi
   fi
   if roles_intersect "$REQUIRE,$USER_DATA_ROLES" c; then
@@ -1706,8 +1726,9 @@ write_m_fleet_user_data() {
         printf 'export M_DATAPREP_ES_PRELOAD=%q\n' "${M_DATAPREP_ES_PRELOAD:-[]}"
         printf 'export M_DATAPREP_ES_MEM=%q\n' "${M_DATAPREP_ES_MEM:-62000m}"
         printf 'export M_DATAPREP_RECIPE=%q\n' "${M_DATAPREP_RECIPE:-deces_dataprep}"
-        printf 'export M_DATAPREP_CONNECTOR=%q\n' "${M_DATAPREP_CONNECTOR:-s3}"
-        printf 'export M_DATAPREP_BUCKET=%q\n' "${M_DATAPREP_BUCKET:-fichier-des-personnes-decedees}"
+        printf 'export M_DATAPREP_CONNECTOR=%q\n' "${M_DATAPREP_CONNECTOR:-upload}"
+        printf 'export M_DATAPREP_INPUT_PREFIX=%q\n' "${M_DATAPREP_INPUT_PREFIX:-$S3_PREFIX/dataprep-input}"
+        printf 'export M_DATAPREP_BUCKET=%q\n' "${M_DATAPREP_BUCKET:-}"
       fi
       if [ "$role_mode" != build ]; then
         printf 'export REPLAY_PACK_KEY=%q\n' "$REPLAY_PACK_KEY"

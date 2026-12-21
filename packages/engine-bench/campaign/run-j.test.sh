@@ -1002,7 +1002,7 @@ for spec in "m-build-es|es|m-es|heap=62000m" "m-build-cand|surch-candidate|m-sur
     m5a_ok=0; break
   fi
   if ! grep -q "DRY m_build_one_engine: slot=$slot engine=$eng" "$W/dry-$slot.log" \
-     || ! grep -q "method=dataprep backend=matchid/matchid-backend:0.4.0-300ef7 connector=s3 cpus=uncapped mem=uncapped $expected_heap CHUNK_SIZE=75000 ES_THREADS=30 RECIPE_THREADS=32 RECIPE_QUEUE=34 ES_CHUNK=500" "$W/dry-$slot.log" \
+     || ! grep -q "method=dataprep backend=matchid/matchid-backend:0.4.0-300ef7 connector=upload input_prefix=campaign-v1-m/dataprep-input cpus=uncapped mem=uncapped $expected_heap CHUNK_SIZE=75000 ES_THREADS=30 RECIPE_THREADS=32 RECIPE_QUEUE=34 ES_CHUNK=500" "$W/dry-$slot.log" \
      || ! grep -q "snap/$sub" "$W/dry-$slot.log" \
      || ! grep -q "snap/parts/$slot.json" "$W/dry-$slot.log"; then
     m5a_ok=0; break
@@ -1037,6 +1037,7 @@ if (
   set -Eeuo pipefail
   eval "$(awk '/^m_dataprep_parse_log\(\) \{/,/^\}/' "$B/run-j.sh")"
   cat > "$W/dp-sample.log" <<'DPLOG'
+2026-12-20 12:00:00.429123 - start recipe deces_dataprep
 2026-12-20 12:00:01 - inserted subchunk 1, 500 lines to elasticsearch/deces
 2026-12-20 12:00:02 - inserted subchunk 2, 500 lines to elasticsearch/deces on 2th try
 2026-12-20 12:00:03 - Ooops: es_rejected_execution_exception (HTTP 429 Too Many Requests)

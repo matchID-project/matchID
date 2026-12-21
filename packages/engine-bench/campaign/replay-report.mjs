@@ -915,6 +915,7 @@ function sanitizeIndexingEntry(raw) {
     build_method: pickStr(raw.build_method),
     dataprep_backend_image: pickStr(raw.dataprep_backend_image),
     dataprep_connector: pickStr(raw.dataprep_connector),
+    dataprep_input_prefix: pickStr(raw.dataprep_input_prefix),
     dataprep_bucket: pickStr(raw.dataprep_bucket),
     dataprep_recipe: pickStr(raw.dataprep_recipe),
     chunk_size: pickNum(raw.chunk_size),
@@ -967,9 +968,22 @@ export function buildIndexingSummary(indexingRecords) {
     snapshot_wall_s_pct: pctDelta(cand.snapshot_wall_s, base.snapshot_wall_s),
     snapshot_bytes_pct: pctDelta(cand.snapshot_bytes, base.snapshot_bytes),
   } : null;
+  const docCounts = {};
+  const positiveCounts = [];
+  for (const [eng, entry] of Object.entries(byEngine)) {
+    if (typeof entry.docs === 'number' && Number.isFinite(entry.docs)) {
+      docCounts[eng] = entry.docs;
+      if (entry.docs > 0) positiveCounts.push(entry.docs);
+    }
+  }
+  const docCountConsistent = positiveCounts.length >= 2
+    ? positiveCounts.every((c) => c === positiveCounts[0])
+    : null;
   return {
     reportOnly: true,
     note: 'AMEND2 indexing benchmark on PRO2-L (report only; gates owner-defined later).',
+    doc_counts: docCounts,
+    doc_count_consistent: docCountConsistent,
     engines: byEngine,
     candidateVsBaselineDeltaPct: g5Delta,
   };
@@ -1351,6 +1365,10 @@ export function renderMarkdown(summary) {
     lines.push('## Indexing (report only — AMEND2 PRO2-L builders)');
     lines.push('');
     lines.push(`> ${summary.indexing.note}`);
+    if (summary.indexing.doc_count_consistent !== null && summary.indexing.doc_count_consistent !== undefined) {
+      const countsStr = Object.entries(summary.indexing.doc_counts ?? {}).map(([k, v]) => `${k}=${v}`).join(', ');
+      lines.push(`> Cross-engine doc count consistency: **${summary.indexing.doc_count_consistent ? 'PASS' : 'MISMATCH'}** (${countsStr})`);
+    }
     lines.push('');
     const mib = (b) => (b === null || b === undefined ? '-' : (b / (1024 * 1024)).toFixed(1));
     lines.push('| Engine | Docs | Wall (s) | docs/s | CPU-s/doc | Peak RSS (MiB) | Index Disk (MiB) | Snap Wall (s) | Snap Size (MiB) | Errors |');
