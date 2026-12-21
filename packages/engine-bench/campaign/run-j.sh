@@ -2668,9 +2668,13 @@ m_build_one_engine() {
     snap_bytes=$(jq -c '.bytes // null' "$OUT/snapshot-timing.json" 2>/dev/null || echo null)
   fi
 
-  local slot_id=${M_SLOT:-$label}
+  local slot_id=${M_SLOT:-$label} display_label=
+  case "$label" in
+    surch-candidate) display_label=${M_CAND_LABEL:-} ;;
+    surch-baseline) display_label=${M_BASE_LABEL:-} ;;
+  esac
   jq -nc \
-    --arg slot "$slot_id" --arg engine "$label" --arg image "$img_tag" \
+    --arg slot "$slot_id" --arg engine "$label" --arg display_label "$display_label" --arg image "$img_tag" \
     --argjson ok "$bulk_ok" --argjson bulk_ok "$bulk_ok" \
     --arg verdict "$bulk_verdict" --argjson bulk_fail_reasons "$bulk_fail_reasons_json" \
     --argjson docs "$docs" --argjson expected "${eff_expected:-null}" \
@@ -2703,7 +2707,9 @@ m_build_one_engine() {
     --arg fits_10gi_pod_scope "engine_only_builder_uncapped" \
     --argjson dp "$dp_meta_json" \
     --argjson cg "$cg_json" \
-    '{schema:"campaign-v1/indexing", slot:$slot, engine:$engine, image:$image, ok:$ok,
+    '{schema:"campaign-v1/indexing", slot:$slot, engine:$engine,
+      display_label:(if $display_label == "" then null else $display_label end),
+      image:$image, ok:$ok,
       bulk_ok:$bulk_ok, verdict:$verdict, bulk_fail_reasons:$bulk_fail_reasons,
       docs:$docs, expected:$expected, wall_s:$wall_s, wall_scope:$wall_scope,
       docs_per_s:$docs_per_s, refresh_s:$refresh_s,
@@ -2732,7 +2738,7 @@ m_build_one_engine() {
   part_prefix=$(m_normalize_s3_prefix "${S3_PREFIX:-}")
   jq -n \
     --arg prefix "$part_prefix" \
-    --arg slot "$slot_id" --arg engine "$label" --arg snap_subdir "$snap_subdir" \
+    --arg slot "$slot_id" --arg engine "$label" --arg display_label "$display_label" --arg snap_subdir "$snap_subdir" \
     --arg snap_name "$snap_name" --arg base_path "$base_path" --arg image "$img_tag" \
     --argjson docs "$docs" --argjson bytes "${snap_bytes:-null}" \
     --argjson snap_wall_s "$snap_wall_s" --argjson ok "$bulk_ok" \
@@ -2743,6 +2749,7 @@ m_build_one_engine() {
     --arg at "$(date -u +%FT%TZ)" \
     --slurpfile idx "$OUT/indexing-$label.json" \
     '{schema:"campaign-v1/snap-manifest-part", prefix:$prefix, slot:$slot, engine:$engine,
+      display_label:(if $display_label == "" then null else $display_label end),
       snap_subdir:$snap_subdir, snap_name:$snap_name, base_path:$base_path,
       image:$image, docs:$docs, expected:$expected, count_match:$count_match,
       data_loss_docs:$data_loss_docs, failed_subchunks:$failed_subchunks,

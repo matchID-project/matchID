@@ -186,6 +186,13 @@ M_CAND_DIGEST=${M_CAND_DIGEST:-}
 M_CAND_COMMIT=${M_CAND_COMMIT:-}
 M_CAND_REPO=${M_CAND_REPO:-ghcr.io/rhanka/surch}
 M_CAND_CUSTOM=0
+M_CAND_LABEL=${M_CAND_LABEL:-}
+M_BASE_DIGEST=${M_BASE_DIGEST:-}
+M_BASE_COMMIT=${M_BASE_COMMIT:-}
+M_BASE_CONFIG=${M_BASE_CONFIG:-}
+M_BASE_REPO=${M_BASE_REPO:-ghcr.io/rhanka/surch}
+M_BASE_CUSTOM=0
+M_BASE_LABEL=${M_BASE_LABEL:-}
 M_EXPECTED_DOCS=${M_EXPECTED_DOCS:-}
 REPLAY_PACK_KEY=${REPLAY_PACK_KEY:-replay/pack.sealed}
 REPLAY_PACK_SHA256=${REPLAY_PACK_SHA256:-}
@@ -408,18 +415,26 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
           SURCH_BASELINE_DIGEST=sha256:b5aacb78363de4e66c949b3e6f1591d7b91b16e9751134f16f3f5715b5bb14d9
           SURCH_BASELINE_CONFIG=sha256:5c3b6dd37e3cba187fd2c6a72d45213244dea1e9176655d0fc3228ece1bd11de
           ;;
-        campaign-v1-mi|campaign-v1-mi-*|campaign-v1-mlb|campaign-v1-mlb-*)
+        campaign-v1-mi|campaign-v1-mi-*|campaign-v1-mlb|campaign-v1-mlb-*|campaign-v1-mlc|campaign-v1-mlc-*)
           mi_prefix=${S3_PREFIX_GIVEN:-campaign-v1-mi}
-          [[ "$mi_prefix" =~ ^campaign-v1-m(i|lb)(-[a-z0-9][a-z0-9-]*)?$ ]] \
+          [[ "$mi_prefix" =~ ^campaign-v1-m(i|lb|lc)(-[a-z0-9][a-z0-9-]*)?$ ]] \
             || die "Unexpected Run M indexing prefix: $mi_prefix"
           if [ -n "$M_EXPECTED_DOCS" ]; then
             [[ "$M_EXPECTED_DOCS" =~ ^[1-9][0-9]*$ ]] \
               || die "M_EXPECTED_DOCS must be a positive integer (got '$M_EXPECTED_DOCS')"
           fi
+          if [ -n "$M_CAND_LABEL" ]; then
+            [[ "$M_CAND_LABEL" =~ ^[A-Za-z0-9._\ +-]{1,40}$ ]] \
+              || die "M_CAND_LABEL must match ^[A-Za-z0-9._ +-]{1,40}$ (got '$M_CAND_LABEL')"
+          fi
+          if [ -n "$M_BASE_LABEL" ]; then
+            [[ "$M_BASE_LABEL" =~ ^[A-Za-z0-9._\ +-]{1,40}$ ]] \
+              || die "M_BASE_LABEL must match ^[A-Za-z0-9._ +-]{1,40}$ (got '$M_BASE_LABEL')"
+          fi
           S3_PREFIX=$mi_prefix
           M_BUILDERS_ONLY=1
           # One-variable candidate switch: pass M_CAND_DIGEST + M_CAND_COMMIT (OCI revision)
-          # (and optionally M_SURCH_CONFIG) without editing bundle.sh. Baseline stays 3dbf467 escompat.
+          # (and optionally M_SURCH_CONFIG) without editing bundle.sh.
           if [ -n "$M_CAND_DIGEST" ] || [ -n "$M_CAND_COMMIT" ]; then
             [[ "$M_CAND_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] \
               || die "Run M indexing: M_CAND_DIGEST must be sha256:<64 hex> (got '${M_CAND_DIGEST:-<empty>}')"
@@ -444,13 +459,36 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
             [[ "$H_SURCH_CONFIG" =~ ^sha256:[0-9a-f]{64}$ ]] \
               || die "Run M indexing requires valid sha256 H_SURCH_CONFIG"
           fi
-          SURCH_BASELINE_COMMIT=3dbf467b6cbde9339c3201a989d9e36026acdce8
-          SURCH_BASELINE_DIGEST=sha256:360bb1acfc4a458b62990bf222c2b2f9a54599abf41de913fd1613c6dbd5fdb1
-          SURCH_BASELINE_CONFIG=sha256:ac19496e315d064b4d5a39fab895c1829479a7f54624a1aab241007b52b45b33
+          # One-variable baseline switch (mirrors M_CAND_*): pass M_BASE_DIGEST + M_BASE_COMMIT
+          # (and optionally M_BASE_CONFIG) without editing bundle.sh. Default stays 3dbf467 escompat.
+          if [ -n "$M_BASE_DIGEST" ] || [ -n "$M_BASE_COMMIT" ]; then
+            [[ "$M_BASE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] \
+              || die "Run M indexing: M_BASE_DIGEST must be sha256:<64 hex> (got '${M_BASE_DIGEST:-<empty>}')"
+            [[ "$M_BASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
+              || die "Run M indexing: M_BASE_COMMIT must be a 40-hex OCI revision commit (got '${M_BASE_COMMIT:-<empty>}')"
+            M_BASE_CUSTOM=1
+            SURCH_BASELINE_COMMIT=$M_BASE_COMMIT
+            SURCH_BASELINE_DIGEST=$M_BASE_DIGEST
+            if [ -n "$M_BASE_CONFIG" ]; then
+              [[ "$M_BASE_CONFIG" =~ ^sha256:[0-9a-f]{64}$ ]] \
+                || die "Run M indexing: M_BASE_CONFIG must be sha256:<64 hex> (got '$M_BASE_CONFIG')"
+              SURCH_BASELINE_CONFIG=$M_BASE_CONFIG
+            else
+              SURCH_BASELINE_CONFIG=auto
+            fi
+          else
+            SURCH_BASELINE_COMMIT=3dbf467b6cbde9339c3201a989d9e36026acdce8
+            SURCH_BASELINE_DIGEST=sha256:360bb1acfc4a458b62990bf222c2b2f9a54599abf41de913fd1613c6dbd5fdb1
+            SURCH_BASELINE_CONFIG=sha256:ac19496e315d064b4d5a39fab895c1829479a7f54624a1aab241007b52b45b33
+          fi
           ;;
         *) die "Unexpected Run M prefix" ;;
       esac
-      SURCH_BASELINE_REF=ghcr.io/rhanka/surch:sha-$SURCH_BASELINE_COMMIT@$SURCH_BASELINE_DIGEST
+      if [ "$M_BASE_CUSTOM" = 1 ]; then
+        SURCH_BASELINE_REF="${M_BASE_REPO}@${SURCH_BASELINE_DIGEST}"
+      else
+        SURCH_BASELINE_REF=ghcr.io/rhanka/surch:sha-$SURCH_BASELINE_COMMIT@$SURCH_BASELINE_DIGEST
+      fi
       SURCH_BASELINE_TAG=campaign-v1/surch:sha-${SURCH_BASELINE_COMMIT:0:7}
     else
       [ "${S3_PREFIX_GIVEN:-campaign-v1-j}" = campaign-v1-j ] || die "Unexpected Run J prefix"
@@ -747,7 +785,7 @@ check_surch_revision() {
       SURCH_BASELINE_REVISION_LABEL=$brev
       if [ -z "$brev" ]; then
         case "$S3_PREFIX" in
-          campaign-v1-mi|campaign-v1-mi-*|campaign-v1-mlb|campaign-v1-mlb-*)
+          campaign-v1-mi|campaign-v1-mi-*|campaign-v1-mlb|campaign-v1-mlb-*|campaign-v1-mlc|campaign-v1-mlc-*)
             die "étiquette OCI org.opencontainers.image.revision absente de la baseline $bsrc ($SURCH_BASELINE_COMMIT)"
             ;;
         esac
@@ -1284,10 +1322,18 @@ collect_images_reuse() {
       b_file="$BUNDLE/inputs/images/$(printf '%s' "$SURCH_BASELINE_TAG" | tr '/:@' '___').tar"
       timeout 1800 docker save "${save_platform[@]}" -o "$b_file" "$SURCH_BASELINE_TAG" || die "docker save en échec : $SURCH_BASELINE_TAG"
       b_info=$(node "$B/image-digests.mjs" "$b_file" "${archive_options[@]}") || die "identité illisible dans l'archive de $SURCH_BASELINE_TAG (image-digests.mjs)"
-      jq -e --arg config "$SURCH_BASELINE_CONFIG" '
-        .platform == {os:"linux", architecture:"amd64"}
-        and .config_digest == $config and .config_sha256 == $config
-      ' <<< "$b_info" >/dev/null || die "Run M baseline archive config differs from pinned Run L image"
+      if [ "$SURCH_BASELINE_CONFIG" = auto ]; then
+        SURCH_BASELINE_CONFIG=$(jq -er '
+          select(.platform == {os:"linux", architecture:"amd64"} and .config_digest == .config_sha256)
+          | .config_digest
+        ' <<< "$b_info") || die "Run M indexing: cannot derive verified linux/amd64 baseline config digest from saved archive"
+        log "Run M indexing: resolved baseline config digest from archive: $SURCH_BASELINE_CONFIG"
+      else
+        jq -e --arg config "$SURCH_BASELINE_CONFIG" '
+          .platform == {os:"linux", architecture:"amd64"}
+          and .config_digest == $config and .config_sha256 == $config
+        ' <<< "$b_info" >/dev/null || die "Run M baseline archive config differs from pinned baseline image"
+      fi
       record "$b_file"
       IMAGES_JSON=$(jq -c --arg ref "$SURCH_BASELINE_REF" --arg tag "$SURCH_BASELINE_TAG" --arg digest "$SURCH_BASELINE_DIGEST" \
         --arg id "$(docker image inspect --format '{{.Id}}' "$b_src")" --arg file "images/$(basename "$b_file")" \
@@ -1501,6 +1547,8 @@ write_manifest() {
     --argjson mBuildersOnly "${M_BUILDERS_ONLY:-0}" \
     --argjson mBuildSlots "${M_BUILD_SLOTS_JSON:-[]}" \
     --arg mCandConfig "${H_SURCH_CONFIG:-}" \
+    --arg mCandLabel "${M_CAND_LABEL:-}" \
+    --arg mBaseLabel "${M_BASE_LABEL:-}" \
     --arg mExpectedDocs "${M_EXPECTED_DOCS:-}" \
     --arg mDpInputPrefix "${M_DATAPREP_INPUT_PREFIX:-${S3_PREFIX:-campaign-v1-m}/dataprep-input}" \
     --argjson hMissing "$(printf '%s\n' "${H_MISSING[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')" \
@@ -1555,9 +1603,11 @@ write_manifest() {
           candidateTag:$surchTag, candidateCommit:$surchImageCommit, candidateDigest:$surchPinnedDigest,
           candidateConfig:(if $mCandConfig == "" or $mCandConfig == "auto" then null else $mCandConfig end),
           candidateRevision:(if $surchRevision == "" then null else $surchRevision end),
+          candidateLabel:(if $mCandLabel == "" then null else $mCandLabel end),
           baselineTag:$mBaseTag, baselineCommit:$mBaseCommit, baselineDigest:$mBaseDigest,
           baselineConfig:$mBaseConfig,
-          baselineRevision:(if $mBaseRevision == "" then null else $mBaseRevision end)
+          baselineRevision:(if $mBaseRevision == "" then null else $mBaseRevision end),
+          baselineLabel:(if $mBaseLabel == "" then null else $mBaseLabel end)
         }} else {} end)' > "$BUNDLE/manifest.json"
   if [ "$BUILD_H" = 1 ] || [ "$BUILD_I" = 1 ] || [ "$BUILD_J" = 1 ]; then
     jq --slurpfile prev "$REUSE_DIR/manifest.json" --argjson is_i "$BUILD_I" --argjson is_j "$BUILD_J" --arg basePrefix "$S3_BASE_PREFIX" '
@@ -1807,6 +1857,9 @@ write_user_data() {
           printf 'export REPLAY_WORKLOADS=%q\n' "$REPLAY_WORKLOADS"
           if [ -n "${REPLAY_KEY_WAIT_S:-}" ]; then printf 'export REPLAY_KEY_WAIT_S=%q\n' "$REPLAY_KEY_WAIT_S"; fi
           printf 'export SURCH_IMAGE_COMMIT=%q\n' "$SURCH_IMAGE_COMMIT"
+          printf 'export SURCH_DIGEST=%q\n' "$SURCH_DIGEST"
+          if [ -n "${M_CAND_LABEL:-}" ]; then printf 'export M_CAND_LABEL=%q\n' "$M_CAND_LABEL"; fi
+          if [ -n "${M_BASE_LABEL:-}" ]; then printf 'export M_BASE_LABEL=%q\n' "$M_BASE_LABEL"; fi
           printf 'export SURCH_BASELINE_IMAGE=%q\n' "$SURCH_BASELINE_TAG"
           printf 'export SURCH_BASELINE_COMMIT=%q\n' "$SURCH_BASELINE_COMMIT"
           printf 'export SURCH_BASELINE_DIGEST=%q\n' "$SURCH_BASELINE_DIGEST"
@@ -1913,6 +1966,9 @@ write_m_fleet_user_data() {
         if [ -n "${REPLAY_KEY_WAIT_S:-}" ]; then printf 'export REPLAY_KEY_WAIT_S=%q\n' "$REPLAY_KEY_WAIT_S"; fi
       fi
       printf 'export SURCH_IMAGE_COMMIT=%q\n' "$SURCH_IMAGE_COMMIT"
+      printf 'export SURCH_DIGEST=%q\n' "$SURCH_DIGEST"
+      if [ -n "${M_CAND_LABEL:-}" ]; then printf 'export M_CAND_LABEL=%q\n' "$M_CAND_LABEL"; fi
+      if [ -n "${M_BASE_LABEL:-}" ]; then printf 'export M_BASE_LABEL=%q\n' "$M_BASE_LABEL"; fi
       printf 'export SURCH_BASELINE_IMAGE=%q\n' "$SURCH_BASELINE_TAG"
       printf 'export SURCH_BASELINE_COMMIT=%q\n' "$SURCH_BASELINE_COMMIT"
       printf 'export SURCH_BASELINE_DIGEST=%q\n' "$SURCH_BASELINE_DIGEST"
@@ -2066,7 +2122,7 @@ check_user_data_no_key() {
     log "CLÉ REPLAY_KEY_HEX TROUVÉE DANS $ud"
     return 1
   fi
-  local allow_re='^export (MANIFEST_SHA256=[0-9a-f]{64}|TOOLCHAIN_SHA256=[0-9a-f]{64}|REPLAY_PACK_SHA256=[0-9a-f]{64}|SURCH_BASELINE_DIGEST=sha256:[0-9a-f]{64}|SURCH_BASELINE_CONFIG=sha256:[0-9a-f]{64})$'
+  local allow_re='^export (MANIFEST_SHA256=[0-9a-f]{64}|TOOLCHAIN_SHA256=[0-9a-f]{64}|REPLAY_PACK_SHA256=[0-9a-f]{64}|SURCH_DIGEST=sha256:[0-9a-f]{64}|SURCH_BASELINE_DIGEST=sha256:[0-9a-f]{64}|SURCH_BASELINE_CONFIG=sha256:[0-9a-f]{64})$'
   if grep -vE "$allow_re" "$ud" \
     | grep -qE '(^|[^0-9a-fA-F])[0-9a-fA-F]{64}([^0-9a-fA-F]|$)'; then
     log "VALEUR 64-HEX INATTENDUE DANS $ud"
@@ -2081,7 +2137,7 @@ check_user_data_no_key() {
     return 0
   fi
   if printf '%s\n' "$block" \
-    | grep -vE '^export (REPLAY_PACK_SHA256=[0-9a-f]{64}|SURCH_BASELINE_DIGEST=sha256:[0-9a-f]{64}|SURCH_BASELINE_CONFIG=sha256:[0-9a-f]{64})$' \
+    | grep -vE '^export (REPLAY_PACK_SHA256=[0-9a-f]{64}|SURCH_DIGEST=sha256:[0-9a-f]{64}|SURCH_BASELINE_DIGEST=sha256:[0-9a-f]{64}|SURCH_BASELINE_CONFIG=sha256:[0-9a-f]{64})$' \
     | grep -qE '(^|[^0-9a-fA-F])[0-9a-fA-F]{64}([^0-9a-fA-F]|$)'; then
     log "VALEUR 64-HEX INATTENDUE DANS LE BLOC RUN M DE $ud"
     return 1
