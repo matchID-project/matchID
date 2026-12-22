@@ -66,10 +66,10 @@ c --dry-run > "$W/dry.out" 2> "$W/dry.err"; rc=$?
 ordre=$(jq -r 'select(.phase != null) | .phase' "$OUT/dry-run.txt" 2>/dev/null | grep -vE '^(sampler-on|load-corpus|load-driver)$' | tr '\n' ' ')
 attendu='ingest idle parity es-load surch-load squeeze-surch-3072 squeeze-surch-2560 squeeze-surch-2048 squeeze-surch-1536 surch-service surch-snapshot surch-restore surch-restored-load restored-parity es-squeeze squeeze-es-4096 squeeze-es-3584 squeeze-es-3072 squeeze-es-2560 squeeze-es-2048 squeeze-es-1536 squeeze-es-1024 squeeze-es-512 pack '
 [ "$ordre" = "$attendu" ] && ok "ordre de la VM C (surch d'abord, échelle ES en dernier)" || fail "ordre : $ordre"
-jq -e 'select(.plan != null) | .plan | .role == "c" and .ladder_es_mode == "bisect" and .ladder_surch_mode == "bottom-first"
+jq -s -e 'map(select(.plan != null)) | length == 1 and (.[0].plan | .role == "c" and .ladder_es_mode == "bisect" and .ladder_surch_mode == "bottom-first"
        and .ladder_es == [4096,3584,3072,2560,2048,1536,1024,512] and .ladder_surch == [3072,2560,2048,1536]
        and .leg_cap_s == 5400 and .rounds == 3 and .restored_rounds == 1
-       and (.runner_deadline_s >= 17690 and .runner_deadline_s <= 17700)' "$OUT/dry-run.txt" > /dev/null 2>&1 \
+       and (.runner_deadline_s >= 17690 and .runner_deadline_s <= 17700))' "$OUT/dry-run.txt" > /dev/null 2>&1 \
   && ok "plan : rôle c, échelles, plafond de jambe 90 min, échéance 18900 − 1200 s" || fail "plan : $(jq -c 'select(.plan != null)' "$OUT/dry-run.txt" 2>/dev/null)"
 grep -E '^DRY docker' "$W/dry.err" | grep -v 'network create' > "$W/dry-docker.txt"
 [ ! -s "$W/dry-docker.txt" ] && ok "--dry-run : aucune commande docker hors réseau" || fail "--dry-run : $(head -2 "$W/dry-docker.txt")"

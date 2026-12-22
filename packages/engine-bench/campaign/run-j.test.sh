@@ -10,6 +10,15 @@ trap 'rm -rf "$W"' EXIT
 pass=0 fail=0
 ok() { printf 'ok   %s\n' "$1"; pass=$((pass + 1)); }
 fail() { printf 'FAIL %s\n' "$1" >&2; fail=$((fail + 1)); }
+# Stray-/tmp check on a log file: the test cache prefix ($CACHE, which may
+# itself sit under /tmp in a container) is stripped literally (index/substr,
+# no regex on the path) before the unchanged /tmp pattern runs, so paths
+# under the cache stay legitimate while any other /tmp path still fails.
+no_stray_tmp() {
+  local contenu
+  contenu=$(awk -v c="$CACHE" '{ if (c == "") { print; next } out = ""; while ((i = index($0, c)) > 0) { out = out substr($0, 1, i - 1); $0 = substr($0, i + length(c)) } print out $0 }' "$1")
+  grep -qE '(^|[[:space:]])/tmp(/|$)' <<<"$contenu"
+}
 
 for s in run-j.sh run-b.sh run-g.sh h-runner.sh bootstrap.sh collect.sh bundle.sh; do
   bash -n "$B/$s" && ok "syntax $s" || fail "syntax $s"
@@ -30,7 +39,7 @@ if BENCH_IN="$W/in" BENCH_OUT="$W/out" BENCH_RUN="$W/run" SURCH_PHASE_METRICS=1 
      && grep -q 'phase parity-P1-surch' "$W/dry.log" \
      && grep -q 'SURCH_PHASE_METRICS' "$W/dry.log" \
      && ! grep -q 'surch-restore' "$W/dry.log" \
-     && ! grep -qE '(^|[[:space:]])/tmp(/|$)' "$W/dry.log"; then
+     && ! no_stray_tmp "$W/dry.log"; then
     ok "run-j.sh --dry-run covers ingest, CPU/msearch/throughput, parity and strips SURCH_PHASE_METRICS without /tmp"
   else
     fail "run-j.sh --dry-run unexpected output ($(cat "$W/dry.log"))"
@@ -73,7 +82,7 @@ fi
 if BENCH_ROOT="$W/root" VM_ROLE=j S3_PREFIX=campaign-v1-j bash "$B/bootstrap.sh" --dry-run > "$W/boot-j.log" 2>&1; then
   if grep -q 'VM_ROLE=j' "$W/boot-j.log" && grep -q 'budget=9600s' "$W/boot-j.log" \
      && grep -q 'run-j.sh' "$W/boot-j.log" && grep -q 'bootstrap-trusted/stop.sh' "$W/boot-j.log" \
-     && ! grep -qE '(^|[[:space:]])/tmp(/|$)' "$W/boot-j.log"; then
+     && ! no_stray_tmp "$W/boot-j.log"; then
     ok "bootstrap.sh --dry-run role j"
   else
     fail "bootstrap.sh --dry-run role j output mismatch"
@@ -142,7 +151,7 @@ if BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m" BENCH_RUN="$W/run-m" RUN_J_VARIANT=m 
      && grep -q 'REPLAY_KEY_HEX' "$W/dry-m.log" \
      && grep -q 'shred' "$W/dry-m.log" \
      && grep -q 'summary.json' "$W/dry-m.log" \
-     && ! grep -qE '(^|[[:space:]])/tmp(/|$)' "$W/dry-m.log"; then
+     && ! no_stray_tmp "$W/dry-m.log"; then
     ok "run-j.sh RUN_J_VARIANT=m --dry-run covers 3 engines, workloads, key drop/hex/shred, summary without /tmp"
   else
     fail "run-j.sh RUN_J_VARIANT=m --dry-run unexpected output ($(cat "$W/dry-m.log"))"

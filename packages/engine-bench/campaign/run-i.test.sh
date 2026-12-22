@@ -10,6 +10,15 @@ trap 'rm -rf "$W"' EXIT
 pass=0 fail=0
 ok() { printf 'ok   %s\n' "$1"; pass=$((pass + 1)); }
 fail() { printf 'FAIL %s\n' "$1" >&2; fail=$((fail + 1)); }
+# Stray-/tmp check on a log file: the test cache prefix ($CACHE, which may
+# itself sit under /tmp in a container) is stripped literally (index/substr,
+# no regex on the path) before the unchanged /tmp pattern runs, so paths
+# under the cache stay legitimate while any other /tmp path still fails.
+no_stray_tmp() {
+  local contenu
+  contenu=$(awk -v c="$CACHE" '{ if (c == "") { print; next } out = ""; while ((i = index($0, c)) > 0) { out = out substr($0, 1, i - 1); $0 = substr($0, i + length(c)) } print out $0 }' "$1")
+  grep -qE '(^|[[:space:]])/tmp(/|$)' <<<"$contenu"
+}
 
 for s in run-i.sh run-b.sh run-g.sh bootstrap.sh collect.sh bundle.sh; do
   bash -n "$B/$s" && ok "syntax $s" || fail "syntax $s"
@@ -22,7 +31,7 @@ if BENCH_IN="$W/in" BENCH_OUT="$W/out" BENCH_RUN="$W/run" bash "$B/run-i.sh" --d
      && grep -q 'phase parity-P1-surch' "$W/dry.log" \
      && ! grep -qE 'cpu-P|h-throughput|h-msearch|surch-restore' "$W/dry.log" \
      && grep -q 'timeout 3600s' "$W/dry.log" \
-     && ! grep -qE '(^|[[:space:]])/tmp(/|$)' "$W/dry.log"; then
+     && ! no_stray_tmp "$W/dry.log"; then
     ok "run-i.sh --dry-run runs only ingest + parity without /tmp"
   else
     fail "run-i.sh --dry-run unexpected phases ($(cat "$W/dry.log"))"
@@ -52,7 +61,7 @@ fi
 if BENCH_ROOT="$W/root" VM_ROLE=i S3_PREFIX=campaign-v1-i bash "$B/bootstrap.sh" --dry-run > "$W/boot-i.log" 2>&1; then
   if grep -q 'VM_ROLE=i' "$W/boot-i.log" && grep -q 'budget=9000s' "$W/boot-i.log" \
      && grep -q 'run-i.sh' "$W/boot-i.log" && grep -q 'bootstrap-trusted/stop.sh' "$W/boot-i.log" \
-     && ! grep -qE '(^|[[:space:]])/tmp(/|$)' "$W/boot-i.log"; then
+     && ! no_stray_tmp "$W/boot-i.log"; then
     ok "bootstrap.sh --dry-run role i"
   else
     fail "bootstrap.sh --dry-run role i output mismatch"
