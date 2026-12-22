@@ -54,8 +54,8 @@ e --dry-run > "$W/dry.out" 2> "$W/dry.err"; rc=$?
 ordre=$(jq -r 'select(.phase != null) | .phase' "$OUT/dry-run.txt" 2>/dev/null | grep -vE '^(sampler-on|load-corpus|load-driver)$' | tr '\n' ' ')
 attendu='s3-probe surch-restore ingest idle realq ref-es-10240 es-load squeeze-es-6144 squeeze-es-8192 squeeze-es-4096 squeeze-es-3584 squeeze-es-3072 squeeze-es-2560 squeeze-es-2048 squeeze-es-1536 squeeze-es-1024 squeeze-es-512 surch-load ref-surch-10240 squeeze-surch-3072 squeeze-surch-2048 squeeze-surch-1792 squeeze-surch-1536 parity restored-parity agg-sonde pack '
 [ "$ordre" = "$attendu" ] && ok "ordre de la VM E (requêtes réelles avant les échelles, référence ES avant la jambe, ES avant surch)" || fail "ordre : $ordre"
-jq -e 'select(.plan != null) | .plan | .role == "e" and .ladder_surch == [3072,2048,1792,1536] and .reference_cap_mib == 10240 and .step_max_s == 14400 and .realq_budget_s.es >= 1200
-       and .realq_exclude_prod_status == "422" and (.runner_deadline_s >= 27500 and .runner_deadline_s <= 27600)' "$OUT/dry-run.txt" > /dev/null 2>&1 \
+jq -s -e 'map(select(.plan != null)) | length == 1 and (.[0].plan | .role == "e" and .ladder_surch == [3072,2048,1792,1536] and .reference_cap_mib == 10240 and .step_max_s == 14400 and .realq_budget_s.es >= 1200
+       and .realq_exclude_prod_status == "422" and (.runner_deadline_s >= 27500 and .runner_deadline_s <= 27600))' "$OUT/dry-run.txt" > /dev/null 2>&1 \
   && ok "plan : rôle e, référence 10240, palier max 14400 s, ES ≥ 1200 s de requêtes réelles, 422 de côté, échéance 28800 − 1200 s" || fail "plan : $(jq -c 'select(.plan != null)' "$OUT/dry-run.txt" 2>/dev/null)"
 grep -E '^DRY docker' "$W/dry.err" | grep -v 'network create' > "$W/dry-docker.txt"
 [ ! -s "$W/dry-docker.txt" ] && ok "--dry-run : aucune commande docker hors réseau" || fail "--dry-run : $(head -2 "$W/dry-docker.txt")"
@@ -291,8 +291,11 @@ rm -f "$W/port-es" "$W/port-surch"
 node "$W/fake-engine.mjs" "$W/port-es" es & PID_ES=$!
 node "$W/fake-engine.mjs" "$W/port-surch" surch & PID_SU=$!
 for _i in $(seq 1 50); do [ -s "$W/port-es" ] && [ -s "$W/port-surch" ] && break; /bin/sleep 0.1; done
-MAPPING_T=$(ls "$BENCH_CACHE"/campaign-v1/bundle20/inputs/surch/tests/matchid_compat/deces/mapping_real.json 2>/dev/null || true)
-LIB_ENV="MAPPING=${MAPPING_T:-/nonexistent} REALQ_FILE=$IN/private/realq/es-requests.ndjson E_OOB_FILE=$W/oob.ndjson" lib '
+# Fixture mapping minimale établie par la suite (bornes index_prefixes 4–6 de
+# DATE_NAISSANCE/DATE_DECES, celles de mapping_real.json) : le cas n'exerce que
+# la garde des préfixes de realq prepare, sur corps synthétiques et faux moteurs.
+printf '%s\n' '{"mappings":{"properties":{"DATE_NAISSANCE":{"index_prefixes":{"min_chars":4,"max_chars":6}},"DATE_DECES":{"index_prefixes":{"min_chars":4,"max_chars":6}}}}}' > "$W/mapping_real.json"
+LIB_ENV="MAPPING=$W/mapping_real.json REALQ_FILE=$IN/private/realq/es-requests.ndjson E_OOB_FILE=$W/oob.ndjson" lib '
   ES_URL=http://127.0.0.1:$(cat "$W/port-es"); SURCH_URL=http://127.0.0.1:$(cat "$W/port-surch")
   printf "1|t|1|/data/x\n" > "$W/state/fp-bench-surch-data"
   d_start_service() { echo "start $1" >> "$W/starts.log"; }
