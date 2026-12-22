@@ -331,7 +331,7 @@ jq -e '(.images | length) == 6 and ([.images[] | select(.verdict | startswith("o
 # ---- 6. run-e.sh, phase par phase ------------------------------------------------
 OUT=$VM/out
 for ph in s3-probe surch-restore ingest idle surch-load ref-surch-10240 es-load ref-es-10240 parity restored-parity agg-sonde realq pack; do
-  jq -e --arg p "$ph" 'select(.phase == $p)' "$OUT/phases.ndjson" > /dev/null 2>&1 \
+  jq -s -e --arg p "$ph" 'any(.[]; .phase == $p)' "$OUT/phases.ndjson" > /dev/null 2>&1 \
     && ok "phase $ph" || fail "phase $ph absente de phases.ndjson"
 done
 jq -r 'select(.phase != null) | .phase' "$OUT/phases.ndjson" 2>/dev/null | tr '\n' ' ' > "$LOGD/phases.txt"

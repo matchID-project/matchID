@@ -240,7 +240,7 @@ jq -e '(.images | length) == 6 and ([.images[] | select(.verdict | startswith("o
 # ---- 6. run-c.sh, phase par phase ------------------------------------------------
 OUT=$VM/out
 for ph in ingest idle parity es-load surch-load surch-service surch-snapshot surch-restore surch-restored-load restored-parity es-squeeze pack; do
-  jq -e --arg p "$ph" 'select(.phase == $p)' "$OUT/phases.ndjson" > /dev/null 2>&1 \
+  jq -s -e --arg p "$ph" 'any(.[]; .phase == $p)' "$OUT/phases.ndjson" > /dev/null 2>&1 \
     && ok "phase $ph" || fail "phase $ph absente de phases.ndjson"
 done
 jq -r 'select(.phase != null) | .phase' "$OUT/phases.ndjson" 2>/dev/null | tr '\n' ' ' > "$LOGD/phases.txt"
