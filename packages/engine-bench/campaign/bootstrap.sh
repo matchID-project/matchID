@@ -17,6 +17,10 @@
 #                                           contrôle l'identité des images du
 #                                           manifeste (mode de recette, sans
 #                                           root ni docker load)
+#   bash bootstrap.sh --image-select=<manifest.json>
+#                                           liste (étiquette, fichier) des images
+#                                           que l'étape images chargerait ; sort
+#                                           en 3 si aucune (garde-fou de bundle.sh)
 #   bash bootstrap.sh --force               refait toutes les étapes
 #
 # Charge utile du user-data (revue R4 : ni binaire, ni secret) :
@@ -133,6 +137,7 @@ RUN_MAX_S=${RUN_MAX_S:-${ROLE_RUN_MAX_S:-21600}}
 NO_STOP=${NO_STOP:-0}
 MODE=run
 EMIT_DIR=
+SELECT_MANIFEST=
 CURL_CONFIG=$RUN/curlrc
 CURRENT_STEP=
 
@@ -145,8 +150,9 @@ for arg in "$@"; do
     --check-s3env) MODE=check-s3env ;;
     --emit-helpers=*) MODE=emit-helpers; EMIT_DIR=${arg#*=} ;;
     --image-check) MODE=image-check ;;
-    -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) printf 'usage : [VM_ROLE=a|b|c|d|e|g|h|i|j] %s [--dry-run] [--force] [--check-s3env] [--emit-helpers=<dir>] [--image-check]\n' "$0" >&2; exit 2 ;;
+    --image-select=*) MODE=image-select; SELECT_MANIFEST=${arg#*=} ;;
+    -h|--help) sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) printf 'usage : [VM_ROLE=a|b|c|d|e|g|h|i|j] %s [--dry-run] [--force] [--check-s3env] [--emit-helpers=<dir>] [--image-check] [--image-select=<manifest>]\n' "$0" >&2; exit 2 ;;
   esac
 done
 if [ "$MODE" = emit-helpers ] && [ -z "$EMIT_DIR" ]; then
@@ -247,11 +253,11 @@ s3_get() {
   mv "$dest.part" "$dest"
 }
 
-# s3_put <fichier> <clé>
+# s3_put <fichier> <clé> [délai max en s]
 s3_put() {
-  local src=$1 key=$2
+  local src=$1 key=$2 max=${3:-300}
   write_curl_config
-  timeout 600 curl -fsS --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 300 \
+  timeout "$((max * 2))" curl -fsS --retry 3 --retry-delay 5 --connect-timeout 30 --max-time "$max" \
     -K "$CURL_CONFIG" -T "$src" "$(s3_url "$key")" >/dev/null
 }
 
@@ -891,6 +897,63 @@ heartbeat() {
     || log "AVERTISSEMENT battement $marker non poussé"
 }
 
+# ---- battement périodique (heartbeat.json) ---------------------------------
+# BOOT.json n'est poussé qu'une fois : après lui, une VM bloquée et une VM qui
+# travaille se ressemblaient. Une boucle d'arrière-plan pousse l'heure, l'étape
+# et le nombre de documents. Best-effort : rien ici ne peut arrêter la VM.
+HEARTBEAT_S=${HEARTBEAT_S:-60}
+HEARTBEAT_PID=
+HEARTBEAT_CURLRC=$RUN/.heartbeat.curlrc
+
+docs_loaded() {
+  # Dernier `_count` que le runner a journalisé (relevé d'ingestion de run-j.sh
+  # ou compte final de run-b.sh) ; `null` tant qu'aucun n'est lisible.
+  local n
+  n=$(grep -oE '"count":[0-9]+|_count [a-z]+ \([^)]*\) : [0-9]+' "$OUT/bootstrap.log" 2>/dev/null \
+    | tail -n 1 | grep -oE '[0-9]+$') || n=
+  printf '%s\n' "${n:-null}"
+}
+
+heartbeat_tick() {
+  # Pas de poussée avant la fin de l'étape s3env : le secret n'est pas là, et
+  # stale_bucket_preflight refuserait results/<slot>/ à cause de notre propre
+  # objet (arrêt « stale-bucket-state » d'une VM saine).
+  [ -e "$STATE/s3env.done" ] || return 0
+  local file=$RUN/heartbeat.json sub
+  sub=$(slot_or_role)
+  jq -n --arg role "${VM_ROLE:-?}" --arg slot "$sub" --arg at "$(date -u +%FT%TZ)" \
+    --arg run_id "$(sed -n 's/^RUN_ID=//p' "$RUN/bench.env" 2>/dev/null)" \
+    --arg step "$(cat "$RUN/current-step" 2>/dev/null || echo boot)" \
+    --arg phase "$(cat "$OUT/phase" 2>/dev/null || true)" \
+    --argjson docs "$(docs_loaded)" \
+    '{marker:"HEARTBEAT", role:$role, slot:$slot, run_id:$run_id, at:$at, step:$step,
+      phase:(if $phase == "" then null else $phase end), docs_loaded:$docs}' > "$file" || return 0
+  s3_put "$file" "$S3_PREFIX/results/$sub/heartbeat.json" 20
+}
+
+heartbeat_loop() {
+  # Sous-shell isolé : pas de trap ERR, pas de verrou hérité (fd 8), aucune
+  # sortie, et `die`/`fail_stop` (appelés par load_s3_env) ne quittent que le
+  # battement en cours au lieu de lancer stop.sh. Fichier curl distinct :
+  # l'étape inputs supprime le sien (W1-24) pendant que la boucle tourne.
+  trap - ERR EXIT
+  set +e
+  exec 8>&- >/dev/null 2>&1
+  die() { exit 1; }
+  fail_stop() { exit 1; }
+  CURL_CONFIG=$HEARTBEAT_CURLRC
+  while kill -0 "$$" 2>/dev/null; do
+    ( trap 'rm -f "$HEARTBEAT_CURLRC"' EXIT; heartbeat_tick )
+    sleep "$HEARTBEAT_S"
+  done
+}
+
+heartbeat_stop() {
+  # `|| true` : une boucle déjà morte ne doit pas déclencher le trap ERR (stop.sh).
+  if [ -n "$HEARTBEAT_PID" ]; then kill "$HEARTBEAT_PID" 2>/dev/null || true; fi
+  rm -f "$HEARTBEAT_CURLRC"
+}
+
 image_matches_filter() {
   # Returns 0 if jq filter selects the image for VM_ENGINE_FILTER.
   local filter=${VM_ENGINE_FILTER:-}
@@ -917,26 +980,11 @@ image_filter_jq() {
 JQ
 }
 
-step_images() {
-  if is_hi_role && [ "$FORCE" != 1 ] && [ -e "$STATE/images.done" ]; then
-    image_identity
-    return
-  fi
-  log "images : docker load, seulement les fichiers que le manifeste nomme pour le rôle ${VM_ROLE:-?} (filtre=${VM_ENGINE_FILTER:-all})"
-  local file tarfile n=0 jq_defs
-  jq_defs=$(image_filter_jq)
-  # Revue W1-11 : charger `$IN/images/*.tar` fait entrer tout ce qui traîne
-  # dans le préfixe, y compris des archives d'une passe antérieure portant la
-  # même étiquette. L'ordre du glob décidait alors de l'image exécutée. On
-  # charge donc la liste du manifeste, et rien d'autre.
-  [ -s "$IN/manifest.json" ] || die "manifeste absent : $IN/manifest.json"
-  while IFS= read -r file; do
-    [ -n "$file" ] || continue
-    tarfile=$IN/$file
-    [ -s "$tarfile" ] || die "image annoncée par le manifeste mais absente : $tarfile"
-    timeout 900 docker load -i "$tarfile" >/dev/null || die "docker load en échec : $tarfile"
-    n=$((n + 1))
-  done < <(jq -r --arg role "${VM_ROLE:-?}" --arg slot "${VM_SLOT:-}" --arg filter "${VM_ENGINE_FILTER:-}" "$jq_defs"'
+# Source UNIQUE de la sélection : step_images la charge, et bundle.sh la rejoue
+# par slot (--image-select) avant de publier un bundle.
+# image_select <manifeste> : « étiquette<TAB>fichier », une ligne par image.
+image_select() {
+  jq -r --arg role "${VM_ROLE:-?}" --arg slot "${VM_SLOT:-}" --arg filter "${VM_ENGINE_FILTER:-}" "$(image_filter_jq)"'
       (.surch.tag // "") as $surch_tag |
       (.runM.baselineTag // "") as $base_tag |
       (.es.tag // "campaign-v1/es:8.6.1") as $es_tag |
@@ -945,7 +993,28 @@ step_images() {
         or ($r | index($role))
         or (($slot | startswith("m-build-")) and ($r | index("j-dataprep"))))
       | select(((.roles // []) | index("j-dataprep")) or matches_engine($filter; $surch_tag; $base_tag; $es_tag))
-      | select(.missing != true) | .file // empty' "$IN/manifest.json")
+      | select(.missing != true) | select(.file) | [(.tag // "-"), .file] | @tsv' "$1"
+}
+
+step_images() {
+  if is_hi_role && [ "$FORCE" != 1 ] && [ -e "$STATE/images.done" ]; then
+    image_identity
+    return
+  fi
+  log "images : docker load, seulement les fichiers que le manifeste nomme pour le rôle ${VM_ROLE:-?} (filtre=${VM_ENGINE_FILTER:-all})"
+  local file tarfile n=0
+  # Revue W1-11 : charger `$IN/images/*.tar` fait entrer tout ce qui traîne
+  # dans le préfixe, y compris des archives d'une passe antérieure portant la
+  # même étiquette. L'ordre du glob décidait alors de l'image exécutée. On
+  # charge donc la liste du manifeste, et rien d'autre.
+  [ -s "$IN/manifest.json" ] || die "manifeste absent : $IN/manifest.json"
+  while IFS=$'\t' read -r _ file; do
+    [ -n "$file" ] || continue
+    tarfile=$IN/$file
+    [ -s "$tarfile" ] || die "image annoncée par le manifeste mais absente : $tarfile"
+    timeout 900 docker load -i "$tarfile" >/dev/null || die "docker load en échec : $tarfile"
+    n=$((n + 1))
+  done < <(image_select "$IN/manifest.json")
   [ "$n" -gt 0 ] || die "le manifeste ne nomme aucune image pour le rôle ${VM_ROLE:-?} (filtre=${VM_ENGINE_FILTER:-all}) (W1-11)"
   log "images chargées : $n"
   image_identity
@@ -1133,6 +1202,7 @@ run_one() {
     return 0
   fi
   CURRENT_STEP=$name
+  printf '%s\n' "$name" > "$RUN/current-step" 2>/dev/null || true
   "step_$name"
   mkdir -p "$STATE" && : > "$marker"
   CURRENT_STEP=
@@ -1222,7 +1292,22 @@ if [ "$MODE" = "image-check" ]; then
   mkdir -p "$RUN" "$OUT"
   [ -s "$IN/manifest.json" ] || die "manifeste absent : $IN/manifest.json"
   image_identity
+  # Sans ce contrôle, un filtre qui ne retient rien passait pour « ok ».
+  jq -e '.images | length > 0' "$OUT/image-identity.json" >/dev/null \
+    || die "aucune image à contrôler pour le rôle ${VM_ROLE:-?} (filtre=${VM_ENGINE_FILTER:-all})"
   printf 'identité des images ok : %s\n' "$OUT/image-identity.json"
+  exit 0
+fi
+
+if [ "$MODE" = "image-select" ]; then
+  # Lecture seule : ni docker, ni root, ni écriture.
+  [ -s "$SELECT_MANIFEST" ] || { log "manifeste absent : $SELECT_MANIFEST"; exit 2; }
+  selection=$(image_select "$SELECT_MANIFEST") || { log "manifeste illisible : $SELECT_MANIFEST"; exit 2; }
+  if [ -z "$selection" ]; then
+    log "aucune image sélectionnée : slot=${VM_SLOT:--} rôle=${VM_ROLE:-?} filtre=${VM_ENGINE_FILTER:-all}"
+    exit 3
+  fi
+  printf '%s\n' "$selection"
   exit 0
 fi
 
@@ -1236,6 +1321,9 @@ fi
 export TMPDIR=$RUN
 export XDG_RUNTIME_DIR=$RUN
 trap 'on_error $LINENO' ERR
+trap heartbeat_stop EXIT
+heartbeat_loop &
+HEARTBEAT_PID=$!
 
 for name in "${STEPS[@]}"; do
   run_one "$name"

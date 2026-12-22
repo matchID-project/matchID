@@ -405,14 +405,20 @@ m_fleet_slot_specs() {
   if m_build_slot_enabled m-build-base; then
     printf 'm-build-base|0|PRO2-L|150|build|surch-baseline|m-surch-%s|1|surch-baseline|ingest|0||%s\n' "$base_short" "$RUN_MAX_BUILD_M"
   fi
+  # w1/w8/w30 : `engine` (surch-w<N>) nomme la variante d'écriture, mais
+  # `engine_filter` choisit l'IMAGE, et les trois slots chargent la même image
+  # candidate. Un filtre `surch-w30` n'est pas un mot-clé d'`image_filter_jq`
+  # (bootstrap.sh) : il tombait dans le cas général `$t == $f`, égalité stricte
+  # avec l'étiquette `campaign-v1/surch:sha-…`, donc zéro image et arrêt W1-11
+  # (run mm3, 2026-12-22).
   if m_build_slot_enabled m-build-w1; then
-    printf 'm-build-w1|0|PRO2-L|150|build|surch-w1|m-surch-%s-w1|1|surch-w1|ingest|0||%s\n' "$cand_short" "$RUN_MAX_BUILD_M"
+    printf 'm-build-w1|0|PRO2-L|150|build|surch-w1|m-surch-%s-w1|1|surch-candidate|ingest|0||%s\n' "$cand_short" "$RUN_MAX_BUILD_M"
   fi
   if m_build_slot_enabled m-build-w8; then
-    printf 'm-build-w8|0|PRO2-L|150|build|surch-w8|m-surch-%s-w8|1|surch-w8|ingest|0||%s\n' "$cand_short" "$RUN_MAX_BUILD_M"
+    printf 'm-build-w8|0|PRO2-L|150|build|surch-w8|m-surch-%s-w8|1|surch-candidate|ingest|0||%s\n' "$cand_short" "$RUN_MAX_BUILD_M"
   fi
   if m_build_slot_enabled m-build-w30; then
-    printf 'm-build-w30|0|PRO2-L|150|build|surch-w30|m-surch-%s-w30|1|surch-w30|ingest|0||%s\n' "$cand_short" "$RUN_MAX_BUILD_M"
+    printf 'm-build-w30|0|PRO2-L|150|build|surch-w30|m-surch-%s-w30|1|surch-candidate|ingest|0||%s\n' "$cand_short" "$RUN_MAX_BUILD_M"
   fi
   if [ "${M_BUILDERS_ONLY:-0}" != 1 ]; then
     cat <<EOF
@@ -914,7 +920,7 @@ collect_scripts() {
   for f in "$B/"./*.sh "$B"/*.mjs; do
     [ -f "$f" ] || continue
     case "$(basename "$f")" in
-      bundle.sh) continue ;;  # le constructeur du bundle ne part pas dans le bundle
+      bundle.sh|deliver-s3env.sh) continue ;;  # outils de la station : ils ne partent pas dans le bundle
       # W1-14 : les recettes et le banc de répétition restent sur la station.
       *.test.sh|*.test.mjs|*.rehearsal.sh|fake-s3.mjs|test-fakes.sh|rehearse-dataprep-proxy.mjs) continue ;;
       *) install -m 755 "$f" "$BUNDLE/inputs/scripts/$(basename "$f")" ;;
@@ -2071,6 +2077,44 @@ write_m_fleet_user_data() {
   done < <(m_fleet_slot_specs)
 }
 
+# Garde-fou : chaque slot doit sélectionner ses images AVANT toute VM payante.
+# La sélection n'est pas recopiée ici : on exécute le user-data du slot
+# (--image-select), donc `image_select`/`image_filter_jq` de bootstrap.sh avec
+# exactement le VM_ENGINE_FILTER livré à la VM.
+m_fleet_image_guard() {
+  local manifest=$BUNDLE/manifest.json
+  local slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max
+  local selected tags surch_tag base_tag es_tag want
+  local -a required
+  surch_tag=$(jq -r '.surch.tag // ""' "$manifest")
+  base_tag=$(jq -r '.runM.baselineTag // ""' "$manifest")
+  es_tag=$(jq -r '.es.tag // "campaign-v1/es:8.6.1"' "$manifest")
+  while IFS='|' read -r slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max; do
+    [ -n "$slot" ] || continue
+    selected=$(bash "$BUNDLE/user-data-$slot.sh" --image-select="$manifest") \
+      || die "slot $slot : le manifeste ne donne aucune image (engine_filter=$engine_filter, rôle j) — la VM s'arrêterait à l'étape images (W1-11)"
+    tags=$(cut -f1 <<< "$selected")
+    # Images sans lesquelles le slot ne peut pas tourner. alpine:3 : chown du
+    # volume surch, lancé avec --pull=never.
+    case "$engine" in
+      es) required=("$es_tag") ;;
+      surch-baseline) required=("$base_tag" alpine:3) ;;
+      all) required=("$es_tag" "$surch_tag" "$base_tag" alpine:3) ;;
+      *) required=("$surch_tag" alpine:3) ;;
+    esac
+    for want in "${required[@]}"; do
+      [ -n "$want" ] && grep -qxF -- "$want" <<< "$tags" \
+        || die "slot $slot : image requise '${want:-<étiquette vide>}' non sélectionnée (moteur=$engine, engine_filter=$engine_filter) : absente du manifeste, sans le rôle j, ou écartée par le filtre"
+    done
+    # Non bloquant : run-j.sh tire cette image de Docker Hub si elle manque.
+    if [ "$role_mode" = build ] && [ "${M_BUILD_METHOD:-dataprep}" = dataprep ] \
+       && ! grep -qxF -- "$DATAPREP_BACKEND_IMAGE" <<< "$tags"; then
+      log "AVERTISSEMENT slot $slot : aucune image j-dataprep au manifeste, la VM tirera $DATAPREP_BACKEND_IMAGE de Docker Hub"
+    fi
+    log "images du slot $slot (filtre=$engine_filter) : $(tr '\n' ' ' <<< "$tags")"
+  done < <(m_fleet_slot_specs)
+}
+
 write_m_fleet_collector() {
   local ndjson=$BENCH_CACHE/campaign-v1/m-fleet-slots.jsonl
   local slot stage flavor disk_gb role_mode engine snap_subdir needs_corpus engine_filter source sync_barrier workloads run_max ud_sha
@@ -2288,6 +2332,7 @@ else
 fi
 write_manifest
 write_user_data
+if [ "$BUILD_J" = 1 ] && [ "${RUN_J_VARIANT:-j}" = m ]; then m_fleet_image_guard; fi
 if [ "$BUILD_H" = 1 ]; then
   jq -n --arg prefix "$S3_PREFIX" --arg zone "$BENCH_ZONE" --argjson budget "$RUN_MAX_H" '{
     role:"h", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-h",

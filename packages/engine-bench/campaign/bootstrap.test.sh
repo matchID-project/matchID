@@ -470,6 +470,81 @@ else
   fail "VM_ENGINE_FILTER failed ($(cat "$W/filter.log"))"
 fi
 
+# 4bis. step_images et --image-select partagent image_select : mêmes archives.
+if (
+  set -Eeuo pipefail
+  SI=$W/select; mkdir -p "$SI/in/images"
+  jq '.images += [{tag:"matchid/matchid-backend:x", roles:["j-dataprep"], file:"images/dp.tar"},
+                  {tag:"absente:1", roles:["j"], missing:true}]' "$W/filter-manifest.json" > "$SI/in/manifest.json"
+  for f in es cand base alpine dp; do echo x > "$SI/in/images/$f.tar"; done
+  eval "$(awk '/^image_filter_jq\(\) \{/,/^\}/; /^image_select\(\) \{/,/^\}/; /^step_images\(\) \{/,/^\}/' "$SCRIPT")"
+  log() { :; }; die() { echo "die: $*" >&2; exit 1; }; is_hi_role() { return 1; }; image_identity() { :; }
+  timeout() { shift; "$@"; }; docker() { printf '%s\n' "${3#"$IN/"}" >> "$SI/loaded"; }
+  IN=$SI/in; VM_ROLE=j; FORCE=0; STATE=$SI
+  for slot in m-build-w30 m-es; do
+    for filter in es surch-candidate surch-baseline all; do
+      : > "$SI/loaded"
+      VM_SLOT=$slot VM_ENGINE_FILTER=$filter step_images
+      VM_ROLE=j VM_SLOT=$slot VM_ENGINE_FILTER=$filter bash "$SCRIPT" --image-select="$IN/manifest.json" | cut -f2 > "$SI/selected"
+      [ -s "$SI/selected" ]; cmp "$SI/loaded" "$SI/selected"
+    done
+  done
+  # Run mm3 : le filtre surch-w30 ne retient rien, des deux côtés.
+  jq 'del(.images[] | select(.roles == ["j-dataprep"]))' "$IN/manifest.json" > "$SI/m" && mv "$SI/m" "$IN/manifest.json"
+  rc=0; VM_ROLE=j VM_SLOT=m-build-w30 VM_ENGINE_FILTER=surch-w30 bash "$SCRIPT" --image-select="$IN/manifest.json" || rc=$?
+  [ "$rc" -eq 3 ]
+  ! (VM_SLOT=m-build-w30 VM_ENGINE_FILTER=surch-w30 step_images)
+) > "$W/select.log" 2>&1; then
+  ok "--image-select et step_images retiennent les mêmes archives ; surch-w30 : zéro image (sortie 3)"
+else
+  fail "--image-select diffère de step_images ($(cat "$W/select.log"))"
+fi
+
+# 4ter. heartbeat.json périodique, exécuté avec un faux curl.
+if (
+  set -Eeuo pipefail
+  HB=$W/hb; mkdir -p "$HB/bin" "$HB/run/steps" "$HB/out"
+  cat > "$HB/bin/curl" <<'F'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$HB_LOG"
+while [ $# -gt 0 ]; do [ "$1" = -T ] && cp "$2" "$HB_LOG.body"; shift; done
+exit "$(cat "$HB_LOG.rc" 2>/dev/null || echo 0)"
+F
+  chmod 755 "$HB/bin/curl"
+  export HB_LOG=$HB/curl.log PATH=$HB/bin:$PATH
+  : > "$HB_LOG"
+  printf 'BENCH_S3_ACCESS_KEY=x\nBENCH_S3_SECRET_KEY=y\nBENCH_S3_BUCKET=b\n' > "$HB/s3.env"
+  RUN=$HB/run OUT=$HB/out STATE=$HB/run/steps S3_ENV_FILE=$HB/s3.env S3_ENDPOINT=http://127.0.0.1:9 S3_REGION=fr-par
+  S3_PREFIX=campaign-v1-mm3 VM_ROLE=j VM_SLOT=m-build-w30 CURL_CONFIG=$RUN/curlrc curl_config_ready=0 HEARTBEAT_S=0.2
+  log() { :; }; die() { echo "die: $*" > "$HB/died"; exit 1; }; fail_stop() { die "$@"; }
+  eval "$(awk '/^HEARTBEAT_PID=$/; /^HEARTBEAT_CURLRC=/; /^(slot_or_role|s3_url)\(\) \{.*\}$/ {print; next}
+    /^(load_s3_env|write_curl_config|s3_put|docs_loaded|heartbeat_tick|heartbeat_loop|heartbeat_stop)\(\) \{/,/^\}/' "$SCRIPT")"
+  heartbeat_loop & HEARTBEAT_PID=$!
+  trap heartbeat_stop EXIT
+  attendre() { for _ in $(seq 1 50); do "$@" && return 0; sleep 0.1; done; return 1; }
+  corps() { jq -e "$1" "$HB_LOG.body" >/dev/null 2>&1; }
+  sleep 0.6
+  [ ! -s "$HB_LOG" ]                       # rien avant la fin de l'étape s3env
+  echo images > "$RUN/current-step"; : > "$STATE/s3env.done"
+  attendre corps '.step == "images" and .docs_loaded == null and .slot == "m-build-w30" and (.at | length) == 20'
+  grep -q 'b/campaign-v1-mm3/results/m-build-w30/heartbeat.json$' "$HB_LOG"
+  echo run > "$RUN/current-step"
+  echo '[run-j 11:58:08] dataprep(surch-w30): ingest tick #1 at 65s: {"http_code":200,"count":507957}' > "$OUT/bootstrap.log"
+  echo '[run-j 11:59:08] dataprep(surch-w30): ingest tick #2 at 125s: {"http_code":0,"count":null}' >> "$OUT/bootstrap.log"
+  attendre corps '.step == "run" and .docs_loaded == 507957'
+  echo '[run-j 13:02:05] _count surch (build-surch-w30) : 26008333 / attendu 28917511' >> "$OUT/bootstrap.log"
+  attendre corps '.docs_loaded == 26008333'
+  # Poussée en échec, puis secret illisible : la boucle survit, rien ne meurt.
+  echo 22 > "$HB_LOG.rc"; n=$(wc -l < "$HB_LOG"); sleep 0.8; [ "$(wc -l < "$HB_LOG")" -gt "$n" ]
+  mv "$S3_ENV_FILE" "$S3_ENV_FILE.off"; sleep 0.6; kill -0 "$HEARTBEAT_PID"; [ ! -e "$HB/died" ]
+  heartbeat_stop; sleep 0.3; ! kill -0 "$HEARTBEAT_PID" 2>/dev/null
+  [ ! -e "$HEARTBEAT_CURLRC" ]
+) > "$W/hb.log" 2>&1; then
+  ok "heartbeat.json : étape et documents poussés après s3env, échecs de poussée sans effet, clés effacées"
+else
+  fail "heartbeat périodique ($(cat "$W/hb.log"))"
+fi
+
 # 5. stale_bucket_preflight checks results/<slot> only on serving slots (not snap/j), and snap/<subdir> on builders
 if (
   set -Eeuo pipefail
