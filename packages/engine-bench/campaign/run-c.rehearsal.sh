@@ -33,6 +33,7 @@
 set -uo pipefail
 
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+. "$B/host-guard.sh" || exit 2
 if [ -z "${BENCH_CACHE:-}" ]; then
   BENCH_CACHE=$(node "$B/../chemins.mjs" --cache 2>/dev/null) || true
 fi
@@ -296,7 +297,8 @@ D=$NEWP/results/c
 tarball=$(jq -r '.archive.file // empty' "$D/DONE.json" 2>/dev/null)
 [ -n "$tarball" ] && [ -s "$D/$tarball" ] && [ "$(cut -d' ' -f1 < "$D/$tarball.sha256")" = "$(sha256sum "$D/$tarball" | cut -d' ' -f1)" ] \
   && ok "archive $tarball et son .sha256 cohérents" || fail "archive poussée incohérente"
-grep -q 'poweroff' "$LOGD/systemctl.log" 2>/dev/null && ok "extinction demandée (systemctl factice)" || fail "pas de demande d'extinction"
+grep -q 'shutdown-refused-no-vm-proof' "$LOGD/boot.out" && ! grep -q 'poweroff' "$LOGD/systemctl.log" 2>/dev/null \
+  && ok "extinction refusée sans preuve de VM louée" || fail "refus d'extinction absent (bundle antérieur au garde-fou ?)"
 if grep -F '/tmp/' "$VM/out/bootstrap.log" 2>/dev/null | grep -vF "$BENCH_CACHE" | grep -q .; then fail "/tmp mentionné hors racine"; else ok "aucun chemin /tmp hors de la racine du banc"; fi
 
 # ---- 8. collect.sh puis verdict.mjs --vms=c --------------------------------------
@@ -323,8 +325,9 @@ if [ "$SKIP_STALE" = 0 ]; then
     *) fail "refus pour une autre raison : '$reason' (sortie $rc)" ;;
   esac
   [ -s "$D/PARTIAL.json" ] && ok "refus emballé par stop.sh : PARTIAL.json poussé ($(ls "$D" | wc -l) objets, $before avant)" || fail "PARTIAL.json non poussé"
-  for _ in $(seq 1 120); do grep -q 'poweroff' "$LOGD/systemctl.log" 2>/dev/null && break; sleep 1; done
-  grep -q 'poweroff' "$LOGD/systemctl.log" 2>/dev/null && ok "extinction après poussée (factice)" || fail "pas d'extinction après le refus"
+  for _ in $(seq 1 120); do grep -q 'shutdown-refused-no-vm-proof' "$LOGD/boot-stale.out" && break; sleep 1; done
+  grep -q 'shutdown-refused-no-vm-proof' "$LOGD/boot-stale.out" && ! grep -q 'poweroff' "$LOGD/systemctl.log" 2>/dev/null \
+    && ok "extinction refusée après poussée (pas de preuve de VM louée)" || fail "refus d'extinction absent après l'état hérité"
   [ ! -e "$VM2/out/phases.ndjson" ] && ok "aucune phase de mesure lancée au second démarrage" || fail "le runner a démarré malgré le refus"
 fi
 

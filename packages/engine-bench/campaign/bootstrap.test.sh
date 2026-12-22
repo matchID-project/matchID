@@ -14,6 +14,7 @@
 set -uo pipefail
 
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+. "$B/host-guard.sh" || exit 2
 if [ -z "${BENCH_CACHE:-}" ]; then
   BENCH_CACHE=$(node "$B/../chemins.mjs" --cache 2>/dev/null) || { printf 'BENCH_CACHE introuvable\n' >&2; exit 2; }
 fi
@@ -206,14 +207,41 @@ RUN_ID=recette
 EOF
 }
 
-# --- 4a. rôle valide : trois objets poussés, puis extinction ---------------
+# --- 4.0 les vrais systemctl/poweroff sont hors d'atteinte -----------------
+# Incident du 22/12/2026 : le PATH de stop.sh menait au vrai systemctl du poste.
+# Les lignes PATH sont EXTRAITES de stop.sh et résolues comme il le fait, pour
+# un rôle avec outillage factice, le même rôle sans lui (échec avant l'étape
+# toolchain, le cas de l'incident) et un rôle h/i/j. Hors de $W, seul « absent »
+# est admis. En échec, la recette s'arrête AVANT de lancer stop.sh.
+sed -n '/^export PATH=/p; /toolchain\/bin:\$PATH/p' "$HELPERS/stop.sh" > "$W/stop-path.sh"
+[ "$(wc -l < "$W/stop-path.sh")" -eq 2 ] || { fail "lignes PATH de stop.sh non reconnues : $(cat "$W/stop-path.sh")"; exit 1; }
+mkvm "$W/vm-path" a
+reachable=0
+for cas in "a:$W/vm-path/in" "a:$W/sans-outillage" "j:$W/vm-path/in"; do
+  for cmd in systemctl poweroff; do
+    vu=$(ROLE=${cas%%:*} IN=${cas#*:} bash -c '. "$1"; command -v "$2" || true' _ "$W/stop-path.sh" "$cmd")
+    case "$vu" in
+      ''|"$W"/*) ok "PATH de stop.sh ($cas) : $cmd = ${vu:-absent}" ;;
+      *) fail "PATH de stop.sh ($cas) : $cmd système atteignable ($vu)"; reachable=1 ;;
+    esac
+  done
+done
+[ "$reachable" = 0 ] || { printf 'FAIL bootstrap.test.sh — binaires système atteignables, stop.sh non lancé\n'; exit 1; }
+
+# stop-vm.sh : le même stop.sh, dont le chemin de preuve (en dur) est réécrit
+# vers un cloud-id de recette. Le vrai stop.sh, lui, sert aux cas de refus.
+sed "s#< /run/cloud-init/cloud-id;#< $W/cloud-id;#" "$HELPERS/stop.sh" > "$HELPERS/stop-vm.sh"
+grep -qF "< $W/cloud-id;" "$HELPERS/stop-vm.sh" || fail "chemin de preuve introuvable dans stop.sh"
+printf 'scaleway\n' > "$W/cloud-id"
+
+# --- 4a. rôle valide sur VM louée : trois objets poussés, puis extinction ---
 V=$W/vm-a
 mkvm "$V" a
 printf 'recette : raison de la couche 3\n' > "$V/run/stop-reason"
 export FAKE_LOG=$V/fake.log
 export FAKE_BUCKET_ROOT=$V/bucket
 : > "$FAKE_LOG"
-BENCH_ROOT=$V PUSH_BACKOFF_S=0 timeout 180 bash "$HELPERS/stop.sh" > "$W/stop-a.out" 2>&1
+BENCH_ROOT=$V PUSH_BACKOFF_S=0 timeout 180 bash "$HELPERS/stop-vm.sh" > "$W/stop-a.out" 2>&1
 rc=$?
 if [ "$rc" -eq 0 ]; then ok "stop.sh (rôle a) sort en 0"; else fail "stop.sh (rôle a) sort en $rc : $(tail -3 "$W/stop-a.out")"; fi
 D=$V/bucket/bucket-de-test/campaign-v1/results/a
@@ -247,7 +275,7 @@ mkvm "$V" ""
 export FAKE_LOG=$V/fake.log
 export FAKE_BUCKET_ROOT=$V/bucket
 : > "$FAKE_LOG"
-BENCH_ROOT=$V timeout 120 bash "$HELPERS/stop.sh" > "$W/stop-norole.out" 2>&1
+BENCH_ROOT=$V timeout 120 bash "$HELPERS/stop-vm.sh" > "$W/stop-norole.out" 2>&1
 rc=$?
 if [ "$rc" -eq 4 ]; then ok "stop.sh sans rôle sort en 4 (rien n'est poussé)"; else fail "stop.sh sans rôle sort en $rc (4 attendu)"; fi
 [ -s "$V/out/pack/STOP-no-role.txt" ] && ok "trace STOP-no-role.txt écrite" || fail "STOP-no-role.txt absent"
@@ -261,7 +289,7 @@ mkvm "$V" a
 export FAKE_LOG=$V/fake.log
 export FAKE_BUCKET_ROOT=$V/bucket
 : > "$FAKE_LOG"
-BENCH_ROOT=$V FAKE_S5_DIE=1 PUSH_BACKOFF_S=0 timeout 180 bash "$HELPERS/stop.sh" > "$W/stop-ko.out" 2>&1
+BENCH_ROOT=$V FAKE_S5_DIE=1 PUSH_BACKOFF_S=0 timeout 180 bash "$HELPERS/stop-vm.sh" > "$W/stop-ko.out" 2>&1
 rc=$?
 [ "$rc" -eq 0 ] && ok "stop.sh survit à une poussée impossible" || fail "stop.sh sort en $rc quand la poussée échoue"
 grep -q 'poweroff' "$FAKE_LOG" && fail "VM éteinte après une poussée ratée : preuves perdues" || ok "pas d'extinction quand rien n'est poussé (W1-09)"
@@ -294,7 +322,7 @@ printf 'DONE 2026-12-07T10:00:00Z\n' > "$V/run/pushed"
 export FAKE_LOG=$V/fake.log
 export FAKE_BUCKET_ROOT=$V/bucket
 : > "$FAKE_LOG"
-BENCH_ROOT=$V PUSH_BACKOFF_S=0 timeout 120 bash "$HELPERS/stop.sh" > "$W/stop-pushed.out" 2>&1
+BENCH_ROOT=$V PUSH_BACKOFF_S=0 timeout 120 bash "$HELPERS/stop-vm.sh" > "$W/stop-pushed.out" 2>&1
 rc=$?
 [ "$rc" -eq 0 ] && ok "stop.sh après poussée du runner sort en 0" || fail "stop.sh (pushed) sort en $rc"
 [ -z "$(find "$V/bucket" -type f 2>/dev/null | head -1)" ] && ok "aucun second emballage ni PARTIAL poussé (F4)" \
@@ -302,6 +330,42 @@ rc=$?
 grep -q 'pack.sh' "$FAKE_LOG" && fail "pack.sh appelé malgré la sentinelle" || true
 grep -qx 'systemctl poweroff' "$FAKE_LOG" && ok "extinction demandée (les preuves sont déjà poussées)" || fail "pas d'extinction après sentinelle"
 grep -q 'déjà poussé' "$W/stop-pushed.out" && ok "décision journalisée (runner déjà poussé)" || fail "décision non journalisée"
+
+# --- 4f. sans preuve de VM louée : tout est poussé, l'extinction est refusée -
+# absent : vrai stop.sh, aucun cloud-id ; none : cloud-init présent mais aucun
+# cloud détecté ; pushed : branche « le runner a déjà poussé ».
+for cas in absent none pushed; do
+  V=$W/vm-noproof-$cas
+  mkvm "$V" a
+  export FAKE_LOG=$V/fake.log
+  export FAKE_BUCKET_ROOT=$V/bucket
+  : > "$FAKE_LOG"
+  stop=$HELPERS/stop.sh
+  if [ "$cas" = none ]; then stop=$HELPERS/stop-vm.sh; printf 'none\n' > "$W/cloud-id"; fi
+  if [ "$cas" = pushed ]; then printf 'DONE 2026-12-22T00:00:00Z\n' > "$V/run/pushed"; fi
+  CLOUD_ID=scaleway cloud=scaleway BENCH_ROOT=$V PUSH_BACKOFF_S=0 timeout 180 bash "$stop" > "$W/stop-noproof-$cas.out" 2>&1
+  rc=$?
+  [ "$rc" -eq 0 ] && grep -q 'shutdown-refused-no-vm-proof' "$W/stop-noproof-$cas.out" \
+    && ok "sans preuve ($cas) : refus journalisé, sortie 0" || fail "sans preuve ($cas) : sortie $rc, $(tail -2 "$W/stop-noproof-$cas.out")"
+  grep -q 'poweroff' "$FAKE_LOG" && fail "sans preuve ($cas) : extinction demandée" || ok "sans preuve ($cas) : aucune extinction"
+  if [ "$cas" != pushed ]; then
+    [ -s "$V/bucket/bucket-de-test/campaign-v1/results/a/PARTIAL.json" ] \
+      && ok "sans preuve ($cas) : preuves emballées et poussées" || fail "sans preuve ($cas) : PARTIAL.json absent du bucket"
+  fi
+done
+
+# --- 4g. un seul chemin d'extinction, le même partout ----------------------
+fn() { sed -n '/^guarded_poweroff() {/,/^}/p' "$1"; }
+fn "$SCRIPT" > "$W/fn-stop.txt"
+[ -s "$W/fn-stop.txt" ] && fn "$B/run-a.sh" | cmp -s - "$W/fn-stop.txt" && fn "$B/run-b.sh" | cmp -s - "$W/fn-stop.txt" \
+  && ok "guarded_poweroff identique dans stop.sh, run-a.sh et run-b.sh" || fail "guarded_poweroff diverge entre stop.sh, run-a.sh et run-b.sh"
+hors=$(for f in "$B"/*.sh; do
+  case "$f" in *.test.sh|*.rehearsal.sh) continue ;; esac
+  sed '/^guarded_poweroff() {/,/^}/d; /^[[:space:]]*#/d' "$f" \
+    | grep -E 'systemctl +(-[^ ]+ +)*(poweroff|halt|reboot|kexec|isolate)|(^|[;&|({]|then|do|else|sudo|exec)[[:space:]]*(/[a-z/]*/)?(poweroff|halt|reboot|shutdown|init +[06])([[:space:]]|$)|sysrq-trigger' \
+    | sed "s#^#${f##*/}: #"
+done)
+[ -z "$hors" ] && ok "aucune extinction hors de guarded_poweroff" || fail "extinction non gardée : $hors"
 
 # ---- 5. attente du secret S3 (R6) -----------------------------------------
 S3ENV_WAIT_S=0 S3ENV_POLL_S=0 BENCH_ROOT=$W/root S3_ENV_FILE=$W/absent.env \

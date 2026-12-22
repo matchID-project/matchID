@@ -2,6 +2,7 @@
 # run-g.test.sh — faux moteurs HTTP, faux docker et cgroups sous BENCH_CACHE.
 set -uo pipefail
 C=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+. "$C/host-guard.sh" || exit 2
 BENCH_CACHE=${BENCH_CACHE:-$(node "$C/../chemins.mjs" --cache)}
 W=${W:-$BENCH_CACHE/campaign-v1/test-run-g}
 RC=0

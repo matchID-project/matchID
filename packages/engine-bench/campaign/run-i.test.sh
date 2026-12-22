@@ -2,6 +2,7 @@
 # run-i.test.sh — offline tests for Run I runner, bootstrap, collector and expected contract.
 set -euo pipefail
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+. "$B/host-guard.sh" || exit 2
 CACHE=${BENCH_CACHE:-$(node "$B/../chemins.mjs" --cache)}
 W=$(mktemp -d "$CACHE/run-i-test.XXXXXX")
 trap 'rm -rf "$W"' EXIT
