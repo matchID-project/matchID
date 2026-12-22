@@ -456,7 +456,7 @@ c_write_observed_prefixes() {
   bornes=$(jq -c '.bounds // {}' "$OUT/corpus-guard.json" 2>/dev/null || echo '{"DATE_NAISSANCE":{"min":4,"max":6},"DATE_DECES":{"min":4,"max":6}}')
   for f in "$OUT"/proxy-stats/*.json; do
     [ -s "$f" ] || continue
-    sources=$(jq -c --arg label "$(basename "$f" .json)" --slurpfile s "$f" '. + [{label:$label, prefixes:($s[0].prefixes // null)}]' <<<"$sources" 2>/dev/null || echo "$sources")
+    sources=$(jq -c --arg lib "$(basename "$f" .json)" --slurpfile s "$f" '. + [{label:$lib, prefixes:($s[0].prefixes // null)}]' <<<"$sources" 2>/dev/null || echo "$sources")
   done
   jq -n --argjson sources "$sources" --argjson bornes "$bornes" \
     '[$sources[] | .label as $l | (.prefixes // {}) | to_entries[] | .key as $champ | select($bornes[$champ] != null)

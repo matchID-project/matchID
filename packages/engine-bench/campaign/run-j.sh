@@ -970,8 +970,8 @@ m_replay_engine() {
   cg_json=$(j_read_cgroup_mem "$name")
   restarts=$(docker inspect -f '{{.RestartCount}}' "$name" 2>/dev/null || echo null)
   [[ "$restarts" =~ ^[0-9]+$ ]] || restarts=null
-  jq -nc --arg label "$label" --arg status "$status" --argjson cg "$cg_json" --argjson restarts "$restarts" \
-    '{schema:"campaign-v1/m-caps", engine:$label, status:$status, restarts:$restarts} + $cg' \
+  jq -nc --arg lib "$label" --arg status "$status" --argjson cg "$cg_json" --argjson restarts "$restarts" \
+    '{schema:"campaign-v1/m-caps", engine:$lib, status:$status, restarts:$restarts} + $cg' \
     > "$OUT/m-caps-$label.json"
   if [ "$status" != ready ] || [ "$(jq -r '.docker_oom_killed' <<< "$cg_json")" = true ] \
      || [ "$(jq -r '(.oom_kill // 0) > 0' <<< "$cg_json")" = true ] || [ "${restarts:-null}" != 0 ]; then
@@ -3301,9 +3301,9 @@ m_serve_slot() {
   cg_json=$(j_read_cgroup_mem "$name")
   restarts=$(docker inspect -f '{{.RestartCount}}' "$name" 2>/dev/null || echo null)
   [[ "$restarts" =~ ^[0-9]+$ ]] || restarts=null
-  jq -nc --arg slot "$slot" --arg label "$label" --arg status "$status" \
+  jq -nc --arg slot "$slot" --arg lib "$label" --arg status "$status" \
     --argjson restore_s "${restore_s:-0}" --argjson cg "$cg_json" --argjson restarts "$restarts" \
-    '{schema:"campaign-v1/m-caps", slot:$slot, engine:$label, status:$status, restore_s:$restore_s, restarts:$restarts} + $cg' \
+    '{schema:"campaign-v1/m-caps", slot:$slot, engine:$lib, status:$status, restore_s:$restore_s, restarts:$restarts} + $cg' \
     > "$OUT/m-caps-$slot.json"
   if [ "$status" != ready ] || [ "$(jq -r '.docker_oom_killed' <<< "$cg_json")" = true ] \
      || [ "$(jq -r '(.oom_kill // 0) > 0' <<< "$cg_json")" = true ] || [ "${restarts:-null}" != 0 ]; then
@@ -3374,9 +3374,9 @@ m_g1_slot() {
     cg_json=$(j_read_cgroup_mem "$M_LAST_NAME")
     restarts=$(docker inspect -f '{{.RestartCount}}' "$M_LAST_NAME" 2>/dev/null || echo null)
     [[ "$restarts" =~ ^[0-9]+$ ]] || restarts=null
-    jq -nc --arg slot "$slot" --arg label "$label" --arg workload R1b --arg status "$status" \
+    jq -nc --arg slot "$slot" --arg lib "$label" --arg workload R1b --arg status "$status" \
       --argjson cg "$cg_json" --argjson restarts "$restarts" \
-      '{schema:"campaign-v1/m-caps", slot:$slot, engine:$label, workload:$workload, status:$status, restarts:$restarts} + $cg' \
+      '{schema:"campaign-v1/m-caps", slot:$slot, engine:$lib, workload:$workload, status:$status, restarts:$restarts} + $cg' \
       > "$OUT/m-caps-g1-$label.json"
     stop_engine "$M_LAST_NAME"
     if [ "$kind" = es ]; then es_cleanup_s3_keystore; fi

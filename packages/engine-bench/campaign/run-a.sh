@@ -578,12 +578,12 @@ record_caps() {
   # exec-rehearsal : `find` sort en 1 dès qu'un sous-dossier est illisible
   # (scopes d'autres sessions) ; sous `set -e` + trap ERR, cela tuait le runner.
   dir=$(find /sys/fs/cgroup -maxdepth 3 -name "docker-$id.scope" -print -quit 2>/dev/null || true)
-  jq -nc --arg label "$label" --arg container "$container" \
+  jq -nc --arg lib "$label" --arg container "$container" \
     --arg mem_max "$(head -1 "$dir/memory.max" 2>/dev/null || echo unknown)" \
     --arg mem_swap "$(head -1 "$dir/memory.swap.max" 2>/dev/null || echo unknown)" \
     --arg cpuset "$(head -1 "$dir/cpuset.cpus.effective" 2>/dev/null || echo unknown)" \
     --arg cpu_max "$(head -1 "$dir/cpu.max" 2>/dev/null || echo unknown)" \
-    '{label:$label, container:$container, memory_max:$mem_max, memory_swap_max:$mem_swap, cpuset_cpus_effective:$cpuset, cpu_max:$cpu_max}' \
+    '{label:$lib, container:$container, memory_max:$mem_max, memory_swap_max:$mem_swap, cpuset_cpus_effective:$cpuset, cpu_max:$cpu_max}' \
     >> "$OUT/caps.jsonl"
 }
 
