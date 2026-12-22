@@ -996,15 +996,28 @@ sed -e "s/$M_BASE_CFG/$M_REAL_BASE_CFG/" \
     "$BUNDLE_SH" > "$W2/bundle-m-test.sh"
 chmod 755 "$W2/bundle-m-test.sh"
 BM=$W2/bundle-m-top
-M_CAND_COMMIT=$M_CAND_COMMIT M_BASE_COMMIT=$M_BASE_COMMIT \
+# m_fleet_image_guard exige l'image ES (slots m-build-es, m-es, m-g1), que la
+# fixture de base ne porte pas.
+M_PREV=$W2/prev-m
+cp -a "$H_PREV" "$M_PREV"
+head -c 4096 /dev/urandom > "$M_PREV/inputs/images/es.tar"
+jq --arg sha "$(sha256sum "$M_PREV/inputs/images/es.tar" | cut -d' ' -f1)" '
+  .images += [.images[0] + {ref:"campaign-v1/es:8.6.1", tag:"campaign-v1/es:8.6.1", file:"images/es.tar", roles:["b"], sha256:$sha}]
+  | .files = ((.files + [{path:"images/es.tar", bytes:4096, sha256:$sha}]) | sort_by(.path))' \
+  "$H_PREV/manifest.json" > "$M_PREV/manifest.json"
+m_top() { # m_top <bundle.sh> <bundle> <reprise> [VAR=valeur...]
+  local script=$1 out=$2 prev=$3; shift 3
+  env M_CAND_COMMIT="$M_CAND_COMMIT" M_BASE_COMMIT="$M_BASE_COMMIT" \
   M_STUB_CAND_CFG=$M_REAL_CAND_CFG M_STUB_BASE_CFG=$M_REAL_BASE_CFG \
   PATH="$W2/cale-m:$PATH" BENCH_CACHE=$BC ORACLE=$ORACLE_FAKE \
-  CORPUS="$W2/h-corpus" BUNDLE="$BM" \
+  CORPUS="$W2/h-corpus" BUNDLE="$out" \
   RUN_J_VARIANT=m BENCH_ZONE=fr-par-2 M_SURCH_CONFIG="$M_REAL_CAND_CFG" \
-  REPLAY_PACK_SHA256=153b33cda5a45bf1e2ff7aaf6bd2899a1fea38701f84da17519cef8238758d18 \
-  timeout 280 bash "$W2/bundle-m-test.sh" \
-    --reuse="$H_PREV" --new-surch --require=j --user-data=j --base-prefix=campaign-v1 \
-    --surch-env="$B/surch-env-c.json" --no-upload > "$W2/run-m-top.log" 2>&1
+  REPLAY_PACK_SHA256=153b33cda5a45bf1e2ff7aaf6bd2899a1fea38701f84da17519cef8238758d18 "$@" \
+  timeout 280 bash "$script" \
+    --reuse="$prev" --new-surch --require=j --user-data=j --base-prefix=campaign-v1 \
+    --surch-env="$B/surch-env-c.json" --no-upload
+}
+m_top "$W2/bundle-m-test.sh" "$BM" "$M_PREV" > "$W2/run-m-top.log" 2>&1
 rc_mt=$?
 if [ "$rc_mt" -eq 0 ] \
    && [ -s "$BM/manifest.json" ] && [ -s "$BM/collector-m.json" ] && [ -s "$BM/collector-m-fleet.json" ] \
@@ -1015,6 +1028,20 @@ if [ "$rc_mt" -eq 0 ] \
 else
   fail "top-level RUN_J_VARIANT=m flow failed (rc=$rc_mt: $(tail -5 "$W2/run-m-top.log"))"
 fi
+
+# Garde-fou des images : un slot sans image, ou sans l'image de son moteur, arrête
+# la préparation en nommant le slot, et rien n'est publié.
+grep -q 'images du slot m-build-es ' "$W2/run-m-top.log" && [ "$(grep -c 'images du slot ' "$W2/run-m-top.log")" -eq 8 ] \
+  && ok "garde-fou des images : les 8 slots contrôlés" || fail "garde-fou des images : slots non contrôlés"
+m_top "$W2/bundle-m-test.sh" "$W2/bundle-m-noes" "$H_PREV" > "$W2/run-m-noes.log" 2>&1
+[ $? -ne 0 ] && grep -q 'FAIL: slot m-build-es : ' "$W2/run-m-noes.log" && [ ! -e "$W2/bundle-m-noes" ] \
+  && ok "image ES absente du manifeste : préparation refusée, slot m-build-es nommé" \
+  || fail "image ES absente non détectée ($(tail -2 "$W2/run-m-noes.log"))"
+sed 's/|1|surch-candidate|ingest/|1|surch-w30|ingest/' "$W2/bundle-m-test.sh" > "$W2/bundle-m-badfilter.sh"
+m_top "$W2/bundle-m-badfilter.sh" "$W2/bundle-m-badfilter" "$M_PREV" M_BUILD_SLOTS=m-build-w30 > "$W2/run-m-badfilter.log" 2>&1
+[ $? -ne 0 ] && grep -q 'FAIL: slot m-build-w30 : .*engine_filter=surch-w30' "$W2/run-m-badfilter.log" && [ ! -e "$W2/bundle-m-badfilter" ] \
+  && ok "filtre surch-w30 (run mm3) : préparation refusée, slot m-build-w30 nommé" \
+  || fail "filtre surch-w30 non détecté ($(tail -2 "$W2/run-m-badfilter.log"))"
 
 # ---- PREP-LOTB: M_BUILD_SLOTS + one-variable candidate switch --------------
 log "PREP-LOTB: M_BUILD_SLOTS & one-variable candidate switch"
@@ -1108,6 +1135,8 @@ if (
   printf '%s\n' "$specs" | grep -q '^m-build-w1|0|PRO2-L|150|build|surch-w1|m-surch-ee3a54b-w1|'
   printf '%s\n' "$specs" | grep -q '^m-build-w8|0|PRO2-L|150|build|surch-w8|m-surch-ee3a54b-w8|'
   printf '%s\n' "$specs" | grep -q '^m-build-w30|0|PRO2-L|150|build|surch-w30|m-surch-ee3a54b-w30|'
+  # Les trois slots chargent l'image candidate (engine_filter = 9e champ).
+  [ "$(printf '%s\n' "$specs" | cut -d'|' -f9 | sort -u)" = surch-candidate ]
   ! m_needs_baseline_image
   [ "$(m_build_slot_dataprep_config m-build-w1)" = "1|3|5|M3 1w|2700" ]
   [ "$(m_build_slot_dataprep_config m-build-w8)" = "8|10|12|M3 8w|2700" ]
