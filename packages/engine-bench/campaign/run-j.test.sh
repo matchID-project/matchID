@@ -2,6 +2,7 @@
 # run-j.test.sh — offline tests for Run J runner, bootstrap, collector, SURCH_PHASE_METRICS guard and expected contract.
 set -euo pipefail
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+. "$B/host-guard.sh" || exit 2
 CACHE=${BENCH_CACHE:-$(node "$B/../chemins.mjs" --cache)}
 W=$(mktemp -d "$CACHE/run-j-test.XXXXXX")
 trap 'rm -rf "$W"' EXIT

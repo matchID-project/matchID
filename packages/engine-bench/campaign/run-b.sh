@@ -224,6 +224,24 @@ done
 fi
 
 log() { printf '[%s %s] %s\n' "$RUNNER_TAG" "$(date -u +%H:%M:%S)" "$*" >&2; }
+
+# Preuve de VM louée exigée pour éteindre (incident du 22/12/2026 : le poste de
+# développement a été éteint par une répétition). cloud-init écrit ce fichier à
+# chaque démarrage, dans un tmpfs, d'après la source de données détectée. Sa
+# simple présence ne suffit pas : le poste a aussi cloud-init (désactivé). Chemin
+# et valeur en dur : aucune variable d'environnement ne les change. Fonction
+# identique dans stop.sh, run-a.sh et run-b.sh (contrôlé par bootstrap.test.sh).
+guarded_poweroff() { # guarded_poweroff <raison journalisée>
+  local cloud=
+  { read -r cloud < /run/cloud-init/cloud-id; } 2>/dev/null || true
+  if [ "$cloud" != scaleway ]; then
+    log "shutdown-refused-no-vm-proof : /run/cloud-init/cloud-id = '${cloud:-absent}' (scaleway attendu), machine laissée allumée"
+    return 0
+  fi
+  log "extinction ($1)"
+  systemctl poweroff >/dev/null 2>&1 || poweroff -f || true
+}
+
 # W1-02 : `die` sort par le trap EXIT, qui emballe en PARTIAL avec cette raison.
 die() { REASON=${REASON:-"$*"}; log "FAIL: $*"; exit 1; }
 now_ms() { date +%s%3N; }
@@ -1941,9 +1959,8 @@ finalize() {
     log "verdict : non calculé sur cette VM (VERDICT_RESULTS absent) — voir criteres.json et memoire.json"
   fi
   if [ "$POWEROFF" = "1" ]; then
-    log "extinction (la suppression k8s reste la seule preuve d'arrêt de facturation)"
     sync
-    systemctl poweroff >/dev/null 2>&1 || poweroff -f || true
+    guarded_poweroff "la suppression k8s reste la seule preuve d'arrêt de facturation"
   else
     log "pas d'extinction (--local / --no-poweroff)"
   fi

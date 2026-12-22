@@ -11,6 +11,7 @@ set -Eeuo pipefail
 export LC_ALL=C
 umask 077
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+. "$B/host-guard.sh" || exit 2
 case "${1:-}" in
   -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   ''|--skip-stale) ;;
@@ -173,7 +174,8 @@ cmp -s "$LOG/snapshot-before.txt" "$LOG/snapshot-after.txt" || die "snapshot mod
 jq -e '.surch_source == "restore" and .intact_before and .unchanged_after' "$VM/out/snap-source.json" >/dev/null || die "snapshot non restauré"
 [ "$(stat -c %a "$VM/in/private/realq/g-bodies.ndjson")" = 600 ] || die "mode du fichier privé"
 BENCH_IN="$VM/in" BENCH_OUT="$VM/out" BENCH_RUN="$VM/run" bash "$VM/in/scripts/run-g.sh" --check-expected > "$LOG/expected.log" 2>&1
-grep -q 'systemctl poweroff' "$LOG/system.log" || die "extinction simulée absente"
+grep -q 'shutdown-refused-no-vm-proof' "$LOG/boot.log" || die "refus d'extinction absent (bundle antérieur au garde-fou ?)"
+if grep -q 'systemctl poweroff' "$LOG/system.log"; then die "extinction demandée sans preuve de VM louée"; fi
 
 COL=$W/collected
 bash "$B/collect.sh" g --source "local:$DELTA" --once --since "$since" --expect-host "$(hostname)" --out "$COL" > "$LOG/collect.log" 2>&1

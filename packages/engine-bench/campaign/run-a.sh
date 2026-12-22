@@ -183,6 +183,24 @@ while [ $# -gt 0 ]; do
 done
 
 log() { printf '[run-a %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+
+# Preuve de VM louée exigée pour éteindre (incident du 22/12/2026 : le poste de
+# développement a été éteint par une répétition). cloud-init écrit ce fichier à
+# chaque démarrage, dans un tmpfs, d'après la source de données détectée. Sa
+# simple présence ne suffit pas : le poste a aussi cloud-init (désactivé). Chemin
+# et valeur en dur : aucune variable d'environnement ne les change. Fonction
+# identique dans stop.sh, run-a.sh et run-b.sh (contrôlé par bootstrap.test.sh).
+guarded_poweroff() { # guarded_poweroff <raison journalisée>
+  local cloud=
+  { read -r cloud < /run/cloud-init/cloud-id; } 2>/dev/null || true
+  if [ "$cloud" != scaleway ]; then
+    log "shutdown-refused-no-vm-proof : /run/cloud-init/cloud-id = '${cloud:-absent}' (scaleway attendu), machine laissée allumée"
+    return 0
+  fi
+  log "extinction ($1)"
+  systemctl poweroff >/dev/null 2>&1 || poweroff -f || true
+}
+
 REASON=
 die() { REASON=${REASON:-"$*"}; log "FAIL: $*"; exit 1; }
 now_ms() { date +%s%3N; }
@@ -1443,9 +1461,8 @@ finalize() {
     printf '%s %s\n' "$marker" "$(date -u +%FT%TZ)" > "$RUN/pushed" 2>/dev/null || true
   fi
   if [ "$POWEROFF" = "1" ] && [ "${PUSH_FAILED:-0}" != "1" ]; then
-    log "extinction (couche 4 = suppression par k8s)"
     sync
-    systemctl poweroff >/dev/null 2>&1 || poweroff -f || true
+    guarded_poweroff "couche 4 = suppression par k8s"
   elif [ "${PUSH_FAILED:-0}" = "1" ]; then
     # W1-09 : rien n'est parti. On n'éteint pas : la VM reste lisible par un
     # opérateur jusqu'au minuteur k8s (couche 4), qui la supprimera de toute

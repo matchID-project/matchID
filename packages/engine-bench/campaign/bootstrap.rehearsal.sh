@@ -7,7 +7,8 @@
 # Pourquoi (revue W1-14) : le chemin réseau de bootstrap.sh (listage signé,
 # téléchargement de l'outillage par curl sigv4, `s5cmd cp` des entrées,
 # manifest-verify, `docker load`, battement BOOT) n'était exercé pour la
-# première fois que sur la vraie VM. Ici il tourne sur la station :
+# première fois que sur la vraie VM. Ici il tourne dans un conteneur (host-guard.sh
+# refuse la station depuis l'incident du 22/12/2026) :
 #   - le bucket est `fake-s3.mjs` (GET/PUT/ListObjectsV2, sans authentification) ;
 #   - l'outillage est le vrai `toolchain.tar.zst` du bundle, donc le vrai
 #     `s5cmd` et le vrai `node` font le travail ;
@@ -24,6 +25,7 @@
 set -uo pipefail
 
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+. "$B/host-guard.sh" || exit 2
 if [ -z "${BENCH_CACHE:-}" ]; then
   BENCH_CACHE=$(node "$B/../chemins.mjs" --cache 2>/dev/null) || true
 fi
@@ -257,8 +259,16 @@ cleanup() {
 trap cleanup EXIT
 
 # ---- 4. bootstrap.sh pour de vrai ------------------------------------------
+# stop.sh se donne un PATH fixe (`$IN/toolchain/bin` d'abord, comme une unité
+# systemd qui n'hérite de rien) : les binaires factices doivent être LÀ avant
+# CHAQUE démarrage. Posés pour le second seulement, ils laissaient un premier
+# démarrage en échec appeler le vrai systemctl (incident du 22/12/2026).
 boot() { # boot <root> [env supplémentaire...]
-  local root=$1; shift
+  local root=$1 b; shift
+  mkdir -p "$root/in/toolchain/bin"
+  for b in systemctl poweroff docker; do
+    cp -f "$FAKEBIN/$b" "$root/in/toolchain/bin/$b" || { fail "factice $b non posé"; exit 1; }
+  done
   env -i \
     PATH="$FAKEBIN:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     FAKELOG="$LOGD" FAKEBIN="$FAKEBIN" \
@@ -360,13 +370,6 @@ fi
 mkdir -p "$S3R/campaign-v1/results/a"
 printf '{"marker":"DONE"}\n' > "$S3R/campaign-v1/results/a/DONE.json"
 VM2=$W/vm-stale
-# stop.sh se donne un PATH fixe (`$IN/toolchain/bin` d'abord, comme une unité
-# systemd qui n'hérite de rien) : les binaires factices doivent donc être LÀ,
-# sinon `systemctl poweroff` serait le vrai. On les y dépose avant le boot.
-mkdir -p "$VM2/in/toolchain/bin"
-for b in systemctl poweroff curl docker; do
-  [ -x "$FAKEBIN/$b" ] && cp -f "$FAKEBIN/$b" "$VM2/in/toolchain/bin/$b"
-done
 if boot "$VM2" > "$LOGD/boot-stale.out" 2>&1; then
   fail "un deuxième démarrage sur un préfixe déjà peuplé a été accepté (W1-06)"
 else
@@ -376,24 +379,22 @@ else
     *) fail "refus pour une autre raison : '${reason}'" ;;
   esac
   # le refus passe par stop.sh : emballage de ce qui existe puis poussée sous
-  # une clé valide (results/a/…), et extinction seulement si la poussée a réussi
+  # une clé valide (results/a/…), et extinction refusée : pas de VM louée ici
   if [ -s "$S3R/campaign-v1/results/a/PARTIAL.json" ]; then
     ok "refus emballé et poussé : results/a/PARTIAL.json (W1-03)"
-    # `sync` avant l'extinction peut prendre une minute sur une station
-    # chargée : on attend la demande, on ne la suppose pas instantanée.
+    # `sync` avant la décision peut prendre une minute sur une station
+    # chargée : on attend la ligne, on ne la suppose pas instantanée.
     for _ in $(seq 1 120); do
-      grep -q 'poweroff' "$LOGD/systemctl.log" 2>/dev/null && break
+      grep -q 'shutdown-refused-no-vm-proof' "$VM2/out/bootstrap.log" 2>/dev/null && break
       sleep 1
     done
-    # stop.sh éteint par `systemctl poweroff` : c'est le journal de systemctl
-    # factice qui porte la demande, pas celui de la commande `poweroff`.
-    grep -q 'poweroff' "$LOGD/systemctl.log" 2>/dev/null \
-      && ok "extinction après poussée réussie (W1-09)" \
-      || fail "poussée faite mais pas d'extinction"
+    grep -q 'shutdown-refused-no-vm-proof' "$VM2/out/bootstrap.log" 2>/dev/null \
+      && ok "extinction refusée sans preuve de VM louée, après poussée" \
+      || fail "poussée faite mais refus d'extinction absent du journal"
   else
     fail "stop.sh n'a rien poussé sous results/a/ : $(ls "$S3R/campaign-v1/results/a/" 2>/dev/null | tr '\n' ' ')"
-    grep -q 'poweroff' "$LOGD/systemctl.log" 2>/dev/null && fail "extinction sans poussée (W1-09)"
   fi
+  grep -q 'poweroff' "$LOGD/systemctl.log" 2>/dev/null && fail "extinction demandée sans preuve de VM louée"
   # Le journal de stop.sh doit être lisible : un `exec 9>>… 2>/dev/null`
   # redirigeait le stderr du SHELL, donc toute la couche 3 parlait dans le vide.
   if grep -q '^\[stop ' "$VM2/out/bootstrap.log" 2>/dev/null; then

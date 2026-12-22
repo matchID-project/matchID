@@ -400,6 +400,23 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 if [ "$ROLE" != h ] && [ "$ROLE" != i ] && [ "$ROLE" != j ]; then export PATH="$IN/toolchain/bin:$PATH"; fi
 log() { printf '[stop %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 
+# Preuve de VM louée exigée pour éteindre (incident du 22/12/2026 : le poste de
+# développement a été éteint par une répétition). cloud-init écrit ce fichier à
+# chaque démarrage, dans un tmpfs, d'après la source de données détectée. Sa
+# simple présence ne suffit pas : le poste a aussi cloud-init (désactivé). Chemin
+# et valeur en dur : aucune variable d'environnement ne les change. Fonction
+# identique dans stop.sh, run-a.sh et run-b.sh (contrôlé par bootstrap.test.sh).
+guarded_poweroff() { # guarded_poweroff <raison journalisée>
+  local cloud=
+  { read -r cloud < /run/cloud-init/cloud-id; } 2>/dev/null || true
+  if [ "$cloud" != scaleway ]; then
+    log "shutdown-refused-no-vm-proof : /run/cloud-init/cloud-id = '${cloud:-absent}' (scaleway attendu), machine laissée allumée"
+    return 0
+  fi
+  log "extinction ($1)"
+  systemctl poweroff >/dev/null 2>&1 || poweroff -f || true
+}
+
 # 0. un seul stop.sh à la fois (revue W1-10) : le minuteur et le trap ERR de
 #    bootstrap.sh pouvaient emballer, pousser et éteindre en parallèle.
 if command -v flock >/dev/null 2>&1; then
@@ -417,7 +434,7 @@ fi
 if [ -s "$RUN/pushed" ] && [ "${STOP_IGNORE_PUSHED:-0}" != "1" ]; then
   log "le runner a déjà poussé ses preuves ($(head -1 "$RUN/pushed" 2>/dev/null)) : pas de second emballage"
   sync
-  systemctl poweroff >/dev/null 2>&1 || poweroff -f || true
+  guarded_poweroff "preuves déjà poussées par le runner"
   exit 0
 fi
 [ -s "$RUN/stop-reason" ] || printf '%s\n' "$REASON" > "$RUN/stop-reason" 2>/dev/null || true
@@ -509,10 +526,10 @@ fi
 # 4. extinction. On n'éteint QUE si les preuves ont quitté le disque : une VM
 #    éteinte sans poussée perd tout à la suppression k8s (revue W1-09). Sinon,
 #    elle reste allumée pour qu'un opérateur la relève avant le minuteur k8s.
+#    Sans preuve de VM louée, guarded_poweroff refuse et le journalise.
 sync
 if [ "$PACK_OK" = "1" ]; then
-  log "extinction (les preuves sont poussées ; couche 4 = suppression par k8s)"
-  systemctl poweroff >/dev/null 2>&1 || poweroff -f || true
+  guarded_poweroff "les preuves sont poussées ; couche 4 = suppression par k8s"
 else
   log "PAS d'extinction : rien n'a été poussé, la VM reste allumée pour un opérateur"
 fi

@@ -23,6 +23,7 @@
 set -uo pipefail
 
 C=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+. "$C/host-guard.sh" || exit 2
 if [ -z "${BENCH_CACHE:-}" ]; then
   BENCH_CACHE=$(node "$C/../chemins.mjs" --cache 2>/dev/null) || { printf 'BENCH_CACHE introuvable\n' >&2; exit 2; }
 fi
