@@ -245,10 +245,10 @@ count_probe() {
     [[ "$cnt" =~ ^[0-9]+$ ]] || cnt=null
   fi
   [[ "$code" =~ ^[0-9]{3}$ ]] || code=0
-  jq -nc --arg label "$label" --arg ts "$ts" --argjson elapsed_s "$elapsed_s" \
+  jq -nc --arg lib "$label" --arg ts "$ts" --argjson elapsed_s "$elapsed_s" \
     --argjson http_code "$code" --argjson count "$cnt" --argjson error_type "$err" \
     --argjson during_ingest "$during" \
-    '{label:$label, ts:$ts, elapsed_s:$elapsed_s, http_code:$http_code, count:$count, error_type:$error_type, during_ingest:$during_ingest}'
+    '{label:$lib, ts:$ts, elapsed_s:$elapsed_s, http_code:$http_code, count:$count, error_type:$error_type, during_ingest:$during_ingest}'
 }
 
 log "starting kiri rehearsal for $SURCH_REF -> $OUT"
