@@ -460,9 +460,9 @@ preflight() {
   if [ -s "$IN/manifest.json" ]; then
     jq -e 'type == "object"' "$IN/manifest.json" >/dev/null 2>&1 \
       || die "manifeste invalide : $IN/manifest.json"
-    if jq -e '(.runM | type == "object") and ((.runM.baselineTag // "") != "")' "$IN/manifest.json" >/dev/null 2>&1; then
+    if jq -e '.runM | type == "object"' "$IN/manifest.json" >/dev/null 2>&1; then
       manifest_is_m=1
-      manifest_baseline_tag=$(jq -r '.runM.baselineTag' "$IN/manifest.json")
+      manifest_baseline_tag=$(jq -r '.runM.baselineTag // ""' "$IN/manifest.json")
     fi
     if [ "$env_variant" = m ] && [ "$manifest_is_m" != 1 ]; then
       die "RUN_J_VARIANT=m mais $IN/manifest.json ne déclare pas runM"
@@ -492,15 +492,23 @@ preflight() {
   fi
   if [ "$is_run_m" = 1 ]; then
     local baseline_img=${SURCH_BASELINE_IMAGE:-$manifest_baseline_tag}
-    if [ -n "${SURCH_BASELINE_IMAGE:-}" ] && [ "$SURCH_BASELINE_IMAGE" != "$manifest_baseline_tag" ]; then
+    local eng_sel=${M_ENGINE:-${VM_ENGINE_FILTER:-all}}
+    if [ -z "$manifest_baseline_tag" ]; then
+      # bundle.sh (m_needs_baseline_image) écrit baselineTag=null quand le bundle ne
+      # sert que des constructeurs surch-w*, qui ne lancent que l'image candidate.
+      # SURCH_BASELINE_IMAGE n'y est que le défaut de run-j.sh : rien à comparer.
+      case "${M_ROLE_MODE:-}:$eng_sel" in
+        build:surch-w1|build:surch-w8|build:surch-w30) ;;
+        *) die "runM.baselineTag absent de $IN/manifest.json : admis pour un constructeur surch-w* seulement (mode=${M_ROLE_MODE:-<unset>}, moteur=$eng_sel)" ;;
+      esac
+    elif [ -n "${SURCH_BASELINE_IMAGE:-}" ] && [ "$SURCH_BASELINE_IMAGE" != "$manifest_baseline_tag" ]; then
       die "SURCH_BASELINE_IMAGE ($SURCH_BASELINE_IMAGE) ≠ manifeste runM.baselineTag ($manifest_baseline_tag)"
     fi
-    local eng_sel=${M_ENGINE:-${VM_ENGINE_FILTER:-all}}
     case "$eng_sel" in
       es)
         docker image inspect "$ES_IMAGE" >/dev/null 2>&1 || die "image ES absente : $ES_IMAGE"
         ;;
-      surch-candidate|candidate)
+      surch-candidate|candidate|surch-w1|surch-w8|surch-w30)
         docker image inspect "$SURCH_IMAGE" >/dev/null 2>&1 || die "image surch absente : $SURCH_IMAGE"
         docker image inspect "$CHOWN_IMAGE" >/dev/null 2>&1 || die "image utilitaire absente : $CHOWN_IMAGE (elle doit venir du bundle, rôle $ROLE_TAG)"
         ;;

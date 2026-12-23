@@ -462,8 +462,8 @@ if [ -d /dev/shm ] && [ -w /dev/shm ] && [ "$(stat -f -c %T /dev/shm 2>/dev/null
   cat > "$W/pf-bin/docker" <<'DF'
 #!/bin/sh
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
-  case "$3" in
-    es-ok|surch-ok|base-ok|chown-ok) exit 0 ;;
+  case " ${PF_IMAGES:-es-ok surch-ok base-ok chown-ok} " in
+    *" $3 "*) exit 0 ;;
     *) exit 1 ;;
   esac
 fi
@@ -485,6 +485,11 @@ DF
       mkdir -p "$in_dir"
       cp -a "$W/pf-in/." "$in_dir/"
       rm -f "$in_dir/manifest.json"
+    elif [ "$manifest_mode" = nobase ]; then
+      in_dir="$W/pf-in-nobase"
+      mkdir -p "$in_dir"
+      cp -a "$W/pf-in/." "$in_dir/"
+      printf '{"runM":{"buildersOnly":true,"baselineTag":null}}\n' > "$in_dir/manifest.json"
     fi
     PATH="$W/pf-bin:$PATH" PF_ENV_VAR="$env_var" PF_BASE_IMG="$base_img" bash -c '
       set -Eeuo pipefail
@@ -516,6 +521,31 @@ DF
     ok "M3h (F4/O1): preflight derives Run M from manifest.json and dies when RUN_J_VARIANT is unset/mismatched or baseline differs"
   else
     fail "M3h (F4/O1): preflight check failed (ok=$(cat "$W/m3h-ok.log") nobase=$(cat "$W/m3h-nobase.log") nomenv=$(cat "$W/m3h-nomenv.log") badbase=$(cat "$W/m3h-badbase.log") nonm=$(cat "$W/m3h-nonm.log") mismatch=$(cat "$W/m3h-mismatch.log") noman=$(cat "$W/m3h-noman.log"))"
+  fi
+
+  # M3i (B2): bundle.sh writes runM.baselineTag=null for a surch-w* builders-only bundle. The
+  # preflight admits it for those build slots, with only their images loaded (no ES, no baseline)
+  # and run-j.sh's default SURCH_BASELINE_IMAGE; every engine that uses the baseline is refused.
+  m3i=1
+  for w in 1 8 30; do
+    PF_IMAGES="surch-ok chown-ok" M_ROLE_MODE=build M_ENGINE=surch-w$w run_pf nobase m campaign-v1/surch:sha-6f21b85 > "$W/m3i-w$w.log" 2>&1 || m3i=0
+  done
+  for spec in build:surch-baseline build:surch-candidate build:es build:all serve:surch-w30 :all; do
+    if M_ROLE_MODE=${spec%%:*} M_ENGINE=${spec#*:} run_pf nobase m base-ok > "$W/m3i-refus.log" 2>&1 \
+       || ! grep -q 'DIE: runM.baselineTag absent' "$W/m3i-refus.log"; then
+      m3i=0; printf 'not refused as expected: %s\n' "$spec" >> "$W/m3i-w30.log"
+    fi
+  done
+  if PF_IMAGES="chown-ok" M_ROLE_MODE=build M_ENGINE=surch-w30 run_pf nobase m __UNSET__ > "$W/m3i-nocand.log" 2>&1 \
+     || ! grep -q 'DIE: image surch absente' "$W/m3i-nocand.log"; then m3i=0; fi
+  if M_ROLE_MODE=build M_ENGINE=surch-w30 run_pf non-m m __UNSET__ > "$W/m3i-nonm.log" 2>&1 \
+     || ! grep -q 'ne déclare pas runM' "$W/m3i-nonm.log"; then m3i=0; fi
+  if M_ROLE_MODE=build M_ENGINE=surch-w30 run_pf nobase __UNSET__ __UNSET__ > "$W/m3i-noenv.log" 2>&1 \
+     || ! grep -q 'déclare runM' "$W/m3i-noenv.log"; then m3i=0; fi
+  if [ "$m3i" = 1 ]; then
+    ok "M3i (B2): null runM.baselineTag admitted for surch-w* build slots only"
+  else
+    fail "M3i (B2): null baselineTag preflight ($(cat "$W"/m3i-*.log))"
   fi
 
   # M4a (F1): default drop dir uses randomized mktemp -d (replay-drop.XXXXXX) on tmpfs, mode 0700.
