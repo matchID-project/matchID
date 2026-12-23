@@ -1,7 +1,7 @@
 #######################
 # Step 1: Base target #
 #######################
-FROM python:3.9-slim-bookworm as base
+FROM python:3.9-slim-bookworm@sha256:a02e9c5406c416c504d6c9a1a306ff4080c3173f1008d192f953bd20382a2d5c as base
 ARG http_proxy
 ARG https_proxy
 ARG no_proxy
@@ -18,7 +18,8 @@ RUN set -eux;\
     pip install `echo $http_proxy | sed 's/\(\S\S*\)/--proxy \1/'` -r requirements.txt &&\
     apt-get autoremove build-essential -y &&\
     apt-get purge perl manpages libfakeroot:amd64 gpg-agent dpkg-dev dirmngr -y &&\
-    apt-get autoclean -y
+    apt-get autoclean -y &&\
+    rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p code\
              conf/run\
@@ -44,11 +45,11 @@ COPY conf/ conf/
 COPY referential_data/ referential_data/
 COPY tests/ tests/
 
-VOLUME /${app_path}/projects
-VOLUME /${app_path}/log
-VOLUME /${app_path}/models
-VOLUME /${app_path}/upload
-VOLUME /${app_path}/tests
+VOLUME /${APP}/projects
+VOLUME /${APP}/log
+VOLUME /${APP}/models
+VOLUME /${APP}/upload
+VOLUME /${APP}/tests
 
 EXPOSE ${BACKEND_PORT}
 
