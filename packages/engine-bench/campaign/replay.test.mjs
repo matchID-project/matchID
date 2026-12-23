@@ -27,12 +27,15 @@ import {
   renderMarkdown,
 } from './replay-report.mjs';
 import {
+  computeCutoff,
   computeKeyedTopKHashes,
   computeTopKHashes,
   createScrollMapper,
   deriveParitySalt,
   ensureScrollKeepaliveEndpoint,
   parseJsonSafe as runParseJson,
+  parseMsearchWindows,
+  parseSearchWindow,
   readProcStatSteal,
   runReplay,
   sanitizeEndpoint,
@@ -1039,7 +1042,7 @@ test('R2-2 bulk parity is tie-order aware via (id, score) multiset hashes end-to
     await runReplay({ packDir, engine: 'surch-candidate', url: `http://127.0.0.1:${candTieSrv.address().port}`, outFile: tieOut, workloads: ['R1a'] });
     await runReplay({ packDir, engine: 'surch-candidate', url: `http://127.0.0.1:${candScoreGapSrv.address().port}`, outFile: gapOut, workloads: ['R1a'] });
 
-    // Privacy: zero raw IDs or scores in replay-run outputs; hashes only.
+    // Privacy: zero raw IDs in replay-run outputs; hashes and cut-off scores only.
     for (const f of [esOut, tieOut, gapOut]) {
       const text = await readFile(f, 'utf8');
       for (const secret of ['TESTID_ALPHA', 'TESTID_BETA', 'TESTID_GAMMA', 'TESTID_DELTA']) {
@@ -2669,4 +2672,175 @@ test('buildIndexingSummary and renderMarkdown compute 5M-doc bands anchored at f
   assert.match(md, /\| 8w \/ 1w \| 20000 \| 10000 \| 2x \|/);
   assert.match(md, /\| 30w \/ 1w \| 5000 \| 10000 \| 0\.5x \|/);
   assert.match(md, /\| 30w \/ 8w \| 5000 \| 20000 \| 0\.25x \|/);
+});
+
+test('CUTOFF computeCutoff separates a tie at the page cut from a real gap', () => {
+  const salt = sha256('synthetic-salt');
+  const hit = ([id, score]) => ({ _id: id, _score: score });
+  const page = (pairs, total) => ({ ...(total ? { total } : {}), hits: pairs.map(hit) });
+  const win = (size, from = 0) => ({ size, from, headCut: from > 0 });
+  const cut = (pairs, window = win(3), total = undefined, topK = 20) => computeCutoff(page(pairs, total), topK, salt, window);
+
+  // Nominal: page full, no total (the CSV lot switches it off).
+  const a = cut([['A', 3], ['B', 2], ['C', 1]]);
+  assert.equal(a.score, 1);
+  assert.equal(a.state, 'full_page');
+  assert.equal(a.reason, null);
+  assert.match(a.hash, /^[0-9a-f]{64}$/);
+
+  // Another member of the cut group: tie. Another document above it, with the
+  // same cut-off score: real gap, which the score alone would have hidden.
+  const other = cut([['A', 3], ['B', 2], ['D', 1]]);
+  assert.equal(other.hash, a.hash);
+  const above = cut([['A', 3], ['X', 2], ['C', 1]]);
+  assert.equal(above.score, a.score);
+  assert.notEqual(above.hash, a.hash);
+  // Another cut-off score, or another size of the cut group: real gap.
+  assert.notEqual(cut([['A', 3], ['B', 2], ['D', 1.5]]).hash, a.hash);
+  assert.notEqual(cut([['A', 3], ['B', 1], ['C', 1]]).hash, a.hash);
+  // The salt keys the hash.
+  assert.notEqual(computeCutoff(page([['A', 3], ['B', 2], ['C', 1]]), 20, sha256('other'), win(3)).hash, a.hash);
+
+  // A short page, or a total equal to the page, has no cut: ids all count.
+  const short = cut([['A', 3], ['C', 1]]);
+  assert.equal(short.state, 'complete');
+  assert.notEqual(short.hash, cut([['A', 3], ['D', 1]]).hash);
+  const eq = (value) => ({ value, relation: 'eq' });
+  assert.equal(cut([['A', 3], ['B', 2], ['C', 1]], win(3), eq(3)).state, 'complete');
+  assert.equal(cut([['A', 3], ['B', 2], ['C', 1]], win(3), eq(4)).state, 'cut');
+  assert.equal(cut([['A', 3], ['B', 2], ['C', 1]], win(3), { value: 3, relation: 'gte' }).state, 'cut');
+  // Cut by the compared window (topK) rather than by the page.
+  const window = cut([['A', 3], ['B', 2], ['C', 1]], win(50), eq(3), 2);
+  assert.equal(window.state, 'cut');
+  assert.equal(window.score, 2);
+
+  // from > 0: the first group is truncated too.
+  assert.equal(cut([['A', 3], ['B', 2], ['C', 1]], win(3, 3)).hash, cut([['Z', 3], ['B', 2], ['D', 1]], win(3, 3)).hash);
+  assert.notEqual(cut([['A', 3], ['B', 2], ['C', 1]], win(3, 3)).hash, cut([['A', 3], ['X', 2], ['C', 1]], win(3, 3)).hash);
+
+  // No document: classifiable, without a score.
+  const empty = cut([]);
+  assert.deepEqual([empty.score, empty.state, empty.reason], [null, 'empty', null]);
+  assert.match(empty.hash, /^[0-9a-f]{64}$/);
+});
+
+test('CUTOFF an absent score is a named unclassifiable state, never a silent absence', () => {
+  const win = { size: 2, from: 0, headCut: false };
+  const reason = (hits, window = win) => {
+    const c = computeCutoff(hits, 20, null, window);
+    assert.deepEqual([c.score, c.state, c.hash], [null, 'unclassifiable', null]);
+    return c.reason;
+  };
+  assert.equal(reason({ hits: [{ _id: 'A', _score: 1 }, { _id: 'B', _score: null }] }), 'score_missing');
+  assert.equal(reason({ hits: [{ _id: 'A' }] }), 'score_missing');
+  assert.equal(reason({ hits: [{ _score: 1 }] }), 'id_missing');
+  assert.equal(reason({ hits: [{ _id: 'A', _score: 1 }, { _id: 'B', _score: 2 }] }), 'not_score_ordered');
+  assert.equal(reason(undefined), 'hits_missing');
+  assert.equal(reason({ hits: [{ _id: 'A', _score: 1 }] }, null), 'size_unknown');
+
+  assert.deepEqual(parseSearchWindow(''), { size: 10, from: 0, headCut: false });
+  assert.deepEqual(parseSearchWindow('{"size":5,"from":20}'), { size: 5, from: 20, headCut: true });
+  assert.deepEqual(parseSearchWindow('{"size":5}', '/deces/_search?size=7'), { size: 7, from: 0, headCut: false });
+  assert.equal(parseSearchWindow('{"search_after":[1]}').headCut, true);
+  assert.equal(parseSearchWindow('{broken').size, null);
+  assert.equal(parseSearchWindow('{"size":"x"}').size, null);
+  assert.deepEqual(parseMsearchWindows('{}\n{"size":3}\n{}\n{}\n').map((w) => w.size), [3, 10]);
+});
+
+test('CUTOFF runReplay publishes the cut-off per row, batch and workload, and names what it cannot classify', async () => {
+  const root = await makeTempDir('cutoff-');
+  // One behaviour per batch, selected by the marker of its body.
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      const json = (code, value) => {
+        res.writeHead(code, { 'content-type': 'application/json' });
+        res.end(typeof value === 'string' ? value : JSON.stringify(value));
+      };
+      if (req.method === 'DELETE') return json(200, {});
+      if (req.url === '/deces/_count') return json(200, { count: 42 });
+      if (req.url === '/_search/scroll') return json(200, { _scroll_id: 'LIVE2', hits: { total: { value: 9, relation: 'eq' }, hits: [{ _id: 'TESTID_C', _score: 1 }, { _id: 'TESTID_D', _score: 0.5 }] } });
+      if (req.url.startsWith('/deces/_search')) return json(200, { _scroll_id: 'LIVE1', hits: { total: { value: 9, relation: 'eq' }, hits: [{ _id: 'TESTID_A', _score: 2 }, { _id: 'TESTID_B', _score: 1 }] } });
+      const ok = { status: 200, hits: { hits: [{ _id: 'TESTID_A', _score: 2.5 }] } };
+      if (body.includes('NOSCORE')) return json(200, { responses: [ok, { status: 200, hits: { hits: [{ _id: 'TESTID_A', _score: null }] } }] });
+      if (body.includes('ROWERROR')) return json(200, { responses: [ok, { status: 400, error: { type: 'x' } }] });
+      if (body.includes('SHORT')) return json(200, { responses: [ok] });
+      if (body.includes('GARBAGE')) return json(200, 'not json');
+      if (body.includes('HTTP503')) return json(503, {});
+      return json(200, { responses: [ok, ok] });
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const replay = async (name, bulk, interactive, workloads) => {
+    const packDir = join(root, name);
+    await mkdir(packDir, { recursive: true, mode: 0o700 });
+    const nd = (rows) => rows.map((r) => JSON.stringify(r) + '\n').join('');
+    await writeFile(join(packDir, 'bulk.ndjson'), nd(bulk), { mode: 0o600 });
+    await writeFile(join(packDir, 'interactive.ndjson'), nd(interactive), { mode: 0o600 });
+    await writeFile(join(packDir, 'meta.json'), JSON.stringify({ bulk: { observedMaxInFlight: 1 } }), { mode: 0o600 });
+    const outFile = join(root, `${name}.ndjson`);
+    await runReplay({ packDir, engine: 'es', url, outFile, workloads });
+    const text = await readFile(outFile, 'utf8');
+    for (const secret of ['TESTID_', 'LIVE1', 'LIVE2']) assert.equal(text.includes(secret), false);
+    const rows = text.trimEnd().split('\n').map((l) => JSON.parse(l));
+    return { reqs: rows.filter((r) => r.type === 'req').sort((x, y) => x.idx - y.idx), meta: rows.find((r) => r.type === 'workload_meta') };
+  };
+  const batch = (marker, idx) => ({ idx, batch: idx, offsetMs: 0, engineMs: 1, inFlight: 1, items: 2, body: msearchBody(2, marker) });
+
+  try {
+    const good = await replay('good', [batch('FINE', 0)], [], ['R1b']);
+    assert.deepEqual(good.reqs[0].itemCutoffScores, [2.5, 2.5]);
+    assert.deepEqual(good.reqs[0].itemCutoffStates, ['complete', 'complete']);
+    assert.deepEqual(good.reqs[0].itemCutoffReasons, [null, null]);
+    for (const h of good.reqs[0].itemCutoffHashes) assert.match(h, /^[0-9a-f]{64}$/);
+    assert.equal(good.reqs[0].cutoffClassifiable, true);
+    assert.deepEqual([good.meta.cutoffPages, good.meta.cutoffUnclassifiable, good.meta.cutoffClassifiable], [2, 0, true]);
+
+    const bad = await replay('bad', ['NOSCORE', 'ROWERROR', 'SHORT', 'GARBAGE', 'HTTP503'].map(batch), [], ['R1b']);
+    assert.deepEqual(bad.reqs.map((r) => r.itemCutoffReasons), [
+      [null, 'score_missing'],
+      [null, 'response_error'],
+      [null, 'response_unreadable'],
+      ['response_unreadable', 'response_unreadable'],
+      ['response_error', 'response_error'],
+    ]);
+    for (const r of bad.reqs) {
+      assert.equal(r.cutoffClassifiable, false);
+      r.itemCutoffReasons.forEach((reason, i) => {
+        assert.equal(r.itemCutoffStates[i] === 'unclassifiable', reason !== null);
+        assert.equal(r.itemCutoffHashes[i] === null, reason !== null);
+        assert.equal(r.itemCutoffScores[i] === null, reason !== null);
+      });
+    }
+    assert.deepEqual([bad.meta.cutoffPages, bad.meta.cutoffUnclassifiable, bad.meta.cutoffClassifiable], [10, 7, false]);
+
+    const inter = (idx, endpoint, body, more = {}) => ({ idx, seq: idx, offsetMs: idx, engineMs: 1, route: 'POST /deces/api/v1/search', method: 'POST', endpoint, body, ...more });
+    const traffic = await replay('traffic', [], [
+      inter(0, '/deces/_search?scroll=1m', '{"size":2}', { scrollOut: 'scroll:1' }),
+      inter(1, '/_search/scroll', '{"scroll_id":"scroll:1"}', { scrollIn: 'scroll:1' }),
+      inter(2, '/deces/_count', '{}'),
+      inter(3, '/_msearch', msearchBody(2, 'NOSCORE')),
+    ], ['R2x1']);
+    const [open, next, count, multi] = traffic.reqs;
+    assert.deepEqual([open.cutoffScore, open.cutoffState, open.cutoffClassifiable], [1, 'cut', true]);
+    // The continuation inherits the page size of its opener.
+    assert.deepEqual([next.cutoffScore, next.cutoffState, next.cutoffClassifiable], [0.5, 'full_page', true]);
+    assert.deepEqual([count.cutoffScore, count.cutoffState, count.cutoffHash, count.cutoffClassifiable], [null, 'not_applicable', null, true]);
+    assert.deepEqual(multi.cutoffState, ['complete', 'unclassifiable']);
+    assert.deepEqual(multi.cutoffReason, [null, 'score_missing']);
+    assert.equal(multi.cutoffClassifiable, false);
+    assert.deepEqual([traffic.meta.cutoffPages, traffic.meta.cutoffUnclassifiable, traffic.meta.cutoffClassifiable], [4, 1, false]);
+
+    // Nobody answers: the state is still explicit.
+    await new Promise((r) => { server.close(r); server.closeAllConnections(); });
+    const dead = await replay('dead', [batch('FINE', 0)], [], ['R1b']);
+    assert.deepEqual(dead.reqs[0].itemCutoffReasons, ['no_response', 'no_response']);
+    assert.equal(dead.meta.cutoffClassifiable, false);
+  } finally {
+    server.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });
