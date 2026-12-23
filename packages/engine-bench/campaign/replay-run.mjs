@@ -380,6 +380,106 @@ export function computeKeyedTopKHashes(hitsObj, topK, saltHex = null) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Page cut-off. The top-K hashes alone cannot tell a tie cut by the end of the
+// page from a real gap, so every search page also publishes:
+//   cutoffState   'cut'            more documents follow the page (proven)
+//                 'full_page'      page full, no total to prove what follows
+//                 'complete'       the page holds every remaining document
+//                 'empty'          no document
+//                 'not_applicable' not a search (count, get by id, cat)
+//                 'unclassifiable' no cut-off could be computed: cutoffReason
+//                                  says why, score and hash are null
+//   cutoffScore   score of the last compared document (null when empty)
+//   cutoffHash    keyed hash of the page where the score group truncated by the
+//                 end of the page (and by its start, for from > 0, search_after
+//                 and scroll continuations) counts as (score, size), without ids
+// Two pages whose multiset hashes differ are a tie at the cut if and only if
+// both cutoffHash are non-null and equal; both non-null and different is a real
+// gap; any null is unclassifiable. Equal cutoffScore alone proves nothing.
+const SEARCH_PATH_RE = /\/_(?:search|search\/scroll|msearch)$/;
+const DEFAULT_PAGE_SIZE = 10;
+const UNKNOWN_WINDOW = { size: null, from: null, headCut: false };
+
+function unclassifiableCutoff(reason) {
+  return { score: null, state: 'unclassifiable', reason, hash: null };
+}
+
+const NOT_APPLICABLE_CUTOFF = { score: null, state: 'not_applicable', reason: null, hash: null };
+
+// Page window asked by one search body; size is null when it cannot be read.
+export function parseSearchWindow(bodyText, endpoint = '') {
+  let body = {};
+  if (typeof bodyText === 'string' && bodyText.trim() !== '') {
+    try {
+      body = JSON.parse(bodyText);
+    } catch {
+      return UNKNOWN_WINDOW;
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return UNKNOWN_WINDOW;
+  }
+  const qIdx = endpoint.indexOf('?');
+  const params = new URLSearchParams(qIdx === -1 ? '' : endpoint.slice(qIdx + 1));
+  const size = Number(params.get('size') ?? body.size ?? DEFAULT_PAGE_SIZE);
+  const from = Number(params.get('from') ?? body.from ?? 0);
+  if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(from) || from < 0) return UNKNOWN_WINDOW;
+  return { size, from, headCut: from > 0 || body.search_after !== undefined };
+}
+
+export function parseMsearchWindows(bodyText) {
+  const lines = typeof bodyText === 'string' ? bodyText.trimEnd().split('\n') : [];
+  const windows = [];
+  for (let i = 1; i < lines.length; i += 2) windows.push(parseSearchWindow(lines[i]));
+  return windows;
+}
+
+export function computeCutoff(hitsObj, topK, saltHex = null, window = UNKNOWN_WINDOW) {
+  if (!hitsObj || !Array.isArray(hitsObj.hits)) return unclassifiableCutoff('hits_missing');
+  const { size, from, headCut } = window ?? UNKNOWN_WINDOW;
+  if (size === null) return unclassifiableCutoff('size_unknown');
+  const pageSize = hitsObj.hits.length;
+  const hits = hitsObj.hits.slice(0, topK);
+  const groups = [];
+  for (const h of hits) {
+    if (typeof h?._id !== 'string') return unclassifiableCutoff('id_missing');
+    if (typeof h._score !== 'number' || !Number.isFinite(h._score)) return unclassifiableCutoff('score_missing');
+    // Same rounding as the multiset hash, so both agree on what a tie is.
+    const score = Number(canonicalScoreForHash(h._score));
+    const last = groups[groups.length - 1];
+    if (last && score > last.score) return unclassifiableCutoff('not_score_ordered');
+    if (last && score === last.score) last.ids.push(h._id);
+    else groups.push({ score, ids: [h._id] });
+  }
+
+  let state;
+  const total = extractTotal(hitsObj);
+  if (pageSize === 0) state = 'empty';
+  else if (pageSize > topK) state = 'cut';
+  else if (pageSize < size) state = 'complete';
+  else if (total.value === null || from === null) state = 'full_page';
+  else state = total.relation === 'gte' || total.value > from + pageSize ? 'cut' : 'complete';
+
+  const tailCut = state === 'cut' || state === 'full_page';
+  const entries = groups.flatMap((g, i) => {
+    const truncated = (tailCut && i === groups.length - 1) || (headCut && i === 0);
+    return truncated
+      ? [JSON.stringify(['cut', g.score, g.ids.length])]
+      : g.ids.map((id) => JSON.stringify(['doc', g.score, id])).sort();
+  });
+  const payload = entries.join('\n');
+  const hash = typeof saltHex === 'string' && HEX_64_RE.test(saltHex)
+    ? createHmac('sha256', Buffer.from(saltHex, 'hex')).update(payload, 'utf8').digest('hex')
+    : sha256Hex(payload);
+  return { score: groups.length > 0 ? groups[groups.length - 1].score : null, state, reason: null, hash };
+}
+
+function missingCutoffReason(resp) {
+  if (resp.status === 0) return 'no_response';
+  return resp.status >= 200 && resp.status < 300 ? 'response_unreadable' : 'response_error';
+}
+
+const countUnclassifiable = (cutoffs) => cutoffs.filter((c) => c.state === 'unclassifiable').length;
+
 // Read /proc/stat steal ticks (field 9 of the aggregate "cpu" line) and total
 // ticks, mirroring sampler.sh. Returns null when unavailable (non-Linux).
 export function readProcStatSteal(procStatPath = '/proc/stat') {
@@ -478,13 +578,15 @@ async function runBulkStream({
   paritySalt,
   writeRecord,
 }) {
-  if (batches.length === 0) return { requests: 0, items: 0, errors: 0, timeouts: 0 };
+  if (batches.length === 0) return { requests: 0, items: 0, errors: 0, timeouts: 0, cutoffPages: 0, cutoffUnclassifiable: 0 };
   const baseOffset = alignToOrigin ? 0 : batches[0].offsetMs;
   let nextIdx = 0;
   let requests = 0;
   let itemsTotal = 0;
   let errors = 0;
   let timeouts = 0;
+  let cutoffPages = 0;
+  let cutoffUnclassifiable = 0;
 
   const worker = async () => {
     while (true) {
@@ -508,6 +610,7 @@ async function runBulkStream({
       let itemTotals = null;
       let itemTopKHashes = null;
       let itemTopKMultisetHashes = null;
+      const cutoffs = [];
       let ok = resp.status >= 200 && resp.status < 300;
       if (resp.error === 'timeout') timeouts++;
       if (!ok) errors++;
@@ -520,7 +623,8 @@ async function runBulkStream({
             itemTotals = [];
             itemTopKHashes = [];
             itemTopKMultisetHashes = [];
-            for (const item of parsed.responses) {
+            const windows = parseMsearchWindows(b.body);
+            for (const [i, item] of parsed.responses.entries()) {
               const st = typeof item?.status === 'number' ? item.status : (item?.error ? 500 : 200);
               if (st >= 400 || item?.error) ok = false;
               itemStatuses.push(st);
@@ -529,12 +633,21 @@ async function runBulkStream({
               const { orderedHash, multisetHash } = computeKeyedTopKHashes(item?.hits, topK, paritySalt);
               itemTopKHashes.push(orderedHash);
               itemTopKMultisetHashes.push(multisetHash);
+              cutoffs.push(st >= 400 || item?.error
+                ? unclassifiableCutoff('response_error')
+                : computeCutoff(item?.hits, topK, paritySalt, windows[i]));
             }
           }
         } catch {
           ok = false;
         }
       }
+      // Every row asked for carries a state, even when nothing came back.
+      const missingReason = missingCutoffReason(resp);
+      while (cutoffs.length < b.items) cutoffs.push(unclassifiableCutoff(missingReason));
+      const batchUnclassifiable = countUnclassifiable(cutoffs);
+      cutoffPages += cutoffs.length;
+      cutoffUnclassifiable += batchUnclassifiable;
 
       writeRecord({
         type: 'req',
@@ -554,6 +667,11 @@ async function runBulkStream({
         itemTotals,
         itemTopKHashes,
         itemTopKMultisetHashes,
+        itemCutoffScores: cutoffs.map((c) => c.score),
+        itemCutoffStates: cutoffs.map((c) => c.state),
+        itemCutoffReasons: cutoffs.map((c) => c.reason),
+        itemCutoffHashes: cutoffs.map((c) => c.hash),
+        cutoffClassifiable: batchUnclassifiable === 0,
         ok,
         error: resp.error,
       });
@@ -562,7 +680,7 @@ async function runBulkStream({
 
   const workers = Array.from({ length: Math.max(1, maxInFlight) }, () => worker());
   await Promise.all(workers);
-  return { requests, items: itemsTotal, errors, timeouts };
+  return { requests, items: itemsTotal, errors, timeouts, cutoffPages, cutoffUnclassifiable };
 }
 
 async function runInteractiveStream({
@@ -578,11 +696,31 @@ async function runInteractiveStream({
   abbaPass = null,
   writeRecord,
 }) {
-  if (requests.length === 0) return { requests: 0, errors: 0, timeouts: 0, scrollMissing: 0 };
+  if (requests.length === 0) return { requests: 0, errors: 0, timeouts: 0, scrollMissing: 0, cutoffPages: 0, cutoffUnclassifiable: 0 };
   const baseOffset = alignToOrigin ? 0 : requests[0].offsetMs;
   let errors = 0;
   let timeouts = 0;
   let scrollMissing = 0;
+  let cutoffPages = 0;
+  let cutoffUnclassifiable = 0;
+  // Page size of each scroll series, by token: a continuation does not repeat it.
+  const scrollSizes = new Map();
+
+  // cutoff is one page, or an array of pages for _msearch (as topKOrderedHash).
+  const cutoffFields = (cutoff) => {
+    const pages = (Array.isArray(cutoff) ? cutoff : [cutoff]).filter((c) => c.state !== 'not_applicable');
+    const unclassifiable = countUnclassifiable(pages);
+    cutoffPages += pages.length;
+    cutoffUnclassifiable += unclassifiable;
+    const pick = (key) => (Array.isArray(cutoff) ? cutoff.map((c) => c[key]) : cutoff[key]);
+    return {
+      cutoffScore: pick('score'),
+      cutoffState: pick('state'),
+      cutoffReason: pick('reason'),
+      cutoffHash: pick('hash'),
+      cutoffClassifiable: unclassifiable === 0,
+    };
+  };
 
   const inflight = [];
   for (const r of requests) {
@@ -590,6 +728,13 @@ async function runInteractiveStream({
     const delayMs = scaleOffsetMs(rawOffset, workload);
     const target = originPerf + delayMs;
     await sleepMs(target - performance.now());
+
+    const path = normalizeEndpointPath(r.endpoint);
+    const isSearch = SEARCH_PATH_RE.test(path);
+    const window = path === '/_search/scroll'
+      ? { size: scrollSizes.get(r.scrollIn) ?? null, from: null, headCut: true }
+      : parseSearchWindow(path.endsWith('/_msearch') ? '' : r.body, r.endpoint);
+    if (r.scrollOut) scrollSizes.set(r.scrollOut, window.size);
 
     const p = (async () => {
       const epPath = sanitizeEndpoint(r.route, r.endpoint);
@@ -612,6 +757,7 @@ async function runInteractiveStream({
           totalRelation: null,
           topKOrderedHash: null,
           topKMultisetHash: null,
+          ...cutoffFields(unclassifiableCutoff('no_response')),
           ok: false,
           error: 'missing_scroll_context',
           ...(abbaPass !== null ? { abbaPass } : {}),
@@ -635,6 +781,7 @@ async function runInteractiveStream({
       let topKOrderedHash = null;
       let topKMultisetHash = null;
       let issuedScrollId = null;
+      let cutoff = isSearch ? unclassifiableCutoff(missingCutoffReason(resp)) : NOT_APPLICABLE_CUTOFF;
 
       if (resp.text) {
         try {
@@ -647,13 +794,18 @@ async function runInteractiveStream({
             let allOk = true;
             const itemOrdered = [];
             const itemMultiset = [];
-            for (const item of parsed.responses) {
+            const windows = parseMsearchWindows(r.body);
+            const itemCutoffs = [];
+            for (const [i, item] of parsed.responses.entries()) {
               const t = extractTotal(item?.hits);
               if (t.value === null) allOk = false;
               else sum += t.value;
               const h = computeKeyedTopKHashes(item?.hits, topK, paritySalt);
               itemOrdered.push(h.orderedHash);
               itemMultiset.push(h.multisetHash);
+              itemCutoffs.push(item?.status >= 400 || item?.error
+                ? unclassifiableCutoff('response_error')
+                : computeCutoff(item?.hits, topK, paritySalt, windows[i]));
             }
             if (allOk) {
               totalValue = sum;
@@ -661,6 +813,8 @@ async function runInteractiveStream({
             }
             topKOrderedHash = itemOrdered;
             topKMultisetHash = itemMultiset;
+            while (itemCutoffs.length < windows.length) itemCutoffs.push(unclassifiableCutoff('response_unreadable'));
+            cutoff = itemCutoffs;
           } else if (typeof parsed?.found === 'boolean') {
             totalValue = parsed.found ? 1 : 0;
             totalRelation = 'eq';
@@ -678,6 +832,7 @@ async function runInteractiveStream({
             const h = computeKeyedTopKHashes(parsed.hits, topK, paritySalt);
             topKOrderedHash = h.orderedHash;
             topKMultisetHash = h.multisetHash;
+            if (ok) cutoff = computeCutoff(parsed.hits, topK, paritySalt, window);
           } else if (typeof parsed?.count === 'number') {
             totalValue = parsed.count;
             totalRelation = 'eq';
@@ -706,6 +861,7 @@ async function runInteractiveStream({
         totalRelation,
         topKOrderedHash,
         topKMultisetHash,
+        ...cutoffFields(cutoff),
         ok,
         error: resp.error,
         ...(abbaPass !== null ? { abbaPass } : {}),
@@ -714,7 +870,7 @@ async function runInteractiveStream({
     inflight.push(p);
   }
   await Promise.all(inflight);
-  return { requests: requests.length, errors, timeouts, scrollMissing };
+  return { requests: requests.length, errors, timeouts, scrollMissing, cutoffPages, cutoffUnclassifiable };
 }
 
 export async function runReplay({
@@ -832,8 +988,8 @@ export async function runReplay({
       pollTimer?.unref?.();
 
       const originPerf = performance.now();
-      let bulkRes = { requests: 0, items: 0, errors: 0, timeouts: 0 };
-      let intRes = { requests: 0, errors: 0, timeouts: 0, scrollMissing: 0 };
+      let bulkRes = { requests: 0, items: 0, errors: 0, timeouts: 0, cutoffPages: 0, cutoffUnclassifiable: 0 };
+      let intRes = { requests: 0, errors: 0, timeouts: 0, scrollMissing: 0, cutoffPages: 0, cutoffUnclassifiable: 0 };
 
       if (workload === 'R1a') {
         bulkRes = await runBulkStream({
@@ -957,6 +1113,12 @@ export async function runReplay({
         scrollMissing: intRes.scrollMissing,
         ...(workload === 'G5_abba' ? { abbaPass: effectiveAbbaPass } : {}),
         parityKeyed: paritySalt !== null,
+        // Strict: false as soon as one search page has no cut-off, or when the
+        // workload produced no search page at all.
+        cutoffPages: bulkRes.cutoffPages + intRes.cutoffPages,
+        cutoffUnclassifiable: bulkRes.cutoffUnclassifiable + intRes.cutoffUnclassifiable,
+        cutoffClassifiable: bulkRes.cutoffPages + intRes.cutoffPages > 0
+          && bulkRes.cutoffUnclassifiable + intRes.cutoffUnclassifiable === 0,
       };
       writeRecord(wlMeta);
       workloadSummaries.push(wlMeta);
