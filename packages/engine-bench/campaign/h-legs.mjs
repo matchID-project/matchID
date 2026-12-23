@@ -10,6 +10,9 @@ import { cacheEvidence, cacheReady, cacheSnapshot, postSearch, searchResult, tim
 
 const CONCURRENCIES = [1, 4, 8, 16];
 const BATCH_SIZE = 50;
+const ENVELOPES_IN_FLIGHT = 3;
+// Up to two 3 s cache probes before the concurrent window and one after it.
+const CACHE_PROBE_RESERVE_MS = 10_000;
 export const NESTED_COUNT = 200;
 export const FUZZY_COUNT = 4;
 export const G_COUNT = 88;
@@ -147,6 +150,27 @@ function batchBody(rows) {
   return rows.map(({ body }) => `{"request_cache":false}\n${body}\n`).join('');
 }
 
+function batchOutcome(part, response, error) {
+  const items = response?.responses;
+  const requestError = error ?? (Array.isArray(items) && items.length === part.length ? null : 'invalid_response');
+  let matched = 0;
+  let zero = 0;
+  let itemErrors = 0;
+  let itemTimeouts = 0;
+  if (requestError === null) {
+    for (const item of items) {
+      const hits = searchResult(item);
+      if (item?.status != null && item.status !== 200 || !hits) {
+        itemErrors++;
+        itemTimeouts += Number(item?.timed_out === true);
+      } else if (hits.hits.length) matched++;
+      else zero++;
+    }
+  }
+  const unsafeToContinue = ['timeout', 'transport'].includes(requestError) || itemTimeouts > 0;
+  return { requestError, matched, zero, itemErrors, itemTimeouts, unsafeToContinue };
+}
+
 async function batches(rows, ctx, deadline) {
   let completed = 0;
   let failed = false;
@@ -160,24 +184,8 @@ async function batches(rows, ctx, deadline) {
     const { response, error, status } = await request(ctx.multi, body, Math.min(remaining, ctx.timeout), true);
     const wall = performance.now() - sent;
     const cpu_us = cpuDelta(cpu, cpuUsage(ctx.cgroup));
-    const items = response?.responses;
-    const requestError = error ?? (Array.isArray(items) && items.length === part.length ? null : 'invalid_response');
-    let matched = 0;
-    let zero = 0;
-    let itemErrors = 0;
-    let itemTimeouts = 0;
-    if (requestError === null) {
-      for (const item of items) {
-        const hits = searchResult(item);
-        if (item?.status != null && item.status !== 200 || !hits) {
-          itemErrors++;
-          itemTimeouts += Number(item?.timed_out === true);
-        } else if (hits.hits.length) matched++;
-        else zero++;
-      }
-    }
+    const { requestError, matched, zero, itemErrors, itemTimeouts, unsafeToContinue } = batchOutcome(part, response, error);
     failed ||= Boolean(requestError || itemErrors || cpu_us === null);
-    const unsafeToContinue = ['timeout', 'transport'].includes(requestError) || itemTimeouts > 0;
     completed++;
     appendFileSync(join(ctx.out, `${ctx.prefix}-msearch.jsonl`), `${JSON.stringify({
       engine: ctx.engine, envelope: 'P1', batch: completed - 1, start_index: start,
@@ -188,6 +196,51 @@ async function batches(rows, ctx, deadline) {
     if (unsafeToContinue) return { completed, failed, unsafeToContinue };
   }
   return { completed, failed, unsafeToContinue: false };
+}
+
+// Backend chunks overlap here, so CPU is sampled once around the whole window:
+// per-envelope deltas would charge the shared work to every open envelope.
+async function concurrentBatches(rows, ctx, deadline) {
+  const parts = [];
+  for (let start = 0; start < rows.length; start += BATCH_SIZE) parts.push(rows.slice(start, start + BATCH_SIZE));
+  const envelopes = { offered: parts.length, answered: 0, unsent: 0,
+    errors: { http: 0, timeout: 0, invalid_response: 0, transport: 0 } };
+  const counts = { offered: rows.length, matched: 0, zero_match: 0, item_errors: 0, item_timeouts: 0,
+    in_failed_envelopes: 0, unsent: 0 };
+  let next = 0;
+  let unsafeToContinue = false;
+
+  async function client() {
+    while (!unsafeToContinue && next < parts.length) {
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining < 1) break;
+      const part = parts[next++];
+      const { response, error } = await request(ctx.multi, batchBody(part), Math.min(remaining, ctx.timeout), true);
+      const outcome = batchOutcome(part, response, error);
+      unsafeToContinue ||= outcome.unsafeToContinue;
+      if (outcome.requestError) {
+        envelopes.errors[outcome.requestError]++;
+        counts.in_failed_envelopes += part.length;
+      } else envelopes.answered++;
+      counts.matched += outcome.matched;
+      counts.zero_match += outcome.zero;
+      counts.item_errors += outcome.itemErrors;
+      counts.item_timeouts += outcome.itemTimeouts;
+    }
+  }
+
+  const cpu = cpuUsage(ctx.cgroup);
+  const sent = performance.now();
+  await Promise.all(Array.from({ length: ENVELOPES_IN_FLIGHT }, client));
+  const wall = performance.now() - sent;
+  const cpu_us = cpuDelta(cpu, cpuUsage(ctx.cgroup));
+  envelopes.unsent = parts.length - next;
+  counts.unsent = parts.slice(next).reduce((sum, part) => sum + part.length, 0);
+  // A window that only returns empty pages is not evidence of matching work.
+  const complete = envelopes.answered === envelopes.offered && counts.matched > 0 &&
+    counts.matched + counts.zero_match === counts.offered && cpu_us !== null;
+  return { status: complete ? 'complete' : 'partial',
+    window: { envelopes_in_flight: ENVELOPES_IN_FLIGHT, wall_ms: wall, cpu_us, envelopes, rows: counts } };
 }
 
 const percentile = (sorted, p) => sorted[Math.ceil(sorted.length * p) - 1] ?? null;
@@ -301,6 +354,17 @@ async function measure([file, extra, out, privateDir, engine, url, index, cgroup
     });
   }
   legs.throughput ??= { status: 'skipped_after_timeout_or_transport', cache: null };
+  // This leg runs last and only spends what the other legs left of the budget.
+  const concurrentDeadline = deadline - CACHE_PROBE_RESERVE_MS;
+  if (!(parityResult?.unsafeToContinue || batch?.unsafeToContinue || stages.some((stage) => stage.unsafe_to_continue))) {
+    if (performance.now() >= concurrentDeadline) {
+      legs.msearch_concurrent = { status: 'skipped_insufficient_budget', cache: null };
+    } else {
+      const concurrent = await withCache('msearch_concurrent', () => concurrentBatches(all, ctx, concurrentDeadline));
+      if (concurrent) legs.msearch_concurrent.window = concurrent.window;
+    }
+  }
+  legs.msearch_concurrent ??= { status: 'skipped_after_timeout_or_transport', cache: null };
   const finish = { engine, envelope: 'P1', stages, saturation: legs.throughput.cache?.valid ? saturation(stages) :
     { concurrency: null, status: legs.throughput.status } };
   writeFileSync(join(out, `${prefix}-throughput-${engine}.json`), `${JSON.stringify(finish, null, 2)}\n`);

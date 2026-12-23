@@ -120,7 +120,13 @@ test('both engines disable caching and all P1 legs emit only allowed evidence', 
       await new Promise((resolve) => server.close(resolve));
     }
     assert.deepEqual(bad, []);
-    assert.deepEqual(batchSizes, [50, 50, 50, 50, 50, 42]);
+    assert.deepEqual(batchSizes.slice(0, 6), [50, 50, 50, 50, 50, 42]);
+    // Overlapping envelopes may reach the server in any order.
+    assert.deepEqual(batchSizes.slice(6).sort(), [42, 50, 50, 50, 50, 50]);
+    const { status, window } = JSON.parse(out(`h-p1-${engine}.json`)).msearch_concurrent;
+    assert.equal(status, 'partial');
+    assert.deepEqual(window.rows, { offered: 292, matched: 290, zero_match: 1, item_errors: 1, item_timeouts: 0,
+      in_failed_envelopes: 0, unsent: 0 });
     const throughput = JSON.parse(out(`h-throughput-${engine}.json`));
     assert.deepEqual(throughput.stages.map((stage) => stage.concurrency), [1, 4, 8, 16]);
     for (const stage of throughput.stages) {
@@ -142,12 +148,131 @@ test('both engines disable caching and all P1 legs emit only allowed evidence', 
     assert.equal(batch.zero_match_rows, 1);
     assert.equal(batch.item_errors, 1);
   }
-  for (const file of ['h-parity.json', 'h-msearch.jsonl', 'h-throughput-es.json', 'h-throughput-surch.json']) {
+  for (const file of ['h-parity.json', 'h-msearch.jsonl', 'h-throughput-es.json', 'h-throughput-surch.json',
+    'h-p1-es.json', 'h-p1-surch.json']) {
     assert.ok(!out(file).includes('fixture'));
   }
   rmSync(join(dir, 'parity-surch.json'));
   await assert.rejects(exec(process.execPath, [script, 'summary', dir, report]));
   assert.equal(JSON.parse(out('h-parity.json')).incomplete_indices.length, 292);
+});
+
+test('three envelopes in flight account for every offered row and refuse an invalid window', async (t) => {
+  const dir = mkdtempSync(join(here, '.h-concurrent-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cpu = join(dir, 'cpu.stat');
+  const g = join(dir, 'g.ndjson');
+  const extra = join(dir, 'extra.ndjson');
+  function ndjson(path, rows) {
+    writeFileSync(path, rows.map((row) => JSON.stringify(row) + '\n').join(''), { mode: 0o600 });
+  }
+  const msm = { bool: { minimum_should_match: 2, should: [{ bool: { should: [{ match_all: {} }] } }] } };
+  ndjson(g, Array.from({ length: 88 }, (_, i) => ({
+    kind: i < 62 ? 'median' : 'slow', share: 1, i, body: { query: { match_all: {} }, size: i },
+  })));
+  ndjson(extra, [
+    ...Array.from({ length: 200 }, (_, i) => ({ kind: 'nested-msm', body: { query: msm, size: i + 88 } })),
+    ...Array.from({ length: 4 }, (_, i) => ({ kind: 'low-selectivity-fuzzy', es_total: 100_000,
+      body: { query: { fuzzy: { key: 'fixture' } }, size: 288 + i } })),
+  ]);
+  await exec(process.execPath, [script, 'key', dir]);
+
+  // Faults only start after the six serial envelopes, so the older legs stay
+  // complete and the refusal can only come from the concurrent window.
+  async function run(fault, { engine = 'es', budget = '180000', timeout = '1000' } = {}) {
+    let envelopes = 0;
+    let inFlight = 0;
+    let peak = 0;
+    let usage = 0;
+    writeFileSync(cpu, 'usage_usec 0\n');
+    const server = createServer(async (req, res) => {
+      const concurrent = envelopes > 6;
+      if (req.url.includes('/_stats/')) return res.end(JSON.stringify({ indices: { test: { total: {
+        query_cache: { hit_count: Number(fault === 'cache' && concurrent) }, request_cache: { hit_count: 0 },
+      } } } }));
+      if (req.url.includes('/_settings')) {
+        return res.end(JSON.stringify({ test: { settings: { 'index.queries.cache.enabled': 'false' } } }));
+      }
+      if (req.url === '/_prometheus_metrics') return res.end('surch_search_cache_hit_total 0\n');
+      const page = (ids) => ({ hits: { total: { value: 1, relation: 'eq' }, hits: ids.map((_id) => ({ _id })) } });
+      let raw = '';
+      if (!req.url.includes('/_msearch')) {
+        for await (const chunk of req) raw += chunk;
+        return res.end(JSON.stringify(page(['a'])));
+      }
+      const order = ++envelopes;
+      peak = Math.max(peak, ++inFlight);
+      for await (const chunk of req) raw += chunk;
+      await sleep(20);
+      inFlight--;
+      const active = order > 6 ? fault : null;
+      if (active === 'timeout') return;
+      if (active === 'cpu') rmSync(cpu, { force: true });
+      else writeFileSync(cpu, `usage_usec ${usage += 1000}\n`);
+      if (active === 'http' && order === 7) res.statusCode = 503;
+      const responses = Array.from({ length: raw.trimEnd().split('\n').length / 2 }, () => page(active === 'empty' ? [] : ['a']));
+      if (active === 'drop' && order === 7) responses.pop();
+      if (active === 'item-timeout' && order === 12) responses[0].timed_out = true;
+      res.end(JSON.stringify({ responses }));
+    }).listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    let code = 0;
+    try {
+      await exec(process.execPath, [script, 'measure', g, extra, dir, dir, engine,
+        `http://127.0.0.1:${server.address().port}`, 'test', dir, budget, timeout, '50']);
+    } catch (error) {
+      ({ code } = error);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+    const { msearch_concurrent: leg, ...others } = JSON.parse(readFileSync(join(dir, `h-p1-${engine}.json`), 'utf8'));
+    return { code, peak, leg, others: Object.values(others).map(({ status }) => status) };
+  }
+  const older = ['complete', 'complete', 'complete'];
+
+  for (const engine of ['es', 'surch']) {
+    const { code, peak, leg, others } = await run(null, { engine });
+    assert.equal(code, 0);
+    assert.equal(peak, 3);
+    assert.deepEqual(others, older);
+    assert.equal(leg.status, 'complete');
+    assert.equal(leg.window.envelopes_in_flight, 3);
+    // Six envelopes cost 1000 us each: one window sample counts them once.
+    assert.equal(leg.window.cpu_us, 6000);
+    assert.deepEqual(leg.window.envelopes, { offered: 6, answered: 6, unsent: 0,
+      errors: { http: 0, timeout: 0, invalid_response: 0, transport: 0 } });
+    assert.deepEqual(leg.window.rows, { offered: 292, matched: 292, zero_match: 0, item_errors: 0, item_timeouts: 0,
+      in_failed_envelopes: 0, unsent: 0 });
+  }
+
+  const refused = {
+    drop: ({ window }) => assert.equal(window.envelopes.errors.invalid_response, 1),
+    http: ({ window }) => assert.equal(window.envelopes.errors.http, 1),
+    'item-timeout': ({ window }) => assert.equal(window.rows.item_timeouts, 1),
+    empty: ({ window }) => assert.equal(window.rows.zero_match, 292),
+    cpu: ({ window }) => assert.equal(window.cpu_us, null),
+    timeout: ({ window }) => {
+      assert.equal(window.envelopes.errors.timeout, 3);
+      assert.equal(window.envelopes.unsent, 3);
+      assert.equal(window.rows.in_failed_envelopes, 150);
+      assert.equal(window.rows.unsent, 142);
+    },
+    cache: ({ cache }) => assert.equal(cache.query_cache_hit_delta, 1),
+  };
+  for (const [fault, check] of Object.entries(refused)) {
+    const { code, leg, others } = await run(fault);
+    assert.equal(code, 1, fault);
+    assert.deepEqual(others, older, fault);
+    assert.equal(leg.status, fault === 'cache' ? 'cache_policy_invalid' : 'partial', fault);
+    const { offered, matched, zero_match, item_errors, in_failed_envelopes, unsent } = leg.window.rows;
+    assert.equal(matched + zero_match + item_errors + in_failed_envelopes + unsent, offered, fault);
+    check(leg);
+  }
+
+  const short = await run(null, { budget: '5000' });
+  assert.equal(short.code, 1);
+  assert.deepEqual(short.leg, { status: 'skipped_insufficient_budget', cache: null });
 });
 
 test('a timed-out request in the drain invalidates saturation and prevents another stage', async (t) => {
