@@ -58,6 +58,12 @@ else
   fail "le minuteur n'est pas armé avant les paquets"
 fi
 grep -q 'budget=25200s' "$W/dry-a.txt" && ok "budget VM A = 25200 s (T0+7:00)" || fail "budget VM A != 25200 s"
+# Une seule borne anti-silence partout (ordre A2) : 300 s par défaut. La surcharge
+# n'est lue que si un marqueur de conteneur existe.
+if [ -e /.dockerenv ] || [ -e /run/.containerenv ]; then borne=20; else borne=300; fi
+SENTINEL_STOP_S=20 VM_ROLE=a "$SCRIPT" --dry-run > "$W/dry-a20.txt" 2>&1
+grep -q 'la sentinelle éteint à 300s .* toutes les 30s' "$W/dry-a.txt" && grep -q "la sentinelle éteint à ${borne}s " "$W/dry-a20.txt" \
+  && ok "sentinelle : 300 s par défaut, surcharge demandée 20 s → $borne s ici" || fail "borne de la sentinelle : $(grep sentinelle "$W/dry-a.txt")"
 VM_ROLE=b "$SCRIPT" --dry-run > "$W/dry-b.txt" 2>&1
 grep -q 'budget=27000s' "$W/dry-b.txt" && ok "budget VM B = 27000 s (T0+7:30)" || fail "budget VM B != 27000 s"
 if [ "$(grep -c '/tmp' "$W/dry-a.txt")" -eq 0 ]; then ok "aucun chemin sous /tmp (rôle a)"; else fail "/tmp apparaît dans le dry-run"; fi
