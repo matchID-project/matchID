@@ -983,8 +983,9 @@ m_replay_engine() {
   SURCH_VOLUME=$saved_surch_volume
 }
 
+# m_sync_put <file> <key under S3_PREFIX> [max seconds]
 m_sync_put() {
-  local src=$1 rel=$2
+  local src=$1 rel=$2 max=${3:-60}
   if [ -n "${M_SYNC_LOCAL_DIR:-}" ]; then
     mkdir -p -- "$(dirname -- "$M_SYNC_LOCAL_DIR/$rel")"
     cp -f -- "$src" "$M_SYNC_LOCAL_DIR/$rel.part"
@@ -992,7 +993,7 @@ m_sync_put() {
     return 0
   fi
   [ "$S3_ON" = 1 ] || return 0
-  timeout 60 s5cmd --endpoint-url "$S3_ENDPOINT" cp "$src" "s3://$S3_BUCKET/$S3_PREFIX/$rel" >/dev/null
+  timeout "$max" s5cmd --endpoint-url "$S3_ENDPOINT" cp "$src" "s3://$S3_BUCKET/$S3_PREFIX/$rel" >/dev/null
 }
 
 m_sync_get() {
@@ -2490,6 +2491,12 @@ YAML
   wall_s=$(awk -v ms="$elapsed_ms" 'BEGIN{printf "%.3f", ms / 1000}')
   log_file=$(find "$be_log_dir" -maxdepth 2 -type f -iname "*${M_EFF_DP_RECIPE}*" 2>/dev/null | sort | tail -n 1 || true)
   m_dataprep_parse_log "$log_file" "$out_json" "$wall_s"
+  # Early push: the dataprep figures must survive a VM deletion before the final
+  # pack. Best effort: a failed or slow upload never changes the run.
+  if [ "$PUSH" = 1 ]; then
+    m_sync_put "$out_json" "results/${M_SLOT:-$label}/dataprep-summary.json" 10 \
+      || log "WARNING: early dataprep summary upload failed for ${M_SLOT:-$label}"
+  fi
   local tmp_dp="$out_json.tmp"
   local be_peak_rss be_peak_ok be_peak_err
   be_peak_rss=$(jq -c '.memory_peak_bytes // null' <<< "$be_cg_json" 2>/dev/null || echo null)
