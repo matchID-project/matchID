@@ -45,7 +45,7 @@
 #   - `/etc/bench/s3.env`, mode 600, root : noms BENCH_S3_ACCESS_KEY,
 #     BENCH_S3_SECRET_KEY, BENCH_S3_BUCKET (+ BENCH_S3_ENDPOINT facultatif),
 #     livré APRÈS le boot (`install -m 600`), pas par `write_files`, et dans les
-#     180 s : sans aucune poussée S3 à cette borne, la sentinelle éteint la VM ;
+#     300 s : sans aucune poussée S3 à cette borne, la sentinelle éteint la VM ;
 #   - le bucket, la clé et le minuteur de destruction (B13).
 #
 # Ordre des étapes (revue R11) : arborescence, minuteur, paquets, secret S3,
@@ -996,7 +996,7 @@ heartbeat_stop() {
 #   1. pousse `signals/<run-id>/START.json` dès que le secret S3 est lisible ;
 #   2. pousse les lignes nouvelles du journal toutes les 30 s
 #      (`signals/<run-id>/journal/NNNN-<heure>.log`, à recoller dans l'ordre) ;
-#   3. éteint la VM si AUCUNE poussée n'a réussi 180 s après le départ du script.
+#   3. éteint la VM si AUCUNE poussée n'a réussi 300 s après le départ du script.
 # Elle ne voit pas une VM créée sans user-data : ce script n'y tourne pas.
 # Elle survit au bootstrap tant que rien n'est parti : une étape ratée avec S3
 # muet laissait la VM allumée (stop.sh n'éteint pas sans poussée réussie).
@@ -1007,7 +1007,7 @@ rehearsal_only() { # <valeur demandée> <défaut> : surcharge admise en conteneu
     printf '%s\n' "$2"
   fi
 }
-SENTINEL_STOP_S=$(rehearsal_only "${SENTINEL_STOP_S:-}" 180)
+SENTINEL_STOP_S=$(rehearsal_only "${SENTINEL_STOP_S:-}" 300)
 SENTINEL_JOURNAL_S=$(rehearsal_only "${SENTINEL_JOURNAL_S:-}" 30)
 SENTINEL_PART_MAX=1048576
 SENTINEL_CURLRC=$RUN/.sentinel.curlrc

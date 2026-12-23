@@ -10,7 +10,7 @@
 #   rejeu             le fichier du bundle, tel que livré à la VM
 #   nominal           mêmes exports, corps = bootstrap.sh de ce répertoire
 #   tardif            le secret S3 arrive 25 s après le démarrage
-#   muet              S3 accepte la connexion et ne répond jamais, borne de 180 s
+#   muet              S3 accepte la connexion et ne répond jamais, borne de 300 s
 #   muet-refus        port fermé, pas de preuve de VM louée : extinction refusée
 #   sans-secret       le secret n'arrive jamais
 #   dernier-souffle   S3 refuse le signal, accepte le journal poussé à la borne
@@ -204,8 +204,8 @@ borne() { # borne <secondes attendues> : extinction demandée à l'heure dite
 
 cas_muet() {
   demarrer_s3 --hang 1; ecrire_secret; demarrer_vm   # borne par défaut, non surchargée
-  verifie "arrêt gardé demandé (systemctl poweroff factice)" attendre 230 eteint
-  borne 180
+  verifie "arrêt gardé demandé (systemctl poweroff factice)" attendre 350 eteint
+  borne 300
   verifie "trace silent-start écrite" test -s $VM/run/silent-start
   verifie "aucun PUT accepté" non grep -q 'Z PUT ' "$C/log/s3.log"
   note "tentatives reçues sans réponse : $(grep -c 'HANG PUT .*START.json' "$C/log/s3.log") signaux, $(grep -c 'HANG PUT .*/journal/' "$C/log/s3.log") journal"
