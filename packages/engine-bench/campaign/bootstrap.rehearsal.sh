@@ -3,6 +3,9 @@
 # de vrai, hors VM, contre un S3 local et des binaires factices.
 #
 #   BUNDLE_SRC=<bundle> ./bootstrap.rehearsal.sh [--s3-url URL] [--work DIR] [--keep]
+#   BUNDLE_SRC=<bundle M> ./bootstrap.rehearsal.sh --slot=m-build-w30 [--case=<cas>]
+#       démarrage d'un slot de la flotte M et sentinelle anti-silence : voir
+#       bootstrap-slot.rehearsal.sh (cas, attentes, mesures).
 #
 # Pourquoi (revue W1-14) : le chemin réseau de bootstrap.sh (listage signé,
 # téléchargement de l'outillage par curl sigv4, `s5cmd cp` des entrées,
@@ -34,6 +37,8 @@ BUNDLE_SRC=${BUNDLE_SRC:-$BENCH_CACHE/campaign-v1/bundle}
 W=$BENCH_CACHE/campaign-v1/rehearsal-boot
 S3_URL=
 KEEP=0
+SLOT=
+CASES=
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -42,6 +47,8 @@ while [ $# -gt 0 ]; do
     --work=*) W=${1#*=} ;;
     --work) shift; W=${1:-} ;;
     --keep) KEEP=1 ;;
+    --slot=*) SLOT=${1#*=} ;;
+    --case=*) CASES=${1#*=} ;;
     -h|--help) sed -n '2,30p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) printf 'option inconnue : %s\n' "$1" >&2; exit 2 ;;
   esac
@@ -78,6 +85,7 @@ EOF
 mkfake apt-get <<'EOF'
 #!/usr/bin/env bash
 printf 'apt-get %s\n' "$*" >> "$FAKELOG/apt.log"
+sleep "${FAKE_APT_S:-0}"
 exit 0
 EOF
 mkfake apt-mark <<'EOF'
@@ -123,6 +131,11 @@ mkfake poweroff <<'EOF'
 printf 'poweroff %s\n' "$*" >> "$FAKELOG/poweroff.log"
 exit 0
 EOF
+mkfake shutdown <<'EOF'
+#!/usr/bin/env bash
+printf 'shutdown %s\n' "$*" >> "$FAKELOG/poweroff.log"
+exit 0
+EOF
 mkfake docker <<'EOF'
 #!/usr/bin/env bash
 # docker factice : `load` journalise, `image inspect` rend l'identité que le
@@ -150,6 +163,12 @@ case "${1:-}" in
 esac
 exit 0
 EOF
+
+if [ -n "$SLOT" ]; then
+  # Mêmes binaires factices, autre fixture : la suite est dans ce fichier.
+  . "$B/bootstrap-slot.rehearsal.sh"
+  exit "$RC"
+fi
 
 # ---- 2. fixture du bucket : sous-ensemble réel du bundle --------------------
 # Le bundle de la station porte 700 Mo d'images ; la répétition n'en a pas
@@ -266,7 +285,7 @@ trap cleanup EXIT
 boot() { # boot <root> [env supplémentaire...]
   local root=$1 b; shift
   mkdir -p "$root/in/toolchain/bin"
-  for b in systemctl poweroff docker; do
+  for b in systemctl poweroff shutdown docker; do
     cp -f "$FAKEBIN/$b" "$root/in/toolchain/bin/$b" || { fail "factice $b non posé"; exit 1; }
   done
   env -i \
