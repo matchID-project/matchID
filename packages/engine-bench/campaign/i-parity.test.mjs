@@ -130,7 +130,8 @@ test('comparator classifies all six fixtures and applies tie_equivalent and scor
     rec(1, 'eq', [['a', 1e-9]]),
     { index: 9, family: 'g', from: 0, size: 10 },
   );
-  assert.equal(tinyScore.class, 'equal');
+  // Strict score semantics: any score gap on the same ids and order is score_diff (was equal), even at 1e-9.
+  assert.equal(tinyScore.class, 'score_diff');
   assert.equal(tinyScore.score_max_rel_diff, 1);
 
   // 7. Run J from-boundary fixture (from > 0: first group cut by `from` on a non-size-cut end page, e.g. index 9)
@@ -225,6 +226,7 @@ test('summarizeComparisons aggregates counts, tie_equivalent_parity, index lists
     total_diff: 1,
     order_tie: 1,
     order_score: 1,
+    score_diff: 0,
     set_diff: 4,
     incomplete: 0,
   });
@@ -246,6 +248,51 @@ test('summarizeComparisons aggregates counts, tie_equivalent_parity, index lists
   assert.equal(summary.engines.es.number_of_shards, 1);
   assert.equal(summary.engines.surch.doc_count, 28917511);
   assert.equal(summary.engines.surch.digest, 'sha256:surch');
+});
+
+test('same ids in the same order with diverging scores are score_diff, never equal', () => {
+  const row = comparePosition(
+    rec(2, 'eq', [['a', 10], ['b', 5]]),
+    rec(2, 'eq', [['a', 10], ['b', 9]]),
+    { index: 0, family: 'g', from: 0, size: 10 },
+  );
+  assert.equal(row.class, 'score_diff');
+  assert.equal(row.tie_equivalent, false);
+  assert.equal(row.tie_equivalent_v1, false);
+  // |5 - 9| / |5|: the gap is relative to the ES score of the same hit.
+  assert.ok(Math.abs(row.score_max_rel_diff - 0.8) < 1e-12);
+  assert.equal(row.boundary.surch.last_score, 9);
+});
+
+test('summarizeComparisons lists score_diff positions as diverging', () => {
+  const metas = [0, 1, 88, 288].map((index) => ({ index, family: familyForIndex(index), from: 0, size: 10 }));
+  const summary = summarizeComparisons({
+    metas,
+    esRecords: [
+      rec(2, 'eq', [['a', 10], ['b', 5]]),
+      rec(2, 'eq', [['a', 10], ['b', 5]]),
+      rec(1, 'eq', [['a', null]]),
+      rec(1, 'eq', [['a', null]]),
+    ],
+    surchRecords: [
+      rec(2, 'eq', [['a', 10], ['b', 5]]),
+      rec(2, 'eq', [['a', 10], ['b', 9]]),
+      rec(1, 'eq', [['a', null]]),
+      rec(1, 'eq', [['a', 0]]),
+    ],
+  });
+  assert.deepEqual(summary.diverging_indices, [1, 288]);
+  assert.deepEqual(summary.score_diff_indices, [1, 288]);
+  // Missing vs zero score differs strictly, but its relative gap is 0.
+  assert.deepEqual(summary.score_diff_nonzero_score_indices, [1]);
+  assert.equal(summary.counts.equal, 2);
+  assert.equal(summary.counts.score_diff, 2);
+  assert.equal(summary.by_family.g.score_diff, 1);
+  assert.equal(summary.by_family.fuzzy.score_diff, 1);
+  assert.equal(summary.tie_equivalent_parity, 2);
+  // The order_score/set_diff lists keep their meaning.
+  assert.deepEqual(summary.order_score_indices, []);
+  assert.deepEqual(summary.order_score_or_set_diff_nonzero_score_indices, []);
 });
 
 test('Run I measure and summary enforce cache discipline, HMAC IDs, and emit zero bodies or IDs', async (t) => {
@@ -360,6 +407,7 @@ test('Run I measure and summary enforce cache discipline, HMAC IDs, and emit zer
     total_diff: 1,
     order_tie: 1,
     order_score: 1,
+    score_diff: 0,
     set_diff: 2,
     incomplete: 0,
   });

@@ -8,7 +8,7 @@ import { cacheEvidence, cacheReady, cacheSnapshot, searchResult, timedSearchUrl 
 
 const DEFAULT_SIZE = 10;
 const SCORE_EPS = 1e-9;
-const CLASSES = ['equal', 'total_diff', 'order_tie', 'order_score', 'set_diff', 'incomplete'];
+const CLASSES = ['equal', 'total_diff', 'order_tie', 'order_score', 'score_diff', 'set_diff', 'incomplete'];
 const FAMILIES = ['g', 'nested-msm', 'fuzzy'];
 
 export function familyForIndex(index) {
@@ -170,7 +170,8 @@ export function comparePosition(esRec, suRec, meta) {
   if (totalEs !== totalSu || relationEs !== relationSu) {
     cls = 'total_diff';
   } else if (pageSizeEs === pageSizeSu && esRec.hits.every((hit, i) => hit.id === suRec.hits[i].id)) {
-    cls = 'equal';
+    const allScoresEqual = esRec.hits.every((hit, i) => (hit.score ?? null) === (suRec.hits[i].score ?? null));
+    cls = allScoresEqual ? 'equal' : 'score_diff';
   } else if (pageSizeEs === pageSizeSu && sameSet(new Set(esRec.hits.map((h) => h.id)), new Set(suRec.hits.map((h) => h.id)))) {
     const suScoreById = new Map(suRec.hits.map((h) => [h.id, h.score ?? null]));
     const allScoresEqual = esRec.hits.every((hit, i) =>
@@ -237,8 +238,10 @@ export function summarizeComparisons({ esRecords, surchRecords, metas, esMeta = 
   const totalDiffIndices = [];
   const orderTieIndices = [];
   const orderScoreIndices = [];
+  const scoreDiffIndices = [];
   const setDiffIndices = [];
   const orderScoreNonzeroIndices = [];
+  const scoreDiffNonzeroIndices = [];
   const setDiffNonzeroIndices = [];
   const orderScoreOrSetDiffNonzeroIndices = [];
   const incompleteIndices = [];
@@ -284,6 +287,9 @@ export function summarizeComparisons({ esRecords, surchRecords, metas, esMeta = 
         orderScoreNonzeroIndices.push(row.index);
         orderScoreOrSetDiffNonzeroIndices.push(row.index);
       }
+    } else if (row.class === 'score_diff') {
+      scoreDiffIndices.push(row.index);
+      if (row.score_max_rel_diff !== null && row.score_max_rel_diff > 0) scoreDiffNonzeroIndices.push(row.index);
     } else if (row.class === 'set_diff') {
       setDiffIndices.push(row.index);
       if (row.score_max_rel_diff !== null && row.score_max_rel_diff > 0) {
@@ -308,8 +314,10 @@ export function summarizeComparisons({ esRecords, surchRecords, metas, esMeta = 
     total_diff_indices: totalDiffIndices,
     order_tie_indices: orderTieIndices,
     order_score_indices: orderScoreIndices,
+    score_diff_indices: scoreDiffIndices,
     set_diff_indices: setDiffIndices,
     order_score_nonzero_score_indices: orderScoreNonzeroIndices,
+    score_diff_nonzero_score_indices: scoreDiffNonzeroIndices,
     set_diff_nonzero_score_indices: setDiffNonzeroIndices,
     order_score_or_set_diff_nonzero_score_indices: orderScoreOrSetDiffNonzeroIndices,
     incomplete_indices: incompleteIndices,
