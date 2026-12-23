@@ -108,6 +108,21 @@ def to_fwf(df, fname, widths=None, sep="", header=False, names=None, append=Fals
             raise
 
 
+# values that DataFrame.T keeps as they are; it may convert others (dates, numpy scalars)
+PLAIN_TYPES = {str, bytes, int, float, bool, list, tuple, dict}
+
+
+def transpose_to_dict(df):
+    # same result as df.T.to_dict(), without building one pandas Series per row
+    values = df.values
+    if (values.dtype == object):
+        rows = values.tolist()
+        if (set(map(type, itertools.chain.from_iterable(rows))) <= PLAIN_TYPES):
+            columns = df.columns.tolist()
+            return dict(zip(df.index, [dict(zip(columns, row)) for row in rows]))
+    return df.T.to_dict()
+
+
 class Connector(Configured):
 
     def __init__(self, name=None):
@@ -777,7 +792,7 @@ class Dataset(Configured):
                 else:
                     if ('_id' not in df.columns):
                         df['_id'] = df.apply(lambda row: hash(row), axis=1)
-                    records = df.drop(['_id'], axis=1).T.to_dict()
+                    records = transpose_to_dict(df.drop(['_id'], axis=1))
                     ids = df['_id'].T.to_dict()
                     if (self.mode == "update"):
                         actions = [{'_op_type': 'update', '_id': ids[it], '_index': self.table, 'doc_as_upsert': True, 'doc': dict(
@@ -2467,8 +2482,18 @@ class Recipe(Configured):
                 for r in self.args["regex"]:
                     regex.append([re.compile(list(r.keys())[0]), r[list(r.keys())[0]]])
                 pd.options.mode.chained_assignment = None
-                df[self.cols] = df[self.cols].applymap(
-                    lambda x: replace_regex(x, regex))
+                # the result only depends on the value: compute each distinct string once
+                done = {}
+
+                def replace_once(x):
+                    # only strings are cached: lists and dicts are unhashable, and 1 == 1.0 == True
+                    if (type(x) != str):
+                        return replace_regex(x, regex)
+                    if (x not in done):
+                        done[x] = replace_regex(x, regex)
+                    return done[x]
+
+                df[self.cols] = df[self.cols].applymap(replace_once)
             return df
         else:
             return df
