@@ -44,8 +44,8 @@
 # contrat de la revue R6) :
 #   - `/etc/bench/s3.env`, mode 600, root : noms BENCH_S3_ACCESS_KEY,
 #     BENCH_S3_SECRET_KEY, BENCH_S3_BUCKET (+ BENCH_S3_ENDPOINT facultatif),
-#     livré APRÈS le boot (`install -m 600`), pas par `write_files` ; bootstrap
-#     l'attend 15 min puis s'arrête par stop.sh avec la raison `s3env-missing` ;
+#     livré APRÈS le boot (`install -m 600`), pas par `write_files`, et dans les
+#     180 s : sans aucune poussée S3 à cette borne, la sentinelle éteint la VM ;
 #   - le bucket, la clé et le minuteur de destruction (B13).
 #
 # Ordre des étapes (revue R11) : arborescence, minuteur, paquets, secret S3,
@@ -68,6 +68,11 @@ set -Eeuo pipefail
 # `${HOME}` sous `set -u` et meurt sur `HOME: unbound variable` (revue W1-05).
 # On le pose ici, avant tout appel, et `bench.env` le transmet aux runners.
 export HOME=${HOME:-/root}
+
+# Départ du script en secondes d'uptime : l'horloge murale peut sauter quand NTP
+# se cale au premier démarrage, pas celle-ci.
+read -r BOOT_T0 _ < /proc/uptime; BOOT_T0=${BOOT_T0%%.*}
+BOOT_T0_UTC=$(date -u +%FT%TZ)
 
 ROOT=${BENCH_ROOT:-/srv/bench}
 IN=$ROOT/in
@@ -258,7 +263,9 @@ s3_put() {
   local src=$1 key=$2 max=${3:-300}
   write_curl_config
   timeout "$((max * 2))" curl -fsS --retry 3 --retry-delay 5 --connect-timeout 30 --max-time "$max" \
-    -K "$CURL_CONFIG" -T "$src" "$(s3_url "$key")" >/dev/null
+    -K "$CURL_CONFIG" -T "$src" "$(s3_url "$key")" >/dev/null || return
+  # Lu par la sentinelle : une poussée au moins a réussi depuis le démarrage.
+  { date -u +%FT%TZ > "$RUN/push-ok"; } 2>/dev/null || true
 }
 
 # ---- étapes ----------------------------------------------------------------
@@ -416,6 +423,16 @@ guarded_poweroff() { # guarded_poweroff <raison journalisée>
   log "extinction ($1)"
   systemctl poweroff >/dev/null 2>&1 || poweroff -f || true
 }
+
+# Appel de la sentinelle anti-silence de bootstrap.sh : rien n'a atteint S3 dans
+# le délai, une poussée d'archive n'aboutirait pas non plus. On éteint donc sans
+# emballer (les sorties restent sur le volume), sous la même preuve de VM louée.
+# Pas de `sync` ici : sur un disque saturé il bloque dans le noyau, `timeout` ne
+# peut pas le tuer, et la VM restait allumée. L'extinction synchronise elle-même.
+if [ "${1:-}" = --silent-start ]; then
+  guarded_poweroff "aucune poussée S3 réussie dans le délai de démarrage"
+  exit 0
+fi
 
 # 0. un seul stop.sh à la fois (revue W1-10) : le minuteur et le trap ERR de
 #    bootstrap.sh pouvaient emballer, pousser et éteindre en parallèle.
@@ -633,7 +650,7 @@ stale_bucket_preflight() {
   # Chaque passe porte maintenant son identifiant (`RUN_ID`, écrit par l'étape
   # `layout`) dans ses clés ; ici on refuse de démarrer si la place est déjà
   # occupée. `ALLOW_STALE_BUCKET=1` sert aux répétitions assumées.
-  local role=${VM_ROLE:-} slot=${VM_SLOT:-} res_sub snap_sub body
+  local role=${VM_ROLE:-} slot=${VM_SLOT:-} res_sub snap_sub body keys
   local -a subs=()
   case "$role" in
     a|b|c|d|e|g|h|i|j) ;;
@@ -659,14 +676,16 @@ stale_bucket_preflight() {
   for sub in "${subs[@]}"; do
     body=$RUN/.ls-stale.xml
     timeout 120 curl -fsS -K "$CURL_CONFIG" -o "$body" \
-      "$(s3_url "?list-type=2&prefix=$S3_PREFIX/$sub/&max-keys=3")" \
+      "$(s3_url "?list-type=2&prefix=$S3_PREFIX/$sub/&max-keys=1000")" \
       || die "listage de $S3_PREFIX/$sub/ impossible (endpoint, clé ou bucket)"
     grep -q '<ListBucketResult' "$body" || die "réponse de listage inattendue pour $sub"
-    if grep -q '<Key>' "$body"; then
-      local first
-      first=$(sed -n 's:.*<Key>\(.*\)</Key>.*:\1:p' "$body" | head -1)
+    # La sentinelle pousse avant cette étape : les signaux de CETTE passe ne sont
+    # pas un état hérité. Ceux d'une autre passe (autre RUN_ID) le sont.
+    keys=$(grep -o '<Key>[^<]*</Key>' "$body" | sed 's:^<Key>::; s:</Key>$::' \
+      | grep -vF -- "$S3_PREFIX/results/$res_sub/signals/$RUN_ID/") || true
+    if [ -n "$keys" ]; then
       rm -f "$body"
-      log "état hérité : $S3_PREFIX/$sub/ n'est pas vide (ex. $first)"
+      log "état hérité : $S3_PREFIX/$sub/ n'est pas vide (ex. ${keys%%$'\n'*})"
       fail_stop "stale-bucket-state: $S3_PREFIX/$sub/ n'est pas vide (passe antérieure ; RUN_ID=$RUN_ID)"
     fi
     rm -f "$body"
@@ -971,6 +990,132 @@ heartbeat_stop() {
   rm -f "$HEARTBEAT_CURLRC"
 }
 
+# ---- sentinelle anti-silence ------------------------------------------------
+# Essai du 23/12/2026 : une VM payée jusqu'à son expiration sans qu'un seul objet
+# n'atteigne S3. Une boucle d'arrière-plan, lancée avant la première étape :
+#   1. pousse `signals/<run-id>/START.json` dès que le secret S3 est lisible ;
+#   2. pousse les lignes nouvelles du journal toutes les 30 s
+#      (`signals/<run-id>/journal/NNNN-<heure>.log`, à recoller dans l'ordre) ;
+#   3. éteint la VM si AUCUNE poussée n'a réussi 180 s après le départ du script.
+# Elle ne voit pas une VM créée sans user-data : ce script n'y tourne pas.
+# Elle survit au bootstrap tant que rien n'est parti : une étape ratée avec S3
+# muet laissait la VM allumée (stop.sh n'éteint pas sans poussée réussie).
+rehearsal_only() { # <valeur demandée> <défaut> : surcharge admise en conteneur seulement
+  if [[ "$1" =~ ^[1-9][0-9]*$ ]] && { [ -e /.dockerenv ] || [ -e /run/.containerenv ]; }; then
+    printf '%s\n' "$1"
+  else
+    printf '%s\n' "$2"
+  fi
+}
+SENTINEL_STOP_S=$(rehearsal_only "${SENTINEL_STOP_S:-}" 180)
+SENTINEL_JOURNAL_S=$(rehearsal_only "${SENTINEL_JOURNAL_S:-}" 30)
+SENTINEL_PART_MAX=1048576
+SENTINEL_CURLRC=$RUN/.sentinel.curlrc
+SENTINEL_OFF=0
+SENTINEL_N=0
+
+sentinel_elapsed() { # secondes depuis le départ du script, dans EL
+  local up
+  read -r up _ < /proc/uptime
+  EL=$(( ${up%%.*} - BOOT_T0 ))
+}
+
+sentinel_put() ( # <fichier> <nom sous signals/<run-id>/> <délai curl en s>
+  CURL_CONFIG=$SENTINEL_CURLRC
+  curl_config_ready=0
+  trap 'rm -f "$SENTINEL_CURLRC"' EXIT
+  [ -s "$S3_ENV_FILE" ] || exit 1
+  load_s3_env
+  # pack.sh cherche les clés avant d'archiver ; ce chemin-ci ne passe pas par lui.
+  body=$(tr -d '\0' < "$1")
+  if [[ "$body" == *"$BENCH_S3_ACCESS_KEY"* || "$body" == *"$BENCH_S3_SECRET_KEY"* ]] \
+     || grep -qE '(ACCESS_KEY|SECRET_KEY|ACCESS_KEY_ID)=[A-Za-z0-9+/]{8,}|BEGIN [A-Z ]*PRIVATE KEY' "$1"; then
+    printf '[sentinelle] morceau retenu : motif de secret\n' > "$1"
+  fi
+  s3_put "$1" "$S3_PREFIX/results/$(slot_or_role)/signals/$RUN_ID/$2" "$3"
+)
+
+sentinel_start_signal() { # <tentative> <délai curl>. Sans jq : les paquets ne sont pas là.
+  local file=$RUN/signals/START.json
+  printf '{"marker":"SIGNAL","role":"%s","slot":"%s","run_id":"%s","phase":"%s","host":"%s","script_started_at":"%s","at":"%s","elapsed_s":%d,"attempt":%d}\n' \
+    "${VM_ROLE:-?}" "$(slot_or_role)" "$RUN_ID" "$(cat "$RUN/current-step" 2>/dev/null || echo boot)" \
+    "$( (hostname -s 2>/dev/null || echo vm) | tr -cd 'A-Za-z0-9._-')" "$BOOT_T0_UTC" "$(date -u +%FT%TZ)" "$EL" "$1" > "$file"
+  sentinel_put "$file" START.json "$2"
+}
+
+sentinel_journal() { # <délai curl> : un morceau, en lignes entières ; repris si la poussée échoue
+  local src=$OUT/bootstrap.log raw=$RUN/signals/raw part=$RUN/signals/part.log bytes
+  tail -c "+$((SENTINEL_OFF + 1))" "$src" 2>/dev/null | head -c "$SENTINEL_PART_MAX" > "$raw"
+  if [ -n "$(tail -c 1 "$raw" | tr '\0' x)" ]; then LC_ALL=C sed '$d' "$raw" > "$part"; else cp -f "$raw" "$part"; fi
+  if [ ! -s "$part" ] && [ "$(stat -c %s "$raw")" -ge "$SENTINEL_PART_MAX" ]; then cp -f "$raw" "$part"; fi
+  bytes=$(stat -c %s "$part")
+  if [ "$bytes" -eq 0 ]; then
+    printf '[sentinelle %s] aucune nouvelle ligne (octet %s)\n' "$(date -u +%H:%M:%S)" "$SENTINEL_OFF" > "$part"
+  fi
+  sentinel_put "$part" "$(printf 'journal/%04d-%s.log' "$SENTINEL_N" "$(date -u +%Y%m%dT%H%M%SZ)")" "$1" || return 1
+  SENTINEL_OFF=$((SENTINEL_OFF + bytes))
+  SENTINEL_N=$((SENTINEL_N + 1))
+}
+
+sentinel_loop() {
+  # Sous-shell isolé, comme heartbeat_loop : ni trap ERR, ni verrou (fd 8), et
+  # `die` ne quitte que la tentative en cours.
+  trap - ERR EXIT
+  set +e
+  exec 8>&- >> "$OUT/bootstrap.log" 2>&1
+  die() { exit 1; }
+  fail_stop() { exit 1; }
+  local sent=0 tries=0 wait=1 next_try=0 next_journal=0 max alive
+  while :; do
+    alive=1; kill -0 "$$" 2>/dev/null || alive=0
+    sentinel_elapsed
+    if [ ! -e "$RUN/push-ok" ] && [ "$EL" -ge "$SENTINEL_STOP_S" ]; then
+      date -u +%FT%TZ > "$RUN/silent-start"
+      log "SILENCE : aucune poussée S3 réussie en ${EL}s (borne ${SENTINEL_STOP_S}s, secret $([ -s "$S3_ENV_FILE" ] && echo présent || echo absent), $tries tentatives) : arrêt gardé"
+      sentinel_journal 5
+      if [ "$NO_STOP" = 1 ]; then log "arrêt non demandé (NO_STOP)"; return; fi
+      BENCH_ROOT="$ROOT" VM_ROLE="$VM_ROLE" bash "$RUN/signals/stop.sh" --silent-start
+      return
+    fi
+    if [ "$sent" = 0 ] && [ "$EL" -ge "$next_try" ] && [ -s "$S3_ENV_FILE" ]; then
+      tries=$((tries + 1))
+      # s3_put dure au plus deux fois ce délai : la borne n'est pas repoussée.
+      max=5
+      if [ ! -e "$RUN/push-ok" ] && [ "$(((SENTINEL_STOP_S - EL) / 2))" -lt 5 ]; then max=$(((SENTINEL_STOP_S - EL + 1) / 2)); fi
+      if sentinel_start_signal "$tries" "$max"; then
+        sent=1
+        log "signal de démarrage poussé à ${EL}s (tentative $tries)"
+      else
+        sentinel_elapsed
+        next_try=$((EL + wait))
+        if [ "$wait" -lt 8 ]; then wait=$((wait * 2)); fi
+      fi
+    fi
+    if [ -e "$RUN/push-ok" ]; then
+      if [ "$alive" = 0 ] || [ "$EL" -ge "$RUN_MAX_S" ]; then sentinel_journal 20; return; fi
+      if [ "$EL" -ge "$next_journal" ]; then
+        sentinel_journal 10
+        next_journal=$((EL + SENTINEL_JOURNAL_S))
+      fi
+      sleep 2
+    else
+      sleep 1
+    fi
+  done
+}
+
+sentinel_arm() {
+  # RUN_ID nomme les clés dès maintenant ; step_layout le reprend tel quel. Au
+  # second passage (layout sautée), c'est celui du premier.
+  if [ -z "${RUN_ID:-}" ] && step_can_skip layout; then
+    RUN_ID=$(sed -n 's/^RUN_ID=//p' "$RUN/bench.env" 2>/dev/null | tail -n 1) || true
+  fi
+  RUN_ID=${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-${VM_SLOT:-${VM_ROLE:-x}}}
+  rm -f "$RUN/push-ok" "$RUN/silent-start"
+  write_stop_sh "$RUN/signals"
+  sentinel_loop &
+}
+
 image_matches_filter() {
   # Returns 0 if jq filter selects the image for VM_ENGINE_FILTER.
   local filter=${VM_ENGINE_FILTER:-}
@@ -1264,6 +1409,7 @@ dry_run() {
     fi
   done
   printf 'note  le minuteur coupe à %ss via %s (couche 3 du plan)\n' "$RUN_MAX_S" "$STOP_SCRIPT"
+  printf 'note  la sentinelle éteint à %ss si aucune poussée S3 n’a réussi, et pousse le journal toutes les %ss\n' "$SENTINEL_STOP_S" "$SENTINEL_JOURNAL_S"
   printf 'note  user-data : VM_ROLE, RUN_MAX_S, MANIFEST_SHA256, TOOLCHAIN_SHA256, S3_PREFIX\n'
   printf 'note  objets : outillage %s, corpus %s, entrées %s\n' "$TOOLCHAIN_KEY" "$CORPUS_KEY" \
     "$( [ -n "$S3_BASE_PREFIX" ] && [ "$S3_BASE_PREFIX" != "$S3_PREFIX" ] && printf '%s/inputs puis %s/inputs par-dessus' "$S3_BASE_PREFIX" "$S3_PREFIX" || printf '%s/inputs' "$S3_PREFIX")"
@@ -1339,6 +1485,7 @@ export TMPDIR=$RUN
 export XDG_RUNTIME_DIR=$RUN
 trap 'on_error $LINENO' ERR
 trap heartbeat_stop EXIT
+sentinel_arm
 heartbeat_loop &
 HEARTBEAT_PID=$!
 

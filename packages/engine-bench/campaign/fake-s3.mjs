@@ -25,6 +25,9 @@
 // PUT ?partNumber&uploadId, POST ?uploadId to complete, DELETE ?uploadId to
 // abort), and `aws-chunked` bodies (STREAMING-* payloads) decoded before
 // they are written, so the stored object is the payload, never the framing.
+//
+// Fault injection (silent-start rehearsal): `--hang 1` accepts every request
+// and never answers; `--deny-put <regex>` answers 503 to matching PUT keys.
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createReadStream, appendFileSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, rmSync } from 'node:fs';
@@ -39,6 +42,8 @@ const root = resolve(arg('root', '.'));
 const port = Number(arg('port', '0'));
 const state = arg('state', '');
 const host = arg('host', '127.0.0.1');
+const hang = arg('hang', '') === '1';
+const denyPut = arg('deny-put', '') ? new RegExp(arg('deny-put', '')) : null;
 const uploads = new Map(); // uploadId -> { key, parts: Map<number, Buffer> }
 let uploadSeq = 0;
 mkdirSync(root, { recursive: true });
@@ -134,6 +139,18 @@ const server = createServer((req, res) => {
     res.writeHead(status, { 'content-type': 'application/xml' });
     res.end(`<?xml version="1.0" encoding="UTF-8"?>\n${body}`);
   };
+
+  if (hang) {
+    record(`HANG ${req.method} ${bucket}/${key}`);
+    req.resume();
+    return;
+  }
+  if (denyPut && req.method === 'PUT' && denyPut.test(key)) {
+    record(`DENIED PUT ${bucket}/${key}`);
+    req.resume();
+    xml(503, '<Error><Code>ServiceUnavailable</Code></Error>');
+    return;
+  }
 
   // Multipart upload (s5cmd above its part size, surch above its buffer size).
   if (req.method === 'POST' && query.has('uploads')) {

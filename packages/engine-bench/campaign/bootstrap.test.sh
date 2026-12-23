@@ -622,7 +622,7 @@ if (
     local url="${@: -1}" out=""
     while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out=$2; shift; done
     SEEN="$SEEN $url"
-    printf '<ListBucketResult></ListBucketResult>\n' > "$out"
+    printf '<ListBucketResult>%s</ListBucketResult>\n' "${LISTED:-}" > "$out"
   }
   eval "$(awk '/^stale_bucket_preflight\(\) \{/,/^\}/' "$SCRIPT")"
   VM_ROLE=j VM_SLOT=m-es M_SNAP_SUBDIR=
@@ -632,6 +632,15 @@ if (
   VM_ROLE=j VM_SLOT=m-build-es M_SNAP_SUBDIR=m-es
   stale_bucket_preflight
   [[ "$SEEN" == *"results/m-build-es/"* ]] && [[ "$SEEN" == *"snap/m-es/"* ]]
+  # Signaux de la sentinelle : ceux de cette passe (r1) sont admis, ceux d'une
+  # autre, ou tout autre objet, restent un état hérité.
+  M_SNAP_SUBDIR= S=campaign-v1-m/results/m-build-es
+  LISTED="<Key>$S/signals/r1/START.json</Key><Key>$S/signals/r1/journal/0000-x.log</Key>"
+  stale_bucket_preflight
+  for autre in signals/r0/START.json BOOT.json zzz; do
+    ! (LISTED="$LISTED<Key>$S/$autre</Key>"; stale_bucket_preflight) 2> "$W/stale-autre.txt"
+    grep -q "^stop: stale-bucket-state" "$W/stale-autre.txt"
+  done
 ) > "$W/stale.log" 2>&1; then
   ok "stale_bucket_preflight uses results/<slot>/ and checks snap/<subdir>/ only for builders"
 else
