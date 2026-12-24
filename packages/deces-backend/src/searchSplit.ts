@@ -14,6 +14,8 @@ const index = 'deces';
 const topK = 10;
 const maxShadowInFlight = 10;
 const maxTimeoutMs = 30_000;
+const maxBreakerThreshold = 1000;
+const maxBreakerMs = 600_000;
 const surchScrollPrefix = 'surch:';
 const maxRememberedScrolls = 2000;
 // Each replayed page costs one Elasticsearch call.
@@ -34,9 +36,17 @@ export interface SplitConfig {
   shadow: boolean;
   timeoutMs: number;
   shadowTimeoutMs: number;
+  shadowLogIds: boolean;
+  breaker: boolean;
+  breakerThreshold: number;
+  breakerWindowMs: number;
+  breakerOpenMs: number;
 }
 
-const disabled: SplitConfig = {baseUrl: '', percent: 0, shadow: false, timeoutMs: 0, shadowTimeoutMs: 0};
+const disabled: SplitConfig = {
+  baseUrl: '', percent: 0, shadow: false, timeoutMs: 0, shadowTimeoutMs: 0, shadowLogIds: false,
+  breaker: false, breakerThreshold: 0, breakerWindowMs: 0, breakerOpenMs: 0,
+};
 let lastWarning = '';
 
 const isValidBaseUrl = (value: string): boolean => {
@@ -58,12 +68,22 @@ export const readSplitConfig = (): SplitConfig => {
   const shadow = read('SURCH_SHADOW', '0');
   const timeoutMs = parseInteger(read('SURCH_TIMEOUT_MS', '2000'), 1, maxTimeoutMs);
   const shadowTimeoutMs = parseInteger(read('SURCH_SHADOW_TIMEOUT_MS', '2000'), 1, maxTimeoutMs);
+  const shadowLogIds = read('SURCH_SHADOW_LOG_IDS', '0');
+  const breakerFlag = read('SURCH_BREAKER', '1');
+  const breakerThreshold = parseInteger(read('SURCH_BREAKER_THRESHOLD', '10'), 1, maxBreakerThreshold);
+  const breakerWindowMs = parseInteger(read('SURCH_BREAKER_WINDOW_MS', '60000'), 1, maxBreakerMs);
+  const breakerOpenMs = parseInteger(read('SURCH_BREAKER_OPEN_MS', '30000'), 1, maxBreakerMs);
 
   const invalid: string[] = [];
   if (percent === undefined) invalid.push('SURCH_TRAFFIC_PERCENT');
   if (!['0', '1'].includes(shadow)) invalid.push('SURCH_SHADOW');
   if (timeoutMs === undefined) invalid.push('SURCH_TIMEOUT_MS');
   if (shadowTimeoutMs === undefined) invalid.push('SURCH_SHADOW_TIMEOUT_MS');
+  if (!['0', '1'].includes(shadowLogIds)) invalid.push('SURCH_SHADOW_LOG_IDS');
+  if (!['0', '1'].includes(breakerFlag)) invalid.push('SURCH_BREAKER');
+  if (breakerThreshold === undefined) invalid.push('SURCH_BREAKER_THRESHOLD');
+  if (breakerWindowMs === undefined) invalid.push('SURCH_BREAKER_WINDOW_MS');
+  if (breakerOpenMs === undefined) invalid.push('SURCH_BREAKER_OPEN_MS');
   if (baseUrl ? !isValidBaseUrl(baseUrl) : percent > 0 || shadow === '1') invalid.push('SURCH_BASE_URL');
 
   const warning = invalid.join(', ');
@@ -73,7 +93,10 @@ export const readSplitConfig = (): SplitConfig => {
   }
   lastWarning = warning;
   if (warning || !baseUrl) return disabled;
-  return {baseUrl, percent, shadow: shadow === '1', timeoutMs, shadowTimeoutMs};
+  return {
+    baseUrl, percent, shadow: shadow === '1', timeoutMs, shadowTimeoutMs, shadowLogIds: shadowLogIds === '1',
+    breaker: breakerFlag === '1', breakerThreshold, breakerWindowMs, breakerOpenMs,
+  };
 };
 
 const normalizeText = (text: string): string =>
@@ -94,21 +117,72 @@ const newCounters = () => ({
   requests: {es: 0, surch: 0},
   errors: {es: 0, surch: 0},
   fallbacks: 0,
+  breakerOpenings: 0,
+  breakerRejections: 0,
   shadow: {compared: 0, identical: 0, different: 0, failed: 0, skipped: 0},
 });
 let counters = newCounters();
 let shadowInFlight = 0;
 
+interface Breaker {
+  failures: number[];
+  openUntil?: number;
+  probing: boolean;
+}
+
+const newBreaker = (): Breaker => ({failures: [], probing: false});
+let breaker = newBreaker();
+
+const breakerState = (): 'closed' | 'open' | 'half-open' => {
+  if (breaker.openUntil === undefined) return 'closed';
+  return performance.now() < breaker.openUntil ? 'open' : 'half-open';
+};
+
+const openBreaker = (config: SplitConfig) => {
+  breaker = {...newBreaker(), openUntil: performance.now() + config.breakerOpenMs};
+  counters.breakerOpenings++;
+  log({level: 'warning', code: 'SURCH_BREAKER_OPEN', msg: `surch is failing; using Elasticsearch for ${config.breakerOpenMs} ms`});
+};
+
+// Once the open period has elapsed, a single request probes surch; the others stay on Elasticsearch.
+const admitToSurch = (config: SplitConfig): {probe: boolean} | undefined => {
+  if (!config.breaker || breaker.openUntil === undefined) return {probe: false};
+  if (breakerState() === 'open' || breaker.probing) {
+    counters.breakerRejections++;
+    return undefined;
+  }
+  breaker.probing = true;
+  return {probe: true};
+};
+
+const recordOutcome = (config: SplitConfig, probe: boolean, healthy: boolean) => {
+  if (!config.breaker) return;
+  if (probe) {
+    if (!healthy) return openBreaker(config);
+    breaker = newBreaker();
+    log({code: 'SURCH_BREAKER_CLOSED', msg: 'surch answers again'});
+    return;
+  }
+  // Requests sent before the circuit opened can still finish: only the probe decides from then on.
+  if (healthy || breaker.openUntil !== undefined) return;
+  const now = performance.now();
+  breaker.failures = [...breaker.failures.filter(at => now - at < config.breakerWindowMs), now];
+  if (breaker.failures.length >= config.breakerThreshold) openBreaker(config);
+};
+
 const rate = (part: number, total: number): number | null => total ? part / total : null;
 
 export const splitStats = () => {
-  const {percent, shadow} = readSplitConfig();
-  const {served, requests, errors, fallbacks} = counters;
+  const {percent, shadow, breaker: breakerEnabled} = readSplitConfig();
+  const {served, requests, errors, fallbacks, breakerOpenings, breakerRejections} = counters;
   return {
     config: {percent, shadow},
     served: {...served},
     surchShare: rate(served.surch, served.es + served.surch),
     fallbacks,
+    breakerState: breakerEnabled ? breakerState() : 'disabled',
+    breakerOpenings,
+    breakerRejections,
     requests: {...requests},
     errors: {...errors},
     errorRate: {es: rate(errors.es, requests.es), surch: rate(errors.surch, requests.surch)},
@@ -130,6 +204,7 @@ const rememberScroll = (id: string, body: BodyResponse | undefined) => {
 
 export const resetSplitState = (): void => {
   counters = newCounters();
+  breaker = newBreaker();
   rememberedScrolls.clear();
   lastWarning = '';
 };
@@ -186,6 +261,25 @@ const requestEs = async (body: SearchBody, scroll: string, accessLog?: SearchAcc
 const searchSurch = (config: SplitConfig, body: BodyResponse, scroll: string, timeoutMs: number) =>
   requestSurch(config.baseUrl, `/${index}/_search${scroll ? `?scroll=${encodeURIComponent(scroll)}` : ''}`, body, timeoutMs);
 
+// An expired or forged scroll id says nothing about the health of surch.
+const scrollIdErrors = ['http_400', 'http_404'];
+
+const withBreaker = async (
+  config: SplitConfig, probe: boolean, send: () => Promise<estypes.SearchResponse>, ignoredErrors: string[] = []
+): Promise<estypes.SearchResponse> => {
+  let healthy = false;
+  try {
+    const response = await send();
+    healthy = true;
+    return response;
+  } catch (error) {
+    healthy = ignoredErrors.includes(errorReason(error));
+    throw error;
+  } finally {
+    recordOutcome(config, probe, healthy);
+  }
+};
+
 const recordSurchResult = (accessLog: SearchAccessLog | undefined, result: estypes.SearchResponse) => {
   if (!accessLog) return;
   accessLog.engine = 'surch';
@@ -219,10 +313,12 @@ const continueSurchScroll = async (
   accessLog?: SearchAccessLog, firstPage?: () => SearchBody
 ): Promise<any> => {
   const body = rememberedScrolls.get(token.id) ?? firstPage?.() as BodyResponse | undefined;
-  if (config.percent > 0) {
+  const admission = config.percent > 0 ? admitToSurch(config) : undefined;
+  if (admission) {
     const startedAt = performance.now();
     try {
-      const response = await requestSurch(config.baseUrl, '/_search/scroll', {scroll_id: token.id, scroll}, config.timeoutMs);
+      const response = await withBreaker(config, admission.probe, () =>
+        requestSurch(config.baseUrl, '/_search/scroll', {scroll_id: token.id, scroll}, config.timeoutMs), scrollIdErrors);
       recordEngineTime(accessLog, startedAt);
       recordSurchResult(accessLog, response);
       return labelScroll(response, token.pages + 1, body);
@@ -275,8 +371,9 @@ const queryForShadow = async (backend: Backend, config: SplitConfig, body: BodyR
   }
 };
 
-const logged = ({ids, total, latencyMs, error}: Observation) =>
-  ({ids, total, 'latency-ms': Math.round(latencyMs * 10) / 10, error});
+// Person ids are logged only on request, for a short diagnostic series.
+const logged = ({ids, total, latencyMs, error}: Observation, logIds: boolean) =>
+  ({ids: logIds ? ids : undefined, total, 'latency-ms': Math.round(latencyMs * 10) / 10, error});
 
 const compare = async (
   config: SplitConfig, body: BodyResponse, servedBy: Backend, observed: Partial<Record<Backend, Observation>>,
@@ -303,8 +400,8 @@ const compare = async (
       'correlation-id': correlationId,
       'served-by': servedBy,
       identical,
-      es: logged(es),
-      surch: logged(surch),
+      es: logged(es, config.shadowLogIds),
+      surch: logged(surch, config.shadowLogIds),
     });
   } catch {
     counters.shadow.failed++;
@@ -330,11 +427,14 @@ export const runSearchRequest = async (
   const observed: Partial<Record<Backend, Observation>> = {};
   let servedBy = chooseBackend(body.query, config.percent);
   let result: any;
+  const admission = servedBy === 'surch' ? admitToSurch(config) : undefined;
+  const rejected = servedBy === 'surch' && !admission;
+  if (rejected) servedBy = 'es';
 
-  if (servedBy === 'surch') {
+  if (admission) {
     const startedAt = performance.now();
     try {
-      const response = await searchSurch(config, body, scroll, config.timeoutMs);
+      const response = await withBreaker(config, admission.probe, () => searchSurch(config, body, scroll, config.timeoutMs));
       recordEngineTime(accessLog, startedAt);
       recordSurchResult(accessLog, response);
       observed.surch = observe(response, startedAt);
@@ -353,7 +453,9 @@ export const runSearchRequest = async (
     observed.es = result.error ? observeFailure('request_failed', startedAt) : observe(result, startedAt);
   }
   counters.served[servedBy]++;
+  // Comparing a query refused by the open circuit would send it to surch anyway.
+  if (config.shadow && rejected) counters.shadow.skipped++;
   // Deliberately not awaited: the comparison starts once the user response is ready.
-  if (config.shadow) setImmediate(() => void compare(config, body, servedBy, observed, correlationId));
+  else if (config.shadow) setImmediate(() => void compare(config, body, servedBy, observed, correlationId));
   return result;
 };

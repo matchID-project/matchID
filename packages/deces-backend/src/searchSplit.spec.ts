@@ -59,7 +59,10 @@ beforeEach(() => {
   writeLog.mockReset();
   search.mockReset().mockImplementation(() => Promise.resolve(page(['es-1', 'es-2'])));
   scroll.mockReset();
-  for (const name of ['SURCH_SHADOW', 'SURCH_TIMEOUT_MS', 'SURCH_SHADOW_TIMEOUT_MS']) vi.stubEnv(name, '');
+  for (const name of [
+    'SURCH_SHADOW', 'SURCH_TIMEOUT_MS', 'SURCH_SHADOW_TIMEOUT_MS', 'SURCH_SHADOW_LOG_IDS',
+    'SURCH_BREAKER', 'SURCH_BREAKER_THRESHOLD', 'SURCH_BREAKER_WINDOW_MS', 'SURCH_BREAKER_OPEN_MS',
+  ]) vi.stubEnv(name, '');
   vi.stubEnv('SURCH_BASE_URL', `http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
   vi.stubEnv('SURCH_TRAFFIC_PERCENT', '100');
 });
@@ -124,6 +127,8 @@ describe('configuration', () => {
     ['SURCH_TRAFFIC_PERCENT', '101'], ['SURCH_TRAFFIC_PERCENT', '-1'], ['SURCH_TRAFFIC_PERCENT', '12.5'],
     ['SURCH_TRAFFIC_PERCENT', 'half'], ['SURCH_BASE_URL', ''], ['SURCH_BASE_URL', 'surch:9200'],
     ['SURCH_BASE_URL', 'http://user:PrivateValue@surch:9200'], ['SURCH_SHADOW', 'yes'], ['SURCH_TIMEOUT_MS', '0'],
+    ['SURCH_SHADOW_LOG_IDS', 'yes'], ['SURCH_BREAKER', 'off'], ['SURCH_BREAKER_THRESHOLD', '0'],
+    ['SURCH_BREAKER_WINDOW_MS', '1m'], ['SURCH_BREAKER_OPEN_MS', '-1'],
   ])('uses only Elasticsearch and warns once when %s is "%s"', async (name, value) => {
     vi.stubEnv(name, value);
     for (let i = 0; i < 3; i++) expect(ids(await runSearchRequest(body, ''))).toEqual(['es-1', 'es-2']);
@@ -139,6 +144,13 @@ describe('configuration', () => {
     vi.stubEnv('SURCH_BASE_URL', undefined);
     expect(readSplitConfig()).toMatchObject({ baseUrl: '', percent: 0, shadow: false });
     expect(writeLog).not.toHaveBeenCalled();
+    expect(splitStats().breakerState).toBe('disabled');
+  });
+
+  it('enables the circuit breaker and omits person ids by default', () => {
+    expect(readSplitConfig()).toMatchObject({
+      breaker: true, breakerThreshold: 10, breakerWindowMs: 60000, breakerOpenMs: 30000, shadowLogIds: false,
+    });
   });
 });
 
@@ -169,6 +181,140 @@ describe('fallback to Elasticsearch', () => {
     vi.stubEnv('SURCH_BASE_URL', 'http://127.0.0.1:1');
     expect(ids(await runSearchRequest(body, ''))).toEqual(['es-1', 'es-2']);
     expect(splitStats().fallbacks).toBe(1);
+  });
+});
+
+describe('circuit breaker', () => {
+  const failure: Reply = { status: 503, json: {} };
+  const success: Reply = { json: page(['surch-1', 'surch-2']) };
+  let elapsed: number;
+
+  const searches = async (count: number) => {
+    for (let i = 0; i < count; i++) await runSearchRequest(body, '');
+  };
+  const open = async () => {
+    reply = () => failure;
+    await searches(3);
+    expect(splitStats()).toMatchObject({ breakerState: 'open', breakerOpenings: 1 });
+  };
+
+  beforeEach(() => {
+    elapsed = 0;
+    const now = performance.now.bind(performance);
+    vi.spyOn(performance, 'now').mockImplementation(() => now() + elapsed);
+    vi.stubEnv('SURCH_BREAKER_THRESHOLD', '3');
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it('opens at the threshold, then answers from Elasticsearch without calling surch', async () => {
+    reply = () => failure;
+    await searches(2);
+    expect(splitStats()).toMatchObject({ breakerState: 'closed', breakerOpenings: 0, breakerRejections: 0 });
+    await searches(1);
+    expect(splitStats()).toMatchObject({ breakerState: 'open', breakerOpenings: 1, breakerRejections: 0 });
+
+    const accessLog: SearchAccessLog = { queryShape: 'fulltext.fuzzy', engine: 'es' };
+    expect(ids(await runSearchRequest(body, '', accessLog))).toEqual(['es-1', 'es-2']);
+    expect(accessLog.engine).toBe('es');
+    expect(surchRequests).toHaveLength(3);
+    expect(splitStats()).toMatchObject({
+      served: { es: 4, surch: 0 }, breakerRejections: 1, fallbacks: 3, errors: { surch: 3 },
+    });
+    expect(logs('SURCH_BREAKER_OPEN')).toHaveLength(1);
+  });
+
+  it('stays closed when the errors do not fit in the window', async () => {
+    reply = () => failure;
+    await searches(2);
+    elapsed = 60_000;
+    await searches(2);
+    expect(splitStats()).toMatchObject({ breakerState: 'closed', breakerOpenings: 0 });
+    expect(surchRequests).toHaveLength(4);
+  });
+
+  it('closes when the probe succeeds', async () => {
+    await open();
+    reply = () => success;
+    elapsed = 29_000;
+    await searches(1);
+    expect(surchRequests).toHaveLength(3);
+    elapsed = 30_000;
+    expect(splitStats().breakerState).toBe('half-open');
+    expect(ids(await runSearchRequest(body, ''))).toEqual(['surch-1', 'surch-2']);
+    expect(splitStats()).toMatchObject({ breakerState: 'closed', breakerOpenings: 1, breakerRejections: 1 });
+    // Errors from before the opening are forgotten.
+    reply = () => failure;
+    await searches(2);
+    expect(splitStats().breakerState).toBe('closed');
+  });
+
+  it('opens again for a full period when the probe fails', async () => {
+    await open();
+    elapsed = 30_000;
+    expect(ids(await runSearchRequest(body, ''))).toEqual(['es-1', 'es-2']);
+    expect(splitStats()).toMatchObject({ breakerState: 'open', breakerOpenings: 2, fallbacks: 4 });
+    elapsed = 59_000;
+    await searches(1);
+    expect(surchRequests).toHaveLength(4);
+    elapsed = 61_000;
+    expect(splitStats().breakerState).toBe('half-open');
+  });
+
+  it('sends a single probe at a time', async () => {
+    await open();
+    reply = () => success;
+    elapsed = 30_000;
+    const results = await Promise.all(Array.from({ length: 5 }, () => runSearchRequest(body, '')));
+    expect(results.map(result => ids(result)[0])).toEqual(['surch-1', 'es-1', 'es-1', 'es-1', 'es-1']);
+    expect(surchRequests).toHaveLength(4);
+    expect(splitStats()).toMatchObject({ breakerState: 'closed', breakerRejections: 4 });
+  });
+
+  it('keeps calling surch when disabled', async () => {
+    vi.stubEnv('SURCH_BREAKER', '0');
+    reply = () => failure;
+    await searches(6);
+    expect(surchRequests).toHaveLength(6);
+    expect(splitStats()).toMatchObject({
+      breakerState: 'disabled', breakerOpenings: 0, breakerRejections: 0, fallbacks: 6,
+    });
+  });
+
+  it('moves an open surch scroll to Elasticsearch', async () => {
+    reply = () => ({ json: page(['surch-1'], 'raw:1') });
+    const first = await runSearchRequest(body, '1m');
+    await open();
+    search.mockResolvedValueOnce(page(['es-page-1'], 'es-a'));
+    scroll.mockResolvedValueOnce(page(['es-page-2'], 'es-b'));
+    const second = await runSearchRequest({ scroll: '1m', scroll_id: first._scroll_id }, '1m');
+    expect(ids(second)).toEqual(['es-page-2']);
+    expect(surchRequests).toHaveLength(4);
+    expect(splitStats().breakerRejections).toBe(1);
+  });
+
+  it.each([[404, 'closed'], [400, 'closed'], [503, 'open']])('after scroll errors %i, is %s', async (status, state) => {
+    reply = () => ({ status, json: {} });
+    scroll.mockRejectedValue(new Error('cannot parse scroll id'));
+    for (let i = 0; i < 4; i++) await runSearchRequest({ scroll: '1m', scroll_id: 'surch:1:x' }, '1m');
+    expect(splitStats().breakerState).toBe(state);
+  });
+
+  it('is not opened by comparison errors', async () => {
+    vi.stubEnv('SURCH_TRAFFIC_PERCENT', '0');
+    vi.stubEnv('SURCH_SHADOW', '1');
+    reply = () => failure;
+    await searches(4);
+    await vi.waitFor(() => expect(splitStats().shadow.failed).toBe(4));
+    expect(splitStats()).toMatchObject({ breakerState: 'closed', errors: { surch: 4 } });
+  });
+
+  it('does not compare a query refused by the open circuit', async () => {
+    await open();
+    vi.stubEnv('SURCH_SHADOW', '1');
+    await searches(1);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(splitStats().shadow).toMatchObject({ skipped: 1, compared: 0, failed: 0 });
+    expect(surchRequests).toHaveLength(3);
   });
 });
 
@@ -238,8 +384,11 @@ describe('shadow comparison', () => {
 
   beforeEach(() => vi.stubEnv('SURCH_SHADOW', '1'));
 
-  it.each([['es', '0'], ['surch', '100']])('keeps the %s response and logs both rankings', async (servedBy, percent) => {
+  it.each([
+    ['es', '0', '', false], ['surch', '100', '0', false], ['es', '0', '1', true], ['surch', '100', '1', true],
+  ])('keeps the %s response (percent %s) and with log ids "%s" logs person ids: %s', async (servedBy, percent, logIds, hasIds) => {
     vi.stubEnv('SURCH_TRAFFIC_PERCENT', percent);
+    vi.stubEnv('SURCH_SHADOW_LOG_IDS', logIds);
     const accessLog: SearchAccessLog = { queryShape: 'fulltext.fuzzy', engine: 'es' };
     expect(await runSearchRequest(body, '', accessLog)).toEqual(page([`${servedBy}-1`, `${servedBy}-2`]));
     expect(await comparison()).toEqual({
@@ -248,11 +397,13 @@ describe('shadow comparison', () => {
       'correlation-id': accessLog.correlationId,
       'served-by': servedBy,
       identical: false,
-      es: { ids: ['es-1', 'es-2'], total: 42, 'latency-ms': expect.any(Number) },
-      surch: { ids: ['surch-1', 'surch-2'], total: 42, 'latency-ms': expect.any(Number) },
+      es: { ...(hasIds && { ids: ['es-1', 'es-2'] }), total: 42, 'latency-ms': expect.any(Number) },
+      surch: { ...(hasIds && { ids: ['surch-1', 'surch-2'] }), total: 42, 'latency-ms': expect.any(Number) },
     });
     expect(splitStats().shadow).toEqual({ compared: 1, identical: 0, different: 1, failed: 0, skipped: 0, identicalRate: 0 });
-    expect(JSON.stringify(writeLog.mock.calls)).not.toMatch(/pompidou/i);
+    const written = JSON.stringify(writeLog.mock.calls);
+    expect(written).not.toMatch(/pompidou/i);
+    if (!hasIds) expect(written).not.toMatch(/(es|surch)-[12]/);
   });
 
   it.each([[['a', 'b'], true], [['b', 'a'], false]])('compares the order of ids (%j)', async (surchIds, identical) => {

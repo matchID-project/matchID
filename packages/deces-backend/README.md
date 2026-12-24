@@ -47,6 +47,11 @@ corrections and `/version` always use Elasticsearch.
 | `SURCH_SHADOW` | `0` | `1` also sends each query to the other backend and logs the comparison. |
 | `SURCH_TIMEOUT_MS` | `2000` | Time allowed for surch before Elasticsearch answers instead. |
 | `SURCH_SHADOW_TIMEOUT_MS` | `2000` | Time allowed for a comparison request. |
+| `SURCH_SHADOW_LOG_IDS` | `0` | `1` adds person ids to the comparison logs. Short diagnostic series only, see below. |
+| `SURCH_BREAKER` | `1` | `0` disables the circuit breaker. |
+| `SURCH_BREAKER_THRESHOLD` | `10` | surch errors within the window that open the circuit, from 1 to 1000. |
+| `SURCH_BREAKER_WINDOW_MS` | `60000` | Sliding window for counting errors, up to 600000. |
+| `SURCH_BREAKER_OPEN_MS` | `30000` | Time without calls to surch once the circuit is open, up to 600000. |
 
 An invalid value disables the whole split and logs one
 `SURCH_SPLIT_CONFIG_INVALID` warning. A process reads its environment at startup,
@@ -64,12 +69,29 @@ continue a scroll, the backend reopens it on Elasticsearch and advances to the
 requested page, up to 100 pages. This needs either the search criteria in the
 request or the process that opened the scroll.
 
+After repeated surch errors, a circuit breaker opens: queries assigned to surch go
+straight to Elasticsearch, without waiting for a timeout. Once the open period
+ends, the next such query probes surch while the others stay on Elasticsearch. A
+success closes the circuit; a failure opens it for another period. Only user
+requests count, not comparisons, and neither does a scroll id that surch rejects
+(HTTP 400 or 404). The backend logs `SURCH_BREAKER_OPEN` and
+`SURCH_BREAKER_CLOSED`. Each process has its own circuit.
+
 Comparisons start after the user response is ready, with at most 10 in flight.
 Each `SEARCH_SHADOW_COMPARED` record holds the correlation id also present in the
-access log, the first 10 person ids from both backends in order, totals,
-latencies and errors. It omits the query. Later scroll pages are not compared.
+access log, whether the first 10 results are identical and in the same order
+(`identical`), and the totals, latencies and error codes of both backends. It
+contains neither the query nor any person id. Later scroll pages and queries
+refused by the open circuit are not compared.
 
-`GET /search-split` returns the counters to a token with the `admin` scope.
+`SURCH_SHADOW_LOG_IDS=1` adds the first 10 person ids from both backends, to
+diagnose ranking differences. Use it for a short series only, set it back to `0`,
+and delete the collected logs as soon as the comparison is done. Keeping them any
+longer is an owner decision.
+
+`GET /search-split` returns the counters to a token with the `admin` scope,
+including `breakerState` (`closed`, `open`, `half-open` or `disabled`),
+`breakerOpenings` and `breakerRejections`.
 Counters are per process and restart at zero.
 
 ## Bulk-match replay capture
