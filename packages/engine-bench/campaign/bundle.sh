@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+  if [[ ${1:-} == --schedule ]]; then exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/wave.mjs"; fi
   if [[ ${1:-} == --inventory ]]; then shift; exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/release-tree.mjs" "$@"; fi
   exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/phase-gate.mjs" "$@"
 fi
