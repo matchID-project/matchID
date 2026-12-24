@@ -18,6 +18,7 @@ export async function engine({
     requests: [],
     hits: 0,
     queryHits: 0,
+    writes: 0,
     registered: false,
     scrape: true,
     settings: { ...settings, 'index.uuid': 'uuid-1', 'index.blocks.write': true },
@@ -90,6 +91,7 @@ export async function engine({
                 total: {
                   query_cache: { hit_count: state.queryHits },
                   request_cache: { hit_count: state.hits },
+                  indexing: { index_total: state.writes },
                 },
               },
             },
