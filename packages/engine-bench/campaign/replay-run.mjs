@@ -1222,3 +1222,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exitCode = 1;
   }
 }
+
+export async function runReframe(...args) {
+  const { block } = await import('./load-window.mjs');
+  return block(...args);
+}
