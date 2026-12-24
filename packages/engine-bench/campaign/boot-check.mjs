@@ -1,4 +1,4 @@
-import { check, sha } from './reframe.mjs';
+import { P, check, sha } from './reframe.mjs';
 import { materialize } from './u100-plan.mjs';
 import { pathToFileURL } from 'node:url';
 import { readFileSync } from 'node:fs';
@@ -33,7 +33,10 @@ export async function fresh(list, run, slot, startup) {
     } while (true);
   }
 }
+const slots = [...Object.keys(P.builds), 'serve', 'driver'];
 export function readiness(s) {
+  // An unnamed role would skip the driver checks below.
+  check(slots.includes(s.slot), 'unknown slot');
   check(
     s.credentials === true &&
       s.heartbeat <= 180 &&
