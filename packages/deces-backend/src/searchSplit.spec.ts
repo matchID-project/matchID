@@ -223,6 +223,21 @@ describe('circuit breaker', () => {
     expect(logs('SURCH_BREAKER_OPEN')).toHaveLength(1);
   });
 
+  // surch refuses a search over its memory limit with this 429. The fallback itself is also covered above (http_429).
+  it('counts a search refused as too large (HTTP 429) as a failure, while Elasticsearch answers', async () => {
+    reply = () => ({ status: 429, json: { error: { type: 'circuit_breaking_exception' }, status: 429 } });
+    for (let refused = 1; refused <= 3; refused++) {
+      expect(await runSearchRequest(body, '')).toEqual(page(['es-1', 'es-2']));
+      expect(splitStats()).toMatchObject({
+        served: { es: refused, surch: 0 }, fallbacks: refused, errors: { es: 0, surch: refused },
+        breakerState: refused < 3 ? 'closed' : 'open',
+      });
+    }
+    expect(surchRequests.map(({ url }) => url)).toEqual(Array(3).fill('/deces/_search'));
+    expect(logs('SURCH_FALLBACK').map(({ reason }) => reason)).toEqual(Array(3).fill('http_429'));
+    expect(splitStats().breakerOpenings).toBe(1);
+  });
+
   it('stays closed when the errors do not fit in the window', async () => {
     reply = () => failure;
     await searches(2);

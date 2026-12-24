@@ -76,6 +76,22 @@ Dates are the `DATE_NAISSANCE` and `DATE_DECES` fields and their `_NORM` and
 served by Elasticsearch and never sent to surch, even for a comparison: with
 comparisons on, it counts as `shadow.skipped`.
 
+**Required surch version.** Date filters on surch (backend commit `7c49816d` and
+later) require surch image 2 (surch commit `7bcca77`), which actually stops
+cancelled searches and limits each one to 512 MiB. The backend does not check the
+surch version. Deploy in this order, before setting `SURCH_TRAFFIC_PERCENT` above
+`0` or `SURCH_SHADOW` to `1`:
+
+1. surch image 2;
+2. the backend.
+
+With an older surch, date filters are slow and use a lot of memory, as measured in
+benchmark cycle 4. The timeout, the circuit breaker and the surch container memory
+limit contain the impact, and no wrong results are served. The circuit breaker does
+not cover comparisons. The previous backend (`40433382`) with surch image 2 is
+safe: it only underuses surch. Earlier split backends have no such rules and also
+send date sorts to surch: keep their split off.
+
 A surch error, timeout or unusable response falls back to Elasticsearch and logs
 `SURCH_FALLBACK`. Scroll ids issued by surch start with `surch:`. If surch cannot
 continue a scroll, the backend reopens it on Elasticsearch and advances to the
@@ -88,8 +104,9 @@ straight to Elasticsearch, without waiting for a timeout. Once the open period
 ends, the next such query probes surch while the others stay on Elasticsearch. A
 success closes the circuit; a failure opens it for another period. Only user
 requests count, not comparisons, and neither does a scroll id that surch rejects
-(HTTP 400 or 404). The backend logs `SURCH_BREAKER_OPEN` and
-`SURCH_BREAKER_CLOSED`. Each process has its own circuit.
+(HTTP 400 or 404). HTTP 429, which surch returns for a search over its memory
+limit, does count: repeated oversized searches open the circuit. The backend logs
+`SURCH_BREAKER_OPEN` and `SURCH_BREAKER_CLOSED`. Each process has its own circuit.
 
 Comparisons start after the user response is ready, with at most 10 in flight.
 Each `SEARCH_SHADOW_COMPARED` record holds the correlation id also present in the
