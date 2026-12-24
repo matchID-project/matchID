@@ -1,0 +1,190 @@
+import { P, check, hash, digest } from './reframe.mjs';
+import { controls, fixture } from './contracts.mjs';
+import { coverage } from './comparison.mjs';
+import { isDeepStrictEqual as equal } from 'node:util';
+export const classes = [...P.forms, 'id', 'scroll', 'csv', 'HEAD'];
+export const regressions = ['F2', 'F7', 'F12', 'F9', 'F10', 'F11', 'F13'];
+export const sizes = ['oracle', 'pressure'];
+export function sortProof(rows) {
+  check(rows.length === 4);
+  return controls.map(({ field, direction }, i) => {
+    const r = rows[i];
+    check(
+      r.field === field &&
+        r.direction === direction &&
+        Number.isSafeInteger(r.delta) &&
+        r.delta >= 0 &&
+        typeof r.eligible === 'boolean' &&
+        (!r.delta || r.eligible),
+    );
+    if (field === 'SEXE') check(r.delta > 0);
+    return { field, direction, eligible: r.eligible, walk: r.delta > 0 };
+  });
+}
+export function classify(form, cases) {
+  const faults = cases.filter((x) => x.http !== 200 || x.errors !== 0);
+  const compared = cases.filter((x) => ['PASS', 'FAIL'].includes(x.result));
+  const bad =
+    cases.some((x) => x.fixture === false) ||
+    coverage(
+      cases.length,
+      cases.map((x) => x.result),
+    ) === 'FAIL' ||
+    (['F6', 'F16', 'F17', 'csv'].includes(form) &&
+      cases.some((x) => x.result === 'FAIL'));
+  return {
+    form,
+    planned: cases.length,
+    attempted: cases.length,
+    completed: cases.length - faults.length,
+    compared: compared.length,
+    errors: faults.map((x) => (Number.isInteger(x.http) ? x.http : 0)),
+    status: bad
+      ? 'WRONG'
+      : faults.length
+        ? 'UNSUPPORTED'
+        : !cases.length ||
+            compared.length !== cases.length ||
+            cases.some(
+              (x) =>
+                !x.fixture || !equal(x.expected, x.observed) || !x.expected,
+            )
+          ? 'OPEN'
+          : 'SUPPORTED',
+  };
+}
+export function allowed(rows, exclusions, release) {
+  return classes.filter((form) => {
+    const group = rows.filter((r) => r.form === form);
+    check(group.length && group.every((r) => r.status !== 'OPEN'));
+    if (group.every((r) => r.status === 'SUPPORTED')) return true;
+    check(
+      exclusions.some(
+        (x) =>
+          x.form === form &&
+          x.feature &&
+          x.reason &&
+          x.release === release &&
+          hash(x.owner),
+      ),
+    );
+    return false;
+  });
+}
+const percentile = (list, p) =>
+  [...list].sort((a, b) => a - b)[Math.ceil(list.length * p) - 1];
+export async function run(io, pins, exclusions = []) {
+  const receipt = {
+    pins,
+    exclusions,
+    rows: [],
+    sorts: [],
+    latency: [],
+    decision: 'NO-GO',
+    full: 'deferred',
+  };
+  try {
+    check(io.context === 'kiri' && hash(pins.release));
+    for (const size of [...sizes, ...(io.full ? ['full'] : [])]) {
+      let source;
+      for (const engine of ['ES', 'surch']) {
+        const f = await io.restore(
+          engine,
+          size,
+          size === 'full' ? undefined : fixture(size),
+        );
+        check(
+          f.docs === { oracle: 3200, pressure: 2000000, full: P.docs }[size] &&
+            hash(f.source) &&
+            hash(f.snapshot) &&
+            (!source || source === f.source) &&
+            equal(f.limits, P.limits) &&
+            f.clean === true,
+        );
+        source = f.source;
+        if (engine === 'surch')
+          receipt.sorts.push(sortProof(await io.controls()));
+        for (const form of classes) {
+          const cases = [];
+          for (const positive of [true, false])
+            for (
+              let variant = 0;
+              variant < (form === 'F16' ? 6 : 2);
+              variant++
+            ) {
+              try {
+                cases.push(
+                  await io.probe({ size, engine, form, positive, variant }),
+                );
+              } catch {
+                cases.push({ http: 0 });
+                await io.restart(engine, size);
+              }
+            }
+          receipt.rows.push({ size, engine, ...classify(form, cases) });
+        }
+        for (const route of ['F6', 'F16', 'F17', 'csv'])
+          check((await io.repeatUncached(route)) === true);
+        await io.stop();
+      }
+      if (size === 'full') receipt.full = 'verified';
+    }
+    receipt.authorized = allowed(receipt.rows, exclusions, pins.release);
+    for (const [kind, limit] of [
+      ['negative', 3072],
+      ['pressure', 224],
+      ['fault', 1],
+      ['recovery', 224],
+      ['recovery', 3072],
+    ]) {
+      const r = await io.pressure(kind, limit, ['F7', 'F16', 'F17']);
+      check(
+        r.limit === limit * 1048576 &&
+          r.cgroup === 10737418240 &&
+          r.rejections === (kind === 'fault' ? 1 : 0) &&
+          r.correct === true &&
+          r.retries === 0,
+      );
+    }
+    receipt.pressure = true;
+    const samples = Object.fromEntries(regressions.map((f) => [f, [[], []]]));
+    for (let i = 0; i < 200; i++)
+      for (const f of regressions)
+        for (const side of [i % 2, 1 - (i % 2)]) {
+          const v = await io.warm(['ES', 'surch'][side], f, i);
+          check(
+            v.ms > 0 &&
+              Number.isFinite(v.ms) &&
+              v.errors === 0 &&
+              v.retries === 0,
+          );
+          samples[f][side].push(v);
+        }
+    for (const [j, form] of regressions.entries()) {
+      const [e, s] = samples[form],
+        p = j < 3 ? 0.5 : 0.95;
+      const [es, surch] = [e, s].map((values) =>
+        percentile(
+          values.map((x) => x.ms),
+          p,
+        ),
+      );
+      check(e.every((v, i) => v.case === s[i].case && v.case !== undefined));
+      receipt.latency.push({
+        form,
+        p,
+        es,
+        surch,
+        n: e.length,
+        distinct: new Set(e.map((x) => x.case)).size,
+      });
+    }
+    if (receipt.latency.every((x) => x.surch / x.es <= 1.05))
+      receipt.decision = 'GO';
+  } catch {
+    receipt.decision = 'NO-GO';
+  } finally {
+    await io.stop();
+  }
+  return { ...receipt, id: digest(receipt) };
+}
