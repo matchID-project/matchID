@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+  if [[ ${1:-} == --inventory ]]; then shift; exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/release-tree.mjs" "$@"; fi
   exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/phase-gate.mjs" "$@"
 fi
 # bundle.sh — construit le bundle de campagne v1 (images, scripts, outillage,
