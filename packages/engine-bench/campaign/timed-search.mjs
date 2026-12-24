@@ -1,7 +1,7 @@
-export function timedSearchUrl(url, index, operation = '_search', engine) {
+export function timedSearchUrl(url, index, operation = '_search', engine, profile) {
   // ES 8.6.1 rejects request_cache on the _msearch URL. Every item must set
   // request_cache in its NDJSON header instead.
-  const cache = operation === '_msearch' && engine === 'es' ? '' : '?request_cache=false';
+  const cache = operation === '_msearch' && (engine === 'es' || profile === 'reframe') ? '' : '?request_cache=false';
   return `${url.replace(/\/$/, '')}/${encodeURIComponent(index)}/${operation}${cache}`;
 }
 
@@ -25,7 +25,7 @@ export function searchResult(response) {
 
 const hitCount = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
-export async function cacheSnapshot(url, index, engine, { settings = true } = {}) {
+export async function cacheSnapshot(url, index, engine, { settings = true, profile, lazyProved = false } = {}) {
   const origin = url.replace(/\/$/, '');
   const base = `${origin}/${encodeURIComponent(index)}`;
   if (engine === 'surch') {
@@ -39,7 +39,7 @@ export async function cacheSnapshot(url, index, engine, { settings = true } = {}
       // Counters are registered on first increment. A successful Prometheus
       // scrape without this series is zero on the pinned surch image.
       if (series) hits = hitCount(Number(series[1]));
-      else if (/^# TYPE /m.test(metrics)) hits = 0;
+      else if ((profile !== 'reframe' || lazyProved) && /^# TYPE /m.test(metrics)) hits = 0;
     } catch { /* Preserve an unavailable scrape. */ }
     return { query_cache_enabled: null, query_cache_hits: null, request_cache_hits: hits,
       source: 'process-wide surch_search_cache_hit_total (dedicated engine)' };
@@ -57,6 +57,7 @@ export async function cacheSnapshot(url, index, engine, { settings = true } = {}
   const entry = settings && engine === 'es' ? (await get('/_settings?flat_settings=true&include_defaults=true'))?.[index] : null;
   const queryCache = entry?.settings?.['index.queries.cache.enabled'] ?? entry?.defaults?.['index.queries.cache.enabled'];
   return {
+    ...(profile === 'reframe' ? {request_cache_enabled: String(entry?.settings?.['index.requests.cache.enable']) !== 'false'} : {}),
     query_cache_enabled: queryCache === 'false' || queryCache === false ? false :
       queryCache === 'true' || queryCache === true ? true : null,
     query_cache_hits: hitCount(stats?.query_cache?.hit_count),
