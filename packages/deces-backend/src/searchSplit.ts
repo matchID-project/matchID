@@ -112,12 +112,13 @@ export const searchBucket = (query: unknown): number => {
 export const chooseBackend = (query: unknown, percent: number): Backend =>
   searchBucket(query) < percent ? 'surch' : 'es';
 
-// Date searches can take more than 15 s on surch and leave its memory several times larger, next to
-// Elasticsearch. The API filters on DATE_NAISSANCE and DATE_DECES and sorts on their _NORM variants.
+// surch can filter on dates, but takes seconds to sort on them. The API filters on DATE_NAISSANCE and
+// DATE_DECES and sorts on their _NORM variants.
 const dateFields = {dateNaissance: /^DATE_NAISSANCE/i, dateDeces: /^DATE_DECES/i};
-// Only the request parts built by buildRequest are known to be safe; anything else stays on Elasticsearch.
+// Any other request part stays on Elasticsearch, including `aggs` and `post_filter`: surch takes seconds to aggregate.
 const knownBodyKeys = ['min_score', '_source', 'track_total_hits', 'query', 'sort', 'size', 'from'];
 const knownLeafClauses = ['match', 'match_all', 'prefix', 'range', 'geo_distance'];
+const dateLeafClauses = ['term', 'fuzzy', 'exists'];
 const boolClauses = ['must', 'should', 'filter', 'must_not'];
 const boolOptions = ['minimum_should_match', 'boost'];
 
@@ -136,13 +137,21 @@ const fieldNames = (node: unknown): string[] => {
   ]);
 };
 
+const isDateField = (name: unknown): boolean =>
+  typeof name === 'string' && Object.values(dateFields).some(pattern => pattern.test(name));
+
+const isDateClause = (type: string, value: Record<string, unknown>): boolean => {
+  const fields = type === 'exists' && Object.keys(value).length === 1 ? [value.field] : Object.keys(value);
+  return dateLeafClauses.includes(type) && fields.length > 0 && fields.every(isDateField);
+};
+
 const isKnownClause = (clause: unknown): boolean =>
   isObject(clause) && Object.keys(clause).length > 0 && Object.entries(clause).every(([type, value]) => {
     if (!isObject(value)) return false;
     if (type === 'function_score') return Object.keys(value).every(key => key === 'query') && isKnownClause(value.query);
     if (type === 'bool') return Object.entries(value).every(([key, nested]) => boolOptions.includes(key) ||
       (boolClauses.includes(key) && asList(nested).every(item => isKnownClause(item))));
-    return knownLeafClauses.includes(type);
+    return knownLeafClauses.includes(type) || isDateClause(type, value);
   });
 
 const isKnownSort = (sort: unknown): boolean => sort === undefined || asList(sort).every(item =>
@@ -150,15 +159,13 @@ const isKnownSort = (sort: unknown): boolean => sort === undefined || asList(sor
 
 // `_source` lists the date fields in every request, so only `query` and `sort` are searched for them.
 const inspectShape = (body: BodyResponse) => {
-  const names = [
-    ...fieldNames(body.query),
-    ...asList(body.sort).flatMap(item => typeof item === 'string' ? [item] : fieldNames(item)),
-  ];
+  const sortNames = asList(body.sort).flatMap(item => typeof item === 'string' ? [item] : fieldNames(item));
+  const names = [...fieldNames(body.query), ...sortNames];
   const dateNaissance = names.some(name => dateFields.dateNaissance.test(name));
   const dateDeces = names.some(name => dateFields.dateDeces.test(name));
   const known = Object.keys(body).every(key => knownBodyKeys.includes(key)) &&
     isKnownClause(body.query) && isKnownSort(body.sort);
-  return {dateNaissance, dateDeces, surchAllowed: known && !dateNaissance && !dateDeces};
+  return {dateNaissance, dateDeces, surchAllowed: known && !sortNames.some(isDateField)};
 };
 
 const isSurchAllowed = (body: BodyResponse | undefined): boolean => Boolean(body) && inspectShape(body).surchAllowed;

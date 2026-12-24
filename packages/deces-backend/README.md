@@ -63,14 +63,18 @@ backend across pages, page sizes and sorts, except date sorts (see below). Raisi
 queries from Elasticsearch to surch. The percentage applies to distinct queries:
 check `surchShare` for the actual share of requests.
 
-Searches that filter or sort on a birth or death date always use Elasticsearch,
-including for comparisons: they can take more than 15 s on surch and leave its
-memory several times larger. This covers `DATE_NAISSANCE`, `DATE_DECES` and their
-`_NORM` and `.raw` variants, anywhere in `query` or `sort`; listing them in
-`_source` has no effect. Any request part that `buildRequest` does not produce
-also stays on Elasticsearch: a new clause type has to be added to the list in
-`src/searchSplit.ts` before surch can serve it. With comparisons on, these
-searches count as `shadow.skipped`.
+Which searches can use surch:
+
+- Filtering on a birth or death date: yes.
+- Sorting by a birth or death date: no, it takes seconds on surch.
+- Aggregations (`aggs`) and `post_filter`: no, aggregations take seconds on surch.
+- Anything the backend does not recognize: no. A new clause type or body key has
+  to be added to the lists in `src/searchSplit.ts` before surch can serve it.
+
+Dates are the `DATE_NAISSANCE` and `DATE_DECES` fields and their `_NORM` and
+`.raw` variants. Listing them in `_source` has no effect. A refused search is
+served by Elasticsearch and never sent to surch, even for a comparison: with
+comparisons on, it counts as `shadow.skipped`.
 
 A surch error, timeout or unusable response falls back to Elasticsearch and logs
 `SURCH_FALLBACK`. Scroll ids issued by surch start with `surch:`. If surch cannot
@@ -106,6 +110,21 @@ when the split is off: `dateNaissance`, `dateDeces` and `noDate`. A search on bo
 dates counts in both. Scroll pages are not counted, and `noDate` includes unknown
 shapes kept on Elasticsearch.
 Counters are per process and restart at zero.
+
+`byShape` describes traffic, not what surch can serve. Searches filtering on a date
+are eligible, but `dateNaissance` and `dateDeces` also include date sorts, which are
+not. To read the counters without counting a search twice:
+
+- Do not add the three counters to get a total. With the split configured, the
+  total is `served.es + served.surch`.
+- The eligible share cannot be calculated from `byShape`: date sorts and unknown
+  shapes, including `aggs`, are refused because of another part of the request and
+  have no counter of their own.
+- At `SURCH_TRAFFIC_PERCENT=100`, `surchShare` is the eligible share, provided
+  `fallbacks` and `breakerRejections` are zero. Below 100, it also depends on the
+  percentage.
+- `/agg` requests do not go through the split and appear in none of
+  these counters.
 
 `../deces-infra/docker-compose-surch.yml` runs surch with a hard memory limit of
 2560 MiB, swap included.
