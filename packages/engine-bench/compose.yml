@@ -1,0 +1,404 @@
+# Référence 10 000 — deux piles étanches pour la recette de bascule de
+# matchID (Elasticsearch 8.6.1 -> surch). Voir
+# tmp/studies/es-to-rust/test-plan-v1.md, lot 1.
+#
+#   net-es     : es          (alias es-upstream)  + proxy-es  (alias elasticsearch)
+#                redis-es      + smtp-es          + backend-es
+#                -> API sur 127.0.0.1:${BENCH_ES_API_PORT}     (18080)
+#                -> moteur sur 127.0.0.1:${BENCH_ES_PORT}      (19200)
+#                -> proxy enregistreur sur 127.0.0.1:${BENCH_ES_PROXY_PORT} (19201)
+#   net-surch  : surch       (alias surch-upstream) + proxy-surch (alias elasticsearch)
+#                redis-surch   + smtp-surch       + backend-surch
+#                -> API sur 127.0.0.1:${BENCH_SURCH_API_PORT}  (18081)
+#                -> moteur sur 127.0.0.1:${BENCH_SURCH_PORT}   (17700)
+#                -> proxy enregistreur sur 127.0.0.1:${BENCH_SURCH_PROXY_PORT} (17701)
+#
+# Correspondances de ports du plan, dans l'ordre :
+#   backend (8080 interne)  -> 18080 (ES) / 18081 (surch)
+#   ES (9200 interne)       -> 19200          surch (9200 interne) -> 17700
+#   proxy (9200 interne)    -> 19201 / 17701, et porte l'alias `elasticsearch`
+#                              que le backend appelle en dur.
+#
+# `packages/deces-backend/src/elasticsearch.ts` code en dur
+# `http://elasticsearch:9200` avec `maxRetries: 3` : chaque pile place donc son
+# proxy enregistreur sur cet alias (revue point 5), et le moteur derrière lui
+# sous `*-upstream`. Le proxy relève statut, durée, taille et empreinte de
+# corps par échange : les 5xx et les rejeux du client, que le backend masque,
+# deviennent mesurables. L'oracle continue de joindre les moteurs par leurs
+# ports publiés et ne traverse pas le proxy.
+#
+# Redis, volumes de jobs/proofs et volumes de données moteur sont distincts
+# par pile. Les référentiels (communes, userDB, wikidata, disposable-mail)
+# sont montés en lecture seule depuis la MÊME source sur les deux backends :
+# même image backend, mêmes référentiels, moteurs différents.
+#
+# Lancé par ./stack.sh (qui génère .env et les images). `docker compose up`
+# nu échoue volontairement : les secrets locaux viennent de .env.
+
+name: engine-bench-ref10k
+
+x-backend-env: &backend-env
+  NODE_ENV: production
+  APP: deces-backend
+  APP_VERSION: ${BENCH_BACKEND_VERSION:-ref10k}
+  BACKEND_PORT: "8080"
+  APP_DNS: deces.local
+  APP_URL: http://deces.local
+  ES_URL: http://elasticsearch:9200
+  ES_INDEX: deces
+  BACKEND_PROXY_PATH: /deces/api/v1
+  BACKEND_LOG_LEVEL: info
+  BACKEND_LOG_TIMER: "60"
+  # Valeurs de l'overlay prod (deploy/k8s/overlays/prod) : 6 jobs, 3 lots.
+  BACKEND_JOB_CONCURRENCY: "6"
+  BACKEND_CHUNK_CONCURRENCY: "3"
+  BACKEND_TMPFILE_PERSISTENCE: "3600000"
+  # Réglage de banc (étude §2.2, revue point 2) : le quota anonyme de prod
+  # (150 requêtes par IP et par fenêtre, `authentification.ts:30`) bannirait un
+  # rejeu de 10 000 cas dès le 151e appel, des DEUX côtés, avec des 422
+  # identiques — donc un faux vert. Sur la pile de bench, le plafond est levé ;
+  # les autres garde-fous restent en place et les cas authentifiés utilisent
+  # le compte de banc commun (BACKEND_TOKEN_*).
+  BACKEND_TMP_MAX: ${BENCH_TMP_MAX:-1000000}
+  BACKEND_TMP_DURATION: "14400"
+  BACKEND_TMP_WINDOW: "86400"
+  API_SSL: "0"
+  # Puits SMTP local : chaque soumission de job envoie un courriel
+  # (`processStream.ts:513-560`). Sans hôte joignable, l'échec est avalé mais
+  # coûte une résolution DNS non déterministe avant la réponse.
+  SMTP_HOST: smtp-sink
+  SMTP_PORT: "1025"
+  SMTP_TLS_SELFSIGNED: "1"
+  API_EMAIL: bench@example.invalid
+  # Référentiels montés en lecture seule, identiques pour les deux piles.
+  COMMUNES_JSON: /refs/communes.json
+  DISPOSABLE_MAIL: /refs/disposable-mail.txt
+  DB_JSON: /refs/userDB.json
+  WIKIDATA_LINKS: /refs/wikidata.json
+  # État runtime propre à chaque pile (jobs BullMQ, preuves CSV).
+  JOBS: /data/jobs
+  PROOFS: /data/proofs
+  REDIS_PORT: "6379"
+  # Générés une fois par stack.sh dans .env, jamais affichés.
+  BACKEND_TOKEN_KEY: ${BENCH_TOKEN_KEY:?lancez ./stack.sh, il génère packages/engine-bench/.env}
+  BACKEND_TOKEN_USER: ${BENCH_TOKEN_USER:?lancez ./stack.sh, il génère packages/engine-bench/.env}
+  BACKEND_TOKEN_PASSWORD: ${BENCH_TOKEN_PASSWORD:?lancez ./stack.sh, il génère packages/engine-bench/.env}
+
+x-backend-common: &backend-common
+  image: ${BENCH_BACKEND_IMAGE:-matchid/deces-backend:engine-bench-ref10k}
+  restart: "no"
+  # Le HEALTHCHECK de l'image cible /deces/api/v1/healthcheck : on garde le
+  # même contrat ici pour les deux piles.
+  healthcheck:
+    test:
+      - CMD-SHELL
+      - curl -fsS http://localhost:8080/deces/api/v1/healthcheck || exit 1
+    interval: 10s
+    timeout: 5s
+    retries: 30
+    start_period: 30s
+
+services:
+  # ------------------------------------------------------- amorçage des piles
+  # `processStream.ts:489` ouvre un flux sur `${JOBS}/<jobId>.in.enc` sans
+  # créer le répertoire (en production c'est le volume du pod qui l'existe) :
+  # sans /data/jobs, le premier envoi de fichier tue le backend
+  # (`ENOENT ... .in.enc`, constaté sur la pile ES pendant le lot 4). Ces deux
+  # tâches éphémères préparent /data/{jobs,proofs} dans chaque volume.
+  init-es:
+    image: ${BENCH_BACKEND_IMAGE:-matchid/deces-backend:engine-bench-ref10k}
+    container_name: engine-bench-init-es
+    restart: "no"
+    entrypoint: ["sh", "-c", "mkdir -p /data/jobs /data/proofs && ls -ld /data/jobs /data/proofs"]
+    volumes:
+      - backend-es-data:/data
+    networks:
+      - net-es
+
+  init-surch:
+    image: ${BENCH_BACKEND_IMAGE:-matchid/deces-backend:engine-bench-ref10k}
+    container_name: engine-bench-init-surch
+    restart: "no"
+    entrypoint: ["sh", "-c", "mkdir -p /data/jobs /data/proofs && ls -ld /data/jobs /data/proofs"]
+    volumes:
+      - backend-surch-data:/data
+    networks:
+      - net-surch
+
+  # ---------------------------------------------------------------- pile ES
+  es:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.6.1
+    container_name: engine-bench-es
+    restart: "no"
+    environment:
+      cluster.name: deces-ref10k-es
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      xpack.ml.enabled: "false"
+      bootstrap.memory_lock: "false"
+      ES_JAVA_OPTS: ${BENCH_ES_JAVA_OPTS:--Xms1g -Xmx1g}
+      LOG4J_FORMAT_MSG_NO_LOOKUPS: "true"
+      # Le poste de bench a son disque à plus de 90 % : sans cette ligne ES
+      # n'alloue aucun shard primaire (watermark haute) et l'index `deces`
+      # reste rouge, donc toutes les recherches échouent en
+      # no_shard_available_action_exception. Les watermarks sont un signal
+      # d'exploitation, pas un contrat de recherche : on les désactive sur
+      # cette pile jetable uniquement.
+      cluster.routing.allocation.disk.threshold_enabled: "false"
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    networks:
+      net-es:
+        aliases:
+          - es-upstream
+    ports:
+      - "127.0.0.1:${BENCH_ES_PORT:-19200}:9200"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' || exit 1
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 20s
+
+  # Proxy enregistreur de la pile ES (revue point 5) : c'est lui qui porte
+  # l'alias `elasticsearch` que le backend appelle en dur.
+  proxy-es:
+    image: ${BENCH_BACKEND_IMAGE:-matchid/deces-backend:engine-bench-ref10k}
+    container_name: engine-bench-proxy-es
+    restart: "no"
+    entrypoint: ["node", "/bench/proxy.mjs"]
+    environment:
+      PROXY_PORT: "9200"
+      PROXY_UPSTREAM: http://es-upstream:9200
+      PROXY_STACK: es
+      PROXY_PREFIX: /__bench_proxy
+    volumes:
+      - ./proxy.mjs:/bench/proxy.mjs:ro
+    depends_on:
+      es:
+        condition: service_healthy
+    networks:
+      net-es:
+        aliases:
+          - elasticsearch
+    ports:
+      - "127.0.0.1:${BENCH_ES_PROXY_PORT:-19201}:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200/__bench_proxy/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  redis-es:
+    image: redis:7.2-alpine
+    container_name: engine-bench-redis-es
+    restart: "no"
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --dir
+      - /data
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - redis-es-data:/data
+    networks:
+      - net-es
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Puits SMTP de la pile ES : accepte tout, ne sort rien (revue point 2).
+  smtp-es:
+    image: ${BENCH_BACKEND_IMAGE:-matchid/deces-backend:engine-bench-ref10k}
+    container_name: engine-bench-smtp-es
+    restart: "no"
+    entrypoint: ["node", "/bench/smtp-sink.mjs"]
+    environment:
+      SMTP_SINK_PORT: "1025"
+    volumes:
+      - ./smtp-sink.mjs:/bench/smtp-sink.mjs:ro
+    networks:
+      net-es:
+        aliases:
+          # `SMTP_HOST: smtp-sink` : sans cet alias, le nom ne résout pas et
+          # l'envoi échoue en silence (`mail.ts:231-235`), donc aucun message
+          # ne prouve que le chemin d'envoi est exercé.
+          - smtp-sink
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"require('net').connect(1025,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))\""]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  backend-es:
+    <<: *backend-common
+    container_name: engine-bench-backend-es
+    depends_on:
+      init-es:
+        condition: service_completed_successfully
+      proxy-es:
+        condition: service_healthy
+      redis-es:
+        condition: service_healthy
+      smtp-es:
+        condition: service_started
+    environment:
+      <<: *backend-env
+      REDIS_HOST: redis-es
+    volumes:
+      - backend-es-data:/data
+      - ${BENCH_REFS_DIR:-./refs}:/refs:ro
+    networks:
+      - net-es
+    ports:
+      - "127.0.0.1:${BENCH_ES_API_PORT:-18080}:8080"
+
+  # ------------------------------------------------------------- pile surch
+  surch:
+    image: ${BENCH_SURCH_IMAGE:-engine-bench/surch-api:dev}
+    container_name: engine-bench-surch
+    restart: "no"
+    environment:
+      SURCH_HOST: 0.0.0.0
+      # deces-backend code en dur `http://elasticsearch:9200`
+      # (src/elasticsearch.ts) : surch doit écouter sur 9200 *dans* le
+      # réseau. L'hôte publie 17700 (BENCH_SURCH_PORT) pour l'oracle.
+      SURCH_PORT: "9200"
+      # Requis par le client @elastic/elasticsearch v8 de deces-backend, qui
+      # refuse tout noeud sans l'en-tête x-elastic-product.
+      SURCH_ELASTIC_PRODUCT_COMPAT: "1"
+      SURCH_DATA_DIR: /data
+      RUST_LOG: ${BENCH_SURCH_LOG:-warn}
+    volumes:
+      - surch-data:/data
+    networks:
+      net-surch:
+        aliases:
+          - surch-upstream
+    ports:
+      - "127.0.0.1:${BENCH_SURCH_PORT:-17700}:9200"
+
+  proxy-surch:
+    image: ${BENCH_BACKEND_IMAGE:-matchid/deces-backend:engine-bench-ref10k}
+    container_name: engine-bench-proxy-surch
+    restart: "no"
+    entrypoint: ["node", "/bench/proxy.mjs"]
+    environment:
+      PROXY_PORT: "9200"
+      PROXY_UPSTREAM: http://surch-upstream:9200
+      PROXY_STACK: surch
+      PROXY_PREFIX: /__bench_proxy
+    volumes:
+      - ./proxy.mjs:/bench/proxy.mjs:ro
+    depends_on:
+      surch:
+        condition: service_started
+    networks:
+      net-surch:
+        aliases:
+          - elasticsearch
+    ports:
+      - "127.0.0.1:${BENCH_SURCH_PROXY_PORT:-17701}:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200/__bench_proxy/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  redis-surch:
+    image: redis:7.2-alpine
+    container_name: engine-bench-redis-surch
+    restart: "no"
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --dir
+      - /data
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - redis-surch-data:/data
+    networks:
+      - net-surch
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  smtp-surch:
+    image: ${BENCH_BACKEND_IMAGE:-matchid/deces-backend:engine-bench-ref10k}
+    container_name: engine-bench-smtp-surch
+    restart: "no"
+    entrypoint: ["node", "/bench/smtp-sink.mjs"]
+    environment:
+      SMTP_SINK_PORT: "1025"
+    volumes:
+      - ./smtp-sink.mjs:/bench/smtp-sink.mjs:ro
+    networks:
+      net-surch:
+        aliases:
+          - smtp-sink
+    # Même sonde que smtp-es : sans elle, le HEALTHCHECK de l'image
+    # (curl sur 8080) rend le conteneur « unhealthy » à tort.
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"require('net').connect(1025,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))\""]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  backend-surch:
+    <<: *backend-common
+    container_name: engine-bench-backend-surch
+    depends_on:
+      init-surch:
+        condition: service_completed_successfully
+      proxy-surch:
+        condition: service_healthy
+      redis-surch:
+        condition: service_healthy
+      smtp-surch:
+        condition: service_started
+    environment:
+      <<: *backend-env
+      REDIS_HOST: redis-surch
+    volumes:
+      - backend-surch-data:/data
+      - ${BENCH_REFS_DIR:-./refs}:/refs:ro
+    networks:
+      - net-surch
+    ports:
+      - "127.0.0.1:${BENCH_SURCH_API_PORT:-18081}:8080"
+
+networks:
+  net-es:
+    name: engine-bench-ref10k-es
+  net-surch:
+    name: engine-bench-ref10k-surch
+
+volumes:
+  es-data:
+  surch-data:
+  redis-es-data:
+  redis-surch-data:
+  backend-es-data:
+  backend-surch-data:
