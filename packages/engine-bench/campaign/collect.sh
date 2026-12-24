@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/handoff.mjs" collect "$@"; fi
 # collect.sh — collecte des résultats d'une VM et émission de l'ordre de
 # destruction. Référence : tmp/studies/es-to-rust/global-campaign-v1.md §3 (B5),
 # §4 (Collection) et §8 (preuves de destruction) ; revue globale R10.

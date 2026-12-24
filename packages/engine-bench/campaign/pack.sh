@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/handoff.mjs" pack "$@"; fi
 # pack.sh — emballage, empreinte, scan de secrets et poussée des résultats
 # d'une VM de campagne.
 # Référence : tmp/studies/es-to-rust/global-campaign-v1.md §3 (B4, B5), §4
