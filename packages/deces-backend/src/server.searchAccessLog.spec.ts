@@ -541,6 +541,10 @@ describe('search fields in the JSON access log', () => {
       const stats = await api.get(`${base}/search-split`).expect(200);
       expect(authenticate).toHaveBeenLastCalledWith(expect.anything(), 'jwt', ['admin'], expect.anything());
       expect(stats.body).toMatchObject({ served: { es: 0, surch: 1 }, surchShare: 1 });
+      // Searches from the previous tests are counted too.
+      expect(stats.body.byShape).toEqual({
+        dateNaissance: expect.any(Number), dateDeces: expect.any(Number), noDate: expect.any(Number),
+      });
     } finally {
       vi.unstubAllGlobals();
     }

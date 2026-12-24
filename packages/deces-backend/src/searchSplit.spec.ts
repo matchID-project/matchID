@@ -295,7 +295,8 @@ describe('circuit breaker', () => {
   it.each([[404, 'closed'], [400, 'closed'], [503, 'open']])('after scroll errors %i, is %s', async (status, state) => {
     reply = () => ({ status, json: {} });
     scroll.mockRejectedValue(new Error('cannot parse scroll id'));
-    for (let i = 0; i < 4; i++) await runSearchRequest({ scroll: '1m', scroll_id: 'surch:1:x' }, '1m');
+    for (let i = 0; i < 4; i++) await runSearchRequest({ scroll: '1m', scroll_id: 'surch:1:x' }, '1m', undefined, () => body);
+    expect(surchRequests.length).toBeGreaterThan(0);
     expect(splitStats().breakerState).toBe(state);
   });
 
@@ -315,6 +316,122 @@ describe('circuit breaker', () => {
     await new Promise(resolve => setImmediate(resolve));
     expect(splitStats().shadow).toMatchObject({ skipped: 1, compared: 0, failed: 0 });
     expect(surchRequests).toHaveLength(3);
+  });
+});
+
+describe('date searches', () => {
+  let fetchSpy: ReturnType<typeof vi.spyOn>;
+  const withQuery = (clause: unknown): BodyResponse => ({ ...body, query: { bool: { must: [clause] } } });
+  const withSort = (sort: unknown) => ({ ...body, sort }) as BodyResponse;
+  const byName = { match: { NOM: 'Pompidou' } };
+  const dateFields = [['DATE_NAISSANCE_NORM', 'dateNaissance'], ['DATE_DECES_NORM', 'dateDeces']];
+
+  // The comparison starts in a setImmediate callback: let it run before checking that surch was not called.
+  const settle = async () => {
+    for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve));
+  };
+  const expectEsOnly = async (request: BodyResponse, byShape: Record<string, number>) => {
+    expect(ids(await runSearchRequest(request, ''))).toEqual(['es-1', 'es-2']);
+    await settle();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(search).toHaveBeenCalledOnce();
+    expect(splitStats()).toMatchObject({
+      served: { es: 1, surch: 0 }, requests: { es: 1, surch: 0 }, fallbacks: 0, breakerRejections: 0,
+      shadow: { skipped: 1, compared: 0, failed: 0 },
+    });
+    expect(splitStats().byShape).toEqual({ dateNaissance: 0, dateDeces: 0, noDate: 0, ...byShape });
+  };
+
+  beforeEach(() => {
+    vi.stubEnv('SURCH_SHADOW', '1');
+    fetchSpy = vi.spyOn(globalThis, 'fetch');
+  });
+  afterEach(() => fetchSpy.mockRestore());
+
+  describe.each(dateFields)('on %s', (field, shape) => {
+    it.each<[string, unknown]>([
+      ['exact match', { match: { [field]: '19110705' } }],
+      ['exact term', { term: { [field]: '19110705' } }],
+      ['fuzzy match', { match: { [field]: { query: '19110705', fuzziness: 'auto' } } }],
+      ['fuzzy', { fuzzy: { [field]: '19110705' } }],
+      ['range', { range: { [field]: { gte: '19110101', lte: '19111231' } } }],
+      ['year prefix', { prefix: { [field]: '1911' } }],
+      ['should clause', { bool: { must: [byName], should: [{ match: { [field]: '19110705' } }] } }],
+      ['filter object', { bool: { must: [byName], filter: { range: { [field]: { gte: '19110101' } } } } }],
+      ['must_not clause', { bool: { must: [byName], must_not: [{ prefix: { [field]: '1911' } }] } }],
+      ['nested function_score', { function_score: { query: { bool: { must: [byName, { bool: { should: [{ prefix: { [field]: '1911' } }] } }] } } } }],
+      ['function_score filter', { function_score: { query: byName, functions: [{ filter: { term: { [field]: '19110705' } }, weight: 2 }] } }],
+      ['exists', { exists: { field } }],
+      ['multi_match', { multi_match: { query: '19110705', fields: ['NOM', `${field}^2`] } }],
+    ])('keeps %s on Elasticsearch', (_label, clause) => expectEsOnly(withQuery(clause), { [shape]: 1 }));
+
+    it.each<[string, unknown]>([
+      ['order', [{ [field]: 'asc' }]], ['options', [{ _score: 'desc' }, { [field]: { order: 'asc' } }]],
+      ['single object', { [field]: 'asc' }], ['name', [field]],
+    ])('keeps a sort given as %s on Elasticsearch', (_label, sort) => expectEsOnly(withSort(sort), { [shape]: 1 }));
+
+    it('never sends the comparison to surch when Elasticsearch serves everything', () => {
+      vi.stubEnv('SURCH_TRAFFIC_PERCENT', '0');
+      return expectEsOnly(withQuery({ match: { [field]: '19110705' } }), { [shape]: 1 });
+    });
+  });
+
+  // The API filters on DATE_NAISSANCE and DATE_DECES, without the _NORM suffix.
+  it.each<[string, Record<string, unknown>, Record<string, number>]>([
+    ['exact birth date', { birthDate: '05/07/1911' }, { dateNaissance: 1 }],
+    ['fuzzy birth date', { lastName: 'Pompidou', birthDate: '05/07/1911', fuzzy: 'true' }, { dateNaissance: 1 }],
+    ['birth date range', { birthDate: '01/01/1911-31/12/1911' }, { dateNaissance: 1 }],
+    ['birth year', { lastName: 'Pompidou', birthDate: '1911' }, { dateNaissance: 1 }],
+    ['death date', { deathDate: '02/04/1974' }, { dateDeces: 1 }],
+    ['last seen alive date', { lastName: 'Pompidou', lastSeenAliveDate: '01/01/1970' }, { dateDeces: 1 }],
+    ['full text with a date', { q: 'Georges Pompidou 05/07/1911' }, { dateNaissance: 1, dateDeces: 1 }],
+    ['birth date sort', { q: 'Georges Pompidou', sort: '[{"birthDate":"asc"}]' }, { dateNaissance: 1 }],
+    ['death date sort', { q: 'Georges Pompidou', sort: '[{"deathDate":"desc"}]' }, { dateDeces: 1 }],
+  ])('keeps an API search by %s on Elasticsearch', (_label, params, byShape) => expectEsOnly(bodyFor(params), byShape));
+
+  it.each<[string, BodyResponse]>([
+    ['date fields in _source', { ...body, _source: ['NOM', 'DATE_NAISSANCE_NORM', 'DATE_DECES_NORM'] }],
+    ['a field name as search text', withQuery({ match: { NOM: 'DATE_NAISSANCE_NORM' } })],
+    ['full text', bodyFor({ q: 'Georges Pompidou' })],
+    ['names, places and age', bodyFor({
+      firstName: 'Georges', lastName: 'Pompidou', sex: 'M', birthCity: 'Montboudif', deathAge: '60-65', fuzzy: 'false',
+      birthGeoPoint: { latitude: 45.3, longitude: 2.7, distance: '5km' }, sort: '[{"lastName":"asc"}]',
+    })],
+  ])('allows %s on surch', async (_label, request) => {
+    expect(ids(await runSearchRequest(request, ''))).toEqual(['surch-1', 'surch-2']);
+    await vi.waitFor(() => expect(splitStats().shadow).toMatchObject({ compared: 1, skipped: 0 }));
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    expect(splitStats().byShape).toEqual({ dateNaissance: 0, dateDeces: 0, noDate: 1 });
+  });
+
+  it.each<[string, BodyResponse]>([
+    ['query_string', withQuery({ query_string: { query: 'DATE_NAISSANCE_NORM:1911*' } })],
+    ['script', withQuery({ script: { script: "doc['DATE_NAISSANCE_NORM'].size() > 0" } })],
+    ['empty clause', withQuery({})],
+    ['null clause', withQuery(null)],
+    ['missing query', { ...body, query: undefined }],
+    ['script sort', withSort([{ _script: { type: 'number', script: '1' } }])],
+    ['extra request section', { ...body, aggs: { byAge: { terms: { field: 'AGE_DECES' } } } }],
+  ])('keeps an unknown shape on Elasticsearch (%s)', (_label, request) => expectEsOnly(request, { noDate: 1 }));
+
+  it.each<[string, BodyResponse | undefined]>([
+    ['a date search', bodyFor({ birthDate: '05/07/1911' })], ['an unknown search', undefined],
+  ])('does not continue on surch the scroll of %s', async (_label, request) => {
+    search.mockResolvedValue(page(['es-page-1'], 'es-a'));
+    scroll.mockResolvedValue(page(['es-page-2'], 'es-b'));
+    const next = { scroll: '1m', scroll_id: 'surch:1:raw' };
+    expect(ids(await runSearchRequest(next, '1m', undefined, request && (() => request)))).toEqual(['es-page-2']);
+    expect(search).toHaveBeenCalledTimes(request ? 1 : 0);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('counts shapes while the split is off', async () => {
+    for (const name of ['SURCH_BASE_URL', 'SURCH_TRAFFIC_PERCENT', 'SURCH_SHADOW']) vi.stubEnv(name, '');
+    await runSearchRequest(body, '');
+    await runSearchRequest(bodyFor({ birthDate: '05/07/1911' }), '');
+    expect(splitStats()).toMatchObject({ byShape: { dateNaissance: 1, dateDeces: 0, noDate: 1 }, served: { es: 0, surch: 0 } });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(writeLog).not.toHaveBeenCalled();
   });
 });
 

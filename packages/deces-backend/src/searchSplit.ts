@@ -112,6 +112,57 @@ export const searchBucket = (query: unknown): number => {
 export const chooseBackend = (query: unknown, percent: number): Backend =>
   searchBucket(query) < percent ? 'surch' : 'es';
 
+// Date searches can take more than 15 s on surch and leave its memory several times larger, next to
+// Elasticsearch. The API filters on DATE_NAISSANCE and DATE_DECES and sorts on their _NORM variants.
+const dateFields = {dateNaissance: /^DATE_NAISSANCE/i, dateDeces: /^DATE_DECES/i};
+// Only the request parts built by buildRequest are known to be safe; anything else stays on Elasticsearch.
+const knownBodyKeys = ['min_score', '_source', 'track_total_hits', 'query', 'sort', 'size', 'from'];
+const knownLeafClauses = ['match', 'match_all', 'prefix', 'range', 'geo_distance'];
+const boolClauses = ['must', 'should', 'filter', 'must_not'];
+const boolOptions = ['minimum_should_match', 'boost'];
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+const asList = (value: unknown): unknown[] => Array.isArray(value) ? value : [value];
+
+// Fields are named by object keys, or by `field` and `fields`. Other values can be user input.
+const fieldNames = (node: unknown): string[] => {
+  if (Array.isArray(node)) return node.flatMap(item => fieldNames(item));
+  if (!isObject(node)) return [];
+  return Object.entries(node).flatMap(([key, value]) => [
+    key,
+    ...(key === 'field' || key === 'fields' ? asList(value).filter(item => typeof item === 'string') : []),
+    ...fieldNames(value),
+  ]);
+};
+
+const isKnownClause = (clause: unknown): boolean =>
+  isObject(clause) && Object.keys(clause).length > 0 && Object.entries(clause).every(([type, value]) => {
+    if (!isObject(value)) return false;
+    if (type === 'function_score') return Object.keys(value).every(key => key === 'query') && isKnownClause(value.query);
+    if (type === 'bool') return Object.entries(value).every(([key, nested]) => boolOptions.includes(key) ||
+      (boolClauses.includes(key) && asList(nested).every(item => isKnownClause(item))));
+    return knownLeafClauses.includes(type);
+  });
+
+const isKnownSort = (sort: unknown): boolean => sort === undefined || asList(sort).every(item =>
+  isObject(item) && Object.keys(item).every(key => key === '_score' || !key.startsWith('_')));
+
+// `_source` lists the date fields in every request, so only `query` and `sort` are searched for them.
+const inspectShape = (body: BodyResponse) => {
+  const names = [
+    ...fieldNames(body.query),
+    ...asList(body.sort).flatMap(item => typeof item === 'string' ? [item] : fieldNames(item)),
+  ];
+  const dateNaissance = names.some(name => dateFields.dateNaissance.test(name));
+  const dateDeces = names.some(name => dateFields.dateDeces.test(name));
+  const known = Object.keys(body).every(key => knownBodyKeys.includes(key)) &&
+    isKnownClause(body.query) && isKnownSort(body.sort);
+  return {dateNaissance, dateDeces, surchAllowed: known && !dateNaissance && !dateDeces};
+};
+
+const isSurchAllowed = (body: BodyResponse | undefined): boolean => Boolean(body) && inspectShape(body).surchAllowed;
+
 const newCounters = () => ({
   served: {es: 0, surch: 0},
   requests: {es: 0, surch: 0},
@@ -119,10 +170,17 @@ const newCounters = () => ({
   fallbacks: 0,
   breakerOpenings: 0,
   breakerRejections: 0,
+  byShape: {dateNaissance: 0, dateDeces: 0, noDate: 0},
   shadow: {compared: 0, identical: 0, different: 0, failed: 0, skipped: 0},
 });
 let counters = newCounters();
 let shadowInFlight = 0;
+
+const countShape = ({dateNaissance, dateDeces}: ReturnType<typeof inspectShape>) => {
+  if (dateNaissance) counters.byShape.dateNaissance++;
+  if (dateDeces) counters.byShape.dateDeces++;
+  if (!dateNaissance && !dateDeces) counters.byShape.noDate++;
+};
 
 interface Breaker {
   failures: number[];
@@ -183,6 +241,7 @@ export const splitStats = () => {
     breakerState: breakerEnabled ? breakerState() : 'disabled',
     breakerOpenings,
     breakerRejections,
+    byShape: {...counters.byShape},
     requests: {...requests},
     errors: {...errors},
     errorRate: {es: rate(errors.es, requests.es), surch: rate(errors.surch, requests.surch)},
@@ -313,7 +372,8 @@ const continueSurchScroll = async (
   accessLog?: SearchAccessLog, firstPage?: () => SearchBody
 ): Promise<any> => {
   const body = rememberedScrolls.get(token.id) ?? firstPage?.() as BodyResponse | undefined;
-  const admission = config.percent > 0 ? admitToSurch(config) : undefined;
+  // Without its query, a scroll cannot be shown to be safe for surch.
+  const admission = config.percent > 0 && isSurchAllowed(body) ? admitToSurch(config) : undefined;
   if (admission) {
     const startedAt = performance.now();
     try {
@@ -379,7 +439,7 @@ const compare = async (
   config: SplitConfig, body: BodyResponse, servedBy: Backend, observed: Partial<Record<Backend, Observation>>,
   correlationId: string
 ): Promise<void> => {
-  if (shadowInFlight >= maxShadowInFlight) {
+  if (!isSurchAllowed(body) || shadowInFlight >= maxShadowInFlight) {
     counters.shadow.skipped++;
     return;
   }
@@ -420,12 +480,15 @@ export const runSearchRequest = async (
   const config = readSplitConfig();
   const token = parseSurchScroll(body.scroll_id);
   if (token) return continueSurchScroll(config, token, body, scroll, accessLog, firstPage);
-  if (!config.baseUrl || !('query' in body) || body.scroll_id) return runRequest(body, scroll, accessLog);
+  if (!('query' in body)) return runRequest(body, scroll, accessLog);
+  const shape = inspectShape(body);
+  countShape(shape);
+  if (!config.baseUrl || body.scroll_id) return runRequest(body, scroll, accessLog);
 
   const correlationId = randomUUID();
   if (accessLog) accessLog.correlationId = correlationId;
   const observed: Partial<Record<Backend, Observation>> = {};
-  let servedBy = chooseBackend(body.query, config.percent);
+  let servedBy = shape.surchAllowed ? chooseBackend(body.query, config.percent) : 'es';
   let result: any;
   const admission = servedBy === 'surch' ? admitToSurch(config) : undefined;
   const rejected = servedBy === 'surch' && !admission;

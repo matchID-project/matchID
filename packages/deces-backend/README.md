@@ -59,15 +59,25 @@ so changing a value requires a backend restart, without a new image. Set
 `SURCH_TRAFFIC_PERCENT=0` and `SURCH_SHADOW=0` to return to Elasticsearch alone.
 
 The backend is chosen from a hash of the normalized query, so a query keeps its
-backend across pages, page sizes and sorts. Raising the percentage only moves
+backend across pages, page sizes and sorts, except date sorts (see below). Raising the percentage only moves
 queries from Elasticsearch to surch. The percentage applies to distinct queries:
 check `surchShare` for the actual share of requests.
+
+Searches that filter or sort on a birth or death date always use Elasticsearch,
+including for comparisons: they can take more than 15 s on surch and leave its
+memory several times larger. This covers `DATE_NAISSANCE`, `DATE_DECES` and their
+`_NORM` and `.raw` variants, anywhere in `query` or `sort`; listing them in
+`_source` has no effect. Any request part that `buildRequest` does not produce
+also stays on Elasticsearch: a new clause type has to be added to the list in
+`src/searchSplit.ts` before surch can serve it. With comparisons on, these
+searches count as `shadow.skipped`.
 
 A surch error, timeout or unusable response falls back to Elasticsearch and logs
 `SURCH_FALLBACK`. Scroll ids issued by surch start with `surch:`. If surch cannot
 continue a scroll, the backend reopens it on Elasticsearch and advances to the
 requested page, up to 100 pages. This needs either the search criteria in the
-request or the process that opened the scroll.
+request or the process that opened the scroll. Without them the scroll fails,
+because surch only continues a scroll whose search is known to be allowed.
 
 After repeated surch errors, a circuit breaker opens: queries assigned to surch go
 straight to Elasticsearch, without waiting for a timeout. Once the open period
@@ -91,8 +101,14 @@ longer is an owner decision.
 
 `GET /search-split` returns the counters to a token with the `admin` scope,
 including `breakerState` (`closed`, `open`, `half-open` or `disabled`),
-`breakerOpenings` and `breakerRejections`.
+`breakerOpenings` and `breakerRejections`. `byShape` counts searches by shape, even
+when the split is off: `dateNaissance`, `dateDeces` and `noDate`. A search on both
+dates counts in both. Scroll pages are not counted, and `noDate` includes unknown
+shapes kept on Elasticsearch.
 Counters are per process and restart at zero.
+
+`../deces-infra/docker-compose-surch.yml` runs surch with a hard memory limit of
+2560 MiB, swap included.
 
 ## Bulk-match replay capture
 

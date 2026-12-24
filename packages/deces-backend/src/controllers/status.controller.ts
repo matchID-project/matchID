@@ -56,7 +56,7 @@ export class StatusController extends Controller {
   }
 
   /**
-   * Search split counters since the backend process started
+   * Search split counters since the backend process started, including anonymous search counts by shape (`byShape`)
    * @summary Obtenir les compteurs du partage de trafic Elasticsearch / surch
    */
   @Security('jwt', ['admin'])
