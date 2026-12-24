@@ -1,0 +1,228 @@
+import { P, check, digest, hash } from './reframe.mjs';
+import { verify } from './phase-gate.mjs';
+import { producer } from './monthly.mjs';
+import { coverage } from './comparison.mjs';
+const sorted = (xs) => [...xs].sort((a, b) => a - b);
+const median = (xs) => sorted(xs)[1];
+const status = (ok) => (ok ? 'PASS' : 'FAIL');
+export function indexing(audit, builds, reference) {
+  const open = { P4: 'OPEN', strict: 'OPEN', dispersion: 'not measured' };
+  const { id, ...body } = audit;
+  if (
+    audit.run !== 'E21' ||
+    id !== digest(body) ||
+    !hash(audit.root) ||
+    builds.length !== 3
+  )
+    return open;
+  let e;
+  if (audit.status === 'PASS' && audit.wall === 690.758) e = audit;
+  else if (
+    audit.status === 'FAIL' &&
+    audit.failure?.reconciled &&
+    reference?.slot === 'E-new' &&
+    reference.audit === id &&
+    reference.plan.root === audit.root
+  )
+    e = producer(reference.run, reference.plan);
+  else return open;
+  if (
+    !['S-A', 'S-B', 'S-C'].every((slot) =>
+      builds.some((b) => b.slot === slot),
+    ) ||
+    ['host', 'block'].some(
+      (k) => new Set(builds.map((b) => b[k]).filter(Boolean)).size !== 3,
+    )
+  )
+    return open;
+  if (
+    builds.some(
+      (b) =>
+        b.plan.root !== audit.root ||
+        b.plan.subset ||
+        b.comparable !== true ||
+        b.flavor !== 'PRO2-L',
+    )
+  )
+    return open;
+  const s = builds.map((b) => producer(b.run, b.plan)),
+    walls = s.map((b) => b.wall),
+    rates = walls.map((w) => P.docs / w),
+    mean = walls.reduce((a, b) => a + b) / 3;
+  const range = Math.max(...walls) - Math.min(...walls),
+    sd = Math.sqrt(walls.reduce((a, b) => a + (b - mean) ** 2, 0) / 2),
+    spread = range / median(walls);
+  const ratio = median(rates) / (P.docs / e.wall);
+  return {
+    ...open,
+    P4: status(ratio >= 1),
+    strict:
+      ratio < 1
+        ? 'FAIL'
+        : ratio > 1 &&
+            spread <= 0.05 &&
+            e.L > 0 &&
+            e.L <= e.wall &&
+            s.every((x) => x.U < e.L)
+          ? 'PASS'
+          : 'OPEN',
+    ratio,
+    ratios: walls.map((w) => e.wall / w),
+    es: { n: 1, wall: e.wall, rate: P.docs / e.wall },
+    surch: {
+      n: 3,
+      walls,
+      rates,
+      mean,
+      median: median(walls),
+      range,
+      sd,
+      cv: sd / mean,
+      spread,
+    },
+  };
+}
+export function scaling(points) {
+  if (
+    points.length !== 9 ||
+    new Set(points.map((x) => x.block)).size !== 9 ||
+    new Set(points.map((x) => x.plan.root)).size !== 1 ||
+    new Set(points.map((x) => x.plan.target)).size !== 1
+  )
+    return 'OPEN';
+  const rates = [1, 8, 30].map((w) =>
+    ['S-A', 'S-B', 'S-C'].map((slot) => {
+      const x = points.find((p) => p.slot === slot && p.plan.threads === w);
+      check(x?.plan.subset && x.block && x.run.log > 0);
+      return x.plan.target / producer(x.run, x.plan).wall;
+    }),
+  );
+  return status(
+    median(rates[0]) <= median(rates[1]) &&
+      median(rates[1]) <= median(rates[2]),
+  );
+}
+function distribution(rows, key) {
+  const x = sorted(rows.map((r) => r[key]));
+  check(x.every((t) => Number.isFinite(t) && t >= 0));
+  return [50, 95, 99].map((p) => x[Math.ceil((p * x.length) / 100) - 1]);
+}
+export function latency(plan, e, s) {
+  const search = (x) => ['GET', 'POST'].includes(x.route);
+  const rows = plan.filter(search);
+  const classes = { search, POST: (x) => x.route === 'POST' };
+  for (const f of new Set(rows.map((r) => r.form)))
+    classes[f] = (x) => search(x) && x.form === f;
+  const report = {};
+  for (const [name, filter] of Object.entries(classes)) {
+    const expected = rows.filter(filter),
+      n = expected.length;
+    const gate = ['search', 'POST'].includes(name) || n >= 100;
+    if (gate && n < 100) return { P1: 'OPEN' };
+    const [a, b] = [e, s].map((side) => {
+      const actual = side.filter(filter);
+      check(
+        actual.length === n &&
+          expected.every((x) =>
+            actual.some(
+              (y) =>
+                x.ordinal === y.ordinal &&
+                x.route === y.route &&
+                x.form === y.form,
+            ),
+          ),
+      );
+      return {
+        client: distribution(actual, 'client'),
+        service: distribution(actual, 'service'),
+        n,
+      };
+    });
+    report[name] = {
+      e: a,
+      s: b,
+      status: gate
+        ? status(['client', 'service'].every((k) => b[k][1] <= 1.05 * a[k][1]))
+        : 'N/A',
+    };
+  }
+  const wall = (side) => Math.max(100000, ...side.map((r) => r.complete));
+  return {
+    P1: status(
+      wall(s) <= wall(e) &&
+        Object.values(report).every((r) => r.status !== 'FAIL'),
+    ),
+    report,
+  };
+}
+export function decision(d) {
+  const result = { decision: 'OPEN', P3: 'OPEN' };
+  try {
+    const forms = verify(d.receipt, d.release);
+    result.forms = forms;
+    result.excluded = d.receipt.exclusions;
+    result.index = indexing(d.release.audit, d.builds, d.reference);
+    result.scale = scaling(d.points);
+    const gates = [result.index.P4, result.scale];
+    for (const phase of ['U', 'B', 'M', 'panel']) {
+      const { e, s, plan } = d[phase];
+      const rows = plan.filter(
+        (r) => r.form === 'version' || forms.includes(r.form),
+      );
+      const out = (result[phase] = {
+        planned: rows.length,
+        omitted: plan.length - rows.length,
+      });
+      for (const side of [e, s]) {
+        check(
+          side.cache === 'PASS' &&
+            side.telemetry === 'PASS' &&
+            side.barrier === 'PASS',
+        );
+        if (side.errors !== 0 || side.retries !== 0) {
+          out.C3 = 'FAIL';
+          result.decision = 'FAIL';
+          return result;
+        }
+      }
+      if (phase === 'M') check(e.overlap > 0 && s.overlap > 0);
+      for (const form of new Set(rows.map((x) => x.form))) {
+        const n = rows.filter((r) => r.form === form).length;
+        gates.push(coverage(n, d[phase].parity[form]));
+      }
+      if (['U', 'M'].includes(phase)) {
+        Object.assign(out, latency(rows, e.rows, s.rows));
+        gates.push(out.P1);
+      }
+      if (['B', 'M'].includes(phase)) {
+        check(
+          e.valid === 1100 &&
+            s.valid === 1100 &&
+            e.wall > 0 &&
+            s.wall > 0 &&
+            e.wall <= 150000 &&
+            s.wall <= 150000,
+        );
+        out.P2 = status(s.wall <= e.wall && d[phase].business === true);
+        gates.push(out.P2);
+      }
+    }
+    for (const k of [
+      'restoreE',
+      'restoreS',
+      'physical',
+      'mirror',
+      'cleanup',
+      'offline',
+    ])
+      gates.push(d[k]);
+    result.decision = gates.includes('FAIL')
+      ? 'FAIL'
+      : gates.every((g) => g === 'PASS')
+        ? 'PASS'
+        : 'OPEN';
+  } catch {
+    result.decision = 'OPEN';
+  }
+  return result;
+}

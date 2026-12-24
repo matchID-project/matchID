@@ -3122,3 +3122,7 @@ function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+
+export async function reframeDecision(evidence) {
+  return (await import('./decision.mjs')).decision(evidence);
+}
