@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+  exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/boot-check.mjs" "$@"
+fi
 # bootstrap.sh — charge utile cloud-init d'une VM de campagne (campaign v1).
 # Référence : tmp/studies/es-to-rust/global-campaign-v1.md §3 (B1) et §4, et
 # revue globale R3, R4, R6, R8, R10, R11.
