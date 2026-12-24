@@ -82,3 +82,32 @@ export function cacheReady(engine, before) {
   return before.request_cache_enabled !== true && before.request_cache_hits !== null &&
     (engine !== 'es' || (before.query_cache_enabled === false && before.query_cache_hits !== null));
 }
+
+// Reframe legs also require both ES policies to be read back as disabled on
+// each side of the leg. A field that was not read is not a disabled cache.
+export function uncachedLeg(engine, before, after) {
+  if (!['es', 'surch'].includes(engine)) throw Error('unknown engine');
+  const evidence = cacheEvidence(engine, before, after);
+  const policy = engine !== 'es' || [before, after].every((x) =>
+    x?.request_cache_enabled === false && x.query_cache_enabled === false);
+  return { ...evidence, valid: evidence.valid && policy };
+}
+
+// The positive control enables the cache on purpose. It must move the counter
+// and be refused by the same predicate, otherwise a zero delta proves nothing.
+export function cacheDetected(engine, before, after) {
+  return hitCount(after?.request_cache_hits) !== null &&
+    after.request_cache_hits > (before?.request_cache_hits ?? 0) &&
+    !uncachedLeg(engine, before, after).valid;
+}
+
+// `issue` sends one request and returns a volatile digest of its wire bytes.
+// Different requests cannot hit a cache, so they cannot certify a bypass.
+export async function repeatUncached(engine, snapshot, issue, calls = 2) {
+  const before = await snapshot();
+  const wires = [];
+  for (let i = 0; i < calls; i++) wires.push(await issue(i));
+  const evidence = uncachedLeg(engine, before, await snapshot());
+  const repeated = calls >= 2 && wires.every((w) => typeof w === 'string' && w && w === wires[0]);
+  return { ...evidence, calls, valid: evidence.valid && repeated };
+}
