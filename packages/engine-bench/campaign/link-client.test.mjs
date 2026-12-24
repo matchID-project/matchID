@@ -52,3 +52,137 @@ for (const change of [
       m.batches([...wire.slice(0, 21), { ...wire[21], ...change }]),
     ),
   );
+import { createServer } from 'node:http';
+import { engine, serve } from './engine.fixture.mjs';
+import { proxy, headers } from './attempts.mjs';
+import { receive } from './observer-worker.mjs';
+import { cacheSnapshot, repeatUncached } from './timed-search.mjs';
+import { digest, sha } from './reframe.mjs';
+// The backend double follows processStream.ts: one job, serial 50-row chunks
+// and index-only item headers. Requests and counters cross the real proxy.
+async function csvStack(t, options, header = {}) {
+  const e = await engine(options),
+    events = [];
+  const p = await serve(
+    proxy(new URL(e.url), (event) => {
+      const x = receive(event);
+      if (x) events.push(x);
+      return true;
+    }),
+  );
+  const jobs = new Map();
+  let uploads = 0,
+    active = 0,
+    peak = 0;
+  const backend = await serve(
+    createServer(async (req, res) => {
+      const path = new URL(req.url, 'http://localhost').pathname;
+      if (req.headers.authorization !== 'Bearer token') {
+        res.writeHead(401);
+        return res.end();
+      }
+      if (req.method === 'GET') {
+        const id = path.split('/').at(-1);
+        return res.end(
+          JSON.stringify(jobs.get(id) ?? { id, status: 'active' }),
+        );
+      }
+      const chunks = [];
+      for await (const b of req) chunks.push(b);
+      const form = await new Response(Buffer.concat(chunks), {
+        headers: { 'content-type': req.headers['content-type'] },
+      }).formData();
+      const lines = (await form.get('file').text()).trimEnd().split('\n').slice(1);
+      const size = Number(form.get('chunkSize')),
+        id = sha('job' + ++uploads);
+      res.end(JSON.stringify({ msg: 'started', id }));
+      const out = [];
+      for (let i = 0; i < lines.length; i += size) {
+        peak = Math.max(peak, ++active);
+        const body = lines
+          .slice(i, i + size)
+          .map(
+            (line) =>
+              JSON.stringify({ index: e.index, ...header }) +
+              '\n' +
+              JSON.stringify({ query: line }) +
+              '\n',
+          )
+          .join('');
+        const r = await fetch(p.url + '/_msearch', { method: 'POST', body });
+        await r.json();
+        active--;
+        for (let j = i; j < Math.min(i + size, lines.length); j++)
+          out.push({ ordinal: j + 1, candidates: [] });
+      }
+      jobs.set(id, out);
+    }),
+  );
+  t.after(async () => {
+    for (const x of [backend, p, e]) await x.close();
+  });
+  let batch = [];
+  const job = async () => {
+    const from = events.length,
+      first = e.state.requests.length;
+    const result = await m.link({
+      base: backend.url + '/deces/api/v1',
+      token: 'token',
+      rows,
+      expected: rows,
+      score: (x) => x,
+      sleep: () => new Promise((r) => setTimeout(r, 5)),
+      wire: () => {
+        const of = (kind) =>
+          events.slice(from).filter((x) => x.kind === kind);
+        batch = of('end').map((end, i) => ({
+          batch: i,
+          items: end.results.length,
+          failed: end.results.filter((r) => r.failed || r.status !== 200)
+            .length,
+          attempt: 1,
+          start: of('start').find((s) => s.sequence === end.sequence).time,
+          end: end.time,
+        }));
+        return batch;
+      },
+    });
+    assert.equal(result.valid, 1100);
+    const wire = e.state.requests.slice(first);
+    assert.equal(wire.length, 22);
+    return digest(wire);
+  };
+  const snapshot = () =>
+    cacheSnapshot(e.url, e.index, e.kind, {
+      profile: 'reframe',
+      lazyProved: true,
+    });
+  return { e, job, snapshot, stats: () => ({ uploads, peak, batch }) };
+}
+for (const kind of ['es', 'surch']) {
+  test('repeated CSV job keeps chunk bytes and zero hits on ' + kind, async (t) => {
+    const s = await csvStack(t, { kind });
+    const x = await repeatUncached(kind, s.snapshot, s.job);
+    assert.equal(x.valid, true);
+    assert.equal(x.request_cache_hit_delta, 0);
+    assert.equal(s.stats().uploads, 2);
+    assert.equal(s.stats().peak, 1);
+    assert.equal(s.stats().batch.length, 22);
+    for (const r of s.e.state.requests) {
+      assert.equal(r.url, '/_msearch');
+      headers(r.body, s.e.index);
+    }
+  });
+  test('repeated CSV job served from a cache is refused on ' + kind, async (t) => {
+    const s = await csvStack(t, { kind, cacheMsearch: true });
+    const x = await repeatUncached(kind, s.snapshot, s.job);
+    assert.equal(x.request_cache_hit_delta, 1100);
+    assert.equal(x.valid, false);
+  });
+}
+test('cache opt-in in an item header is refused', async (t) => {
+  const s = await csvStack(t, {}, { request_cache: true });
+  const x = await repeatUncached('es', s.snapshot, s.job);
+  assert.equal(x.valid, false);
+  assert.throws(() => headers(s.e.state.requests[0].body, s.e.index));
+});
