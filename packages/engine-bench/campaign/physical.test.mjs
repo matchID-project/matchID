@@ -61,3 +61,107 @@ for (const x of [
   test('reject ' + Object.keys(x), () =>
     assert.throws(() => m.physical({ ...p, ...x })),
   );
+const edit = (target, i, change) => ({
+  ...target,
+  samples: target.samples.map((s, n) => (n === i ? { ...s, ...change(s) } : s)),
+});
+const members = ['engine', 'backend', 'redis', 'proxy', 'smtp'];
+const serving = {
+  ...p,
+  serving: true,
+  quotas: Object.fromEntries(members.map((k) => [k, 'max'])),
+  samples: p.samples.map(({ producer, ...s }) => ({
+    ...s,
+    ...Object.fromEntries(members.slice(1).map((k) => [k, { ...c, id: k }])),
+  })),
+};
+for (const [name, target, groups] of [
+  ['build', p, ['engine', 'producer']],
+  ['serving', serving, members],
+]) {
+  test(name + ' covers each cgroup', () => {
+    assert.deepEqual(Object.keys(m.physical(target)), groups);
+    for (const k of groups) {
+      assert.throws(() => m.physical(edit(target, 1, () => ({ [k]: undefined }))));
+      for (const change of [
+        { saturated: true },
+        { saturated: undefined },
+        { restarts: 1 },
+        { restarts: undefined },
+        { oom: 1 },
+        { quota: '1' },
+        { id: 'restarted' },
+        { cpuUs: -1 },
+        { rss: undefined },
+        { psi: null },
+      ])
+        assert.throws(
+          () =>
+            m.physical(
+              edit(target, 1, (s) => ({ [k]: { ...s[k], ...change } })),
+            ),
+          name + ' ' + k + ' ' + Object.keys(change),
+        );
+    }
+  });
+}
+test('cache hits differ from a missing cache leg', () => {
+  const zero = { hits: 0 };
+  m.physical({ ...p, cache: [zero, zero] });
+  for (const cache of [
+    undefined,
+    [],
+    [{}],
+    [{ hits: null }],
+    [{ hits: 1 }],
+    [zero, { hits: 1 }],
+  ])
+    assert.throws(() => m.physical({ ...p, cache }));
+});
+test('a new Docker volume on an old Block is refused', () => {
+  const seen = new Set();
+  m.physical(p, seen);
+  assert.deepEqual([...seen], ['a']);
+  assert.throws(() => m.physical({ ...p, volume: 'new' }, seen));
+  m.physical({ ...p, block: 'c', providerBlock: 'c' }, seen);
+  for (const change of [
+    { providerBlock: 'other' },
+    { freshVolume: false },
+    { volume: undefined },
+    { type: 'local' },
+    { root: 'b' },
+  ])
+    assert.throws(() => m.physical({ ...p, ...change }));
+});
+test('a refused pass does not consume its Block', () => {
+  const seen = new Set();
+  assert.throws(() => m.physical({ ...p, cache: [] }, seen));
+  assert.equal(seen.size, 0);
+});
+test('host memory, swap, inventory and engine identity', () => {
+  m.physical(edit(p, 1, () => ({ available: 1073741824 })));
+  for (const change of [
+    { available: 1073741823 },
+    { swap: 1 },
+    { inventory: null },
+    { engines: [] },
+    { engines: ['ES'] },
+    { engines: ['S', 'ES'] },
+  ])
+    assert.throws(() => m.physical(edit(p, 1, () => change)));
+  assert.throws(() => m.physical({ ...p, samples: p.samples.slice(1) }));
+});
+test('steal uses the nearest-rank p95', () => {
+  const steal = (high) => ({
+    ...p,
+    samples: Array.from({ length: 20 }, (_, i) => ({
+      ...p.samples[0],
+      t: 2 * i,
+      steal: i < high ? 11 : 1,
+    })),
+  });
+  m.physical(steal(1));
+  assert.throws(() => m.physical(steal(2)));
+  m.physical(edit(edit(p, 0, () => ({ steal: 10 })), 1, () => ({ steal: 10 })));
+  assert.throws(() => m.physical(edit(p, 1, () => ({ steal: 10.1 }))));
+});
