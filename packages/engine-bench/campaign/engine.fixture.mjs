@@ -53,6 +53,11 @@ export async function engine({
       res.end(JSON.stringify(data));
     };
     const operation = url.pathname.split('/').at(-1);
+    if (req.method === 'HEAD') return res.end();
+    if (operation === 'scroll') {
+      state.requests.push({ url: req.url, body });
+      return send(item());
+    }
     if (operation === '_search' || operation === '_msearch') {
       state.requests.push({ url: req.url, body });
       if (operation === '_search') {
@@ -122,21 +127,11 @@ export async function engine({
       });
     return send({}, 404);
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  return {
-    state,
-    index,
-    kind,
-    url: 'http://127.0.0.1:' + server.address().port,
-    close: () =>
-      new Promise((done) => {
-        server.close(done);
-        server.closeAllConnections();
-      }),
-  };
+  return { state, index, kind, ...(await serve(server)) };
 }
 export async function serve(server) {
+  // A long synchronous fixture step must not expire an idle connection.
+  server.keepAliveTimeout = 0;
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   return {

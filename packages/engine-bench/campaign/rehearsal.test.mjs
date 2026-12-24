@@ -457,3 +457,150 @@ test('stack caps and isolation', () => {
   ])
     assert.throws(() => stack({ ...s, ...patch }));
 });
+
+import { spawn } from 'node:child_process';
+import { text } from 'node:stream/consumers';
+import { compiler } from './backend-contract.mjs';
+import * as proof from './launch-proof.mjs';
+import { adapter, faults } from './data-path.mjs';
+const s3 = await proof.store();
+test.after(async () => {
+  await s3.close();
+  assert.equal(existsSync(s3.root), false);
+  await assert.rejects(fetch(s3.base));
+});
+for (const slot of proof.roles)
+  test('launch bytes boot ' + slot + ' from the store', async () => {
+    const x = await proof.launch(s3, slot);
+    assert.equal(x.status, 0);
+    assert.ok(x.files >= 8);
+  });
+for (const name of Object.keys(proof.negatives))
+  test('launch refuses ' + name, () => proof.refuse(s3, name));
+test('a negative that boots is reported as accepted', async () => {
+  proof.negatives.none = ['serve', {}, /./];
+  try {
+    await assert.rejects(proof.refuse(s3, 'none'), /accepted none/);
+  } finally {
+    delete proof.negatives.none;
+  }
+});
+test('the boot closure holds every relative dependency', () => {
+  const files = proof.closure('campaign/boot-check.mjs');
+  for (const name of [
+    'campaign/reframe.mjs',
+    'campaign/criteres.json',
+    'campaign/u100-plan.mjs',
+    'profil.mjs',
+  ])
+    assert.ok(files.has(name));
+});
+for (const [name, form, status] of [
+  [undefined],
+  ['request field changed on one engine', 'F10', 'WRONG'],
+  ['missing totals option', 'F8', 'WRONG'],
+  ['hidden 429', 'F7', 'UNSUPPORTED'],
+  ['hidden failed shard', 'F7', 'UNSUPPORTED'],
+  ['cached CSV items'],
+])
+  test('data path ' + (name ?? 'without fault'), async (t) => {
+    const wired = await adapter(faults[name]);
+    t.after(() => wired.close());
+    const r = await run(wired, { release: digest(1) });
+    assert.equal(r.decision, name ? 'NO-GO' : 'GO');
+    const failed = r.rows.filter((x) => x.status !== 'SUPPORTED');
+    if (!name) {
+      assert.equal(r.rows.length, 88);
+      assert.equal(failed.length, 0);
+      assert.ok(r.cache.every((x) => x.request === 0));
+      assert.ok(wired.requests() > 350);
+    } else if (form) {
+      assert.ok(failed.some((x) => x.form === form && x.status === status));
+      if (name.includes('one engine'))
+        assert.ok(failed.every((x) => x.engine === 'surch' && x.form === form));
+    } else {
+      // Phase 0 stopped at the first cached route, before any other size.
+      assert.equal(failed.length, 0);
+      assert.deepEqual(
+        r.cache.map((x) => x.route),
+        ['F6', 'F16', 'F17'],
+      );
+    }
+  });
+const script = async (name, args, env = {}) => {
+  const child = spawn(
+    '/bin/bash',
+    [fileURLToPath(new URL(name, import.meta.url)), ...args],
+    {
+      cwd: '/',
+      env: {
+        BENCH_PROFILE: 'reframe',
+        PATH: '',
+        REFRAME_NODE: process.execPath,
+        REFRAME_TYPESCRIPT: compiler,
+        ...env,
+      },
+      timeout: 60000,
+    },
+  );
+  const [stdout, stderr, [status]] = await Promise.all([
+    text(child.stdout),
+    text(child.stderr),
+    once(child, 'close'),
+  ]);
+  return {
+    status,
+    stderr,
+    rows: stdout.split('\n').filter(Boolean).map((l) => JSON.parse(l)),
+  };
+};
+test('empty PATH runs the three rehearsal scripts to a verified end', async () => {
+  const [full, slot, data] = await Promise.all([
+    script('bootstrap.rehearsal.sh', ['--fixtures']),
+    script('bootstrap-slot.rehearsal.sh', ['--fixtures', '--slot=driver']),
+    script('dataprep-surch.rehearsal.sh', ['--fixtures']),
+  ]);
+  assert.equal(full.status, 0, full.stderr);
+  assert.deepEqual(
+    full.rows.filter((x) => x.proof === 'launch').map((x) => x.slot),
+    proof.roles,
+  );
+  assert.deepEqual(
+    full.rows.filter((x) => x.proof === 'refusal').map((x) => x.name),
+    Object.keys(proof.negatives),
+  );
+  assert.equal(slot.status, 0, slot.stderr);
+  assert.deepEqual(slot.rows.map((x) => x.slot), ['driver']);
+  assert.equal(data.status, 0, data.stderr);
+  assert.deepEqual(
+    data.rows.filter((x) => x.proof === 'data-path').map((x) => x.seconds),
+    [3600, 4620],
+  );
+  assert.equal(
+    data.rows.filter((x) => x.proof === 'refusal').length,
+    Object.keys(faults).length,
+  );
+  for (const x of [...full.rows, ...slot.rows, ...data.rows]) {
+    assert.equal(x.fixture, true);
+    assert.equal(x.ordering, false);
+  }
+});
+test('rehearsal scripts explain a refusal and exit 2', async () => {
+  const cases = [
+    ['bootstrap.rehearsal.sh', []],
+    ['bootstrap.rehearsal.sh', ['--fixtures', '--live']],
+    ['bootstrap-slot.rehearsal.sh', ['--fixtures', '--slot=other']],
+    ['dataprep-surch.rehearsal.sh', []],
+    ['dataprep-surch.rehearsal.sh', ['--fixtures', '--slot=driver']],
+    [
+      'dataprep-surch.rehearsal.sh',
+      ['--fixtures'],
+      { REFRAME_TYPESCRIPT: '/missing/typescript.js' },
+    ],
+  ];
+  for (const x of await Promise.all(cases.map((c) => script(...c)))) {
+    assert.equal(x.status, 2);
+    assert.equal(x.rows.length, 0);
+    assert.match(x.stderr, /^Rehearsal failed: /);
+  }
+});

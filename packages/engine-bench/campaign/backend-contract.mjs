@@ -6,15 +6,21 @@ import { join, dirname } from 'node:path';
 const require = createRequire(
   new URL('../../deces-backend/package.json', import.meta.url),
 );
+// REFRAME_TYPESCRIPT pins the compiler by absolute path, as REFRAME_NODE does
+// for the interpreter, so that an empty PATH does not disable the contract.
+export let compiler;
 function typescript() {
+  if (process.env.REFRAME_TYPESCRIPT)
+    return require((compiler = process.env.REFRAME_TYPESCRIPT));
   try {
-    return require('typescript');
+    return require((compiler = require.resolve('typescript')));
   } catch {
     const path = process.env.PATH?.split(':')
       .map((dir) => join(dir, 'tsc'))
       .find((p) => existsSync(p));
     if (!path) throw Error('TypeScript compiler required');
-    return require(join(dirname(realpathSync(path)), '../lib/typescript.js'));
+    compiler = join(dirname(realpathSync(path)), '../lib/typescript.js');
+    return require(compiler);
   }
 }
 const ts = typescript();

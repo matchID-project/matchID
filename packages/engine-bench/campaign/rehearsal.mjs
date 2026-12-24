@@ -163,7 +163,7 @@ export async function simulate(branch, options = {}) {
     mapping: root,
     plan: digest(work),
   };
-  const receipt = await run(io, pins);
+  const receipt = await run(options.io ?? io, pins);
   const release = { pins, exclusions: [], receipt: receipt.id, ...ref };
   verify(receipt, release);
   const slots = {},
