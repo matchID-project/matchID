@@ -18,3 +18,141 @@ for (const files of [
   [base, { ...file, path: '../bad' }],
 ])
   test('reject bad inventory', () => assert.throws(() => build(files)));
+import {
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+// One complete release. Each negative changes one input.
+function release() {
+  const images = Object.fromEntries(
+      ['producer', 'es'].map((k) => [
+        k,
+        { config: sha(k + ' config'), platform: sha(k + ' platform') },
+      ]),
+    ),
+    slots = {
+      driver: { roots: ['driver.seed'], userData: 'driver' },
+      serve: { roots: ['es'], userData: 'serve' },
+      'S-A': { roots: ['producer'], userData: 'S-A' },
+    };
+  return {
+    tree: {
+      files: [base, file],
+      images: Object.entries(images).map(([path, pin]) => ({
+        path,
+        sha256: h,
+        bytes: 1,
+        requires: ['base'],
+        ...pin,
+      })),
+      slots,
+    },
+    pins: {
+      seed: h,
+      images: structuredClone(images),
+      slots: Object.fromEntries(
+        Object.entries(slots).map(([k, v]) => [
+          k,
+          { roots: [...v.roots], userData: sha(v.userData) },
+        ]),
+      ),
+    },
+  };
+}
+const paths = (role) => role.files.map((f) => f.path);
+test('seed and images reach only their roles', () => {
+  const { tree, pins } = release(),
+    roles = m.assemble(tree, pins);
+  assert.deepEqual(paths(roles.driver), ['base', 'driver.seed']);
+  assert.deepEqual(paths(roles.serve), ['base', 'es']);
+  assert.deepEqual(paths(roles['S-A']), ['base', 'producer']);
+  assert.equal(
+    roles['S-A'].files[1].config,
+    pins.images.producer.config,
+  );
+  assert.equal(roles.driver.userData, sha('driver'));
+});
+const setRoots = (slot, roots) => (r) => {
+  r.tree.slots[slot].roots = roots;
+  r.pins.slots[slot].roots = roots;
+};
+const image = (key, value) => (r) => (r.tree.images[0][key] = value);
+for (const [name, change] of Object.entries({
+  'seed in a builder closure': setRoots('S-A', ['producer', 'driver.seed']),
+  'seed reached transitively by serving': (r) =>
+    r.tree.images[1].requires.push('driver.seed'),
+  'driver without its seed': setRoots('driver', ['base']),
+  'unpinned seed digest': (r) => (r.pins.seed = sha('other')),
+  'oversized seed': (r) =>
+    (r.tree.files[1] = { ...file, bytes: 16777217 }),
+  'altered user-data': (r) => (r.tree.slots.serve.userData += '\n'),
+  'unpinned roots': (r) => r.tree.slots.serve.roots.push('base'),
+  'missing slot': (r) => delete r.tree.slots.serve,
+  'extra slot': (r) => (r.tree.slots['S-B'] = r.tree.slots['S-A']),
+  'wrong image config': image('config', sha('other')),
+  'wrong image platform': image('platform', sha('other')),
+  'image without config': image('config', undefined),
+  'image without platform': (r) => {
+    delete r.tree.images[0].platform;
+    delete r.pins.images.producer.platform;
+  },
+  'unpinned image': (r) => delete r.pins.images.producer,
+  'builder without producer': setRoots('S-A', ['es']),
+  'conflicting image duplicate': (r) =>
+    r.tree.images.push({ ...r.tree.images[0], bytes: 2 }),
+}))
+  test('refuse ' + name, () => {
+    const r = release();
+    m.assemble(r.tree, r.pins);
+    change(r);
+    assert.throws(() => m.assemble(r.tree, r.pins));
+  });
+test('oversized seed is refused at the byte boundary', () => {
+  const r = release();
+  r.tree.files[1] = { ...file, bytes: 16777216 };
+  m.assemble(r.tree, r.pins);
+});
+test('validate rehashes every member of the role', (t) => {
+  const root = mkdtempSync(
+    fileURLToPath(new URL('./.rehearsal-', import.meta.url)),
+  );
+  t.after(() => rmSync(root, { recursive: true }));
+  mkdirSync(join(root, 'sub'));
+  const reset = () => {
+    rmSync(join(root, 'sub/a'), { force: true, recursive: true });
+    writeFileSync(join(root, 'sub/a'), 'data');
+  };
+  const role = {
+    files: [{ path: 'sub/a', bytes: 4, sha256: sha('data') }],
+  };
+  reset();
+  m.validate(root, role);
+  for (const change of [
+    () => {},
+    () => writeFileSync(join(root, 'sub/a'), 'atad'),
+    () => writeFileSync(join(root, 'sub/a'), 'data+'),
+    () => mkdirSync(join(root, 'sub/a')),
+    () => {
+      writeFileSync(join(root, 'real'), 'data');
+      symlinkSync(join(root, 'real'), join(root, 'sub/a'));
+    },
+  ]) {
+    rmSync(join(root, 'sub/a'), { force: true, recursive: true });
+    change();
+    assert.throws(() => m.validate(root, role));
+    reset();
+  }
+  assert.throws(() =>
+    m.validate(root, { files: [{ ...role.files[0], bytes: 5 }] }),
+  );
+  rmSync(join(root, 'real'));
+  symlinkSync(join(root, 'sub'), join(root, 'link'));
+  assert.throws(() =>
+    m.validate(root, { files: [{ ...role.files[0], path: 'link/a' }] }),
+  );
+});
