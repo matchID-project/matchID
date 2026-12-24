@@ -932,3 +932,8 @@ function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+
+export async function reframePhase(manifest, blocks) {
+  const { physical } = await import('./physical.mjs');
+  return physical(manifest, blocks);
+}
