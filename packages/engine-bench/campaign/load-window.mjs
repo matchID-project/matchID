@@ -1,4 +1,4 @@
-import { check, P } from './reframe.mjs';
+import { check, digest, P } from './reframe.mjs';
 import { verify } from './phase-gate.mjs';
 import { batches } from './link-client.mjs';
 export function overlap(search, bulk) {
@@ -90,10 +90,17 @@ export async function barrier(io) {
   check(await io.fresh());
 }
 export async function block(io, plan, receipt, release) {
-  const forms = verify(receipt, release, [
-    ...plan.calls.map((x) => x.form).filter((f) => f !== 'version'),
-    'csv',
-  ]);
+  check(digest(plan) === release.pins.plan);
+  const forms = verify(receipt, release, ['csv']);
+  const blocked = new Set(
+    plan.calls
+      .filter((c) => c.chain !== undefined && !forms.includes(c.form))
+      .map((c) => c.chain),
+  );
+  const calls = plan.calls.filter(
+    (c) =>
+      (c.form === 'version' || forms.includes(c.form)) && !blocked.has(c.chain),
+  );
   const base = io.now(),
     out = {};
   let offset = 0;
@@ -113,7 +120,7 @@ export async function block(io, plan, receipt, release) {
           }
       } else {
         const [rows, job] = await Promise.all([
-          phase === 'B' ? null : interactive(io, plan.calls, origin),
+          phase === 'B' ? null : interactive(io, calls, origin),
           phase === 'U' ? null : io.upload(plan.csv, origin),
         ]);
         if (job) {

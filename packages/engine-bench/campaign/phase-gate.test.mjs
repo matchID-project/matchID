@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import * as m from './phase-gate.mjs';
 import { digest } from './reframe.mjs';
 import { run } from './phase-0.mjs';
-import { io } from './phase-0.test.mjs';
+import { io } from './phase-adapter.fixture.mjs';
 const pins = Object.fromEntries(
     ['release', 'backend', 'mapping', 'ES', 'surch', 'plan'].map((k) => [
       k,

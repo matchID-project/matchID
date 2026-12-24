@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-if [[ ${BENCH_PROFILE:-} == reframe ]]; then exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/handoff.mjs" pack "$@"; fi
 # pack.sh — emballage, empreinte, scan de secrets et poussée des résultats
 # d'une VM de campagne.
 # Référence : tmp/studies/es-to-rust/global-campaign-v1.md §3 (B4, B5), §4
@@ -27,6 +26,7 @@ if [[ ${BENCH_PROFILE:-} == reframe ]]; then exec /usr/bin/env node "$(dirname -
 #
 # Aucun `.env` n'est lu : les noms S3 viennent de /etc/bench/s3.env (mode 600)
 # ou de l'environnement, et ne sont jamais affichés.
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/handoff.mjs" pack "$@"; fi
 set -uo pipefail
 
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)

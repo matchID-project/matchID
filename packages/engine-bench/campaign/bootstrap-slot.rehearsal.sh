@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+  exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/rehearsal.mjs" "$@"
+fi
 # bootstrap-slot.rehearsal.sh — démarrage d'un slot de la flotte M, joué par
 # bootstrap.rehearsal.sh --slot=<slot> (qui fournit les binaires factices), dans
 # un conteneur sans réseau (--network none), ni /run ni socket docker montés.

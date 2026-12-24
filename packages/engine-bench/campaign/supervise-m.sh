@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-if [[ ${BENCH_PROFILE:-} == reframe ]]; then
-  if [[ ${1:-} == --schedule ]]; then exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/wave.mjs"; fi
-  exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/phase-gate.mjs" "$@"
-fi
 # supervise-m.sh — workstation conductor for the Run M parallel multi-VM fleet.
 # Contract: REDESIGN.md section 4 & 5, AMEND2.md (3 PRO2-L builders + 5 BASIC3-X4C-16G serving VMs).
 #
@@ -14,6 +10,10 @@ fi
 #
 # Privacy: the replay key is read strictly from --key-file (mode 600), streamed over SSH stdin,
 # never echoed to stdout/stderr/logs, and never passed in argv.
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+  if [[ ${1:-} == --schedule ]]; then exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/wave.mjs"; fi
+  exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/phase-gate.mjs" "$@"
+fi
 set -Eeuo pipefail
 export LC_ALL=C
 

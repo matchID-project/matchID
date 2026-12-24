@@ -1,21 +1,13 @@
+import { reference } from './rehearsal.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as m from './wave.mjs';
 import { P, digest } from './reframe.mjs';
 const h = digest(1),
   ref = { run: 'E21', root: h, wall: 690.758, status: 'PASS' },
-  snap = {
-    run: 'E21',
-    root: h,
-    generation: h,
-    inventory: h,
-    count: P.docs,
-    shards: 1,
-    immutable: true,
-  },
   sign = (x) => ({ ...x, id: digest(x) });
 test('PASS', () => {
-  let p = m.schedule(sign(ref), snap);
+  let p = m.schedule(reference('PASS').audit, reference('PASS').snapshot);
   assert.equal(p.expiry, 3600);
   assert.deepEqual(
     p.builders.map((x) => x.slot),

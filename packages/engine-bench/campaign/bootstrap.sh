@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-if [[ ${BENCH_PROFILE:-} == reframe ]]; then
-  exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/boot-check.mjs" "$@"
-fi
 # bootstrap.sh — charge utile cloud-init d'une VM de campagne (campaign v1).
 # Référence : tmp/studies/es-to-rust/global-campaign-v1.md §3 (B1) et §4, et
 # revue globale R3, R4, R6, R8, R10, R11.
@@ -64,6 +61,9 @@ fi
 # fonctions (`run_one` → `step_*`), et sans `-E` le trap ERR ne se déclenche
 # PAS pour une commande ratée dans une fonction (revue W1-02). Sans lui, une
 # étape ratée sortait sans `stop.sh`, sans PARTIAL, sans BOOT.json.
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+  exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/boot-check.mjs" "$@"
+fi
 set -Eeuo pipefail
 
 # cloud-init ne pose pas HOME (`cloud-final.service` n'a pas de `User=`, et

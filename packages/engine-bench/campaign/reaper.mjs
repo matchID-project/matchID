@@ -29,6 +29,7 @@ export async function arm(service, scope) {
 export class Reaper {
   constructor(provider, receipt, scope) {
     validateArm(receipt, scope);
+    this.receipt = receipt;
     this.provider = provider;
     this.scope = scope;
     this.ids = new Map();

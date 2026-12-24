@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-if [[ ${BENCH_PROFILE:-} == reframe && ${1:-} == --restore-body ]]; then
-  exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/native-restore.mjs" "$@"
-fi
-if [[ ${BENCH_PROFILE:-} == reframe ]]; then exit 2; fi
 # run-b.sh — runner de la VM B (campaign v1, plan §4, phase par phase).
 #
 # La VM B mesure l'acceptation à l'échelle et le profil d'ingestion de
@@ -51,6 +47,10 @@ if [[ ${BENCH_PROFILE:-} == reframe ]]; then exit 2; fi
 # pas dans les fonctions (tout le déroulé y vit), et `die` sortait sans
 # emballer. Une seule sortie désormais : le trap EXIT passe par
 # `finalize PARTIAL` si rien n'a été finalisé (die, commande ratée, signal).
+if [[ ${BENCH_PROFILE:-} == reframe && ${1:-} == --restore-body ]]; then
+  exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/native-restore.mjs" "$@"
+fi
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then exit 2; fi
 set -Eeuo pipefail
 export LC_ALL=C
 # W1-05 : cloud-init ne pose pas HOME ; `set -u` le rend fatal à la première lecture.

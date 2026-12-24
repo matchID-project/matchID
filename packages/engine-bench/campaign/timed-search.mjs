@@ -71,14 +71,14 @@ export function cacheEvidence(engine, before, after) {
     after[key] >= before[key] ? after[key] - before[key] : null;
   const query_cache_hit_delta = delta('query_cache_hits');
   const request_cache_hit_delta = delta('request_cache_hits');
-  const valid = engine === 'es'
+  const valid = before?.request_cache_enabled !== true && after?.request_cache_enabled !== true && (engine === 'es'
     ? before?.query_cache_enabled === false && query_cache_hit_delta === 0 && request_cache_hit_delta === 0
-    : request_cache_hit_delta === 0;
+    : request_cache_hit_delta === 0);
   return { valid, before, after, query_cache_hit_delta, request_cache_hit_delta,
     request_cache_policy: 'request_cache=false in search URL and in each msearch item header' };
 }
 
 export function cacheReady(engine, before) {
-  return before.request_cache_hits !== null &&
+  return before.request_cache_enabled !== true && before.request_cache_hits !== null &&
     (engine !== 'es' || (before.query_cache_enabled === false && before.query_cache_hits !== null));
 }

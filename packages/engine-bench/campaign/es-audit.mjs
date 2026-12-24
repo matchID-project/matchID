@@ -133,10 +133,35 @@ export function audit(trace, pins) {
   };
   return { ...receipt, id: digest(receipt) };
 }
+export function verifiedReference(ref) {
+  if (!ref) return false;
+  const { id, ...body } = ref;
+  return (
+    id === digest(body) &&
+    ref.run === 'E21' &&
+    ref.status === 'PASS' &&
+    ref.wall === 690.758 &&
+    hash(ref.root) &&
+    hash(ref.handoff) &&
+    [
+      'archive',
+      'manifest',
+      'settings',
+      'logs',
+      'counts',
+      'inventory',
+      'identity',
+      'clock',
+      'recipe',
+      'count',
+      'isolation',
+    ].every((k) => ref.checks?.[k] === true)
+  );
+}
 export function generation(g, ref) {
   return !!(
     g &&
-    ref.status === 'PASS' &&
+    verifiedReference(ref) &&
     g.run === ref.run &&
     g.root === ref.root &&
     hash(g.generation) &&
@@ -165,8 +190,28 @@ if (
     if (e.code !== 'ENOENT') throw e;
   }
   const pins = read(pinFile);
-  if (t)
-    for (const [name, path] of Object.entries(pins.paths ?? {}))
-      check(sha(readFileSync(path)) === pins.artifacts[name]);
+  if (t) {
+    const observed = {};
+    for (const name of [
+      'archive',
+      'manifest',
+      'settings',
+      'logs',
+      'counts',
+      'inventory',
+    ]) {
+      try {
+        if (pins.paths?.[name])
+          observed[name] = sha(readFileSync(pins.paths[name]));
+      } catch (e) {
+        if (!['ENOENT', 'EACCES'].includes(e.code)) throw e;
+      }
+    }
+    if (
+      Object.keys(observed).some((k) => t.artifacts?.[k] !== observed[k]) ||
+      Object.keys(observed).length !== 6
+    )
+      t = undefined;
+  }
   writeFileSync(out, JSON.stringify(audit(t, pins)), { flag: 'wx' });
 }

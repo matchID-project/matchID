@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-if [[ ${BENCH_PROFILE:-} == reframe ]]; then
-  if [[ ${1:-} == --schedule ]]; then exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/wave.mjs"; fi
-  if [[ ${1:-} == --inventory ]]; then shift; exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/release-tree.mjs" "$@"; fi
-  exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/phase-gate.mjs" "$@"
-fi
 # bundle.sh — construit le bundle de campagne v1 (images, scripts, outillage,
 # corpus) et son manifeste d'empreintes.
 # Référence : tmp/studies/es-to-rust/global-campaign-v1.md §3 (B2), §1 et §4.
@@ -85,6 +80,11 @@ fi
 #   bundle/inputs/toolchain/      node 22, tsx empaqueté, s5cmd + wrappers
 # Le corpus (2,09 Go) n'est pas copié dans le bundle : il est poussé tel quel
 # depuis son emplacement d'origine, et vérifié par son empreinte.
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+  if [[ ${1:-} == --schedule ]]; then exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/wave.mjs"; fi
+  if [[ ${1:-} == --inventory ]]; then shift; exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/release-tree.mjs" "$@"; fi
+  exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/phase-gate.mjs" "$@"
+fi
 set -euo pipefail
 
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)

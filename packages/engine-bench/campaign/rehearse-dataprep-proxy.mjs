@@ -325,8 +325,8 @@ const ctrlServer = http.createServer(async (req, res) => {
   res.end('{"error":"not_found"}\n');
 });
 
-proxyServer.listen(LISTEN_PORT, '0.0.0.0', () => {
-  ctrlServer.listen(CTRL_PORT, '0.0.0.0', () => {
+proxyServer.listen(LISTEN_PORT, process.env.BENCH_PROFILE === 'reframe' ? '127.0.0.1' : '0.0.0.0', () => {
+  ctrlServer.listen(CTRL_PORT, process.env.BENCH_PROFILE === 'reframe' ? '127.0.0.1' : '0.0.0.0', () => {
     process.stdout.write(`${JSON.stringify({ event: 'proxy_ready', listen_port: LISTEN_PORT, ctrl_port: CTRL_PORT, target: `${TARGET_HOST}:${TARGET_PORT}`, dup_capture_count: DUP_CAPTURE_COUNT, dup_target_docs: DUP_TARGET_DOCS })}\n`);
   });
 });

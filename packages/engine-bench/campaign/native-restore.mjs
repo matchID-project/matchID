@@ -1,4 +1,4 @@
-import { check, hash, P, sha } from './reframe.mjs';
+import { check, hash, P } from './reframe.mjs';
 import { readback, settings } from './serving.mjs';
 import { settled } from './monthly.mjs';
 import { sortProof } from './phase-0.mjs';
@@ -25,7 +25,9 @@ export function snapshot(g, pin) {
       !(g.engine === 'ES' && g.slot === 'S-A'),
   );
   check(
-    g.prefix === pin.prefix &&
+    g.prefix &&
+      g.codec &&
+      g.prefix === pin.prefix &&
       g.codec === pin.codec &&
       g.success === true &&
       g.shards === 1 &&
@@ -46,7 +48,10 @@ export async function restore(io, pin, previous) {
   check(disk.block && disk.volume);
   if (previous)
     check(
-      es && equal(previous.disk, disk) && previous.generation === g.generation,
+      es &&
+        previous.disk.block === disk.block &&
+        previous.disk.volume === disk.volume &&
+        previous.generation === g.generation,
     );
   else check(disk.blank === true && disk.fresh === true && (await io.drop()));
   if (previous) await io.reopen(previous);

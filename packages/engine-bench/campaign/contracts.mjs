@@ -13,6 +13,8 @@ export const fields = {
   firstName: 'PRENOM.raw',
   birthCity: 'COMMUNE_NAISSANCE.raw',
 };
+export const displayDate = (date) =>
+  date.replace(/^(\d{4})(\d{2})(\d{2})$/, '$3/$2/$1');
 export function api(form, i = 0, person = {}) {
   check(P.forms.includes(form));
   const {
@@ -28,18 +30,18 @@ export function api(form, i = 0, person = {}) {
   const name = { lastName, fuzzy: !!(i % 2) },
     agg = Object.keys(fields)[i % 6];
   return [
-    { birthDate },
+    { birthDate: displayDate(birthDate) },
     { birthDate: birthDate.slice(0, 4) },
-    { birthDate: '19800101-19891231' },
-    { deathDate },
+    { birthDate: birthDate.slice(0, 3) + '0-' + birthDate.slice(0, 3) + '9' },
+    { deathDate: displayDate(deathDate) },
     { deathDate: deathDate.slice(0, 4) },
     { aggs: [i % 2 ? 'deathDate' : 'birthDate'] },
     { ...name, sort: [{ birthDate: i % 2 ? 'desc' : 'asc' }] },
     name,
     { firstName, fuzzy: name.fuzzy },
     { ...name, firstName },
-    { q: [firstName, lastName, birthDate].join(' ') },
-    { ...name, birthDate },
+    { q: [firstName, lastName, displayDate(birthDate)].join(' ') },
+    { ...name, birthDate: displayDate(birthDate) },
     { ...name, birthCity },
     { ...name, birthDepartment },
     { ...name, sex },

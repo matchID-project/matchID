@@ -1,3 +1,6 @@
+import { verifiedReference } from './es-audit.mjs';
+import { readFileSync } from 'node:fs';
+import { plan as generate } from './u100-plan.mjs';
 import { P, check, digest, hash } from './reframe.mjs';
 import { verify } from './phase-gate.mjs';
 import { producer } from './monthly.mjs';
@@ -16,12 +19,16 @@ export function indexing(audit, builds, reference) {
   )
     return open;
   let e;
-  if (audit.status === 'PASS' && audit.wall === 690.758) e = audit;
+  if (verifiedReference(audit)) e = audit;
   else if (
     audit.status === 'FAIL' &&
     audit.failure?.reconciled &&
+    hash(audit.failure.proof) &&
+    audit.failure.run === 'E21' &&
+    ['corrupt', 'lost', 'incompatible'].includes(audit.failure.reason) &&
     reference?.slot === 'E-new' &&
     reference.audit === id &&
+    !reference.plan.subset &&
     reference.plan.root === audit.root
   )
     e = producer(reference.run, reference.plan);
@@ -163,11 +170,33 @@ export function decision(d) {
     result.excluded = d.receipt.exclusions;
     result.index = indexing(d.release.audit, d.builds, d.reference);
     result.scale = scaling(d.points);
+    const schedule = generate(d.seed, d.release.audit.root);
+    check(digest(schedule) === d.release.pins.plan);
     const gates = [result.index.P4, result.scale];
+    if (!forms.includes('csv')) return result;
     for (const phase of ['U', 'B', 'M', 'panel']) {
       const { e, s, plan } = d[phase];
+      if (phase === 'U' || phase === 'M')
+        check(digest(plan) === digest(schedule.calls));
+      if (phase === 'B')
+        check(
+          plan.length === 1100 &&
+            plan.every((r, i) => r.form === 'csv' && r.ordinal === i + 1),
+        );
+      if (phase === 'panel')
+        check(
+          plan.length === 144 &&
+            P.forms.every((f) => plan.filter((r) => r.form === f).length === 8),
+        );
+      const blocked = new Set(
+        plan
+          .filter((c) => c.chain !== undefined && !forms.includes(c.form))
+          .map((c) => c.chain),
+      );
       const rows = plan.filter(
-        (r) => r.form === 'version' || forms.includes(r.form),
+        (r) =>
+          (r.form === 'version' || forms.includes(r.form)) &&
+          !blocked.has(r.chain),
       );
       const out = (result[phase] = {
         planned: rows.length,
@@ -185,10 +214,28 @@ export function decision(d) {
           return result;
         }
       }
+      if (phase === 'panel' || phase === 'U' || phase === 'M') {
+        for (const side of [e, s]) {
+          const actual = new Map(side.rows.map((x) => [x.ordinal, x.form]));
+          check(
+            actual.size === rows.length &&
+              side.rows.length === rows.length &&
+              rows.every((x) => actual.get(x.ordinal) === x.form),
+          );
+          const walks = side.sortCases;
+          check(Number.isSafeInteger(walks) && walks >= 0);
+          if (side === s && walks) check(side.walkDelta > 0);
+        }
+      }
       if (phase === 'M') check(e.overlap > 0 && s.overlap > 0);
       for (const form of new Set(rows.map((x) => x.form))) {
         const n = rows.filter((r) => r.form === form).length;
-        gates.push(coverage(n, d[phase].parity[form]));
+        const cases = d[phase].parity[form];
+        gates.push(
+          ['F6', 'F16', 'F17'].includes(form) && cases.includes('FAIL')
+            ? 'FAIL'
+            : coverage(n, cases),
+        );
       }
       if (['U', 'M'].includes(phase)) {
         Object.assign(out, latency(rows, e.rows, s.rows));
@@ -203,6 +250,7 @@ export function decision(d) {
             e.wall <= 150000 &&
             s.wall <= 150000,
         );
+        gates.push(coverage(1100, d[phase].parity.csv));
         out.P2 = status(s.wall <= e.wall && d[phase].business === true);
         gates.push(out.P2);
       }
@@ -225,4 +273,20 @@ export function decision(d) {
     result.decision = 'OPEN';
   }
   return result;
+}
+
+export function report(path) {
+  try {
+    const evidence = JSON.parse(readFileSync(path));
+    check(
+      hash(process.env.REFRAME_RELEASE_SHA) &&
+        digest(evidence.release) === process.env.REFRAME_RELEASE_SHA,
+    );
+    const result = decision(evidence);
+    console.log(JSON.stringify(result));
+    return result.decision === 'PASS' ? 0 : result.decision === 'FAIL' ? 1 : 3;
+  } catch {
+    console.error('Unverified evidence');
+    return 2;
+  }
 }

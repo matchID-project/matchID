@@ -19,6 +19,24 @@ export function timeline(p, state) {
 }
 export function profile(p = structuredClone(pinned)) {
   check(equal(p, pinned), 'profile drift');
+  const { warm, U, B, M, panel, barrier, spare } = p.block;
+  check(
+    p.docs === 29357141 &&
+      p.searches === 213 &&
+      p.routes.POST === 165 &&
+      p.routes.GET === 48 &&
+      p.limits.engine.join() === '3.5,10240',
+  );
+  check(
+    p.handoff.join() === '1470,1530' &&
+      p.FAIL.serve.boot + p.FAIL.serve.wait === p.handoff[1],
+  );
+  check(warm + U + B + M + panel + 5 * barrier + spare === 690 && spare >= 0);
+  check(
+    p.PASS.seconds === 3600 &&
+      p.FAIL.seconds === 4620 &&
+      p.PASS.serve.reopen === 120,
+  );
   const [build, serve, driver, disk, ip, storage] = p.rates;
   for (const state of ['PASS', 'FAIL']) {
     const { seconds, cost } = p[state],

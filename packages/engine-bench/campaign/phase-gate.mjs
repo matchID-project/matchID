@@ -23,6 +23,23 @@ export function verify(receipt, release, work = []) {
     r.rows.length === required.length * 2 * classes.length &&
       r.sorts.length === required.length,
   );
+  for (const controls of r.sorts) {
+    check(controls.length === 4);
+    for (const field of ['SEXE', 'DATE_NAISSANCE_NORM'])
+      for (const direction of ['asc', 'desc']) {
+        check(
+          controls.some(
+            (c) =>
+              c.field === field &&
+              c.direction === direction &&
+              typeof c.eligible === 'boolean' &&
+              typeof c.walk === 'boolean' &&
+              (!c.walk || c.eligible) &&
+              (field !== 'SEXE' || c.walk),
+          ),
+        );
+      }
+  }
   for (const size of required)
     for (const engine of ['ES', 'surch'])
       for (const form of classes) {
@@ -32,7 +49,7 @@ export function verify(receipt, release, work = []) {
         check(rows.length === 1);
         const x = rows[0];
         check(
-          x.planned > 0 &&
+          x.planned === (form === 'F16' ? 12 : 4) &&
             x.attempted === x.planned &&
             ['SUPPORTED', 'WRONG', 'UNSUPPORTED'].includes(x.status),
         );

@@ -1199,7 +1199,7 @@ function parseCli(argv) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.env.BENCH_PROFILE === "reframe") {
     const { preflight } = await import("./phase-gate.mjs");
-    preflight();
+    try { preflight(); } catch { process.exit(2); }
     process.exit(process.argv[2] === "--verify" ? 0 : 2);
   }
   try {

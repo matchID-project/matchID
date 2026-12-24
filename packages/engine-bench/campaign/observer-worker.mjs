@@ -1,0 +1,86 @@
+import { parentPort } from 'node:worker_threads';
+import { check } from './reframe.mjs';
+import { decode } from './attempts.mjs';
+
+// Bound retained wire bytes across concurrent responses. Never export a source,
+// error body, path, authorization header, or a raw response.
+const streams = new Map();
+const limit = 16 * 1024 ** 2;
+let retained = 0;
+function project(r) {
+  return {
+    status: r.status,
+    failed: Boolean(r.error || r.timed_out || r._shards?.failed),
+    shards: r._shards?.successful,
+    total: r.hits?.total,
+    hits: r.hits?.hits?.map(({ _index, _id, _score, sort }) => ({
+      _index,
+      _id,
+      _score,
+      sort,
+    })),
+    buckets: Object.entries(r.aggregations ?? {}).map(([name, a]) => ({
+      name,
+      value: a.value,
+      after: a.after_key,
+      keys: a.buckets?.map(({ key, doc_count }) => [key, doc_count]),
+    })),
+  };
+}
+export function receive(event) {
+  const { sequence, kind } = event;
+  if (kind === 'start') {
+    check(streams.size < 128 && !streams.has(sequence));
+    streams.set(sequence, {
+      operation: event.operation,
+      input: [],
+      output: [],
+      bytes: 0,
+    });
+  }
+  const stream = streams.get(sequence);
+  if (kind === 'closed' || kind === 'cancelled') return event;
+  check(stream);
+  if (kind === 'request' || kind === 'response') stream[kind] = event.encoding;
+  if (kind === 'input' || kind === 'output') {
+    const b = Buffer.from(event.data);
+    stream.bytes += b.length;
+    retained += b.length;
+    check(retained <= limit);
+    stream[kind].push(b);
+    return;
+  }
+  if (kind === 'end' || kind === 'error') {
+    streams.delete(sequence);
+    retained -= stream.bytes;
+    if (kind === 'end' && stream.operation !== 'control') {
+      const body = decode(Buffer.concat(stream.input), stream.request);
+      const response = JSON.parse(
+        decode(Buffer.concat(stream.output), stream.response),
+      );
+      // Only the authenticated volatile join sees the canonical engine request.
+      event.request =
+        stream.operation === '_msearch'
+          ? body
+              .trim()
+              .split('\n')
+              .filter(Boolean)
+              .map((line) => JSON.parse(line))
+          : body
+            ? JSON.parse(body)
+            : null;
+      event.results = (response.responses ?? [response]).map(project);
+    }
+  }
+  return event;
+}
+parentPort?.on('message', (event) => {
+  try {
+    parentPort.postMessage({
+      result: receive(event),
+      ack: event.data?.length ?? 0,
+    });
+  } catch {
+    parentPort.postMessage({ fault: true });
+  }
+});

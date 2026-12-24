@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-if [[ ${BENCH_PROFILE:-} == reframe ]]; then exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/handoff.mjs" collect "$@"; fi
 # collect.sh — collecte des résultats d'une VM et émission de l'ordre de
 # destruction. Référence : tmp/studies/es-to-rust/global-campaign-v1.md §3 (B5),
 # §4 (Collection) et §8 (preuves de destruction) ; revue globale R10.
@@ -42,6 +41,7 @@ if [[ ${BENCH_PROFILE:-} == reframe ]]; then exec /usr/bin/env node "$(dirname -
 # Codes de sortie : 0 collecte faite ; 1 échec générique ; 3 aucun marqueur
 # avant l'échéance (l'ordre NONE est alors écrit) ; 4 listage S3 refusé
 # (identifiants, bucket, endpoint) — et dans ce cas AUCUN ordre n'est écrit.
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/handoff.mjs" collect "$@"; fi
 set -uo pipefail
 
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)

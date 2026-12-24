@@ -1,6 +1,6 @@
 import { repartir } from '../profil.mjs';
 import { P, digest, hash, check } from './reframe.mjs';
-import { api } from './contracts.mjs';
+import { api, displayDate } from './contracts.mjs';
 import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
 const limit = 16 * 1024 ** 2;
 export function plan(seed, root) {
@@ -128,7 +128,7 @@ export function materialize(p, bytes, key) {
           ordinal,
           lastName,
           firstName: stratum === 1 ? '' : firstName,
-          birthDate: stratum === 2 ? '' : birthDate,
+          birthDate: stratum === 2 ? '' : displayDate(birthDate),
           fuzzy: stratum === 3,
         };
       }),

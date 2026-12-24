@@ -1,3 +1,4 @@
+import { Worker } from 'node:worker_threads';
 import http from 'node:http';
 import https from 'node:https';
 import { readFileSync } from 'node:fs';
@@ -107,8 +108,7 @@ export async function observe(redis, queue, arm, signal) {
 export function proxy(upstream, emit) {
   let sequence = 0,
     failed = false,
-    inflight = 0,
-    queued = 0;
+    inflight = 0;
   return http.createServer((req, res) => {
     if (req.url === '/__bench_proxy/health') return res.end('{}');
     if (failed || req.url.startsWith('/__bench_proxy')) {
@@ -139,10 +139,15 @@ export function proxy(upstream, emit) {
         failed = true;
       }
     };
-    send('start', { operation: path.split('?')[0].split('/').at(-1) });
+    const endpoint = path.split('?')[0].split('/').at(-1);
+    send('start', {
+      operation: ['_search', '_msearch', 'scroll'].includes(endpoint)
+        ? endpoint
+        : 'control',
+    });
     function tap(stream, kind) {
       stream.on('data', (chunk) => {
-        if (!failed) send(kind, { data: chunk.toString('base64') });
+        if (!failed) send(kind, { data: chunk });
       });
       stream.on('error', () => {
         send('error');
@@ -214,15 +219,35 @@ export function listen(upstream, port) {
       },
     )
     .listen(9443);
-  proxy(new URL(upstream), (event) => {
+  let queued = 0,
+    broken = false;
+  const worker = new Worker(new URL('./observer-worker.mjs', import.meta.url));
+  function stop() {
+    broken = true;
+    stream?.destroy();
+    worker.terminate();
+  }
+  worker.on('error', stop);
+  worker.on('message', ({ result: event, ack, fault }) => {
+    if (fault) return stop();
+    queued -= ack;
+    if (!event) return;
     const line = JSON.stringify(event) + '\n';
     if (
       !stream ||
       stream.destroyed ||
       stream.writableLength + Buffer.byteLength(line) > limit
     )
-      return false;
+      return stop();
     stream.write(line);
+  });
+  proxy(new URL(upstream), (event) => {
+    queued += event.data?.length ?? 0;
+    if (!stream || broken || stream.destroyed || queued > limit) {
+      stop();
+      return false;
+    }
+    worker.postMessage(event);
     return true;
   }).listen(port);
 }

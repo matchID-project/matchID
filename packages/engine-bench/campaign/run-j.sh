@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-if [[ ${BENCH_PROFILE:-} == reframe && ${1:-} == --restore-body ]]; then
-  exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/native-restore.mjs" "$@"
-fi
-if [[ ${BENCH_PROFILE:-} == reframe ]]; then
-  if [[ ${1:-} == --check-monthly ]]; then shift; exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/monthly.mjs" "$@"; fi
-  exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/phase-gate.mjs" "$@"
-fi
 # run-j.sh — Run J CPU re-measure + parity on surch 89f893a (campaign v1):
 # fresh ingest on ES 8.6.1 and surch (SURCH_IDMAP_DISK=1, SURCH_PREFIX_DISK=1,
 # SURCH_PHASE_METRICS absent), then Run H CPU/msearch/throughput legs, then
@@ -13,6 +6,13 @@ fi
 #
 #   ./run-j.sh --dry-run | --check-expected | --local | --no-poweroff | --no-push
 #   ./run-j.sh --phases=ingest,cpu,parity --expect-count=N --corpus=<f> --scale=<l>
+if [[ ${BENCH_PROFILE:-} == reframe && ${1:-} == --restore-body ]]; then
+  exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/native-restore.mjs" "$@"
+fi
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+  if [[ ${1:-} == --check-monthly ]]; then shift; exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/monthly.mjs" "$@"; fi
+  exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/phase-gate.mjs" "$@"
+fi
 set -Eeuo pipefail
 export LC_ALL=C
 export HOME=${HOME:-/root}

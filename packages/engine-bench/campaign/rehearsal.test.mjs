@@ -1,0 +1,459 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { simulate, reference } from './rehearsal.mjs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { P, sha, digest } from './reframe.mjs';
+import { expected, backend } from './backend-contract.mjs';
+import { request } from './contracts.mjs';
+import { proxy } from './attempts.mjs';
+import { receive } from './observer-worker.mjs';
+import { link, issue } from './link-client.mjs';
+import { arm, Reaper } from './reaper.mjs';
+import { schedule, wave } from './wave.mjs';
+import { run } from './phase-0.mjs';
+import { io } from './phase-adapter.fixture.mjs';
+for (const branch of ['PASS', 'FAIL'])
+  test(branch + ' fixture path', async () => {
+    const x = await simulate(branch);
+    assert.equal(x.seconds, branch === 'PASS' ? 3600 : 4620);
+    assert.deepEqual(
+      x.engines.map((r) => r.phase),
+      branch === 'PASS' ? ['E', 'S'] : ['S', 'E'],
+    );
+    assert.equal(x.ordering, false);
+  });
+for (const [key, fault] of Object.entries({
+  delta: { mutate: (t) => t.files.shift() },
+  duplicate: {
+    mutate: (t) => t.images.push({ ...t.images[0], config: sha('wrong') }),
+  },
+  occupied: { list: () => ({ ok: true, keys: ['stale'], truncated: false }) },
+  patch: { mutate: (t) => (t.slots.serve.userData += 'changed') },
+  slow: { boot: { ready: 296 } },
+  disk: { boot: { device: 'root' } },
+  denied: { list: () => ({ ok: false }) },
+}))
+  test('stop ' + key, () => assert.rejects(simulate('PASS', fault)));
+for (const form of P.forms)
+  test('backend ' + form, () => {
+    for (let i = 0; i < (form === 'F16' ? 6 : 2); i++) {
+      const body = expected(form, i);
+      assert.equal(body.track_total_hits, true);
+      assert.equal(
+        body.from,
+        body.size === 0 ? undefined : form === 'F18' ? (i + 1) * 10 : 0,
+      );
+      if (['F6', 'F16', 'F17'].includes(form)) assert.equal(body.size, 0);
+      if (form === 'F7')
+        assert.equal(body.sort[0].DATE_NAISSANCE_NORM, i ? 'desc' : 'asc');
+      if (['F1', 'F2', 'F3', 'F4', 'F5'].includes(form))
+        assert.ok(
+          JSON.stringify(body.query).includes(
+            +form.slice(1) < 4 ? 'DATE_NAISSANCE' : 'DATE_DECES',
+          ),
+        );
+    }
+  });
+test('three policies and F17 continuation', () => {
+  assert.equal(
+    request('F10', 0, {}, backend, 'blocked').track_total_hits,
+    false,
+  );
+  assert.equal(
+    request('F10', 0, {}, backend, 'direct').track_total_hits,
+    undefined,
+  );
+  const after = { lastName: 'Z', firstName: 'A' };
+  assert.deepEqual(
+    Object.keys(request('F17', 0, {}, backend, 'interactive', after).aggs),
+    ['bucketResults'],
+  );
+});
+for (const script of [
+  'run-j.sh',
+  'run-b.sh',
+  'supervise-m.sh',
+  'bundle.sh',
+  'bootstrap.sh',
+  'collect.sh',
+  'pack.sh',
+  'replay-report.mjs',
+  'replay-run.mjs',
+  'verdict.mjs',
+]) {
+  test('empty PATH denies unverified ' + script, () => {
+    const path = fileURLToPath(new URL(script, import.meta.url));
+    const x = spawnSync(
+      script.endsWith('.sh') ? '/bin/bash' : process.execPath,
+      [path],
+      {
+        env: {
+          BENCH_PROFILE: 'reframe',
+          PATH: '',
+          REFRAME_NODE: process.execPath,
+        },
+        timeout: 5000,
+      },
+    );
+    assert.equal(x.status, 2);
+  });
+}
+async function listen(server, t) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  return 'http://127.0.0.1:' + server.address().port;
+}
+test('wire policy, bounded projection and hidden 429', async (t) => {
+  let path, body;
+  const upstream = await listen(
+    createServer(async (req, res) => {
+      path = req.url;
+      body = '';
+      for await (const b of req) body += b;
+      res.end(
+        JSON.stringify({
+          responses: [{ status: 429, error: { reason: 'canary' } }],
+        }),
+      );
+    }),
+    t,
+  );
+  const events = [];
+  const base = await listen(
+    proxy(new URL(upstream), (e) => {
+      const x = receive(e);
+      if (x) events.push(x);
+      return true;
+    }),
+    t,
+  );
+  const csv = '{"index":"test"}\n{}\n'.repeat(50);
+  for (const [url, data, want] of [
+    ['/_search?scroll=60s', '{}', '/_search?scroll=60s&request_cache=false'],
+    ['/_msearch', csv, '/_msearch'],
+  ]) {
+    await (await fetch(base + url, { method: 'POST', body: data })).text();
+    assert.equal(path, want);
+    assert.equal(body, data);
+  }
+  assert.equal(
+    events.filter((e) => e.kind === 'end' && e.results[0].failed).length,
+    2,
+  );
+  assert.ok(!JSON.stringify(events).includes('canary'));
+  assert.equal(
+    (await fetch(base + '/__bench_proxy/stats', { method: 'DELETE' })).status,
+    403,
+  );
+});
+test('one multipart job with active poll and no-match download', async (t) => {
+  let submitted = 0,
+    polls = 0;
+  const rows = Array.from({ length: 1100 }, (_, i) => ({
+      ordinal: i + 1,
+      candidates: [],
+    })),
+    id = sha('job'),
+    token = issue(Buffer.alloc(32));
+  const base = await listen(
+    createServer(async (req, res) => {
+      if (req.headers.authorization !== 'Bearer ' + token) {
+        res.writeHead(401);
+        return res.end();
+      }
+      if (req.method === 'POST') {
+        submitted++;
+        for await (const chunk of req) {
+        }
+        return res.end(JSON.stringify({ msg: 'started', id }));
+      }
+      res.end(JSON.stringify(polls++ ? rows : { id, status: 'active' }));
+    }),
+    t,
+  );
+  await link({
+    base: base + '/deces/api/v1',
+    token,
+    rows,
+    expected: rows,
+    score: (x) => x,
+    sleep: async () => {},
+    wire: () =>
+      Array.from({ length: 22 }, (_, batch) => ({
+        batch,
+        items: 50,
+        failed: 0,
+        start: batch,
+        end: batch + 1,
+        attempt: 1,
+      })),
+  });
+  assert.equal(submitted, 1);
+  assert.equal(polls, 2);
+});
+test('no order without detached receipt and total cleanup after third builder refusal', async () => {
+  const scope = {
+    project: 'fixture',
+    run: digest(7),
+    zone: P.zone,
+    expiry: 3600,
+  };
+  const a = await arm(
+    { install: () => digest(1), active: () => true, independent: () => true },
+    scope,
+  );
+  scope.arm = a.id;
+  const ref = reference('PASS'),
+    pins = Object.fromEntries(
+      ['release', 'ES', 'surch', 'backend', 'mapping', 'plan'].map((k) => [
+        k,
+        digest(k),
+      ]),
+    );
+  const receipt = await run(io, pins);
+  const release = {
+    ...ref,
+    t0: 0,
+    receipt: receipt.id,
+    pins,
+    exclusions: [],
+    rehearsed: digest(schedule(ref.audit, ref.snapshot)),
+  };
+  let resources = [],
+    orders = 0;
+  const provider = {
+    record() {},
+    freeze() {},
+    inventory: () => ({ complete: true, pending: 0, resources }),
+    remove: (x) => (resources = resources.filter((y) => y.id !== x.id)),
+    pause() {},
+    independent: () => ({
+      complete: true,
+      pending: 0,
+      at: 1,
+      server: 0,
+      ip: 0,
+      volume: 0,
+      rule: 0,
+    }),
+  };
+  const adapter = {
+    create(slot) {
+      orders++;
+      if (slot === 'S-C') throw Error('stock');
+      const server = {
+        ...scope,
+        id: slot,
+        temporary: true,
+        kind: 'server',
+        slot,
+      };
+      resources.push(server);
+      return [server];
+    },
+  };
+  const reaper = new Reaper(provider, a, scope);
+  await assert.rejects(wave(adapter, release, receipt, { scope }));
+  assert.equal(orders, 0);
+  await assert.rejects(wave(adapter, { ...release, arm: a }, receipt, reaper));
+  assert.ok(orders >= 3);
+  assert.equal(resources.length, 0);
+});
+
+import { restore } from './native-restore.mjs';
+import { settings } from './serving.mjs';
+import { claim } from './es-audit.mjs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { mirror, pack } from './handoff.mjs';
+import { writeFileSync, readFileSync } from 'node:fs';
+const scratch = () =>
+  mkdtempSync(fileURLToPath(new URL('./.rehearsal-', import.meta.url)));
+test('claim is exclusive and a PASS never permits a new order', () => {
+  const dir = scratch();
+  try {
+    const path = join(dir, 'claim');
+    assert.throws(() => claim(reference('PASS').audit, path));
+    claim(reference('FAIL').audit, path);
+    assert.throws(() => claim(reference('FAIL').audit, path));
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+test('mirror nested checksums offline', () => {
+  const dir = scratch();
+  try {
+    const identity = {
+      run: digest(1),
+      host: digest(2),
+      role: 'build',
+      phase: 0,
+    };
+    const part = pack(identity, { terminal: [{ status: 'PARTIAL' }] }, true);
+    const src = join(dir, 'archive'),
+      dst = join(dir, 'mirror');
+    writeFileSync(src, JSON.stringify(part));
+    mirror(src, { identity, root: part.root }, dst);
+    assert.equal(
+      readFileSync(join(dst, 'SHA256SUMS'), 'utf8'),
+      part.archive.sums,
+    );
+    assert.throws(() =>
+      mirror(
+        src,
+        { identity: { ...identity, host: digest(3) }, root: part.root },
+        dst,
+      ),
+    );
+  } finally {
+    const dst = join(dir, 'mirror');
+    if (existsSync(dst)) chmodSync(dst, 0o700);
+    rmSync(dir, { recursive: true });
+  }
+});
+import { existsSync, chmodSync } from 'node:fs';
+function native(seconds = 120) {
+  let now = 0,
+    engines = [];
+  const h = digest(1),
+    index = 'deces-test';
+  const g = {
+    slot: 'E21',
+    engine: 'ES',
+    prefix: 'run/snap/ES/w30/E21/',
+    codec: '8.6.1',
+    success: true,
+    shards: 1,
+    failed: 0,
+    docs: P.docs,
+    alias: 'deces',
+    generation: h,
+    root: h,
+    image: h,
+    recipe: h,
+    inventory: h,
+  };
+  return {
+    pin: { ...g, index, reference: 'E21' },
+    now: () => now,
+    generation: () => g,
+    engines: () => engines,
+    isolated: () => true,
+    disk: () => ({ volume: 'v', block: 'b', blank: true, fresh: true }),
+    drop: () => true,
+    native() {
+      engines = ['ES'];
+    },
+    reopen() {
+      engines = ['ES'];
+    },
+    inspect: () => ({
+      ...g,
+      index,
+      green: true,
+      readOnly: true,
+      uuid: 'uuid',
+      segments: h,
+      settings: { [index]: { settings } },
+    }),
+    counts: () =>
+      Array.from({ length: 7 }, (_, i) => ({
+        t: 5 * i,
+        docs: P.docs,
+        shards: 1,
+        writes: 0,
+      })),
+    firstQuery: () => {
+      now = seconds;
+      return true;
+    },
+    baseline: () => ({ hits: 0 }),
+  };
+}
+test('restore, reopen and isolation negatives', async () => {
+  const first = native(660),
+    previous = await restore(first, first.pin);
+  const next = native();
+  await restore(next, next.pin, previous);
+  for (const patch of [
+    native(121),
+    { ...native(), engines: () => ['idle'] },
+    { ...native(), disk: () => ({ block: 'other', volume: 'v' }) },
+  ])
+    await assert.rejects(restore(patch, next.pin, previous));
+  for (const change of [
+    { uuid: 'other' },
+    { segments: digest(2) },
+    { settings: {} },
+  ]) {
+    const f = native(),
+      live = f.inspect();
+    await assert.rejects(
+      restore(
+        { ...f, inspect: () => ({ ...live, ...change }) },
+        next.pin,
+        previous,
+      ),
+    );
+  }
+});
+
+import { fixture } from './contracts.mjs';
+import { stack } from './serving.mjs';
+test('pressure generator reaches every UID and bounded composite', () => {
+  let count = 0;
+  const groups = new Set();
+  for (const row of fixture('pressure')) {
+    if (row.UID !== String(count++)) assert.fail('UID gap');
+    if (row.DEPARTEMENT_NAISSANCE === '75')
+      groups.add(row.NOM + '/' + row.PRENOM);
+  }
+  assert.equal(count, 2000000);
+  assert.equal(groups.size, 1517);
+});
+test('stack caps and isolation', () => {
+  const s = {
+    upstreams: ['test'],
+    targets: ['concrete'],
+    index: 'concrete',
+    alias: 'elasticsearch',
+    online: true,
+    mail: 'discard',
+    address: '127.0.0.1',
+    mtls: true,
+  };
+  for (const k of ['engine', 'redis', 'backend', 'proxy']) {
+    const [cpu, memory] = P.limits[k];
+    s[k] = {
+      cpu,
+      memory: memory * 1048576,
+      swap: 0,
+      logging: 'none',
+      id: 'test',
+      device: 'crypt',
+    };
+  }
+  Object.assign(s.redis, {
+    maxmemory: 384 * 1048576,
+    policy: 'noeviction',
+    fsync: 'everysec',
+    empty: true,
+  });
+  Object.assign(s.backend, { quota: 1000000, workers: [6, 3], level: 'error' });
+  stack(s);
+  for (const patch of [
+    { address: '0.0.0.0' },
+    { upstreams: ['test', 'shadow'] },
+    { online: false },
+    { alias: 'wrong' },
+    { mtls: false },
+    { backend: { ...s.backend, level: 'info' } },
+    { redis: { ...s.redis, device: 'root' } },
+    { proxy: { ...s.proxy, swap: 1 } },
+  ])
+    assert.throws(() => stack({ ...s, ...patch }));
+});

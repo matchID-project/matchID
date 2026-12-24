@@ -8,8 +8,7 @@ export function schedule(audit, snapshot) {
   const { id, ...body } = audit;
   check(digest(body) === id && audit.run === 'E21' && hash(audit.root));
   const state = audit.status;
-  if (state === 'PASS')
-    check(audit.wall === 690.758 && generation(snapshot, audit));
+  if (state === 'PASS') check(generation(snapshot, audit));
   else
     check(
       state === 'FAIL' &&
@@ -85,7 +84,14 @@ export async function wave(io, release, receipt, reaper) {
             await io.until(w.start - 5, controller.signal);
             check(io.now() >= w.start - 5 && io.now() <= w.start);
             await run(b.slot, { ...w, start: io.now(), end: io.now() + 840 });
-          } else await run(b.slot, w);
+          } else {
+            const start = io.now();
+            await run(b.slot, {
+              ...w,
+              start,
+              end: Math.min(w.end, start + (w.end - w.start)),
+            });
+          }
         }
         await reaper.release(b.slot);
       }),
