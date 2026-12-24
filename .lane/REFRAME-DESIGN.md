@@ -1,8 +1,8 @@
 # Can surch replace Elasticsearch for matchID décès?
 
-Design for `feat/bench-reframe`, amendment 2 to `4d57c477` (original design `e0c6d326`, code base `01c820ca`). This plan authorizes no infrastructure change or production traffic.
+Design for `feat/bench-reframe`, amendment 3 to `80fab068` (original design `e0c6d326`, code base `01c820ca`). This plan authorizes no infrastructure change or production traffic.
 
-**Decision on hold.** First prove on the workstation which production queries both the pinned `ghcr.io/rhanka/surch` candidate and Elasticsearch 8.6.1 answer correctly. **Phase 0 precedes every speed measurement, including indexing, and every VM order.** Four forms failed the first isolated trial 4 search. Only after §0 clears the scope can we ask whether the monthly producer finishes faster and whether a restored index can serve a matching job, interactive clients and both together within the production limits.
+**Decision on hold.** Trial 4 exposed a shared F6 benchmark defect, surch memory rejections and large latency gaps. First correct F6, then prove on the workstation which production queries both the pinned `ghcr.io/rhanka/surch` candidate and Elasticsearch 8.6.1 answer correctly. **Phase 0 requires the surch team to verify its search fixes on the workstation before any VM rental or campaign timing, including indexing.** Only after §0 clears the scope can we ask whether the monthly producer finishes faster and whether a restored index can serve a matching job, interactive clients and both together within the production limits.
 
 **Owner rule. Audit ES before scheduling.** Retain the 21 December run (690.758 s) as the primary reference subject to trace validation. Audit it and trial 4 E1/E2 separately. Reuse every valid run. Only a documented failure of a particular trace permits a replacement of that run. No ES time is certified yet. The fast surch S1 remains unexplained.
 
@@ -33,30 +33,42 @@ The headline **1.37×** is E1/S1 alone (747.304 / 547.390). E1/S2 and E1/S3 are 
 | 6–7 · Manual bulk sender, then a manual `refresh_interval=-1` run | Exclude both attempts. Check the monthly producer path and live 30 s setting before accepting any time. |
 | 9 · Partial S1 searches ran 14:09:35Z–14:30:37Z with E1 and S2 up | Quarantine the multi-engine results. At the 14:55Z handoff no single-engine search files had arrived. Track later deliveries separately from the production-node comparison (§8). |
 
-### First isolated trial 4 search
+### Trial 4 unitary comparison
 
-With **surch S1 alone**, the sequential unitary run issued **3,600 requests, 200 per form**. The four rows below account for all 452 failures. The other 14 forms each passed 200/200 requests. These are execution outcomes only. R1 parity remains unproved. **Bulk and mixed were not measured on surch.** ES runs the same values (§8). Per-case HTTP statuses and error types still need verification.
+The swarm relayed the comparison from `searches-surch-clean/` and `searches-es-clean/`. Each engine ran alone, sequentially, with the same values for **200 requests per form, 3,600 per engine**. On all **3,148 pairs where both answered**, the only field compared (`total`) matched. **Returned documents, their order and aggregation buckets remain unverified** (§§0, 6). Four forms had failures. The other 14 completed 200/200 on both engines.
 
-| Form | S1 failures | What the request does | Product feature | Run M usage by form |
-|---|---:|---|---|---|
-| F6 | 200/200 | Count records in successive calendar periods (date histogram). | The statistics view plots deaths by month. `/agg` also groups birth dates. | Unknown subset of 394 aggregation calls |
-| F17 | 200/200 | Count combinations such as surname and given name, reading successive pages of groups (composite aggregation). | Multi-field `/agg` streams the grouped counts as JSON or CSV. | Unknown subset of the same 394 calls |
-| F16 | 50/200 | Count records for each value of one field (terms aggregation). | Single-field `/agg` supplies name frequency charts and the birth department map. | Unknown subset of the same 394 calls |
-| F7 | 2/200 | Search by surname and sort people by birth date, earliest or latest first. | Clicking the birth date column in the results table changes the `/search` sort. | Unknown subset of 7,660 search requests |
+| Form | surch S1 failures | ES failures | Error and affected operation | Product feature | Run M usage by form |
+|---|---:|---:|---|---|---|
+| F6 | 200/200 | 200/200 | HTTP 400 “Fielddata is disabled” on dates in the date histogram. | The statistics view plots deaths by month. `/agg` also groups birth dates. | Unknown subset of 394 aggregation calls |
+| F17 | 200/200 | 0/200 | HTTP 429 on composite aggregations across fields such as surname and given name. | Multi-field `/agg` streams successive pages of grouped counts as JSON or CSV. | Unknown subset of the same 394 calls |
+| F16 | 50/200 | 0/200 | HTTP 429 on terms aggregations only for `DEPARTEMENT_NAISSANCE`. | Single-field `/agg` supplies name frequency charts and the birth department map. | Unknown subset of the same 394 calls |
+| F7 | 2/200 | 0/200 | HTTP 429 on surname searches sorted by birth date. | Clicking the birth date column in the results table changes the `/search` sort. | Unknown subset of 7,660 search requests |
+
+The 200 shared refusals identify a **benchmark query or mapping defect** on F6. Of the 452 surch failures, the remaining **252 were surch-only HTTP 429s** caused by `SURCH_SEARCH_MEMORY_LIMIT_BYTES`. Count each as a failed request even when the same form usually succeeds.
+
+**Reported latencies for diagnosis only.** surch had the lower median on F3, F4, F5, F8, F9, F13, F14 and F16. ES had the lower median on F1, F2, F7, F10, F11, F12, F15, F17 and F18. Large gaps against surch included **F7 917 vs 26 ms, F12 94 vs 4 ms and F2 110 vs 8 ms** (surch vs ES). surch p95 was much higher on F9, F10, F11 and F13, even though surch had a lower median on F9 and F13.
+
+F17 had **zero successful surch responses**, so its reported median cannot describe successful searches. F16 and F7 also include rejections in the trial. Keep these observations outside the speed verdict (§0). F6 has no usable comparison.
+
+**Bulk and mixed ran on ES only.** The VM was destroyed before surch could run them. The next trial must cover both on surch, including both mixed streams. Reuse ES traces only where the §8 audit passes for the same workload and profile.
 
 The value-free Run M census (§2, `ledger.md:470`) counts API calls. It records **394 / 16,749 interactive requests (2.35%)** for the aggregation family, or **394 / 8,054 search calls (4.89%)** across `/search` and `/agg`. The other 7,660 calls went to `/search` (5,946 POST + 1,714 GET), the family containing F7. That is 45.73% of interactive requests and 95.11% of search calls. Including 748 ID lookups gives 394 / 8,802 data calls (4.48%). Relative to `/search` alone, there were 5.14 aggregation calls per 100 searches.
 
 These family shares are upper bounds for each listed form. Count the 394 once. The census has no breakdown by aggregation kind or surname plus sort. A composite call can cause many engine requests. Neither the balanced trial nor its failure fractions estimate user impact.
 
-Feature mappings come from `packages/deces-backend/src/buildRequest.ts` (`buildSort`, `buildAggregation`), `src/controllers/aggregation.controller.ts` in that package and `packages/deces-ui/src/components/views/{Aggregations,Results}.svelte`. Verify the actual API variants alongside the direct probes. For example, the UI uses monthly buckets on a normalized date field. A failed interval variant alone cannot identify which chart requests failed.
+Feature mappings come from `packages/deces-backend/src/buildRequest.ts` (`buildSort`, `buildAggregation`), `src/controllers/aggregation.controller.ts` in that package and `packages/deces-ui/src/components/views/{Aggregations,Results}.svelte`. Verify the actual API variants alongside the direct probes.
 
-## Phase 0. Correctness and form support
+## Phase 0. Verify correctness and search fixes on the workstation
 
-Run **untimed on kiri in local Docker**, with no remote services or fallback. Pin both engine images, the backend, mapping, fixtures and case plan. Restore a small known index for each engine from the same source records and check the count. Repeat on each engine's own full index restored locally from matching snapshots if feasible. Record snapshot identity, count and coverage separately. If a local full restore is infeasible, record why and leave full-scale parity OPEN. Never rent a VM to complete phase 0.
+Run on **kiri in local Docker**, with no remote services or fallback. Pin both engine images, the backend, mapping, fixtures and case plan. Apply the profile 1a serving limits in §4 to each engine in turn. Never rent a VM to complete phase 0.
+
+**Fix F6 before any engine comparison.** Generate synthetic birth and death `/agg` requests through the pinned `deces-backend` and inspect the query it emits. Align the bench generator and restored mapping with `buildRequest.ts` (`referenceSort`, `buildAggregation`) and `deces_index.yml`. The monthly `date_histogram` uses `DATE_NAISSANCE_NORM` or `DATE_DECES_NORM` mapped as `date`, with `calendar_interval=month` and `format=yyyyMMdd`. The unsuffixed fields are text. Never enable fielddata to rescue the old probe. Check the emitted structure, field types and expected nonempty monthly buckets on each fixture independently. A mismatch or shared 400 blocks comparison until the bench is corrected. Keep other interval and minimum-count variants separate as diagnostics.
+
+**Untimed correctness checks.** Restore a small known index for each engine from the same source records and check the count. Repeat on each engine's own full index restored locally from matching snapshots if feasible. Record snapshot identity, count and coverage separately. If a local full restore is infeasible, record why and leave full-scale parity OPEN.
 
 1. Exercise **every form F1–F18 on both engines** for each available index size, even after a failure. Use identical generated cases (§2), positive and empty controls, both sort directions, ties, bucket variants and real continuations. Include the requests the backend builds for production features. Freeze the expected results on the small fixture. Keep the production mapping separate from diagnostic variants.
-2. Pair results by case and page. Apply **R1** (§6) to hits, including totals, rank keys, ES tie proofs and ES′ stability checks. Check aggregation keys, counts, order and final page explicitly for F6/F16/F17. Validate ES against fixture expectations and its repeats before using it as a reference. A shared rejection cannot establish parity.
-3. Publish one row per engine, index size and form, with planned, attempted, completed and compared counts, R1 or bucket verdict, and failure counts by **HTTP status and error type**. Include item and shard failures inside HTTP 200. Use an allowlisted type or a local class such as timeout with no HTTP status. Never copy error text or request values.
+2. Pair results by case and page. Apply **R1** (§6) to the **returned document IDs and their order**, total and relation, rank keys, ES tie proofs and ES′ stability checks. Matching totals alone leave R1 OPEN. Check aggregation keys, counts, order and final page explicitly for F6/F16/F17. Validate ES against fixture expectations and its repeats before using it as a reference. A shared rejection cannot establish parity.
+3. Publish one row per engine, index size and form, with planned, attempted, completed and compared counts, R1 or bucket verdict, and failure counts by **HTTP status and error type**. Include item and shard failures inside HTTP 200. **Any HTTP 429 fails support** on a valid required case, even if a retry succeeds. Use an allowlisted type or a local class such as timeout with no HTTP status. Never copy error text or request values.
 
 | Form status | Decision for that engine |
 |---|---|
@@ -66,9 +78,15 @@ Run **untimed on kiri in local Docker**, with no remote services or fallback. Pi
 
 Missing cases, invalid fixtures or inconclusive reference checks leave the gate OPEN until resolved. Never infer support from an empty sample. Roll up failures across the tested sizes and keep the underlying rows.
 
-**Ordering rule.** Block all speed tests and VM orders while a production form is UNSUPPORTED or WRONG on either engine, unless the owner explicitly accepts its exclusion. Record the owner's decision, affected form, feature, reason and release in the phase 0 receipt. Treat uncertain production use as in scope until resolved. An exclusion narrows the decision and leaves the failure visible. It cannot confer support.
+**Ordering rule.** Block all speed tests and VM orders while a production form is UNSUPPORTED or WRONG on either engine, unless the owner explicitly accepts its exclusion. Record the owner's decision, affected form, feature, reason and release in the phase 0 receipt. Treat uncertain production use as in scope until resolved. An exclusion narrows the decision and leaves the failure visible. It cannot confer support or waive the search fix checks below.
 
-**Speed rule.** Freeze the intersection of forms that passed phase 0 on both engines. Only that set may enter timing, throughput or latency comparisons. Show every failed form with its counts and classes in the results, with no speed figure. Never average it into a mix, retain only its successful calls or substitute another form. For a reduced workload show the omitted cases and new denominators on both sides. A reduced run can pass only for the named subset.
+**Speed rule.** Freeze the intersection of forms that passed the untimed checks on both engines. Only that set may enter timing, throughput or latency comparisons. Show every failed form with its counts and classes in the results, with no speed figure. Never average it into a mix, retain only its successful calls or substitute another form. For a reduced workload show the omitted cases and new denominators on both sides. A reduced run can pass only for the named subset.
+
+**GO/NO-GO before rental.** After untimed clearance, the **surch team** must verify the fixed candidate on kiri under the same 1a limits as ES. Use identical generated cases that exercise the trial 4 failures, with one engine at a time. Keep these local regression checks separate from campaign timings.
+
+- Require zero 429s, including F17 composite pages, F16 on `DEPARTEMENT_NAISSANCE` and F7 in both sort directions. A fixture too small to exercise the memory pressure leaves the check OPEN.
+- Require passing regression tests for **F7, F12 and F2 median latency** against targets frozen before the local run. Check **F9, F10, F11 and F13 p95** against §6 P1 with its minimum sample per form. Record targets, per-engine counts and results, effective limits and the tested image digest.
+- **NO-GO** for any missing, stale, inconclusive or failed check. **GO** requires the corrected F6 contract, the eligible set and the surch team's passing evidence for the exact release. Record all three in the phase 0 receipt before any campaign timing or machine order.
 
 ## 1. Purpose matrix
 
@@ -118,7 +136,7 @@ Use the cycle 5 shapes, checked against `scripts/parity-compare.mjs` at this com
 | Forms | Query contract in numerical order |
 |---|---|
 | F1, F2, F3 | Birth date by exact day, year, decade interval |
-| F4, F5, F6 | Death date by exact day, death year, date histogram with field, interval and minimum-count variants |
+| F4, F5, F6 | Death date by exact day, death year, monthly date histogram on the normalized birth or death date emitted by the backend (§0) |
 | F7, F8, F9 | Surname sorted by birth date in both directions, surname alone, given name alone |
 | F10, F11, F12 | Combined given name and surname, free-text name/date input, surname plus exact birth date filter |
 | F13, F14, F15 | Birth town plus surname, birth department plus surname, sex plus surname |
@@ -212,6 +230,8 @@ Use separate test resources in `fr-par-2`. Match the boot image, kernel, cgroup 
 
 Apply CFS quota equivalent to `cpu.max = 350000 100000` and `memory.max = 10737418240` for each serving engine, all four CPUs visible, swap off. Verify effective ancestor quotas, cpuset, memory, process and heap at runtime. Simulate CPU shares from requests. Requests are scheduling reservations. Never clamp production to 1.5 cores. The 10 GiB includes page cache. The base PVC template patched to 45 GiB is expanded to 60 GiB for restore. `elasticsearch-restore.job.yaml:192–220` restores with **zero index replicas**. The StatefulSet replica count counts pods.
 
+**Search memory decision for 1a.** Set `SURCH_SEARCH_MEMORY_LIMIT_BYTES=3221225472` (3 GiB) on kiri and on the production-equivalent VM, matching the size of the ES serving heap. The surch search limit and the JVM heap cover different allocations. The equal resource budget is the **10 GiB cgroup per engine**, including that internal allowance and page cache. Pin the limit across all forms and concurrency levels. Verify and record the effective surch limit, ES heap and both cgroup caps before testing. A mismatch invalidates the run. Keep any 429 as a failure under the fixed budget and never raise the limit to make a failing case pass.
+
 **Limits of equivalence.** A VM with container quotas reproduces the node class and application limits. It lacks Kapsule reservations, kubelet, other workloads, ingress/TLS, CSI scheduling and the live page-cache history. Use the real API and Redis with a value-free timing proxy and local mail sink. Record driver RTT, CPU pressure, application overhead and disk differences. Report direct-engine and client results separately. This experiment cannot predict cluster failover or prove room for both engines on a live node.
 
 ### Physical controls and pass manifest
@@ -238,7 +258,7 @@ Open a `pass-manifest.json` per full pass, scale point and serving leg. Bind its
 
 ## 5. One-hour execution plan and stop conditions
 
-T0 is the first VM order after local phase 0, the audit and the release gate in §7. The target is **≤3,600 s from that order to locally checked evidence and zero remaining resources**. The untimed checks on kiri, archive recovery, audit, release preparation and rehearsal take place outside this hour. All deadlines are absolute offsets from T0, including for late boots.
+T0 is the first VM order after local phase 0, the audit and the release gate in §7. The target is **≤3,600 s from that order to locally checked evidence and zero remaining resources**. Correctness and search regression checks on kiri, archive recovery, audit, release preparation and rehearsal take place outside this hour. All deadlines are absolute offsets from T0, including for late boots.
 
 Freeze the ordered list of failed slots eligible for replacement (E21, E1, E2, filtered to closed failures). Boot the 3 + k independent builders together. Start S-A at 04:00, S-B at 05:00 and S-C at 06:00. Fill 04:30, 05:30 and 06:30 in order with the k approved ES replacements. Leave unused positions empty. For example, if E21 passes and E1/E2 fail, launch **S-A → E1 replacement → S-B → E2 replacement → S-C**. With three failures the last position is also used. With zero failures launch only S-A, S-B and S-C. This alternates actual starts while overlapping the long builds on separate hosts. Record skew, require readiness and a start within 5 s of the assigned offset, and never reorder by completion time.
 
@@ -256,7 +276,7 @@ Freeze the ordered list of failed slots eligible for replacement (E21, E1, E2, f
 | 56:30–58:00 | Finalize archives, validate local copies, compute verdicts. Stop all remaining test processes. |
 | 58:00–60:00 | Independent destruction and reconciliation. No discretionary extension. |
 
-Each **660 s** block reserves 30 s for identical warm-up, 110 each for U, B and M, 130 for the sequential panel, 70 each for the eight-client and 4+4 controls, and 30 for reference checks and cleanup. Reset the queue, close cursors and verify no outstanding work between windows. A short phase does not buy extra samples on just one side. Predeclare S first so page-edge membership can be verified when E runs. Record the order effect as a limitation.
+Each **660 s** block reserves 30 s for identical warm-up, 110 each for U, B and M, 130 for the sequential panel, 70 each for the eight-client and 4+4 controls, and 30 for reference checks and cleanup. Require new surch B and M runs. Freeze any ES trace reuse by workload before scheduling (§8) and leave the corresponding windows unused. Reset the queue, close cursors and verify no outstanding work between windows. A short phase does not buy extra samples on just one side. Predeclare S first so page-edge membership can be verified when E runs. Record the order effect as a limitation.
 
 Ledger lines 537 and 545 measured ES snapshot and restore at 397 and 399 s. The slow historical ES recipe took 781 s. The ES restore budget leaves only about 21 s beyond the previous transfer and the 30 s count check. The 180/210 s surch transfer budgets, cleanup and short job deadlines are estimates. Measure bytes/s and item progress. Preflight the time budget with the actual artifact sizes. If a deadline cannot be met, finish the evidence for that phase as PARTIAL, skip dependent work and preserve the shutdown reserve. An independent valid row may still be reported. A truncated run cannot earn an overall pass.
 
@@ -300,8 +320,9 @@ For U and M require S/E p95 ≤1.05 overall for search and per class with ≥100
 
 **GO requires every box checked** against the exact release, with a machine-readable receipt. A changed script, launch wrapper, prefix, dependency, digest, profile or budget voids the receipt. A stale prefix is abandoned. Never empty it to manufacture a clean check.
 
-- [ ] **Verify phase 0 before any timing or order.** Recompute the §0 receipt on kiri from all 18 forms × two engines for each tested size. Check local restore evidence, any full-index limitation, production scope, exclusions explicitly accepted by the owner and the exact eligible set. Reject missing rows, unresolved checks, stale pins or a timed plan containing an ineligible form. Bind the receipt digest to the release and check it again at launch.
-- [ ] **Close the ES audit.** Verify the local source files and checksums for E21, E1 and E2, or document a closed trace failure per §3. Freeze retained runs, the primary reference, snapshot sources, alternating trigger offsets and the exact list of permitted replacements. Reject any ES build without a matching failed trace, repeated slot, or ES scale job. Recompute the VM count and cost from this list.
+- [ ] **Verify phase 0 before any campaign timing or order.** Recompute the §0 receipt on kiri from all 18 forms × two engines for each tested size. Check the corrected F6 contract, local restore evidence, any full-index limitation, R1 document and order checks, production scope, owner exclusions and the exact eligible set. Reject missing rows, unresolved checks, stale pins or a timed plan containing an ineligible form.
+- [ ] **Check the surch team's workstation results.** Require the §0 GO for the exact candidate, with the §4 memory limits, zero 429s and passing median and p95 checks. Bind the receipt digest to the release and check it again at launch.
+- [ ] **Close the ES audit.** Verify the local source files and checksums for E21, E1 and E2, or document a closed trace failure per §3. Freeze retained runs, the primary reference, snapshot sources, alternating trigger offsets and the exact list of permitted replacements. Reject any ES build without a matching failed trace, repeated slot, or ES scale job. Recompute the VM count and cost from this list. Record separate reuse decisions for ES bulk and mixed traces (§8) and verify both surch runs are scheduled.
 - [ ] **Freeze the release.** Bind the run UUID, source revision, profile, seed, slot table, deadlines, zone, image pins, input roots and expected counts. Finalize generated artifacts first. Emit one manifest, then the exact per-slot user-data and launch-file hashes in an external release record. No hand-edited boot preamble, tag override or late overlay.
 - [ ] **Resolve every dependency.** Flatten base and overlay paths to a complete per-role inventory. Deduplicate identical `files[]` paths and `images[]` entries deterministically with role union. Reject conflicting bytes, IDs or digests, traversal, duplicates remaining after assembly, draft flags, missing roles or missing transitive keys. Run both strict tree verification and the embedded `h_manifest` validator. Pin producer, serving backend, ES, surch, Redis and helpers. On kiri pull by immutable digest for linux/amd64. Verify platform manifest, config, OCI revision where applicable, archive hash and the image actually loaded for each slot. No mutable tag fallback on the VM.
 - [ ] **Rehearse on kiri.** In a disposable isolated guest run the exact rendered user-data for every role, including mount and credential delivery, from a cold image store. Route the original endpoint inside the sandbox to a local S3 double with the exact prefix layout and a test trust root. Preserve script bytes and hashes. Block external egress, host runtime sockets, system bus, power actions and real metadata. Use dummy credentials. Exercise delayed delivery, retries, heartbeat, timeout, partial upload, detached supervision and simulated expiry. A dry run or image selection alone cannot pass.
@@ -318,7 +339,7 @@ Publish increments after each phase under `<run>/results/<slot>/<phase>/` and cl
 
 | Scope | Required raw artifacts |
 |---|---|
-| Phase 0 on kiri | Local `phase-0.ndjson` with sanitized case outcomes and proofs, `phase-0.json` with pins, restore evidence, per-form statuses, production mapping, owner decisions, eligible set and evidence digest. Preserve a blocked receipt even if no VM is ever ordered. |
+| Phase 0 on kiri | Local `phase-0.ndjson` with sanitized case outcomes and proofs, `phase-0.json` with pins, restore evidence, F6 contract, production mapping, per-form statuses, owner decisions, eligible set, effective limits, surch regression results, evidence digest and GO/NO-GO. Preserve a blocked receipt even if no VM is ever ordered. |
 | ES references | `es-audit.json`, original evidence and sidecars per slot, clock reconstruction, check results, retained IDs, exclusions, replacement links, immutable snapshot provenance |
 | Release | `release.json`, `manifest.json`, user-data digests, role plan and trigger offsets, input inventory, value-free workload schedule, criteria, rehearsal receipt, remote inventory and empty-list proofs |
 | Per slot and phase | `pass-manifest.json` (§4), `identity.json`, `image-identity.json`, `mounts.json`, `caps.json`, `phases.ndjson`, `processes.ndjson`, `containers.ndjson`, `events.ndjson`, `sampler.ndjson`, `cache-stats.json`, sanitized logs, error and terminal markers |
@@ -347,19 +368,21 @@ After clearance, show one row per engine and repeat, then ratios. Split by write
 | S-A, S-B, S-C / subset / 1, 8, 30 | S | — | — | — | — | — | — | n/a | — |
 | n, mean, median, range, SD, CV, spread / S vs primary and median E | — | — | — | — | — | — | — | — | — |
 
-**ES-SEARCH-RAW: pending** — trial 4 ES runs the same values as S1. The delivery is due before **11:10 EST** under `TRIAL4-LIVRAISON/resultats/`. Reconcile sanitized outcomes by case ordinal, form, HTTP status and error type. Keep the reported S1 failures visible even if ES rejects the same cases.
+**Trial 4 search trace audit.** The relayed unitary comparison above covers totals on answered pairs and the rejection breakdown. Keep the sanitized outcomes by case ordinal, form, HTTP status and error type separate from the new R1 results. The earlier mirror checks (§9) covered manifests and summaries in `searches-surch-clean/`, `searches-es-clean/` and `searches-es-bulk/`. Neither those checks nor the relay certifies the serving rows below.
 
-The earlier mirror checks (§9) covered manifests and aggregate summaries in `searches-surch-clean/`, `searches-es-clean/` and `searches-es-bulk/`. The E1 summary's F6 errors still need case-level reconciliation. Those checks establish neither matched outcomes nor surch bulk or mixed coverage. Require checksums, continuous isolation, engine and input identity, role, clock, completion, errors and coverage. Keep legacy partial multi-engine searches out. PRO2-L direct-engine controls cannot fill restored 1a API or link rows. Reuse verified matching ES measurements only within the §0 scope.
+Audit the ES bulk and mixed traces separately for checksums, continuous isolation, engine and input identity, restored profile 1a limits, eligible forms, workload, clock, completion, errors and coverage. Require both concurrent streams in the same mixed trace. Reuse a passing ES trace only for its matching workload. Otherwise run that workload on ES in §5. Exclude legacy partial multi-engine searches. PRO2-L direct-engine controls cannot fill restored 1a API or link rows.
 
 | Phase / stream / shape | Engine | Planned / sent / OK | p50 / p95 / p99 ms | req/s / rows/s | Matched / input | Errors / 429 | Cores / RSS / cgroup MiB | R1 same / compared | S/E / verdict / file |
 |---|---|---|---|---|---|---|---|---|---|
-| U / API, panel | E, S | — | — | — | — | — | — | — | SEARCH-RAW: pending |
-| B / link | E, S | — | — | — | — | — | — | — | SEARCH-RAW: pending |
-| M / API | E, S | — | — | — | — | — | — | — | SEARCH-RAW: pending |
-| M / link | E, S | — | — | — | — | — | — | — | SEARCH-RAW: pending |
-| Dense 8, 4+4 by stream | E, S | — | — | — | — | — | — | — | SEARCH-RAW: pending |
+| U / API, panel | E, S | — | — | — | — | — | — | — | 1a run required |
+| B / link | E, S | — | — | — | — | — | — | — | S required, E under audit |
+| M / API | E, S | — | — | — | — | — | — | — | S required, E under audit |
+| M / link | E, S | — | — | — | — | — | — | — | S required, E under audit |
+| Dense 8, 4+4 by stream | E, S | — | — | — | — | — | — | — | 1a controls required |
 
 ## 9. Implementation gaps and build lots
+
+**External dependency on the surch team.** The team owns fixes for F7, F12 and F2 latency, the F9, F10, F11 and F13 p95 regressions, and memory rejections on F16, F17 and F7. It must deliver the pinned build and passing workstation evidence in §0 before any rental. Engine fixes are outside the bench work packages. Lots 0 and 0a correct the F6 probe and verify the evidence.
 
 Paths below are relative to `packages/engine-bench/campaign/` unless qualified. Each lot is one reviewable change with local tests. Size S means a focused change and size M a multi-file change. Retire obsolete branches from the new profile only. Keep older campaigns reproducible.
 
@@ -367,8 +390,8 @@ The delivery shows what must change. Incidents 2–4 expose gaps between bundle 
 
 | Lot | Keep, change and remove | Required local acceptance test |
 |---|---|---|
-| 0 · Phase 0 runner (M) | Add `phase-0.mjs` using local Docker restores, the generated cases and the shared R1 and bucket checks from lot 8. Run F1–F18 on both engines without timing. Write the §8 rows and receipt. | `phase-0.test.mjs` checks 36 rows per size, small and full restores, full unavailable, all supported, a wrong rank, a cut tie, missing buckets, broken pagination, partial HTTP 200, 400, 429, timeout and a shared rejection. Assert no values in evidence. |
-| 0a · Enforce phase 0 (S) | Add a shared receipt check before timing and ordering in `run-j.sh`, `replay-run.mjs`, `bundle.sh` and `supervise-m.sh`. Recompute the same eligible set in `replay-report.mjs` and `verdict.mjs`. | `phase-0.test.mjs` and `verdict.test.mjs` reproduce the four S1 failure counts with synthetic cases and swap engine roles. Assert zero timer starts and VM orders for missing or stale proof, or for a production form marked WRONG or UNSUPPORTED without owner approval to exclude it. Accept only explicit, scoped owner exclusions. Verify reduced denominators, visible failures and no speed figures for excluded forms even when 198/200 calls succeeded. |
+| 0 · Phase 0 runner (M) | Align F6 with the backend and verify the mapping before comparison. Add `phase-0.mjs` using local Docker restores, generated cases and the R1 and bucket checks from lot 8. Run F1–F18 on both engines without timing. Write the §8 rows and receipt. | `phase-0.test.mjs` checks both normalized date fields, shared F6 rejection, 36 rows per size, small and full restores, full unavailable, all supported, equal totals with a wrong document or rank, a cut tie, missing buckets, broken pagination, partial HTTP 200, 400, 429 and timeout. Assert no values in evidence. |
+| 0a · Enforce phase 0 (S) | Check the receipt and surch team evidence before campaign timing and ordering in `run-j.sh`, `replay-run.mjs`, `bundle.sh` and `supervise-m.sh`. Recompute the same eligible set in `replay-report.mjs` and `verdict.mjs`. | `phase-0.test.mjs` and `verdict.test.mjs` reproduce both engines' failure counts with synthetic cases and swap roles. Assert zero campaign timer starts and VM orders for stale or missing proof, wrong limits, failed search checks or a production form marked WRONG or UNSUPPORTED without owner approval to exclude it. Verify scoped exclusions, reduced denominators, visible failures and no speed figures for excluded forms even when 198/200 calls succeeded. |
 | 1 · Profile (S) | Version `criteres.json` and add a profile reader shared by `bundle.sh`, `supervise-m.sh` and `verdict.mjs`. Replace old count, caps, fixed VM list, hard-coded expiry and single-host semantics. Define named references, repeats, full/scale scope, slot plan and absolute deadlines once. | Extend `verdict.test.mjs` with stale 28,917,511 target, legacy 4.5 GiB, fewer than three S runs, equality, losses, high spread and 3,601 s plans. Preserve legacy fixtures. |
 | 1a · Reference audit (M) | Add an offline `es-audit.mjs` beside `collect.sh`. Verify archived evidence against §3 and emit the immutable slot decisions used by `bundle.sh`, `supervise-m.sh` and `verdict.mjs`. Never generate a default ES builder for this profile. | Add `es-audit.test.mjs` fixtures for missing local E21, verified recovery, hash mismatch, tag-only identity, wrong input root, unlike clocks, idle surch during E1/E2, count assertion without samples, lagging E2 and a valid replacement linked exactly once. |
 | 2 · Bundle (M) | Keep `bundle.sh` image selection and strict hashes in `manifest-verify.mjs` and `image-digests.mjs`. Change `write_manifest` and reuse assembly to canonicalize files/images, verify transitive closure and run embedded validation for each rendered role. Remove mutable pulls and warning-only missing producer. | `bundle.test.sh`, `manifest-verify.test.mjs`, `image-digests.test.mjs` cover repeated reuse, identical and conflicting duplicates, missing base, wrong config/platform, wrong slot filter, altered user-data and deterministic inventory. |
@@ -395,9 +418,19 @@ Build the profile and reference audit (1, 1a), then the shared generator and com
 
 ## Résumé français
 
-**Aucune mesure de vitesse ni commande de VM avant la phase 0.** Sur kiri, sous Docker local, tester F1 à F18 sur les deux moteurs après restauration d’un petit index, puis de l’index complet si possible. Vérifier les résultats selon R1 et contrôler les groupes et leur pagination. Pour chaque forme et chaque moteur, consigner le statut (SUPPORTED, UNSUPPORTED ou WRONG), le code HTTP et le type d’erreur. Toute forme de production en échec bloque la campagne, sauf exclusion explicite acceptée par le responsable. Seules les formes validées sur les deux moteurs entrent dans les mesures. Chaque échec reste affiché séparément.
+**Aucune location de VM ni mesure de campagne avant validation de la phase 0 sur kiri.** Lors de l’essai 4, chaque moteur a traité seul les mêmes 3 600 requêtes unitaires, soit 200 par forme. Pour les 3 148 paires ayant reçu deux réponses valides, seul le champ `total` a été comparé. Il concorde dans tous les cas. La phase 0 doit encore vérifier les documents renvoyés et leur ordre selon R1, ainsi que les groupes, leurs effectifs et leur pagination.
 
-Sur les 3 600 requêtes unitaires de surch S1 seul, les échecs concernent F6 (histogramme par date, 200/200), F17 (regroupement sur plusieurs champs, 200/200), F16 (décompte par valeur, 50/200) et F7 (tri par date de naissance, 2/200). Les 14 autres formes passent sans erreur. Les agrégations représentent ensemble 394 des 16 749 requêtes interactives (2,35 %) et 4,89 % des 8 054 appels à `/search` et `/agg`. La part de chaque forme reste inconnue. Les recherches en lot et mixtes sur surch restent à mesurer. Les résultats bruts d’ES sur les mêmes valeurs sont attendus avant 11 h 10, heure normale de l’Est.
+**F6 échoue sur les deux moteurs** (200/200 chacun, HTTP 400 « Fielddata is disabled »). Avant toute comparaison, corriger la requête ou le schéma du banc d’essai en vérifiant la requête réellement émise par `deces-backend`. L’histogramme mensuel porte sur `DATE_NAISSANCE_NORM` ou `DATE_DECES_NORM`, de type `date`.
+
+Les 252 refus HTTP 429 liés à `SURCH_SEARCH_MEMORY_LIMIT_BYTES` concernent uniquement surch. Ils touchent F17 (200/200), F16 (50/200, uniquement sur `DEPARTEMENT_NAISSANCE`) et F7 (2/200). **Chaque 429 est un échec en phase 0.** Sur kiri et sur la VM du profil 1a, fixer cette limite à 3 Gio (3 221 225 472 octets), soit la taille du tas JVM d’ES. Les deux limites internes couvrent des allocations différentes. Chaque moteur dispose au total de 10 Gio, cache de pages compris.
+
+La médiane observée est plus basse pour surch sur F3, F4, F5, F8, F9, F13, F14 et F16, et pour ES sur F1, F2, F7, F10, F11, F12, F15, F17 et F18. Ces chiffres servent au diagnostic. F17 ne compte aucune réponse valide de surch. Les écarts en défaveur de surch atteignent 917 contre 26 ms sur F7, 94 contre 4 ms sur F12 et 110 contre 8 ms sur F2. Le p95 de surch est nettement plus élevé sur F9, F10, F11 et F13.
+
+Tester d’abord F1 à F18 sans chronométrage sous Docker sur les deux moteurs, après restauration d’un petit index, puis de l’index complet si possible. Consigner par forme et par moteur le statut (SUPPORTED, UNSUPPORTED ou WRONG), le code HTTP et le type d’erreur. Toute forme de production en échec bloque la campagne, sauf exclusion explicite acceptée par le responsable. Seules les formes validées sur les deux moteurs entrent dans les mesures. Chaque échec reste visible.
+
+**Feu vert conditionné aux correctifs de l’équipe surch.** Après ces contrôles, l’équipe doit démontrer sur le poste de travail que la version retenue corrige les latences de F7, F12 et F2, les p95 de F9, F10, F11 et F13 et les refus liés à la mémoire sur F17, F16 et F7. Ces travaux relèvent de l’équipe surch, hors des lots du banc d’essai. Sans preuve complète, la location reste bloquée.
+
+Seul ES a fait l’objet de mesures en lot et en charge mixte avant la destruction prématurée de la VM. Le prochain essai doit couvrir ces deux charges sur surch. Les traces ES ne sont réutilisables que si elles passent l’audit pour la charge et le profil concernés. Les agrégations représentent ensemble 394 des 16 749 requêtes interactives (2,35 %) et 4,89 % des 8 054 appels à `/search` et `/agg`. La part de chaque forme reste inconnue.
 
 S3, seul moteur actif, prend 705,526 s contre 702,751 s pour S2. La contention n’explique donc pas S2. **S1 reste la passe atypique** à 547,390 s, sans cause établie. Le rapport de 1,37 repose sur S1 seule. Seule S1 a utilisé un disque Block neuf. S3 a reçu un volume Docker neuf sur ce même disque déjà rempli à près de 47 % selon les estimations. Les cinq passes se sont déroulées sans vidage préalable du cache de pages.
 
