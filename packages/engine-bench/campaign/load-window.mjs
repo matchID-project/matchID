@@ -1,6 +1,7 @@
 import { check, digest, P } from './reframe.mjs';
 import { verify } from './phase-gate.mjs';
 import { batches } from './link-client.mjs';
+import { cacheReady, uncachedLeg } from './timed-search.mjs';
 export function overlap(search, bulk) {
   let intersections = 0;
   for (const s of search)
@@ -23,18 +24,32 @@ export async function interactive(io, calls, origin) {
   const pending = new Set(),
     handles = new Map(),
     rows = [],
+    missed = [],
     all = new Set();
   try {
     for (const c of calls) {
       await io.until(origin + c.offset);
       const sent = io.now() - origin,
         prior = handles.get(c.chain);
-      check(
-        sent >= c.offset && sent < 100000 && pending.size < 32,
-        'missed issue',
-      );
-      if (c.form === 'scroll')
-        check(prior && sent - prior.at < 60000, 'orphan');
+      check(sent >= c.offset);
+      // Dispatch never waits for a response. A call that cannot be issued is
+      // counted, never sent, and invalidates the leg once traffic has drained.
+      const reason =
+        sent >= 100000
+          ? 'late'
+          : pending.size >= 32
+            ? 'ceiling'
+            : c.form !== 'scroll'
+              ? null
+              : !prior
+                ? 'orphan'
+                : sent - prior.at >= 60000
+                  ? 'expired'
+                  : null;
+      if (reason) {
+        missed.push({ ordinal: c.ordinal, reason });
+        continue;
+      }
       const task = (async () => {
         const r = await io.request(c, prior?.id, AbortSignal.timeout(10000));
         const complete = io.now() - origin;
@@ -65,13 +80,14 @@ export async function interactive(io, calls, origin) {
       );
     }
     await Promise.all(pending);
+    if (missed.length) throw Object.assign(Error('missed issue'), { missed });
     return rows.sort((a, b) => a.ordinal - b.ordinal);
   } finally {
     await Promise.allSettled(pending);
     await io.close([...all]);
   }
 }
-export async function barrier(io) {
+export async function barrier(io, before) {
   const x = await io.drain();
   for (const k of [
     'upstream',
@@ -84,10 +100,13 @@ export async function barrier(io) {
     'misses',
   ])
     check(x[k] === 0);
-  check(x.reconciled && x.isolated && x.cacheValid);
+  check(x.reconciled && x.isolated);
+  const cache = uncachedLeg(io.engine, before, await io.cache());
+  check(cache.valid, 'cache evidence');
   await io.seal();
   await io.reset();
   check(await io.fresh());
+  return { before: cache.before, after: cache.after };
 }
 export async function block(io, plan, receipt, release) {
   check(digest(plan) === release.pins.plan);
@@ -110,6 +129,8 @@ export async function block(io, plan, receipt, release) {
       await io.until(start);
       const deadline = start + 1000 * P.block[phase];
       await io.arm(phase);
+      const before = await io.cache();
+      check(cacheReady(io.engine, before), 'cache evidence');
       const origin = io.now();
       if (phase === 'warm') await io.warm();
       else if (phase === 'panel') {
@@ -138,7 +159,8 @@ export async function block(io, plan, receipt, release) {
         out[phase] = { rows, job, mix };
       }
       check(io.now() <= deadline);
-      await barrier(io);
+      const cache = await barrier(io, before);
+      out[phase] = { ...out[phase], cache };
       offset += (P.block[phase] + 20) * 1000;
       check(io.now() <= base + offset);
     }

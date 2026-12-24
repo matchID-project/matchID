@@ -69,7 +69,7 @@ export function reference(branch) {
     },
   };
 }
-export function virtual() {
+export function virtual(engine = 'es') {
   let t = 0,
     uploads = 0,
     panel = 0,
@@ -77,6 +77,13 @@ export function virtual() {
     resets = 0,
     active = false;
   return {
+    engine,
+    cache: () => ({
+      request_cache_hits: 0,
+      query_cache_hits: 0,
+      request_cache_enabled: false,
+      query_cache_enabled: false,
+    }),
     now: () => t,
     until: (time) => {
       t = Math.max(t, time);
@@ -130,7 +137,6 @@ export function virtual() {
         misses: 0,
         reconciled: true,
         isolated: true,
-        cacheValid: true,
       };
     },
     seal() {},
@@ -222,7 +228,7 @@ export async function simulate(branch, options = {}) {
   for (const { phase } of wave.serve.filter((x) =>
     ['E', 'S'].includes(x.phase),
   )) {
-    const clock = virtual();
+    const clock = virtual(phase === 'E' ? 'es' : 'surch');
     const { U, B, M } = await block(clock, work, receipt, release);
     const metrics = clock.summary();
     check(

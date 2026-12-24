@@ -1,28 +1,202 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as m from './load-window.mjs';
-test('open loop and remapping', async () => {
-  let now = 0;
-  const io = {
-    now: () => now,
-    until: (x) => {
-      now = x;
-    },
-    request: (c, id) => {
-      if (c.ordinal) assert.equal(id, 'fresh');
-      return { ok: true, cursor: 'fresh', start: now, end: now };
-    },
-    close: (ids) => assert.deepEqual(ids, ['fresh']),
-  };
-  const rows = await m.interactive(
-    io,
-    [
-      { offset: 0, chain: 0, ordinal: 0 },
-      { offset: 500, chain: 0, ordinal: 1, form: 'scroll' },
-    ],
-    0,
+import { plan } from './u100-plan.mjs';
+import { P, digest } from './reframe.mjs';
+import { run } from './phase-0.mjs';
+import { io as adapter } from './phase-adapter.fixture.mjs';
+import { clock } from './clock.fixture.mjs';
+const root = digest(1),
+  work = plan(7, root),
+  pins = Object.fromEntries(
+    ['release', 'backend', 'mapping', 'ES', 'surch'].map((k) => [k, digest(k)]),
   );
-  assert.equal(rows.length, 2);
+pins.plan = digest(work);
+const receipt = await run(adapter, pins),
+  release = { pins, exclusions: [], receipt: receipt.id };
+const drained = {
+  upstream: 0,
+  clients: 0,
+  jobs: 0,
+  retries: 0,
+  cursors: 0,
+  gaps: 0,
+  errors: 0,
+  misses: 0,
+  reconciled: true,
+  isolated: true,
+};
+const counters = {
+  request_cache_hits: 4,
+  query_cache_hits: 2,
+  request_cache_enabled: false,
+  query_cache_enabled: false,
+};
+// Wire times are relative to the phase origin, as overlap() expects.
+// Service times are milliseconds. `batch` is the duration of one CSV chunk.
+function host({ service = () => 5, batch = () => 4500, ...patch } = {}) {
+  const c = clock();
+  let cursor = 0,
+    origin = 0;
+  const log = [],
+    io = {
+      ...c,
+      engine: 'es',
+      log,
+      sent: [],
+      closed: [],
+      uploads: 0,
+      cache: () => log.push('cache') && counters,
+      arm(phase) {
+        origin = c.now();
+        log.push('arm ' + phase);
+      },
+      warm() {},
+      direct: () => c.sleep(10),
+      async request(call, id) {
+        const start = c.now() - origin;
+        io.sent.push({ ordinal: call.ordinal, at: start, id });
+        await c.sleep(service(call));
+        return {
+          ok: true,
+          start,
+          end: c.now() - origin,
+          cursor:
+            call.open || call.form === 'scroll' ? 'c' + ++cursor : undefined,
+        };
+      },
+      close: (ids) => io.closed.push(...ids),
+      async upload(rows, at) {
+        io.uploads++;
+        assert.equal(at, origin);
+        assert.equal(rows, work.csv);
+        const wire = [];
+        for (let i = 0; i < 22; i++) {
+          const start = c.now() - origin;
+          await c.sleep(batch(i));
+          wire.push({
+            batch: i,
+            items: 50,
+            failed: 0,
+            attempt: 1,
+            start,
+            end: c.now() - origin,
+          });
+        }
+        return { wall: c.now() - origin, valid: 1100, wire };
+      },
+      drain: () => log.push('drain') && drained,
+      seal: () => log.push('seal'),
+      reset: () => log.push('reset'),
+      fresh: () => log.push('fresh') > 0,
+      cancel: () => log.push('cancel'),
+      ...patch,
+    };
+  return io;
+}
+const interactive = (io, calls = work.calls) =>
+  io.drive(m.interactive(io, calls, 0));
+const block = (io) => io.drive(m.block(io, work, receipt, release));
+const missed = (reasons) => (e) => {
+  assert.equal(e.message, 'missed issue');
+  assert.deepEqual(e.missed, reasons);
+  return true;
+};
+const pair = (gap, change) => [
+  { offset: 0, chain: 0, ordinal: 0, open: true },
+  { offset: gap, chain: 0, ordinal: 1, form: 'scroll', ...change },
+];
+test('identical order and schedule whatever the service time', async () => {
+  const runs = [];
+  for (const service of [
+    () => 5,
+    () => 915,
+    (c) => (c.open ? 5900 : 10),
+  ]) {
+    const io = host({ service });
+    const rows = await interactive(io);
+    assert.equal(rows.length, 466);
+    assert.ok(rows.every((r) => r.lag === 0));
+    runs.push(io.sent.map(({ ordinal, at }) => [ordinal, at]));
+  }
+  assert.deepEqual(runs[0], work.calls.map((c) => [c.ordinal, c.offset]));
+  for (const r of runs) assert.deepEqual(r, runs[0]);
+});
+test('each continuation carries the live cursor of its own opener', async () => {
+  const io = host({ service: () => 915 });
+  const cursors = new Map();
+  const request = io.request;
+  io.request = async (c, id) => {
+    const r = await request(c, id);
+    if (c.form === 'scroll') assert.equal(id, cursors.get(c.chain));
+    else if (c.chain !== undefined) cursors.set(c.chain, r.cursor);
+    return r;
+  };
+  await interactive(io);
+  assert.equal(cursors.size, 10);
+  assert.equal(new Set(io.closed).size, 161);
+});
+test('a slow opener is a counted miss, never an orphan on the wire', async () => {
+  const io = host({ service: () => 500 });
+  await assert.rejects(
+    interactive(io, [...pair(214), { offset: 300, ordinal: 2 }]),
+    missed([{ ordinal: 1, reason: 'orphan' }]),
+  );
+  // Independent traffic still ran and the live cursor was closed.
+  assert.deepEqual(
+    io.sent.map((x) => x.ordinal),
+    [0, 2],
+  );
+  assert.deepEqual(io.closed, ['c1']);
+});
+test('expired cursors are never sent', async () => {
+  const io = host();
+  await interactive(io, pair(60004));
+  assert.equal(io.sent.length, 2);
+  const late = host();
+  await assert.rejects(
+    interactive(late, pair(60005)),
+    missed([{ ordinal: 1, reason: 'expired' }]),
+  );
+  assert.equal(late.sent.length, 1);
+});
+test('late dispatch counts from the schedule and stops at 100 s', async () => {
+  const delayed = (ms) => {
+    const io = host(),
+      { until } = io;
+    io.until = (t) => until(t + ms);
+    return io;
+  };
+  const [row] = await interactive(delayed(300), [{ ordinal: 0, offset: 100 }]);
+  assert.equal(row.lag, 300);
+  assert.equal(row.client, 305);
+  assert.equal(row.service, 5);
+  const io = delayed(300);
+  await assert.rejects(
+    interactive(io, [
+      { ordinal: 0, offset: 99699 },
+      { ordinal: 1, offset: 99700 },
+    ]),
+    missed([{ ordinal: 1, reason: 'late' }]),
+  );
+  assert.equal(io.sent.length, 1);
+});
+test('the 32-call ceiling counts the excess', async () => {
+  const io = host({ service: () => 9000 });
+  const calls = Array.from({ length: 34 }, (_, ordinal) => ({
+    ordinal,
+    offset: ordinal,
+  }));
+  await assert.rejects(
+    interactive(io, calls),
+    missed([32, 33].map((ordinal) => ({ ordinal, reason: 'ceiling' }))),
+  );
+  assert.equal(io.sent.length, 32);
+});
+test('a response after the 10 s user deadline fails', async () => {
+  const one = [{ ordinal: 0, offset: 0 }];
+  await interactive(host({ service: () => 10000 }), one);
+  await assert.rejects(interactive(host({ service: () => 10001 }), one));
 });
 test('genuine overlap', () => {
   for (const end of [1, 2])
@@ -31,17 +205,195 @@ test('genuine overlap', () => {
       end - 1,
     );
 });
-test('no reset with retries', async () => {
-  let reset = false;
-  await assert.rejects(
-    m.barrier({
-      drain: () => ({ retries: 1 }),
-      reset() {
-        reset = true;
-      },
-    }),
+test('block runs five phases with one upload per job', async () => {
+  const io = host({ service: () => 915, batch: (i) => 1000 + 137 * i });
+  const out = await block(io);
+  assert.equal(io.uploads, 2);
+  assert.equal(out.U.job, null);
+  assert.equal(out.B.rows, null);
+  assert.equal(out.U.rows.length, 466);
+  assert.equal(out.M.rows.length, 466);
+  // Nothing paces the job. Each chunk starts when the previous one ends.
+  for (const { wire } of [out.B.job, out.M.job])
+    wire.forEach((b, i) => {
+      assert.equal(b.start, i ? wire[i - 1].end : 0);
+      assert.equal(b.end - b.start, 1000 + 137 * i);
+    });
+  assert.ok(out.M.mix.intersections > 0);
+  for (const phase of ['warm', 'U', 'B', 'M', 'panel'])
+    assert.deepEqual(out[phase].cache, { before: counters, after: counters });
+  assert.deepEqual(
+    io.log,
+    ['warm', 'U', 'B', 'M', 'panel'].flatMap((p) => [
+      'arm ' + p,
+      'cache',
+      'drain',
+      'cache',
+      'seal',
+      'reset',
+      'fresh',
+    ]),
   );
-  assert.ok(!reset);
 });
-test('proof budget', () =>
-  assert.rejects(m.proofs({ now: () => 1 }, Array(15), [1], 15)));
+test('an early finish neither moves the next phase nor adds samples', async () => {
+  const io = host({ batch: () => 100 }),
+    starts = {};
+  const { arm } = io;
+  io.arm = (phase) => {
+    starts[phase] = io.now();
+    arm(phase);
+  };
+  const out = await block(io);
+  assert.equal(out.M.job.wall, 2200);
+  assert.equal(out.M.mix.sustained, false);
+  assert.deepEqual(starts, {
+    warm: 0,
+    U: 50000,
+    B: 180000,
+    M: 350000,
+    panel: 520000,
+  });
+  assert.equal(io.uploads, 2);
+});
+test('mixed traffic without wire intersection is refused', async () => {
+  const io = host(),
+    { upload } = io;
+  io.upload = async (...args) => {
+    const job = await upload(...args);
+    if (io.uploads === 2)
+      job.wire = job.wire.map((b, i) => ({
+        ...b,
+        start: 200000 + i,
+        end: 200000 + i,
+      }));
+    return job;
+  };
+  await assert.rejects(block(io));
+  assert.ok(io.log.includes('arm M') && !io.log.includes('arm panel'));
+});
+test('a job past 150 s or with a retried chunk stops the block', async () => {
+  for (const patch of [
+    { batch: () => 6819 },
+    {
+      upload: () => ({
+        wall: 1,
+        valid: 1100,
+        wire: Array.from({ length: 22 }, (_, batch) => ({
+          batch,
+          items: 50,
+          failed: 0,
+          attempt: 2,
+          start: batch,
+          end: batch + 1,
+        })),
+      }),
+    },
+  ]) {
+    const io = host(patch);
+    await assert.rejects(block(io));
+    assert.equal(io.log.at(-1), 'cancel');
+    assert.ok(!io.log.includes('arm M'));
+  }
+});
+test('reconciliation precedes seal and reset', async () => {
+  const io = host();
+  await m.barrier(io, counters);
+  assert.deepEqual(io.log, ['drain', 'cache', 'seal', 'reset', 'fresh']);
+  await assert.rejects(m.barrier(host({ fresh: () => false }), counters));
+});
+for (const key of Object.keys(drained))
+  test('no reset with outstanding ' + key, async () => {
+    for (const value of [
+      typeof drained[key] === 'number' ? 1 : false,
+      undefined,
+    ]) {
+      const io = host({ drain: () => ({ ...drained, [key]: value }) });
+      await assert.rejects(m.barrier(io, counters));
+      assert.ok(!io.log.includes('seal') && !io.log.includes('reset'));
+    }
+  });
+test('a retry in one phase never reaches the next', async () => {
+  const io = host();
+  io.drain = () => ({
+    ...drained,
+    retries: Number(io.log.includes('arm B')),
+  });
+  await assert.rejects(block(io));
+  assert.deepEqual(io.log.slice(-3), ['arm B', 'cache', 'cancel']);
+});
+test('cache evidence is recomputed for each leg', async () => {
+  for (const [engine, after] of [
+    ['es', { ...counters, request_cache_hits: 5 }],
+    ['es', { ...counters, query_cache_hits: 3 }],
+    ['es', { ...counters, request_cache_enabled: undefined }],
+    ['es', { ...counters, query_cache_enabled: true }],
+    ['surch', { ...counters, request_cache_hits: 5 }],
+    ['surch', { ...counters, request_cache_hits: null }],
+    ['surch', { ...counters, request_cache_hits: 3 }],
+  ]) {
+    const io = host({ engine, cache: () => after });
+    await assert.rejects(m.barrier(io, counters), /cache evidence/);
+    assert.ok(!io.log.includes('reset'));
+  }
+  for (const bad of [
+    { ...counters, request_cache_enabled: true },
+    { ...counters, request_cache_hits: null },
+  ]) {
+    const io = host({ cache: () => bad });
+    await assert.rejects(block(io), /cache evidence/);
+    assert.deepEqual(io.log, ['arm warm', 'cancel']);
+  }
+});
+test('an altered plan never starts', async () => {
+  const io = host();
+  await assert.rejects(
+    m.block(io, { ...work, seed: 8 }, receipt, release),
+  );
+  assert.equal(io.log.length, 0);
+});
+const proofs = (each, disputes, capacity, reconcile = 0) => {
+  const c = clock(),
+    done = [];
+  return {
+    done,
+    result: c.drive(
+      m.proofs(
+        {
+          now: c.now,
+          prove: async (x) => {
+            await c.sleep(each);
+            done.push(x);
+          },
+          reconcile: () => c.sleep(reconcile),
+        },
+        Array(15).fill('control'),
+        disputes,
+        capacity,
+      ),
+    ),
+  };
+};
+test('proof budget covers every control and dispute', async () => {
+  const full = proofs(10000, Array(6).fill('dispute'), 21, 30000);
+  await full.result;
+  assert.equal(full.done.length, 21);
+  for (const [each, disputes, capacity, reconcile, count] of [
+    [1, 1, 15, 0, 0],
+    [10001, 6, 21, 0, 21],
+    [20000, 0, 15, 0, 11],
+    [10000, 6, 21, 30001, 21],
+  ]) {
+    const x = proofs(each, Array(disputes).fill('dispute'), capacity, reconcile);
+    await assert.rejects(x.result);
+    assert.equal(x.done.length, count);
+  }
+});
+test('reported job wall and valid rows are checked', async () => {
+  for (const change of [{ wall: 150001 }, { valid: 1099 }]) {
+    const io = host(),
+      { upload } = io;
+    io.upload = async (...args) => ({ ...(await upload(...args)), ...change });
+    await assert.rejects(block(io));
+    assert.equal(io.log.at(-1), 'cancel');
+  }
+});

@@ -14,6 +14,24 @@ export function plan(seed, root) {
     const j = state % (i + 1);
     [mix[i], mix[j]] = [mix[j], mix[i]];
   }
+  const offset = (i) => Math.floor((i * 100000) / mix.length),
+    searches = mix.flatMap((r, i) => (['POST', 'GET'].includes(r) ? [i] : []));
+  // A continuation starts after its opener's 10 s deadline. By then the opener
+  // has returned a cursor or already failed the leg, whatever the engine.
+  const openers = new Map(),
+    continuations = new Map();
+  for (let chain = 0; chain < 10; chain++) {
+    const first = 16 * chain,
+      next = searches.findIndex(
+        (i, k) =>
+          k % 16 &&
+          !continuations.has(k) &&
+          offset(i) > offset(searches[first]) + 10000,
+      );
+    check(next > first);
+    openers.set(first, chain);
+    continuations.set(next, chain);
+  }
   let s = 0,
     a = 0,
     opens = 0;
@@ -22,16 +40,15 @@ export function plan(seed, root) {
     const row = {
       ordinal: i,
       route,
-      offset: Math.floor((i * 100000) / mix.length),
+      offset: offset(i),
       stratum: i % 6,
     };
     if (route === 'POST' || route === 'GET') {
-      const k = s++,
-        pos = k % 20;
-      if (k < 200 && pos === 1)
-        return { ...row, form: 'scroll', chain: Math.floor(k / 20) };
+      const k = s++;
+      if (continuations.has(k))
+        return { ...row, form: 'scroll', chain: continuations.get(k) };
       row.form = hits[((k + seed) >>> 0) % hits.length];
-      if (k < 200 && pos === 0) row.chain = Math.floor(k / 20);
+      if (openers.has(k)) row.chain = openers.get(k);
       row.open = row.chain !== undefined || opens < 141;
       if (row.open && row.chain === undefined) opens++;
     } else row.form = route === 'agg' ? ['F6', 'F16', 'F17'][a++ % 3] : route;

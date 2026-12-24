@@ -12,6 +12,20 @@ test('rates and chains', () => {
   assert.equal(p.calls.filter((x) => x.form === 'scroll').length, 10);
   assert.equal(p.csv.length, 1100);
 });
+test('every continuation starts after its opener deadline', () => {
+  for (let seed = 0; seed < 200; seed++) {
+    const { calls } = m.plan(seed, p.root);
+    assert.equal(calls.filter((c) => c.open).length, 151);
+    for (let chain = 0; chain < 10; chain++) {
+      const [open, next, ...rest] = calls.filter((c) => c.chain === chain);
+      assert.equal(rest.length, 0);
+      assert.ok(open.open && open.form !== 'scroll');
+      assert.equal(next.form, 'scroll');
+      const gap = next.offset - open.offset;
+      assert.ok(gap > 10000 && gap < 60000);
+    }
+  }
+});
 test('pool authentication', () => {
   const rows = Array.from({ length: 6 }, (_, stratum) => ({
     stratum,
