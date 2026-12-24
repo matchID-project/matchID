@@ -35,3 +35,312 @@ for (const status of ['OPEN', 'FAIL', 'PASS'])
   test('missing evidence ' + status, () =>
     assert.throws(() => m.schedule(sign({ ...ref, status }))),
   );
+import { arm, Reaper } from './reaper.mjs';
+import { run } from './phase-0.mjs';
+import { io as adapter } from './phase-adapter.fixture.mjs';
+import { clock } from './clock.fixture.mjs';
+const pins = Object.fromEntries(
+    ['release', 'ES', 'surch', 'backend', 'mapping', 'plan'].map((k) => [
+      k,
+      digest(k),
+    ]),
+  ),
+  receipt = await run(adapter, pins);
+// One fake provider and one discrete clock in seconds from T0.
+async function campaign(branch, patch = {}) {
+  const ref = reference(branch),
+    plan = m.schedule(ref.audit, ref.snapshot);
+  const scope = {
+    project: 'fixture',
+    run: digest(7),
+    zone: P.zone,
+    expiry: plan.expiry,
+  };
+  const armed = await arm(
+    { install: () => h, active: () => true, independent: () => true },
+    scope,
+  );
+  scope.arm = armed.id;
+  const release = {
+    ...ref,
+    t0: 0,
+    receipt: receipt.id,
+    pins,
+    exclusions: [],
+    rehearsed: digest(plan),
+  };
+  const c = clock(),
+    log = [],
+    claims = [];
+  let resources = [];
+  const provider = {
+    record: (x) => log.push(['register', x.slot, c.now()]),
+    freeze: () => log.push(['freeze', null, c.now()]),
+    inventory: () => ({ complete: true, pending: 0, resources }),
+    remove(x) {
+      log.push(['remove', x.slot, c.now()]);
+      resources = resources.filter((y) => y.id !== x.id);
+    },
+    pause() {},
+    independent: () => ({
+      complete: true,
+      pending: 0,
+      at: c.now(),
+      ...Object.fromEntries(
+        ['server', 'volume', 'ip', 'rule'].map((k) => [
+          k,
+          resources.filter((r) => r.kind === k).length,
+        ]),
+      ),
+    }),
+  };
+  const io = {
+    ...c,
+    create(slot) {
+      log.push(['create', slot, c.now()]);
+      const made = ['server', 'volume'].map((kind) => ({
+        ...scope,
+        id: slot + '-' + kind,
+        temporary: true,
+        kind,
+        slot,
+      }));
+      resources.push(...made);
+      return made;
+    },
+    async ready() {
+      await c.until(290);
+      return true;
+    },
+    // Every phase consumes its whole window unless a test overrides it.
+    async run(slot, w) {
+      log.push(['run ' + w.phase, slot, c.now(), w.threads]);
+      await c.until(w.end);
+      return { ok: true };
+    },
+    handoff: (phase) => log.push(['handoff ' + phase, 'serve', c.now()]) > 0,
+    claimOnce: (id) => claims.push(id),
+    ...patch,
+  };
+  const reaper = new Reaper(provider, armed, scope);
+  const of = (kind, slot) =>
+    log.filter(([k, s]) => k.startsWith(kind) && (!slot || s === slot));
+  return {
+    io,
+    release,
+    reaper,
+    scope,
+    log,
+    claims,
+    of,
+    left: () => resources,
+    start: (r = release, x = reaper) => c.drive(m.wave(io, r, receipt, x)),
+  };
+}
+const timeline = (x, slot) =>
+  x.of('run', slot).map(([k, , t, threads]) => [k.slice(4), t, threads]);
+for (const branch of ['PASS', 'FAIL'])
+  test(branch + ' wave follows the frozen schedule through cleanup', async () => {
+    const x = await campaign(branch);
+    await x.start();
+    const plan = m.schedule(x.release.audit, x.release.snapshot);
+    // The reaper is armed first, then every role is ordered once at T0.
+    const slots = [...plan.builders.map((b) => b.slot), 'serve', 'driver'];
+    assert.deepEqual(x.of('create'), slots.map((s) => ['create', s, 0]));
+    assert.equal(x.of('register').length, 2 * slots.length);
+    assert.equal(x.claims.length, branch === 'FAIL' ? 1 : 0);
+    assert.equal(slots.includes('E-new'), branch === 'FAIL');
+    for (const b of plan.builders)
+      assert.deepEqual(
+        timeline(x, b.slot).map(([phase, , threads]) => [phase, threads]),
+        b.windows.map((w) => [w.phase, w.threads]),
+      );
+    for (const { slot, trigger, windows } of plan.builders) {
+      assert.equal(timeline(x, slot)[0][1], trigger - 5);
+      // Released on its own handoff, well before the global cleanup.
+      const [, , at] = x.of('remove', slot)[0];
+      assert.ok(at <= windows.at(-1).end && at <= 3420);
+    }
+    const serving = plan.serve.filter(
+      (w) => !['boot', 'wait', 'reap'].includes(w.phase),
+    );
+    assert.deepEqual(
+      timeline(x, 'serve').map(([phase, t]) => [phase, t]),
+      serving.map((w) => [w.phase, w.start]),
+    );
+    assert.deepEqual(timeline(x, 'control'), [['handoff', 1470, undefined]]);
+    assert.deepEqual(
+      x.of('handoff').map(([k, , t]) => [k.slice(8), t]),
+      branch === 'PASS'
+        ? [
+            ['restoreE', 300],
+            ['restoreS', 1740],
+          ]
+        : [
+            ['restoreS', 1530],
+            ['restoreE', 2670],
+          ],
+    );
+    assert.equal(x.left().length, 0);
+    assert.ok(x.of('freeze')[0][2] <= plan.expiry);
+  });
+test('scale rotations are frozen per host and ES runs no subset', async () => {
+  const x = await campaign('FAIL');
+  await x.start();
+  const scale = (slot) =>
+    timeline(x, slot)
+      .filter(([phase]) => phase === 'scale')
+      .map(([, , threads]) => threads);
+  assert.deepEqual(['S-A', 'S-B', 'S-C', 'E-new'].map(scale), [
+    [1, 8, 30],
+    [8, 30, 1],
+    [30, 1, 8],
+    [],
+  ]);
+  assert.equal(
+    timeline(x, 'E-new').filter(([phase]) => phase === 'full').length,
+    1,
+  );
+});
+const refused = async (x, r, reaper) => {
+  await assert.rejects(x.start(r, reaper));
+  assert.equal(x.log.length, 0);
+  assert.equal(x.claims.length, 0);
+};
+test('nothing is ordered without an armed, matching reaper', async () => {
+  const x = await campaign('PASS');
+  await refused(x, x.release, { scope: x.scope });
+  await refused(x, x.release, { scope: x.scope, receipt: { id: h } });
+  await refused(
+    x,
+    x.release,
+    Object.assign(Object.create(x.reaper), {
+      scope: { ...x.scope, expiry: 3601 },
+    }),
+  );
+  await refused(
+    x,
+    x.release,
+    Object.assign(Object.create(x.reaper), { frozen: true }),
+  );
+});
+test('nothing is ordered on OPEN, an unrehearsed plan or ineligible work', async () => {
+  const x = await campaign('PASS'),
+    { id, ...body } = x.release.audit;
+  for (const change of [
+    { audit: sign({ ...body, status: 'OPEN' }) },
+    { rehearsed: digest('other') },
+    { t0: 1 },
+    { work: ['other'] },
+    { snapshot: undefined },
+  ])
+    await refused(x, { ...x.release, ...change });
+});
+test('a consumed E-new claim blocks every order', async () => {
+  const x = await campaign('FAIL', {
+    claimOnce() {
+      throw Error('EEXIST');
+    },
+  });
+  await refused(x);
+});
+// Each failure freezes orders, removes everything and is never retried.
+const stop = async (branch, patch, last) => {
+  const x = await campaign(branch, typeof patch === 'function' ? {} : patch);
+  if (typeof patch === 'function') patch(x);
+  await assert.rejects(x.start());
+  assert.equal(x.left().length, 0);
+  assert.equal(x.of('freeze').length, 1);
+  assert.equal(new Set(x.of('create').map(([, s]) => s)).size, x.of('create').length);
+  // Phases already in flight end, but no lane starts another one.
+  const started = x.of('run').length;
+  await x.io.drive(x.io.sleep(9999));
+  assert.equal(x.of('run').length, started);
+  if (last) assert.ok(!x.of('run').some(([k]) => k === 'run ' + last));
+  return x;
+};
+test('late boot stops before any trigger', async () => {
+  for (const [time, result] of [
+    [296, true],
+    [200, false],
+  ]) {
+    const x = await stop('PASS', (x) => {
+      x.io.ready = async () => {
+        await x.io.until(time);
+        return result;
+      };
+    });
+    assert.equal(x.of('run').length, 0);
+  }
+});
+// Replaces the duration of one phase for one slot.
+const slow = (slot, phase, duration) => (x) => {
+  const { run } = x.io;
+  x.io.run = async (s, w, signal) => {
+    if (s !== slot || w.phase !== phase) return run(s, w, signal);
+    x.log.push(['run ' + phase, s, x.io.now(), w.threads]);
+    await x.io.sleep(duration);
+    return { ok: true };
+  };
+};
+for (const [name, branch, slot, phase, limit, next] of [
+  ['handoff past 60 s', 'FAIL', 'control', 'handoff', 60, null],
+  ['ES reopen past 120 s', 'PASS', 'serve', 'reopen', 120, 'proof'],
+  ['S-A snapshot past 240 s', 'PASS', 'S-A', 'snapshot', 240, null],
+  ['full recipe past 840 s', 'PASS', 'S-B', 'full', 840, null],
+])
+  test(name + ' stops dependent work', async () => {
+    const x = await campaign(branch);
+    slow(slot, phase, limit)(x);
+    await x.start();
+    const y = await stop(branch, slow(slot, phase, limit + 1), next);
+    const [, , started] = y
+      .of('run ' + phase, slot)
+      .at(-1);
+    assert.equal(y.of('freeze')[0][2], started + limit + 1);
+  });
+test('a phase cannot start after its window', async () => {
+  const x = await stop('PASS', (x) => {
+    const { until } = x.io;
+    x.io.until = (t) => until(t === 1740 ? 2101 : t);
+  });
+  assert.ok(!x.of('run', 'serve').some(([k]) => k === 'run restoreS'));
+});
+test('an early full build cannot start before the five-second window', async () => {
+  const x = await stop('PASS', (x) => {
+    x.io.until = async () => {};
+  });
+  assert.equal(x.of('run full').length, 0);
+});
+test('a missing handoff receipt blocks the dependent restore', async () => {
+  for (const [branch, phase] of [
+    ['PASS', 'restoreS'],
+    ['FAIL', 'restoreE'],
+  ])
+    await stop(branch, { handoff: (p) => p !== phase }, phase);
+});
+test('a failed phase is not retried', async () => {
+  const x = await stop('PASS', (x) => {
+    const { run } = x.io;
+    x.io.run = async (s, w, signal) => {
+      const r = await run(s, w, signal);
+      return s === 'S-B' && w.phase === 'full' ? { ok: false } : r;
+    };
+  });
+  assert.equal(x.of('run full', 'S-B').length, 1);
+  assert.equal(x.of('run stable', 'S-B').length, 0);
+});
+test('partial stock and an answer without server reap the wave', async () => {
+  for (const made of [
+    () => {
+      throw Error('stock');
+    },
+    () => [],
+  ]) {
+    const x = await stop('PASS', (x) => {
+      const { create } = x.io;
+      x.io.create = (slot) => (slot === 'S-C' ? made() : create(slot));
+    });
+    assert.equal(x.of('run').length, 0);
+  }
+});
