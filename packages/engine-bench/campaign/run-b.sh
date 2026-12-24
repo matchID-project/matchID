@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+if [[ ${BENCH_PROFILE:-} == reframe && ${1:-} == --restore-body ]]; then
+  exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/native-restore.mjs" "$@"
+fi
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then exit 2; fi
 # run-b.sh — runner de la VM B (campaign v1, plan §4, phase par phase).
 #
 # La VM B mesure l'acceptation à l'échelle et le profil d'ingestion de

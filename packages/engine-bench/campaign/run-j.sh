@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+if [[ ${BENCH_PROFILE:-} == reframe && ${1:-} == --restore-body ]]; then
+  exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/native-restore.mjs" "$@"
+fi
 if [[ ${BENCH_PROFILE:-} == reframe ]]; then
   if [[ ${1:-} == --check-monthly ]]; then shift; exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/monthly.mjs" "$@"; fi
   exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/phase-gate.mjs" "$@"
