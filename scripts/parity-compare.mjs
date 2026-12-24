@@ -8,8 +8,12 @@
 //   PARITY_ES_URL=http://127.0.0.1:19200 node scripts/parity-compare.mjs --send
 //     Sends the plan and writes a JSON report.
 //
-// Exit code: 0 if the plan is valid or every form is MET, 1 for any other
-// verdict or a stopped run, 2 if refused before the first request.
+// Two rules judge the same answers. Owner rule R1 decides: it gives the verdict
+// of each form and the exit code. The strict rule is reported for information.
+//
+// Exit code: 0 if the plan is valid or every form is MET under R1, 1 for any
+// other verdict (NOT_MET, PARTIAL, NOT_COVERED, none with --no-tie-check) or a
+// stopped run, 2 if refused before the first request.
 
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -25,11 +29,18 @@ const TIMEOUT_MS = 15_000;
 // `_count` of the captured surch index (cycle 5, 2026-12-24).
 const SURCH_DOCS = 29_357_141;
 
+// The labels name the rules in the console and in the report.
 const RULES = {
-  strict:
-    'Same total, same set of top ids, same order except between ids with the same rank key in ES (_score, or the sort values of a sorted query).',
-  tie_aware:
-    'Same total and, at every rank, the surch id has in ES the rank key of the id ES returned there. Ids missing from the ES page are looked up with an `ids` filter. Owner rule R1 of 2026-12-05: a tie cut by the page edge may show other members.',
+  r1: {
+    label: 'décisionnel (R1)',
+    definition:
+      'Same total and, at every rank, the surch id has in ES the rank key of the id ES returned there. Ids missing from the ES page are looked up with an `ids` filter. Owner rule R1 of 2026-12-05: a tie cut by the page edge may show other members.',
+  },
+  strict: {
+    label: 'informatif (stricte)',
+    definition:
+      'Same total, same set of top ids, same order except between ids with the same rank key in ES (_score, or the sort values of a sorted query).',
+  },
 };
 
 const range = (field, gte, lte) => ({ range: { [field]: { gte, lte } } });
@@ -128,7 +139,8 @@ Without PARITY_ES_URL, checks the captures, prints the plan and sends nothing.
   --delay-ms N     pause between two requests, at least ${MIN_DELAY_MS} (default: 1000)
   --send           refuse to start when PARITY_ES_URL is not set
   --dry-run        send nothing even when PARITY_ES_URL is set
-  --no-tie-check   skip the \`ids\` lookups, send the captured queries only
+  --no-tie-check   send the captured queries only, without the \`ids\` lookups that
+                   R1 needs: no verdict, exit code 1
   --verbose        print every query of the plan
   --help`;
 
@@ -184,7 +196,7 @@ export function confirmTies(lookup, es) {
   return lookup.every(({ id, key }) => keyById.get(id) === key);
 }
 
-function summarizeRule(compared, captured, isIdentical) {
+function summarizeRule({ label }, compared, captured, isIdentical) {
   const different = compared.filter((result) => !isIdentical(result));
   const identical = compared.length - different.length;
   const rate = compared.length ? identical / compared.length : null;
@@ -192,27 +204,36 @@ function summarizeRule(compared, captured, isIdentical) {
   if (rate === null) verdict = 'NOT_COVERED';
   else if (rate < THRESHOLD) verdict = 'NOT_MET';
   return {
+    rule: label,
     identical,
     different: different.length,
     identical_rate: rate,
     verdict,
-    different_values: different.map(({ value, reason }) => ({ value, reason })),
+    different_values: different.map(({ value, strict_reason }) => ({ value, reason: strict_reason })),
   };
 }
 
-/** Counts and verdicts of one form. PARTIAL: threshold met, but some values were not compared. */
+/**
+ * Counts and verdict of one form under R1, then under the strict rule in
+ * `strict`. PARTIAL: threshold met, but some values were not compared. Without
+ * the tie check R1 is not computed and its verdict is null.
+ */
 export function summarizeForm(results, { tieCheck = true } = {}) {
   const compared = results.filter(({ skipped }) => !skipped);
+  const summarize = (rule, isIdentical) => summarizeRule(rule, compared, results.length, isIdentical);
   return {
     captured: results.length,
     compared: compared.length,
-    ...summarizeRule(compared, results.length, ({ reason }) => reason === null),
+    ...(tieCheck ? summarize(RULES.r1, ({ r1_identical }) => r1_identical) : { rule: RULES.r1.label, verdict: null }),
     not_compared_values: results.filter(({ skipped }) => skipped).map(({ value, skipped }) => ({ value, reason: skipped })),
     // Both engines stop counting at 10,000: these totals only match as "10,000 or more".
     capped_totals: compared.filter(({ es }) => es.total.relation === 'gte').length,
-    tie_aware: tieCheck ? summarizeRule(compared, results.length, (result) => result.tie_aware) : null,
+    strict: summarize(RULES.strict, ({ strict_reason }) => strict_reason === null),
   };
 }
+
+/** 0 when every form is MET under R1, else 1. The strict verdicts are not read. */
+export const exitCode = (forms) => (Object.values(forms).every(({ verdict }) => verdict === 'MET') ? 0 : 1);
 
 function captureProblem(form, capture) {
   if (capture?.form !== undefined && capture.form !== form) return `holds form ${capture.form}`;
@@ -269,6 +290,7 @@ function printPlan({ digest, plan }, { captures, delayMs, tieCheck, verbose }, p
   const minutes = (requests) => ((requests * delayMs) / 60_000).toFixed(1);
   print(`\nRequests: 1 document count, ${queries.length} captured queries, up to ${lookups} tie lookups.`);
   print(`Pauses: ${delayMs} ms each, ${minutes(queries.length)} to ${minutes(queries.length + lookups)} min in total, plus ES response times.`);
+  if (!tieCheck) print('--no-tie-check: R1 is not computed. The run gives no verdict and ends with exit code 1.');
 }
 
 function createSearch(origin, { delayMs, fetchImpl, sleepImpl, signal }) {
@@ -321,7 +343,8 @@ async function compareWithEs({ value, body, surch }, search, tieCheck) {
   // `_source: false` leaves ranking and total unchanged and brings back no personal data.
   const es = await search({ ...body, _source: false });
   const { reason, lookup } = comparePages(surch, es, body.from);
-  const result = { value, reason, tie_aware: reason === null, body, surch, es: evidence(es) };
+  // Pages identical under the strict rule are identical under R1 too.
+  const result = { value, r1_identical: tieCheck ? reason === null : null, strict_reason: reason, body, surch, es: evidence(es) };
   if (!tieCheck || !lookup) return result;
   const found = await search({
     size: lookup.length,
@@ -329,10 +352,10 @@ async function compareWithEs({ value, body, surch }, search, tieCheck) {
     query: { bool: { must: [body.query], filter: [{ ids: { values: lookup.map(({ id }) => id) } }] } },
     ...(body.sort && { sort: body.sort }),
   });
-  return { ...result, tie_aware: confirmTies(lookup, found), lookup: evidence(found) };
+  return { ...result, r1_identical: confirmTies(lookup, found), lookup: evidence(found) };
 }
 
-const row = (...cells) => cells.map((cell, column) => String(cell).padEnd([6, 10, 10, 11, 13, 11, 0][column])).join('');
+const row = (...cells) => cells.map((cell, column) => String(cell).padEnd([6, 10, 10, 18, 11, 22, 0][column])).join('');
 
 async function replay({ digest, plan }, options, { print, fetchImpl, sleepImpl, signal }) {
   const { origin, out, delayMs, tieCheck } = options;
@@ -376,7 +399,7 @@ async function replay({ digest, plan }, options, { print, fetchImpl, sleepImpl, 
     report.stop_reason = error.message;
   }
 
-  print(`\n${row('form', 'captured', 'compared', 'identical', 'verdict', 'tie-aware', 'verdict')}`);
+  print(`\n${row('form', 'captured', 'compared', RULES.r1.label, 'identical', RULES.strict.label, 'identical')}`);
   for (const { form, values } of plan) {
     const results = [];
     for (const entry of values) {
@@ -397,14 +420,15 @@ async function replay({ digest, plan }, options, { print, fetchImpl, sleepImpl, 
     report.forms[form] = { label: FORMS[form].label, ...summary };
     report.evidence[form] = results;
     save();
-    print(row(form, summary.captured, summary.compared, summary.identical, summary.verdict, summary.tie_aware?.identical ?? '-', summary.tie_aware?.verdict ?? '-'));
+    const { captured, compared, verdict, identical, strict } = summary;
+    print(row(form, captured, compared, verdict ?? '-', identical ?? '-', strict.verdict, strict.identical));
   }
 
   report.status = report.stop_reason ? 'stopped' : 'complete';
   report.finished_at = new Date().toISOString();
   save();
   print(`\n${report.stop_reason ? `STOPPED: ${report.stop_reason}` : 'Complete'}, ${sentCount()} requests sent. Report: ${out}`);
-  return Object.values(report.forms).every(({ verdict }) => verdict === 'MET');
+  return exitCode(report.forms);
 }
 
 /** The ES origin. The value is never printed: it could hold credentials. */
@@ -471,7 +495,7 @@ export async function main(argv, dependencies = {}) {
     print(`\n${env.PARITY_ES_URL ? '--dry-run' : 'PARITY_ES_URL is not set'}: nothing was sent.`);
     return 0;
   }
-  return (await replay({ digest, plan }, options, { print, fetchImpl, sleepImpl, signal })) ? 0 : 1;
+  return replay({ digest, plan }, options, { print, fetchImpl, sleepImpl, signal });
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {

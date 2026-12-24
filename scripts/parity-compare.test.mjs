@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { FORMS, Refusal, buildBody, comparePages, confirmTies, main, parseEsUrl, summarizeForm } from './parity-compare.mjs';
+import { FORMS, Refusal, buildBody, comparePages, confirmTies, exitCode, main, parseEsUrl, summarizeForm } from './parity-compare.mjs';
 
 globalThis.fetch = () => {
   throw new Error('a test tried to use the network');
@@ -118,29 +118,74 @@ test('does not guess a query from an unexpected label', () => {
   assert.equal(buildBody('F9', ['Marie']), null);
 });
 
-const results = (identical, different, skipped = 0) => [
-  ...Array(identical).fill({ value: 'same', reason: null, tie_aware: true, es: { total: { relation: 'eq' } } }),
-  ...Array(different).fill({ value: 'other', reason: 'set', tie_aware: true, es: { total: { relation: 'gte' } } }),
+/** Made-up results: identical under both rules, under R1 only, under neither, or not compared. */
+const results = ({ same = 0, tied = 0, other = 0, skipped = 0 }) => [
+  ...Array(same).fill({ value: 'same', r1_identical: true, strict_reason: null, es: { total: { relation: 'eq' } } }),
+  ...Array(tied).fill({ value: 'tied', r1_identical: true, strict_reason: 'set', es: { total: { relation: 'gte' } } }),
+  ...Array(other).fill({ value: 'other', r1_identical: false, strict_reason: 'total', es: { total: { relation: 'eq' } } }),
   ...Array(skipped).fill({ value: 'unknown', skipped: 'surch answered HTTP 429' }),
 ];
 
-test('verdict at the 99.5% threshold', () => {
-  const verdict = (...counts) => summarizeForm(results(...counts)).verdict;
-  assert.equal(verdict(20, 0), 'MET');
-  assert.equal(verdict(19, 1), 'NOT_MET', '20 values leave no room for a difference');
-  assert.equal(verdict(199, 1), 'MET');
-  assert.equal(verdict(198, 2), 'NOT_MET');
-  assert.equal(verdict(19, 0, 1), 'PARTIAL');
-  assert.equal(verdict(0, 0, 20), 'NOT_COVERED');
+test('R1 and strict verdicts at the 99.5% threshold', () => {
+  const verdicts = (counts) => {
+    const { verdict, strict } = summarizeForm(results(counts));
+    return [verdict, strict.verdict];
+  };
+  assert.deepEqual(verdicts({ same: 20 }), ['MET', 'MET']);
+  assert.deepEqual(verdicts({ same: 19, other: 1 }), ['NOT_MET', 'NOT_MET'], '20 values leave no room for a difference');
+  assert.deepEqual(verdicts({ same: 199, other: 1 }), ['MET', 'MET']);
+  assert.deepEqual(verdicts({ same: 198, other: 2 }), ['NOT_MET', 'NOT_MET']);
+  assert.deepEqual(verdicts({ same: 19, tied: 1 }), ['MET', 'NOT_MET'], 'a cut tie only counts against the strict rule');
+  assert.deepEqual(verdicts({ same: 19, skipped: 1 }), ['PARTIAL', 'PARTIAL']);
+  assert.deepEqual(verdicts({ same: 18, tied: 1, skipped: 1 }), ['PARTIAL', 'NOT_MET']);
+  assert.deepEqual(verdicts({ skipped: 20 }), ['NOT_COVERED', 'NOT_COVERED']);
 });
 
-test('a form reports counts, faulty values and both rules', () => {
-  const summary = summarizeForm(results(1, 1, 1));
-  assert.deepEqual([summary.captured, summary.compared, summary.identical, summary.different, summary.capped_totals], [3, 2, 1, 1, 1]);
-  assert.deepEqual(summary.different_values, [{ value: 'other', reason: 'set' }]);
-  assert.deepEqual(summary.not_compared_values, [{ value: 'unknown', reason: 'surch answered HTTP 429' }]);
-  assert.deepEqual([summary.tie_aware.identical, summary.tie_aware.verdict], [2, 'PARTIAL']);
-  assert.equal(summarizeForm(results(1, 1), { tieCheck: false }).tie_aware, null);
+test('a form reports R1 at the top and the strict rule under `strict`', () => {
+  assert.deepEqual(summarizeForm(results({ same: 2, tied: 1, other: 1, skipped: 1 })), {
+    captured: 5,
+    compared: 4,
+    rule: 'décisionnel (R1)',
+    identical: 3,
+    different: 1,
+    identical_rate: 0.75,
+    verdict: 'NOT_MET',
+    different_values: [{ value: 'other', reason: 'total' }],
+    not_compared_values: [{ value: 'unknown', reason: 'surch answered HTTP 429' }],
+    capped_totals: 1,
+    strict: {
+      rule: 'informatif (stricte)',
+      identical: 2,
+      different: 2,
+      identical_rate: 0.5,
+      verdict: 'NOT_MET',
+      different_values: [{ value: 'tied', reason: 'set' }, { value: 'other', reason: 'total' }],
+    },
+  });
+});
+
+test('the exit code is 0 only when every form is MET under R1', () => {
+  const met = summarizeForm(results({ same: 19, tied: 1 }));
+  assert.equal(exitCode({ F1: met, F2: met }), 0, 'both forms are NOT_MET under the strict rule');
+  const others = {
+    NOT_MET: summarizeForm(results({ other: 1 })),
+    PARTIAL: summarizeForm(results({ same: 1, skipped: 1 })),
+    NOT_COVERED: summarizeForm(results({ skipped: 1 })),
+    null: summarizeForm(results({ same: 1 }), { tieCheck: false }),
+  };
+  for (const [verdict, form] of Object.entries(others)) {
+    assert.equal(String(form.verdict), verdict);
+    assert.equal(exitCode({ F1: met, F2: form }), 1, verdict);
+  }
+});
+
+test('R1 NOT_MET, strict MET: the exit code is 1', () => {
+  // Forced: no run gives this pair. Both rules judge the same values against the
+  // same threshold, and R1 accepts every page that the strict rule accepts (see
+  // the 125 pages below).
+  const forced = summarizeForm([{ value: 'forced', r1_identical: false, strict_reason: null, es: { total: { relation: 'eq' } } }]);
+  assert.deepEqual([forced.verdict, forced.strict.verdict], ['NOT_MET', 'MET']);
+  assert.equal(exitCode({ F1: forced }), 1);
 });
 
 let folders = 0;
@@ -226,17 +271,61 @@ test('sends one read-only search at a time, with a fixed pause, and writes the r
 
   const { status, requests_sent, es: target, forms, evidence } = report();
   assert.deepEqual([code, status, requests_sent, target.same_doc_count], [1, 'complete', 6, true]);
-  assert.deepEqual([forms.F1.identical, forms.F1.verdict, forms.F1.different_values], [1, 'NOT_MET', [{ value: '19220109', reason: 'set' }]]);
-  assert.deepEqual([forms.F1.tie_aware.identical, forms.F1.tie_aware.verdict], [2, 'MET']);
-  assert.deepEqual([forms.F7.tie_aware.identical, forms.F7.tie_aware.verdict], [0, 'NOT_MET'], 'ES sorts x after b');
+  assert.deepEqual([forms.F1.identical, forms.F1.verdict, forms.F1.different_values], [2, 'MET', []]);
+  assert.deepEqual([forms.F1.strict.identical, forms.F1.strict.verdict, forms.F1.strict.different_values], [1, 'NOT_MET', [{ value: '19220109', reason: 'set' }]]);
+  assert.deepEqual([forms.F7.identical, forms.F7.verdict], [0, 'NOT_MET'], 'ES sorts x after b');
+  assert.deepEqual([evidence.F1[0].r1_identical, evidence.F1[0].strict_reason], [true, 'set']);
   assert.deepEqual(evidence.F1[0].es.hits, [{ id: 'a', score: 1 }, { id: 'b', score: 1 }]);
 });
 
-test('--no-tie-check sends the captured queries only', async () => {
-  const folder = captures({ F1: [['19220109', 50, ['x']]] });
-  const { calls, report } = await run(folder, 'F1', (n) => (n === 1 ? COUNT : { payload: es(50, [['a', 1]]) }), { args: ['--no-tie-check'] });
-  assert.equal(calls.length, 2);
-  assert.equal(report().forms.F1.tie_aware, null);
+test('R1 MET, strict NOT_MET: the form is MET and the exit code is 0', async () => {
+  // The 50 matches of the first day are tied: ES shows a and b, surch x and y.
+  const folder = captures({ F1: [['19220109', 50, ['x', 'y']], ['19220110', 2, ['a', 'b']]] });
+  const answers = [COUNT, { payload: es(50, [['a', 1], ['b', 1]]) }, { payload: es(2, [['y', 1], ['x', 1]]) }, { payload: es(2, [['b', 1], ['a', 1]]) }];
+  const { code, text, report } = await run(folder, 'F1', (n) => answers[n - 1]);
+  const { rules, forms } = report();
+  assert.equal(code, 0);
+  assert.deepEqual([forms.F1.rule, forms.F1.verdict], ['décisionnel (R1)', 'MET']);
+  assert.deepEqual([forms.F1.strict.rule, forms.F1.strict.verdict], ['informatif (stricte)', 'NOT_MET']);
+  assert.deepEqual([rules.r1.label, rules.strict.label], [forms.F1.rule, forms.F1.strict.rule]);
+  assert.match(text, /^form +captured +compared +décisionnel \(R1\) +identical +informatif \(stricte\) +identical$/m);
+  assert.match(text, /^F1 +2 +2 +MET +2 +NOT_MET +1$/m);
+});
+
+test('a page identical under the strict rule is always identical under R1', async () => {
+  // ES ranks five documents and shows a, b and c. Its next one, d, is tied with b
+  // and c. Each of the 125 pages surch could show is judged by both definitions.
+  const scores = { a: 9, b: 5, c: 5, d: 5, e: 1 };
+  const ids = Object.keys(scores);
+  const pages = ids.flatMap((first) => ids.flatMap((second) => ids.map((third) => [first, second, third])));
+  const folder = captures({ F8: pages.map((page) => [page.join(), 5, page]) });
+  const { report } = await run(folder, 'F8', (n, { query }) => {
+    if (n === 1) return COUNT;
+    const found = query.bool ? query.bool.filter[0].ids.values : ['a', 'b', 'c'];
+    return { payload: es(query.bool ? found.length : 5, found.map((id) => [id, scores[id]])) };
+  });
+  const { forms, evidence } = report();
+  for (const { value, r1_identical, strict_reason } of evidence.F8) {
+    const page = value.split(',');
+    const sameKeys = new Set(page).size === 3 && page.map((id) => scores[id]).join() === '9,5,5';
+    assert.equal(r1_identical, sameKeys, value);
+    assert.equal(strict_reason === null, sameKeys && !page.includes('d'), value);
+  }
+  assert.deepEqual([forms.F8.compared, forms.F8.identical, forms.F8.strict.identical], [125, 6, 2]);
+});
+
+test('--no-tie-check sends the captured queries only: no R1 verdict, exit code 1', async () => {
+  // A tie cut by the page end, then a page identical under both rules.
+  for (const [id, strictVerdict] of [['x', 'NOT_MET'], ['a', 'MET']]) {
+    const folder = captures({ F1: [['19220109', 50, [id]]] });
+    const { code, calls, text, report } = await run(folder, 'F1', (n) => (n === 1 ? COUNT : { payload: es(50, [['a', 1]]) }), { args: ['--no-tie-check'] });
+    const { forms, evidence } = report();
+    assert.equal(calls.length, 2);
+    assert.deepEqual([code, forms.F1.verdict, forms.F1.strict.verdict], [1, null, strictVerdict], 'the strict verdict does not stand in for R1');
+    assert.equal(evidence.F1[0].r1_identical, null);
+    assert.match(text, /R1 is not computed/);
+    assert.match(text, /^F1 +1 +1 +- +- +(NOT_)?MET +[01]$/m);
+  }
 });
 
 test('exits 0 when every form is met, and warns when the indexes differ in size', async () => {
