@@ -1,8 +1,9 @@
-import { Controller, Get, Route, Response, Tags } from 'tsoa';
+import { Controller, Get, Route, Response, Security, Tags } from 'tsoa';
 import { HealthcheckResponse, ReadinessResponse } from '../models/result';
 import { checkClientHealth, getClient, getSearchIndex } from '../elasticsearch';
 import { checkRedisHealth } from '../redisClient';
 import loggerStream from '../logger';
+import { splitStats } from '../searchSplit';
 
 interface DecesRecord {
   DATE_DECES: string;
@@ -52,6 +53,17 @@ export class StatusController extends Controller {
         redis,
       },
     };
+  }
+
+  /**
+   * Search split counters since the backend process started
+   * @summary Obtenir les compteurs du partage de trafic Elasticsearch / surch
+   */
+  @Security('jwt', ['admin'])
+  @Tags('Check')
+  @Get('/search-split')
+  public searchSplit(): any {
+    return splitStats();
   }
 
   /**

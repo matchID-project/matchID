@@ -103,6 +103,7 @@ export const classifySearchBody = (body: unknown, fullText = false) => {
 export interface SearchAccessLog {
   queryShape: QueryShape;
   engine: typeof engineLabel;
+  correlationId?: string;
   engineTimeMs?: number;
   hits?: number | null;
   page?: number;

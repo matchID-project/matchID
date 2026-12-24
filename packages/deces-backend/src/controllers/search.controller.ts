@@ -9,8 +9,9 @@ import { dirname, join, resolve as resolvePath } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { resultsHeader, jsonPath, prettyString } from '../processStream';
 import { runRequest } from '../runRequest';
+import { runSearchRequest } from '../searchSplit';
 import { buildRequest } from '../buildRequest';
-import { RequestInput, RequestBody } from '../models/requestInput';
+import { RequestInput, RequestBody, RequestInputParams, bulkSearchFields } from '../models/requestInput';
 import { StrAndNumber, Modification, UpdateRequest, UpdateUserRequest, Review, statusAuthMap, PersonCompare } from '../models/entities';
 import { buildResult, Result, ErrorResponse } from '../models/result';
 import { format } from '@fast-csv/format';
@@ -31,6 +32,13 @@ const reviewFieldValues = {
     'foreign document', 'grave', 'other'],
 };
 const optionalReviewFields = [...Object.keys(reviewFieldValues), 'silent', 'message'];
+
+const searchCriteria = bulkSearchFields.filter(field => !['size', 'fuzzy', 'block'].includes(field));
+
+// A scroll request can omit the search criteria; its first page cannot be rebuilt then.
+const firstPageBuilder = (params: RequestInputParams) => searchCriteria.some(field => params[field])
+  ? () => buildRequest(new RequestInput({...params, scrollId: undefined, page: 1}))
+  : undefined;
 
 const parseReview = (json: unknown): Review | undefined => {
   if (typeof json !== 'string') return;
@@ -128,7 +136,8 @@ export class SearchController extends Controller {
     @Request() request?: express.Request
   ): Promise<Result> {
     if (q || firstName || lastName || legalName || sex || birthDate || birthCity || birthLocationCode || birthPostalCode || birthDepartment || birthCountry || birthGeoPoint || deathDate || deathCity || deathLocationCode || deathPostalCode || deathDepartment || deathCountry || deathGeoPoint || deathAge || lastSeenAliveDate || source || scroll) {
-      const requestInput = new RequestInput({q, firstName, lastName, legalName, sex, birthDate, birthCity, birthPostalCode, birthLocationCode, birthDepartment, birthCountry, birthGeoPoint, deathDate, deathCity, deathPostalCode, deathLocationCode, deathDepartment, deathCountry, deathGeoPoint, deathAge, lastSeenAliveDate, source, scroll, scrollId, size, page, fuzzy, sort});
+      const params = {q, firstName, lastName, legalName, sex, birthDate, birthCity, birthPostalCode, birthLocationCode, birthDepartment, birthCountry, birthGeoPoint, deathDate, deathCity, deathPostalCode, deathLocationCode, deathDepartment, deathCountry, deathGeoPoint, deathAge, lastSeenAliveDate, source, scroll, scrollId, size, page, fuzzy, sort};
+      const requestInput = new RequestInput(params);
       if (requestInput.errors.length) {
         this.setStatus(400);
         return requestInput.validationResponse;
@@ -139,7 +148,7 @@ export class SearchController extends Controller {
       }
       const requestBuild = buildRequest(requestInput);
       const accessLog = startSearchRequestLog(request?.res, requestInput, requestBuild, Boolean(sort));
-      const result = await runRequest(requestBuild, scroll, accessLog);
+      const result = await runSearchRequest(requestBuild, scroll, accessLog, firstPageBuilder(params));
       const builtResult = buildResult(result, requestInput)
       this.setStatus(200);
       return  builtResult;
@@ -183,7 +192,10 @@ export class SearchController extends Controller {
       }
       const requestBuild = buildRequest(requestInput);
       const accessLog = startSearchRequestLog(response, requestInput, requestBuild, Boolean(requestBody.sort));
-      const result = await runRequest(requestBuild, requestInput.scroll, accessLog);
+      // A CSV export spans many scroll pages and cannot switch backend midway: keep it on Elasticsearch.
+      const result = accept === 'text/csv'
+        ? await runRequest(requestBuild, requestInput.scroll, accessLog)
+        : await runSearchRequest(requestBuild, requestInput.scroll, accessLog, firstPageBuilder(requestBody));
       const builtResult = buildResult(result, requestInput)
 
       if (accept === 'text/csv') {

@@ -34,6 +34,44 @@ make up
 Before starting a database has to be charged in elasticsearch. Please refer to
 [dataprep repository](https://github.com/matchID-project/deces-dataprep).
 
+## Search split between Elasticsearch and surch
+
+`GET /search` and `POST /search` can send a share of queries to surch. The split
+is off by default. Aggregations, bulk matching, CSV exports, lookups by id,
+corrections and `/version` always use Elasticsearch.
+
+| Environment variable | Default | Behavior |
+| --- | --- | --- |
+| `SURCH_BASE_URL` | Unset | HTTP(S) URL of surch, without credentials. Unset disables the split and the comparison. |
+| `SURCH_TRAFFIC_PERCENT` | `0` | Integer from 0 to 100. Share of distinct queries served by surch. |
+| `SURCH_SHADOW` | `0` | `1` also sends each query to the other backend and logs the comparison. |
+| `SURCH_TIMEOUT_MS` | `2000` | Time allowed for surch before Elasticsearch answers instead. |
+| `SURCH_SHADOW_TIMEOUT_MS` | `2000` | Time allowed for a comparison request. |
+
+An invalid value disables the whole split and logs one
+`SURCH_SPLIT_CONFIG_INVALID` warning. A process reads its environment at startup,
+so changing a value requires a backend restart, without a new image. Set
+`SURCH_TRAFFIC_PERCENT=0` and `SURCH_SHADOW=0` to return to Elasticsearch alone.
+
+The backend is chosen from a hash of the normalized query, so a query keeps its
+backend across pages, page sizes and sorts. Raising the percentage only moves
+queries from Elasticsearch to surch. The percentage applies to distinct queries:
+check `surchShare` for the actual share of requests.
+
+A surch error, timeout or unusable response falls back to Elasticsearch and logs
+`SURCH_FALLBACK`. Scroll ids issued by surch start with `surch:`. If surch cannot
+continue a scroll, the backend reopens it on Elasticsearch and advances to the
+requested page, up to 100 pages. This needs either the search criteria in the
+request or the process that opened the scroll.
+
+Comparisons start after the user response is ready, with at most 10 in flight.
+Each `SEARCH_SHADOW_COMPARED` record holds the correlation id also present in the
+access log, the first 10 person ids from both backends in order, totals,
+latencies and errors. It omits the query. Later scroll pages are not compared.
+
+`GET /search-split` returns the counters to a token with the `admin` scope.
+Counters are per process and restart at zero.
+
 ## Bulk-match replay capture
 
 CSV bulk matching can sample successful `_msearch` envelopes for engine

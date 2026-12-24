@@ -181,7 +181,7 @@ export interface RequestBody {
 }
 
 
-interface RequestInputParams {
+export interface RequestInputParams {
   q?: string;
   firstName?: string;
   lastName?: string;
