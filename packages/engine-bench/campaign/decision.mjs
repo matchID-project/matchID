@@ -5,6 +5,7 @@ import { P, check, digest, hash } from './reframe.mjs';
 import { verify } from './phase-gate.mjs';
 import { producer } from './monthly.mjs';
 import { coverage } from './comparison.mjs';
+import { uncachedLeg } from './timed-search.mjs';
 const sorted = (xs) => [...xs].sort((a, b) => a - b);
 const median = (xs) => sorted(xs)[1];
 const status = (ok) => (ok ? 'PASS' : 'FAIL');
@@ -202,9 +203,13 @@ export function decision(d) {
         planned: rows.length,
         omitted: plan.length - rows.length,
       });
-      for (const side of [e, s]) {
+      for (const [engine, side] of [
+        ['es', e],
+        ['surch', s],
+      ]) {
+        // Recomputed from the counter pair. A declared verdict is no evidence.
         check(
-          side.cache === 'PASS' &&
+          uncachedLeg(engine, side.cache?.before, side.cache?.after).valid &&
             side.telemetry === 'PASS' &&
             side.barrier === 'PASS',
         );
