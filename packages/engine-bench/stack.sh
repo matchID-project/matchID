@@ -660,6 +660,18 @@ ext_side_port() {
 # de lancement), et EXT_SIDE/EXT_API_PORT sont posés ici pour que `up` et
 # `down` lisent exactement le même projet.
 ext_compose() {
+  local -a overlay=()
+  if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+    overlay=(-f "$B/campaign/compose.reframe.yml")
+    export REFRAME_MODULES="$B/campaign"
+    if [[ $2 == up ]]; then
+      [[ $EXT_ENGINE == "bench-$1" && $EXT_INDEX == deces ]] || die "invalid upstream"
+      for dir in backend redis; do
+        device=$(findmnt -n -o SOURCE -T "${REFRAME_CRYPT:?}/$dir") || die "missing mount"
+        [[ $(lsblk -ndo TYPE "$device") == crypt ]] || die "encrypted scratch required"
+      done
+    fi
+  fi
   local side="$1"
   shift
   EXT_SIDE="$side" EXT_API_PORT="$(ext_side_port "$side")" \
@@ -668,7 +680,7 @@ ext_compose() {
   docker compose --project-name "engine-bench-ext-$side" \
     --project-directory "$B/campaign" \
     --env-file "$B/.env" \
-    -f "$EXT_COMPOSE" "$@"
+    -f "$EXT_COMPOSE" "${overlay[@]}" "$@"
 }
 
 cmd_ext_up() {
