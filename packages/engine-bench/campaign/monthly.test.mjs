@@ -8,6 +8,7 @@ const plan = {
     threads: 30,
     target: P.docs,
     uidProof: digest(2),
+    clock: { error: 2, proof: digest(3) },
   },
   run = {
     ...plan,
@@ -27,7 +28,8 @@ const plan = {
     refreshes: 1,
     durable: true,
     log: 600,
-    error: 0,
+    error: 2,
+    clockProof: digest(3),
     trigger: 0,
     polls: [
       { start: 592, end: 593, status: 'running' },
@@ -42,7 +44,8 @@ const plan = {
   };
 test('recovered retry and overhead', () => {
   const x = m.producer(run, plan);
-  assert.equal(x.L, 592);
+  assert.equal(x.L, 590);
+  assert.equal(x.U, 607);
   assert.equal(x.wall, 605);
   assert.equal(x.stable, 640);
 });
@@ -59,3 +62,70 @@ for (const patch of [
   test('refuse ' + Object.keys(patch), () =>
     assert.throws(() => m.producer({ ...run, ...patch }, plan)),
   );
+test('unproved clock error gives no bound and keeps the wall', () => {
+  for (const [change, clock] of [
+    [{ error: 0 }],
+    [{ error: 100 }],
+    [{ error: undefined }],
+    [{ error: NaN }],
+    [{ clockProof: undefined }],
+    [{ clockProof: digest(4) }],
+    [{}, undefined],
+    [{}, { error: 2 }],
+    [{ clockProof: undefined }, { error: 2 }],
+    [{ error: -1 }, { error: -1, proof: digest(3) }],
+  ].map(([c, k], i) => [c, i < 6 ? plan.clock : k])) {
+    const x = m.producer({ ...run, ...change }, { ...plan, clock });
+    assert.equal(x.L, null);
+    assert.equal(x.U, null);
+    assert.equal(x.wall, 605);
+  }
+});
+test('no nonterminal poll leaves only the lower bound missing', () => {
+  const x = m.producer({ ...run, polls: run.polls.slice(1) }, plan);
+  assert.equal(x.L, null);
+  assert.equal(x.U, 607);
+});
+const series = (times, change = {}) =>
+  times.map((t, i) => ({
+    t,
+    docs: P.docs,
+    shards: 1,
+    writes: 0,
+    ...change[i],
+  }));
+const every = (step, to = 90) =>
+  Array.from({ length: Math.floor(to / step) + 1 }, (_, i) => i * step);
+test('variable poll overhead settles', () => {
+  for (const step of [5, 5.6, 6, 7.5, 10])
+    assert.ok(m.settled(series(every(step))).confirmed >= 30);
+  assert.deepEqual(m.settled(series([0, 5, 14, 20, 29, 36])), {
+    first: 0,
+    confirmed: 36,
+  });
+});
+test('missed polls, drift and short series stay unstable', () => {
+  for (const s of [
+    series([0, 30]),
+    series([0, 5, 10, 21, 26, 31, 36]),
+    series(every(11)),
+    series([0, 6, 12, 18, 24, 29]),
+    series([0, 6, 12, 18, 24, 30], { 3: { docs: P.docs - 1 } }),
+    series([0, 6, 12, 18, 24, 30], { 3: { shards: 0 } }),
+    series([0, 6, 12, 18, 24, 30], { 3: { writes: 1 } }),
+  ])
+    assert.throws(() => m.settled(s), /count unstable/);
+  assert.throws(() => m.settled(series([0, 10, 20, 30, 91])));
+  assert.throws(() => m.settled(series([0, 10, 10, 20, 30])));
+  assert.throws(() => m.settled([]));
+});
+test('lag converges inside the budget and permanent deficit does not', () => {
+  const lag = Object.fromEntries([0, 1, 2].map((i) => [i, { docs: 1 }]));
+  assert.deepEqual(m.settled(series(every(6), lag)), {
+    first: 18,
+    confirmed: 90,
+  });
+  assert.throws(() =>
+    m.settled(series(every(6)).map((s) => ({ ...s, docs: P.docs - 1 }))),
+  );
+});

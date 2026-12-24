@@ -6,7 +6,13 @@ import { P, digest } from './reframe.mjs';
 import { monthlySettings as s } from './es-audit.mjs';
 import { plan } from './u100-plan.mjs';
 const root = reference('PASS').audit.root,
-  pin = { root, threads: 30, target: P.docs, uidProof: root },
+  pin = {
+    root,
+    threads: 30,
+    target: P.docs,
+    uidProof: root,
+    clock: { error: 0, proof: root },
+  },
   { id, ...audit } = reference('PASS').audit;
 function compare(w, L = null) {
   const ref = { ...audit, L };
@@ -39,6 +45,7 @@ function builds(w) {
       durable: true,
       log: 500,
       error: 0,
+      clockProof: root,
       trigger: 0,
       polls: [{ start: wall - 1, end: wall, status: 'success' }],
       counts: Array.from({ length: 7 }, (_, i) => ({
@@ -195,4 +202,34 @@ test('offline decision excludes failed speed and requires nine points, verified 
   const blocked = m.decision(data);
   assert.equal(blocked.decision, 'FAIL');
   assert.equal(blocked.M.P1, undefined);
+});
+test('strict gain ignores a self-reported clock error and P4 stands', () => {
+  const { id: _, ...body } = { ...reference('PASS').audit, L: 680 };
+  const ref = { ...body, id: digest(body) };
+  const status = (change) => {
+    const { P4, strict } = m.indexing(
+      ref,
+      builds([600, 601, 602]).map((b) => ({ ...b, ...change(b) })),
+    );
+    return [P4, strict];
+  };
+  assert.deepEqual(status(() => ({})), ['PASS', 'PASS']);
+  for (const error of [0, 1, 100])
+    for (const clockProof of [undefined, digest('claimed')])
+      assert.deepEqual(
+        status((b) => ({ run: { ...b.run, error, clockProof } })),
+        ['PASS', 'OPEN'],
+      );
+  assert.deepEqual(
+    status((b) => ({ plan: { ...b.plan, clock: undefined } })),
+    ['PASS', 'OPEN'],
+  );
+  // A proved but large uncertainty overlaps the reference bound.
+  assert.deepEqual(
+    status((b) => ({
+      plan: { ...b.plan, clock: { error: 100, proof: root } },
+      run: { ...b.run, error: 100 },
+    })),
+    ['PASS', 'OPEN'],
+  );
 });

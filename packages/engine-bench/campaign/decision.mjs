@@ -70,7 +70,7 @@ export function indexing(audit, builds, reference) {
             spread <= 0.05 &&
             e.L > 0 &&
             e.L <= e.wall &&
-            s.every((x) => x.U < e.L)
+            s.every((x) => x.U !== null && x.U < e.L)
           ? 'PASS'
           : 'OPEN',
     ratio,

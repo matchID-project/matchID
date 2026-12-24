@@ -2,6 +2,9 @@ import { P, check, hash } from './reframe.mjs';
 import { conforms } from './es-audit.mjs';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+// Polls sleep 5 s and then pay their own overhead. As for every sampler (§6 G0)
+// only a gap above 10 s breaks the consecutive series.
+const gap = 10;
 export function settled(series, target = P.docs) {
   let since, last, first;
   for (const s of series) {
@@ -15,13 +18,25 @@ export function settled(series, target = P.docs) {
       since = undefined;
     else {
       first ??= s.t;
-      if (last === undefined || s.t - last > 5.5) since = s.t;
+      if (last === undefined || s.t - last > gap) since = s.t;
       since ??= s.t;
     }
     last = s.t;
   }
   check(since !== undefined && last - since >= 30, 'count unstable');
   return { first, confirmed: last };
+}
+// Bounds exist only for a clock error pinned with its proof in the plan. The
+// value declared by the run alone leaves the strict claim OPEN, never P4.
+function clockError(r, plan) {
+  const { error, proof } = plan.clock ?? {};
+  return hash(proof) &&
+    r.clockProof === proof &&
+    Number.isFinite(error) &&
+    error >= 0 &&
+    r.error === error
+    ? error
+    : null;
 }
 export function producer(r, plan) {
   const { threads, target, root } = plan;
@@ -71,15 +86,14 @@ export function producer(r, plan) {
   check(
     r.polls.length &&
       wall > 0 &&
-      wall <= (plan.subset ? P.scale[threads] : 840) &&
-      r.error >= 0 &&
-      Number.isFinite(r.error),
+      wall <= (plan.subset ? P.scale[threads] : 840),
   );
-  const stable = settled(r.counts, target);
+  const stable = settled(r.counts, target),
+    error = clockError(r, plan);
   return {
     wall,
-    L: L === undefined ? null : Math.max(0, L - r.error),
-    U: wall + r.error,
+    L: L === undefined || error === null ? null : Math.max(0, L - error),
+    U: error === null ? null : wall + error,
     log: r.log,
     stable: wall + stable.confirmed,
     docs: target,
