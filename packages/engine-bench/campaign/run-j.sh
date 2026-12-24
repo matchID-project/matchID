@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+  if [[ ${1:-} == --check-monthly ]]; then shift; exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/monthly.mjs" "$@"; fi
   exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/phase-gate.mjs" "$@"
 fi
 # run-j.sh — Run J CPU re-measure + parity on surch 89f893a (campaign v1):
