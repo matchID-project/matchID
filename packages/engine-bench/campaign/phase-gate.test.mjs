@@ -22,9 +22,27 @@ for (const key of [
   'pressure',
   'latency',
   'sorts',
+  'cache',
   'exclusions',
   'pins',
 ])
   test('altered ' + key, () =>
     assert.throws(() => m.verify({ ...r, [key]: null }, release)),
   );
+test('cache receipt rows are rechecked behind a valid digest', () => {
+  const { id, ...body } = r;
+  const signed = (cache) => {
+    const x = { ...body, cache };
+    return [{ ...x, id: digest(x) }, { ...release, receipt: digest(x) }];
+  };
+  m.verify(...signed(r.cache));
+  for (const cache of [
+    r.cache.slice(1),
+    [r.cache[1], ...r.cache.slice(1)],
+    ...[{ request: 1 }, { request: null }, { control: false }, { calls: 1 }].map(
+      (x) => [{ ...r.cache[0], ...x }, ...r.cache.slice(1)],
+    ),
+    r.cache.map((x) => (x.engine === 'ES' ? { ...x, query: null } : x)),
+  ])
+    assert.throws(() => m.verify(...signed(cache)));
+});

@@ -1,5 +1,11 @@
 import { digest, hash, check } from './reframe.mjs';
-import { sizes, classes, regressions, allowed } from './phase-0.mjs';
+import {
+  sizes,
+  classes,
+  regressions,
+  repeated,
+  allowed,
+} from './phase-0.mjs';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 export function verify(receipt, release, work = []) {
@@ -40,6 +46,22 @@ export function verify(receipt, release, work = []) {
         );
       }
   }
+  check(r.cache.length === required.length * 2 * repeated.length);
+  for (const size of required)
+    for (const engine of ['ES', 'surch'])
+      for (const route of repeated)
+        check(
+          r.cache.filter(
+            (x) =>
+              x.size === size &&
+              x.engine === engine &&
+              x.route === route &&
+              x.control === true &&
+              x.calls >= 2 &&
+              x.request === 0 &&
+              x.query === (engine === 'ES' ? 0 : null),
+          ).length === 1,
+        );
   for (const size of required)
     for (const engine of ['ES', 'surch'])
       for (const form of classes) {

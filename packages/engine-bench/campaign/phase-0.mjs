@@ -1,10 +1,12 @@
 import { P, check, hash, digest } from './reframe.mjs';
 import { controls, fixture } from './contracts.mjs';
 import { coverage } from './comparison.mjs';
+import { cacheDetected, repeatUncached } from './timed-search.mjs';
 import { isDeepStrictEqual as equal } from 'node:util';
 export const classes = [...P.forms, 'id', 'scroll', 'csv', 'HEAD'];
 export const regressions = ['F2', 'F7', 'F12', 'F9', 'F10', 'F11', 'F13'];
 export const sizes = ['oracle', 'pressure'];
+export const repeated = ['F6', 'F16', 'F17', 'csv'];
 export function sortProof(rows) {
   check(rows.length === 4);
   return controls.map(({ field, direction }, i) => {
@@ -79,6 +81,7 @@ export async function run(io, pins, exclusions = []) {
     exclusions,
     rows: [],
     sorts: [],
+    cache: [],
     latency: [],
     decision: 'NO-GO',
     full: 'deferred',
@@ -123,8 +126,28 @@ export async function run(io, pins, exclusions = []) {
             }
           receipt.rows.push({ size, engine, ...classify(form, cases) });
         }
-        for (const route of ['F6', 'F16', 'F17', 'csv'])
-          check((await io.repeatUncached(route)) === true);
+        // The control enables the cache on this disposable fixture, then the
+        // adapter restores the policy that every snapshot below reads back.
+        const name = engine.toLowerCase(),
+          control = await io.cacheControl(engine, size);
+        check(cacheDetected(name, control.before, control.after));
+        for (const route of repeated) {
+          const x = await repeatUncached(
+            name,
+            () => io.cacheSnapshot(engine, size),
+            () => io.repeat({ size, engine, form: route }),
+          );
+          check(x.valid);
+          receipt.cache.push({
+            size,
+            engine,
+            route,
+            control: true,
+            calls: x.calls,
+            request: x.request_cache_hit_delta,
+            query: engine === 'ES' ? x.query_cache_hit_delta : null,
+          });
+        }
         await io.stop();
       }
       if (size === 'full') receipt.full = 'verified';
