@@ -1,0 +1,86 @@
+import { digest, hash, check } from './reframe.mjs';
+import { sizes, classes, regressions, allowed } from './phase-0.mjs';
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+export function verify(receipt, release, work = []) {
+  const { id, ...r } = receipt;
+  check(
+    hash(release.receipt) &&
+      id === digest(r) &&
+      id === release.receipt &&
+      digest(r.pins) === digest(release.pins) &&
+      ['release', 'backend', 'mapping', 'ES', 'surch', 'plan'].every((k) =>
+        hash(r.pins[k]),
+      ),
+  );
+  check(
+    r.decision === 'GO' &&
+      r.pressure === true &&
+      digest(r.exclusions) === digest(release.exclusions),
+  );
+  const required = r.full === 'verified' ? [...sizes, 'full'] : sizes;
+  check(
+    r.rows.length === required.length * 2 * classes.length &&
+      r.sorts.length === required.length,
+  );
+  for (const size of required)
+    for (const engine of ['ES', 'surch'])
+      for (const form of classes) {
+        const rows = r.rows.filter(
+          (x) => x.form === form && x.size === size && x.engine === engine,
+        );
+        check(rows.length === 1);
+        const x = rows[0];
+        check(
+          x.planned > 0 &&
+            x.attempted === x.planned &&
+            ['SUPPORTED', 'WRONG', 'UNSUPPORTED'].includes(x.status),
+        );
+        if (x.status === 'SUPPORTED')
+          check(
+            !x.errors.length &&
+              x.completed === x.planned &&
+              x.compared === x.planned,
+          );
+      }
+  check(
+    r.latency.length === 7 &&
+      regressions.every((f, i) =>
+        r.latency.some(
+          (x) =>
+            x.form === f &&
+            x.n === 200 &&
+            x.distinct > 0 &&
+            x.es > 0 &&
+            x.surch > 0 &&
+            x.p === (i < 3 ? 0.5 : 0.95) &&
+            x.surch / x.es <= 1.05,
+        ),
+      ),
+  );
+  const set = allowed(r.rows, r.exclusions, r.pins.release);
+  check(
+    digest(set) === digest(r.authorized) && work.every((f) => set.includes(f)),
+  );
+  return set;
+}
+export function preflight(env = process.env) {
+  const read = (file) => JSON.parse(readFileSync(file));
+  const release = read(env.REFRAME_RELEASE);
+  check(digest(release) === env.REFRAME_RELEASE_SHA);
+  return verify(read(env.REFRAME_RECEIPT), release, release.work);
+}
+if (
+  process.argv[1] &&
+  pathToFileURL(process.argv[1]).href === import.meta.url
+) {
+  try {
+    const forms = preflight();
+    if (process.argv[2] === '--verify') {
+      process.stdout.write(JSON.stringify(forms) + '\n');
+    } else throw Error();
+  } catch {
+    console.error('Reframe gated. No live dispatch.');
+    process.exitCode = 2;
+  }
+}

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+  exec /usr/bin/env node "$(dirname -- "${BASH_SOURCE[0]}")/phase-gate.mjs" "$@"
+fi
 # supervise-m.sh — workstation conductor for the Run M parallel multi-VM fleet.
 # Contract: REDESIGN.md section 4 & 5, AMEND2.md (3 PRO2-L builders + 5 BASIC3-X4C-16G serving VMs).
 #
