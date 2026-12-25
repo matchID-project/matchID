@@ -38,6 +38,7 @@ export function timeline(p, state, rows) {
   return expected;
 }
 export function profile(p = structuredClone(pinned)) {
+  check(p.version === 'reframe-1', 'version');
   check(
     p.files === 224 &&
       p.bytes === 1222304503 &&
@@ -71,7 +72,8 @@ export function profile(p = structuredClone(pinned)) {
       l.proxy.join() === '0.25,256' &&
       l.heapMiB === 3072 &&
       l.workers.join() === '6,3' &&
-      l.anonymous === 1e6,
+      l.anonymous === 1e6 &&
+      l.engine.join() === '3.5,10240',
     'caps',
   );
   const { warm, U, B, M, panel, barrier, spare } = p.block;
@@ -79,27 +81,80 @@ export function profile(p = structuredClone(pinned)) {
     p.docs === 29357141 &&
       p.searches === 213 &&
       p.routes.POST === 165 &&
-      p.routes.GET === 48 &&
-      p.limits.engine.join() === '3.5,10240',
+      p.routes.GET === 48,
+    'population',
+  );
+  const whole = (n) => Number.isSafeInteger(n) && n > 0;
+  check(
+    Object.keys(p.roles).join() === 'builder,replacement,serve,driver' &&
+      Object.values(p.roles).every(
+        ([flavor, ...disks]) =>
+          typeof flavor === 'string' && disks.length && disks.every(whole),
+      ) &&
+      p.roles.builder[0] === 'PRO2-L' &&
+      p.roles.replacement[0] === 'PRO2-L',
+    'roles',
+  );
+  const workers = [1, 8, 30],
+    allowance = workers.map((w) => p.scale[w]);
+  check(
+    Object.keys(p.scale).join() === workers.join() &&
+      allowance.every(whole) &&
+      allowance[0] > allowance[1] &&
+      allowance[1] > allowance[2],
+    'scale',
+  );
+  const rotations = ['S-A', 'S-B', 'S-C'].map((slot) =>
+    p.builds[slot]?.slice(1),
+  );
+  check(
+    Object.keys(p.builds).join() === 'S-A,S-B,S-C,E-new' &&
+      Object.values(p.builds).every(
+        ([trigger]) => whole(trigger) && trigger >= 300,
+      ) &&
+      p.builds['E-new'].length === 1 &&
+      rotations.every((r) => r.length === 3) &&
+      // Each worker count takes each position once.
+      [0, 1, 2].every((i) =>
+        workers.every(
+          (w) =>
+            rotations.filter((r) => r[i] === w).length === 1 &&
+            rotations[i].includes(w),
+        ),
+      ),
+    'builds',
   );
   check(
     p.handoff.join() === '1470,1530' &&
       p.FAIL.serve.boot + p.FAIL.serve.wait === p.handoff[1],
+    'handoff',
   );
-  check(warm + U + B + M + panel + 5 * barrier + spare === 690 && spare >= 0);
+  check(
+    warm + U + B + M + panel + 5 * barrier + spare === 690 &&
+      [warm, U, B, M, panel, barrier].every(whole) &&
+      Number.isSafeInteger(spare) &&
+      spare >= 0,
+    'block',
+  );
   check(
     p.PASS.seconds === 3600 &&
       p.FAIL.seconds === 4620 &&
       p.PASS.serve.reopen === 120,
+    'expiry',
   );
   const [build, serve, driver, disk, ip, storage] = p.rates;
+  const disks = (role) => p.roles[role].slice(1).reduce((a, b) => a + b);
   for (const state of ['PASS', 'FAIL']) {
     const { seconds, cost } = p[state],
       k = Number(state === 'FAIL');
     const total = (h) =>
       (3 + k) * (build + ip) +
-      (780 + 200 * k) * disk +
-      h * (serve + driver + 240 * disk + 2 * ip) +
+      (3 * disks('builder') + k * disks('replacement')) * disk +
+      h *
+        (serve +
+          driver +
+          (disks('serve') + disks('driver')) * disk +
+          2 * ip) +
       14 * storage;
     check(
       timeline(p, state).at(-1).end === seconds &&
@@ -107,6 +162,7 @@ export function profile(p = structuredClone(pinned)) {
           (h, i) =>
             Number(total(h).toFixed(2)) === cost[i] && total(h) <= p.ceiling,
         ),
+      'cost',
     );
   }
   check(equal(p, pinned), 'profile drift');
