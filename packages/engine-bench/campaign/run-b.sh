@@ -48,7 +48,7 @@
 # emballer. Une seule sortie désormais : le trap EXIT passe par
 # `finalize PARTIAL` si rien n'a été finalisé (die, commande ratée, signal).
 if [[ ${BENCH_PROFILE:-} == reframe && ${1:-} =~ ^--(restore-body|restore|readback|reopen)$ ]]; then
-  exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/native-restore.mjs" "$@"
+  exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/native-restore.mjs" "$@"
 fi
 if [[ ${BENCH_PROFILE:-} == reframe ]]; then exit 2; fi
 set -Eeuo pipefail

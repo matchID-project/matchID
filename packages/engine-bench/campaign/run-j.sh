@@ -7,11 +7,11 @@
 #   ./run-j.sh --dry-run | --check-expected | --local | --no-poweroff | --no-push
 #   ./run-j.sh --phases=ingest,cpu,parity --expect-count=N --corpus=<f> --scale=<l>
 if [[ ${BENCH_PROFILE:-} == reframe && ${1:-} =~ ^--(restore-body|restore|readback|reopen)$ ]]; then
-  exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/native-restore.mjs" "$@"
+  exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/native-restore.mjs" "$@"
 fi
 if [[ ${BENCH_PROFILE:-} == reframe ]]; then
-  if [[ ${1:-} == --check-monthly ]]; then shift; exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/monthly.mjs" "$@"; fi
-  exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/phase-gate.mjs" "$@"
+  if [[ ${1:-} == --check-monthly ]]; then "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/phase-gate.mjs" --verify >/dev/null || exit 2; shift; exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/monthly.mjs" "$@"; fi
+  exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/phase-gate.mjs" "$@"
 fi
 set -Eeuo pipefail
 export LC_ALL=C

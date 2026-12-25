@@ -62,7 +62,7 @@
 # PAS pour une commande ratée dans une fonction (revue W1-02). Sans lui, une
 # étape ratée sortait sans `stop.sh`, sans PARTIAL, sans BOOT.json.
 if [[ ${BENCH_PROFILE:-} == reframe ]]; then
-  exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/boot-check.mjs" "$@"
+  exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/boot-check.mjs" "$@"
 fi
 set -Eeuo pipefail
 

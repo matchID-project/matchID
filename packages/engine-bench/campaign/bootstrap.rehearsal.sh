@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 if [[ ${BENCH_PROFILE:-} == reframe ]]; then
-  exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/rehearse.mjs" --launch "$@"
+  exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/rehearse.mjs" --launch "$@"
 fi
 # bootstrap.rehearsal.sh — répétition de démarrage : exécute bootstrap.sh pour
 # de vrai, hors VM, contre un S3 local et des binaires factices.

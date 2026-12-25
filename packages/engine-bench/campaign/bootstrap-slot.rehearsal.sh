@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 if [[ ${BENCH_PROFILE:-} == reframe ]]; then
-  exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/rehearse.mjs" --launch "$@"
+  exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/rehearse.mjs" --launch "$@"
 fi
 # bootstrap-slot.rehearsal.sh — démarrage d'un slot de la flotte M, joué par
 # bootstrap.rehearsal.sh --slot=<slot> (qui fournit les binaires factices), dans

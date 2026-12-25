@@ -25,6 +25,14 @@ export function verify(receipt, release, work = []) {
       r.pressure === true &&
       digest(r.exclusions) === digest(release.exclusions),
   );
+  check(
+    ['verified', 'deferred'].includes(r.full) &&
+      (!release.full || release.full === r.full),
+  );
+  check(
+    r.matrix.length === r.rows.reduce((n, x) => n + x.attempted, 0) &&
+      r.matrix.every((x) => x.matched === true),
+  );
   const required = r.full === 'verified' ? [...sizes, 'full'] : sizes;
   check(
     r.rows.length === required.length * 2 * classes.length &&
@@ -90,7 +98,11 @@ export function verify(receipt, release, work = []) {
           (x) =>
             x.form === f &&
             x.n === 200 &&
-            x.distinct > 0 &&
+            Number.isSafeInteger(x.distinct) &&
+            x.distinct >= 2 &&
+            x.distinct <= 200 &&
+            Number.isFinite(x.es) &&
+            Number.isFinite(x.surch) &&
             x.es > 0 &&
             x.surch > 0 &&
             x.p === (i < 3 ? 0.5 : 0.95) &&
@@ -108,6 +120,7 @@ export function preflight(env = process.env) {
   const read = (file) => JSON.parse(readFileSync(file));
   const release = read(env.REFRAME_RELEASE);
   check(digest(release) === env.REFRAME_RELEASE_SHA);
+  check(Array.isArray(release.work) && release.work.length > 0);
   return verify(read(env.REFRAME_RECEIPT), release, release.work);
 }
 if (
