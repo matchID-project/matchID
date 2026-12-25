@@ -76,6 +76,35 @@ export function allowed(rows, exclusions, release) {
     return false;
   });
 }
+export const negatives = [
+  'missing-key',
+  'nonadvancing-key',
+  'missing-terminal',
+  'unmapped-department',
+];
+// Read what the control observed. Each must fail in its own way, on a walk
+// that is otherwise sound, or on an answer that is a success without a bucket.
+function refused(control, x) {
+  if (control === 'unmapped-department')
+    return x?.http === 200 && x.errors === 0 && equal(x.buckets, []);
+  const { ledger, n, format } = x ?? {};
+  if (!Array.isArray(ledger) || !(n > 1000)) return false;
+  const full = ledger.filter((p) => p.size > 0),
+    keys = full.map((p) => p.after_key);
+  const held = {
+    'missing-key': keys.some((k) => !k),
+    'nonadvancing-key': keys.some((k, i) => i && k && equal(k, keys[i - 1])),
+    'missing-terminal': ledger.length > 0 && full.length === ledger.length,
+  };
+  if (negatives.slice(0, 3).some((k) => held[k] !== (k === control)))
+    return false;
+  try {
+    pages(ledger, n, format);
+    return false;
+  } catch {
+    return true;
+  }
+}
 const percentile = (list, p) =>
   [...list].sort((a, b) => a - b)[Math.ceil(list.length * p) - 1];
 export async function run(io, pins, exclusions = []) {
@@ -86,6 +115,7 @@ export async function run(io, pins, exclusions = []) {
     rows: [],
     sorts: [],
     cache: [],
+    negatives: [],
     latency: [],
     decision: 'NO-GO',
     full: 'deferred',
@@ -130,19 +160,20 @@ export async function run(io, pins, exclusions = []) {
           const cases = [];
           for (const positive of [true, false])
             for (let variant = 0; variant < variants(form); variant++) {
+              const mode =
+                form === 'F17'
+                  ? [
+                      'empty',
+                      'json-single',
+                      'csv-single',
+                      'json-multi',
+                      'csv-multi',
+                    ][variant]
+                  : form === 'F16' && variant === 6
+                    ? 'size10000'
+                    : 'standard';
+              const entry = { size, engine, form, positive, variant, mode };
               try {
-                const mode =
-                  form === 'F17'
-                    ? [
-                        'empty',
-                        'json-single',
-                        'csv-single',
-                        'json-multi',
-                        'csv-multi',
-                      ][variant]
-                    : form === 'F16' && variant === 6
-                      ? 'size10000'
-                      : 'standard';
                 const x = await io.probe({
                   size,
                   engine,
@@ -163,18 +194,13 @@ export async function run(io, pins, exclusions = []) {
                   );
                   pages(ledger, n, format);
                 }
+                const matched = contract(x);
                 cases.push(x);
-                receipt.matrix.push({
-                  size,
-                  engine,
-                  form,
-                  positive,
-                  variant,
-                  mode,
-                  matched: contract(x),
-                });
+                receipt.matrix.push({ ...entry, matched });
               } catch {
+                // An attempt without an answer still belongs to the matrix.
                 cases.push({ http: 0 });
+                receipt.matrix.push({ ...entry, matched: false, threw: true });
                 await reset(engine, size);
               }
             }
@@ -182,13 +208,17 @@ export async function run(io, pins, exclusions = []) {
         }
         // The control enables the cache on this disposable fixture, then the
         // adapter restores the policy that every snapshot below reads back.
-        for (const control of [
-          'missing-key',
-          'nonadvancing-key',
-          'missing-terminal',
-          'unmapped-department',
-        ])
-          check((await io.negative(engine, size, control)) === true);
+        for (const control of negatives) {
+          const x = await io.negative(engine, size, control);
+          check(refused(control, x));
+          receipt.negatives.push({
+            size,
+            engine,
+            control,
+            pages: x.ledger?.length ?? null,
+            buckets: x.buckets?.length ?? null,
+          });
+        }
         const name = engine.toLowerCase(),
           control = await io.cacheControl(engine, size);
         check(cacheDetected(name, control.before, control.after));

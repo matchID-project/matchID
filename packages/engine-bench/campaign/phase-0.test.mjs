@@ -97,16 +97,28 @@ test('NO-GO without a working positive control or readable counters', async () =
 });
 
 test('fault is rejected, dirty reset and repeated singleton cannot pass', async () => {
-  assert.equal(
-    await decide({
-      pressure: (k, n) => ({
-        ...io.pressure(k, n),
-        correct: k !== 'fault',
-        http: k === 'fault' ? 429 : 200,
+  // The unchanged adapter reaches GO, so each change below is the only cause.
+  assert.equal(await decide({}), 'GO');
+  for (const [at, change] of [
+    ['fault', { http: 200 }],
+    ['fault', { rejections: 0 }],
+    ['fault', { retries: 1 }],
+    ['negative', { correct: false }],
+    ['pressure', { rejections: 1 }],
+    ['pressure', { limit: 1 }],
+    ['recovery', { correct: false }],
+    ['recovery', { cgroup: 1 }],
+  ])
+    assert.equal(
+      await decide({
+        pressure: (k, n) => ({
+          ...io.pressure(k, n),
+          ...(k === at ? change : {}),
+        }),
       }),
-    }),
-    'GO',
-  );
+      'NO-GO',
+      at + ' ' + Object.keys(change),
+    );
   assert.equal(await decide({ restart: () => ({ clean: false }) }), 'NO-GO');
   assert.equal(await decide({ warm: () => io.warm('ES', 'F2', 1) }), 'NO-GO');
 });
@@ -132,3 +144,68 @@ test('negative controls, matrix, diagnostics and distinct latency cases', async 
   assert.equal(full.full, 'verified');
   assert.ok(full.rows.find((x) => x.form === 'F17').planned >= 5);
 });
+test('a throwing probe leaves one unmatched matrix entry', async () => {
+  let calls = 0;
+  const r = await m.run(
+    {
+      ...io,
+      probe(x) {
+        calls++;
+        if (x.engine === 'surch' && x.form === 'F5') throw Error('socket');
+        // A bad ledger is caught after the answer was received.
+        if (x.engine === 'ES' && x.form === 'F17' && x.mode === 'json-multi')
+          return { ...io.probe(x), pagination: { ledger: [], n: 1517, format: 'json' } };
+        return io.probe(x);
+      },
+    },
+    { release: h },
+  );
+  assert.equal(r.matrix.length, calls);
+  assert.equal(
+    r.matrix.length,
+    r.rows.reduce((n, x) => n + x.attempted, 0),
+  );
+  const threw = r.matrix.filter((x) => x.threw);
+  assert.ok(threw.length > 0);
+  for (const x of r.matrix) assert.equal(x.matched, !x.threw);
+  assert.deepEqual(
+    [...new Set(threw.map((x) => x.engine + x.form + x.mode))].sort(),
+    ['ESF17json-multi', 'surchF5standard'],
+  );
+  const pins = Object.fromEntries(
+    ['release', 'backend', 'mapping', 'ES', 'surch', 'plan'].map((k) => [k, h]),
+  );
+  assert.ok(artifact('phase-0.json', { ...r, pins }).includes('"threw":true'));
+});
+test('the runner reads each negative control itself', async () => {
+  const r = await m.run(io, { release: h });
+  assert.equal(r.negatives.length, 16);
+  for (const control of m.negatives)
+    assert.equal(r.negatives.filter((x) => x.control === control).length, 4);
+  const sound = pagination('json');
+  for (const [control, answer] of [
+    // An adapter's own verdict is no evidence.
+    ...m.negatives.map((k) => [k, true]),
+    ...m.negatives.map((k) => [k, undefined]),
+    // A valid walk, or one broken in another way, proves nothing.
+    ['missing-key', sound],
+    ['nonadvancing-key', sound],
+    ['missing-terminal', sound],
+    ['missing-key', io.negative('ES', 'oracle', 'missing-terminal')],
+    ['missing-terminal', io.negative('ES', 'oracle', 'nonadvancing-key')],
+    ['nonadvancing-key', io.negative('ES', 'oracle', 'missing-key')],
+    ['unmapped-department', { http: 429, errors: 1, buckets: [] }],
+    ['unmapped-department', { http: 200, errors: 1, buckets: [] }],
+    ['unmapped-department', { http: 200, errors: 0, buckets: [{ key: '75' }] }],
+    ['unmapped-department', { http: 200, errors: 0 }],
+  ])
+    assert.equal(
+      await decide({
+        negative: (e, s, k) => (k === control ? answer : io.negative(e, s, k)),
+      }),
+      'NO-GO',
+      control + JSON.stringify(answer)?.slice(0, 60),
+    );
+});
+import { artifact } from './evidence.mjs';
+import { pagination } from './phase-adapter.fixture.mjs';

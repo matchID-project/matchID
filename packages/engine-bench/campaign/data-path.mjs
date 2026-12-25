@@ -3,13 +3,12 @@
 // come from the synthetic adapter, so this receipt never licenses a launch.
 import { isDeepStrictEqual as equal } from 'node:util';
 import { createHash } from 'node:crypto';
-import { pages } from './contracts.mjs';
 import { P, digest } from './reframe.mjs';
 import { expected } from './backend-contract.mjs';
 import { headers, outcome, proxy } from './attempts.mjs';
 import { cacheSnapshot } from './timed-search.mjs';
 import { engine as double, serve } from './engine.fixture.mjs';
-import { io as synthetic, pagination } from './phase-adapter.fixture.mjs';
+import { broken, io as synthetic, pagination } from './phase-adapter.fixture.mjs';
 const restored = new Map();
 // Serializes, counts and hashes every generated record.
 function restore(size, rows) {
@@ -144,23 +143,15 @@ export async function adapter({ tamper, engines = {} } = {}) {
           '/' + e.index + '/_search',
           JSON.stringify(body),
         );
-        if (http !== 200 || data?.error) return false;
-        const [result] = outcome(data, e.index);
-        return equal(result.aggregations?.department?.buckets, []);
+        try {
+          const [result] = outcome(data, e.index);
+          const { buckets } = result.aggregations?.department ?? {};
+          return { http, errors: 0, buckets };
+        } catch {
+          return { http, errors: 1 };
+        }
       }
-      const { ledger, n, format } = pagination('json');
-      pages(ledger, n, format);
-      if (control === 'missing-key') delete ledger[0].after_key;
-      else if (control === 'nonadvancing-key')
-        ledger[1].after_key = ledger[0].after_key;
-      else if (control === 'missing-terminal') ledger.pop();
-      else return false;
-      try {
-        pages(ledger, n, format);
-        return false;
-      } catch {
-        return true;
-      }
+      return broken(control);
     },
     restart: synthetic.restart,
     async cacheControl(name) {

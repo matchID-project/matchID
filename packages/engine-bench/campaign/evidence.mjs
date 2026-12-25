@@ -280,23 +280,26 @@ const schemas = {
       ),
       exclusions: list(exclusion, forms.length),
       matrix: list(
-        object({
-          size,
-          engine,
-          form,
-          positive: flag,
-          variant: int,
-          mode: one(
-            'standard',
-            'size10000',
-            'empty',
-            'json-single',
-            'csv-single',
-            'json-multi',
-            'csv-multi',
-          ),
-          matched: flag,
-        }),
+        object(
+          {
+            size,
+            engine,
+            form,
+            positive: flag,
+            variant: int,
+            mode: one(
+              'standard',
+              'size10000',
+              'empty',
+              'json-single',
+              'csv-single',
+              'json-multi',
+              'csv-multi',
+            ),
+            matched: flag,
+          },
+          { threw: one(true) },
+        ),
         1e4,
       ),
       rows: list(
@@ -336,6 +339,21 @@ const schemas = {
           query: maybe(int),
         }),
         100,
+      ),
+      negatives: list(
+        object({
+          size,
+          engine,
+          control: one(
+            'missing-key',
+            'nonadvancing-key',
+            'missing-terminal',
+            'unmapped-department',
+          ),
+          pages: maybe(int),
+          buckets: maybe(int),
+        }),
+        24,
       ),
       latency: list(
         object({

@@ -713,10 +713,12 @@ test('unmapped department negative fails on an engine error', async (t) => {
     },
   });
   t.after(() => a.close());
-  assert.equal(
+  assert.deepEqual(
     await a.negative('surch', 'oracle', 'unmapped-department'),
-    false,
+    { http: 200, errors: 1 },
   );
+  const { decision, fault } = await run(a, { release: digest(1) });
+  assert.deepEqual([decision, fault], ['NO-GO', 'contract']);
 });
 test('staged boot materializes the driver seed in the guest and checks its slot', async () => {
   const driver = await proof.launch(s3, 'driver');

@@ -21,6 +21,14 @@ export function pagination(mode){
  if(n!==1||format==='csv')ledger.push({after,siblings:!n,size:0})
  return {ledger,n,format}
 }
+// A sound two-page walk with exactly one defect.
+export function broken(control){
+ const x=pagination('json-multi'),[first,second]=x.ledger
+ if(control==='missing-key')delete first.after_key
+ else if(control==='nonadvancing-key')second.after_key=first.after_key
+ else if(control==='missing-terminal')x.ledger.pop()
+ return x
+}
 export const io = {
   context: 'kiri',
   restore: (engine, size) => ({
@@ -31,7 +39,7 @@ export const io = {
     limits: P.limits,
   }),
   restart:()=>({clean:true,limits:P.limits}),
- negative:(_e,_s,control)=>['missing-key','nonadvancing-key','missing-terminal','unmapped-department'].includes(control),
+ negative:(_e,_s,control)=>control==='unmapped-department'?{http:200,errors:0,buckets:[]}:broken(control),
  controls: () => controls.map((x) => ({ ...x, eligible: true, delta: 1 })),
   probe: ({ form, variant, positive,mode }) => {
     const body = P.forms.includes(form)
