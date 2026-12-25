@@ -38,6 +38,10 @@ test('semantic guards run before the frozen profile check', () => {
     ['scale', (p) => (p.scale[8] = 700)],
     ['scale', (p) => (p.scale[30] = 0)],
     ['scale', (p) => delete p.scale[1]],
+    ['clock', (p) => (p.clock.samples = 31)],
+    ['clock', (p) => (p.clock.age = 301)],
+    ['clock', (p) => (p.clock.ppm = 0)],
+    ['clock', (p) => delete p.clock.age],
   ]) {
     const p = structuredClone(m.P);
     change(p);

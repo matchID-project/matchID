@@ -104,6 +104,11 @@ export function profile(p = structuredClone(pinned)) {
       allowance[1] > allowance[2],
     'scale',
   );
+  // The clock record of a build: rows, freshness in s, drift allowance.
+  check(
+    p.clock.samples === 32 && p.clock.age === 300 && p.clock.ppm === 500,
+    'clock',
+  );
   const rotations = ['S-A', 'S-B', 'S-C'].map((slot) =>
     p.builds[slot]?.slice(1),
   );
