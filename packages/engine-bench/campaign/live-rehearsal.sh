@@ -16,7 +16,10 @@ case "$PAIR_FIRST" in
   *) exit 2 ;;
 esac
 export PAIR_FIRST
-for cmd in docker jq sha256sum zstd openssl tar timeout flock cmp hostname; do command -v "$cmd" >/dev/null; done
+for cmd in docker node jq sha256sum zstd openssl tar timeout flock cmp hostname; do command -v "$cmd" >/dev/null; done
+node -e 'process.exit(+ (parseInt(process.versions.node, 10) < 18))' ||
+  { log "need Node 18+ for the host sampler"; exit 1; }
+[[ -r /sys/fs/cgroup/cgroup.controllers ]] || { log "need cgroup v2"; exit 1; }
 read -r ncpu mem < <(docker info --format '{{.NCPU}} {{.MemTotal}}')
 # The sample peaks at 9 GiB in containers. Allow for reserved pages on
 # 16 decimal GB machines and insist on 2 GiB of available headroom.
@@ -144,7 +147,7 @@ side=both
 ram driver "$api" 0.75 1g --network-alias elasticsearch --network-alias smtp-sink \
   -v "$B/..:/bench:ro" -e BACKEND_TOKEN_KEY -e PAIR_FIRST -e INPUT_ROOT -e "REHEARSAL_PROFILE=$profile"
 wait_for driver 90 test -e /ram/ready
-driver() { docker exec "$tag-driver" node /bench/campaign/live-rehearsal.mjs "$@"; }
+measure() { node "$B/paired-meter.mjs" "$OUT/evidence" "$tag" "$side" "$@"; }
 engine_storage() {
   local uid=$1 data=$2 vol
   guard
@@ -179,6 +182,7 @@ for side in "${order[@]}"; do
   fi
   wait_for driver 240 node -e 'fetch("http://engine:9200/",{signal:AbortSignal.timeout(1000)}).then(x=>process.exit(+!x.ok),()=>process.exit(1))'
   ram dataprep "$dp" "$dp_cpu" "$dp_mem" -v "$B/../../deces-dataprep/projects/deces-dataprep:/project:ro" \
+    -v "$B/..:/bench:ro" \
     -v "$SAMPLE:/ram/root/run/bench-input:ro" -e BACKEND_PORT=8081 -e NO_AUTH=True -e ES_HOST=engine \
     -e ES_THREADS=30 -e ES_CHUNK=500 -e ES_MAX_TRIES=3 -e ES_PRELOAD=[] \
     -e CHUNK_SIZE=75000 -e RECIPE_THREADS=32 -e RECIPE_QUEUE=34 -e DATAGOUV_CONNECTOR=upload \
@@ -187,20 +191,22 @@ for side in "${order[@]}"; do
     -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1
   wait_for dataprep 90 test -d /ram/root/matchID/log
   guard
-  driver trigger
-  timeout "$deadline" docker exec "$tag-dataprep" sh -ec '
-    until grep -q "end of all" /ram/root/matchID/log/*deces_dataprep* 2>/dev/null; do sleep 5; done
-  '
+  # The producer clocks the PUT through the terminal marker inside its
+  # existing outer Node runtime. Keep validation outside that clock.
+  measure ingest "$deadline"
   inserted=$(docker exec "$tag-dataprep" sh -ec '
     cd /ram/root/matchID/log
-    grep -q "end : run.*successfully" *deces_dataprep*
+    i=0
+    until grep -q "end : run.*successfully" *deces_dataprep*; do
+      i=$((i+1)); [ "$i" -le 50 ] || exit 1; sleep 0.1
+    done
     ! grep -Eq "Ooops|ConnectionTimeout|BulkIndexError|failed after|HTTP[[:space:]]+429|es_rejected_execution_exception|Too Many Requests|elasticsearch bulk of subchunk .* failed|inserted subchunk .* on [0-9]+(st|nd|rd|th) try" *deces_dataprep* || exit 1
     grep -c "inserted subchunk " *deces_dataprep*
   ')
   [[ $inserted =~ ^[0-9]+$ ]]
   if [[ $profile == sample ]]; then (( inserted == 55 )); else (( inserted >= 58715 )); fi
   guard
-  driver indexed "$side" "$inserted" | tee "$OUT/evidence/$side-index.json"
+  measure indexed "$inserted"
   remove_role dataprep
   ram redis "$cache" 0.25 640m
   wait_for redis 45 chroot /ram/root redis-cli ping
@@ -219,7 +225,7 @@ for side in "${order[@]}"; do
     -e DB_JSON=/refs/userDB.json -e WIKIDATA_LINKS=/refs/wikidata.json -e JOBS=/data/jobs -e PROOFS=/data/proofs \
     -e REDIS_PORT=6379 -e REDIS_HOST=redis -e BACKEND_TOKEN_KEY
   guard
-  driver serve "$side" "${1:---u100}" | tee "$OUT/evidence/$side-search.json"
+  measure serve "${1:---u100}"
   remove_role backend
   remove_role redis
   remove_role engine
@@ -227,6 +233,7 @@ for side in "${order[@]}"; do
 done
 remove_role driver
 unset BACKEND_TOKEN_KEY
+node "$B/paired-meter.mjs" "$OUT/evidence" report "${1:---u100}"
 slot=rehearsal
 mkdir -p "$OUT/results/$slot"
 S3_ENV_FILE=/dev/null BENCH_OUT="$OUT/evidence" BENCH_RUN="$OUT/run" RUN_ID="$tag" bash "$B/pack.sh" --role j --slot "$slot" --no-push
@@ -234,7 +241,8 @@ cp "$OUT/evidence/pack/"{DONE.json,"$tag".tar.zst,"$tag".tar.zst.sha256} "$OUT/r
 bash "$B/collect.sh" j --slot "$slot" --source "local:$OUT" --once --since "$since" \
   --expect-host "$(hostname -s)" --out "$OUT/collected"
 jq -e '.marker=="DONE" and .evidence_complete==true' "$OUT/collected/$slot/DONE.json" >/dev/null
-for file in "$OUT"/evidence/{*.json,limits.txt}; do cmp "$file" "$OUT/collected/$slot/$tag/$(basename "$file")"; done
+for file in "$OUT"/evidence/{*.json,limits.txt,resources.md}; do cmp "$file" "$OUT/collected/$slot/$tag/$(basename "$file")"; done
+node "$B/paired-meter.mjs" "$OUT/collected/$slot/$tag" verify "${1:---u100}" >/dev/null
 cleanup
 trap - EXIT
 echo 'teardown verified'

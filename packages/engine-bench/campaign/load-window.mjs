@@ -136,7 +136,7 @@ export async function interactive(
     await io.close([...all]);
   }
 }
-export async function barrier(io, before, finish) {
+export async function barrier(io, before, finish, timing) {
   const x = await io.drain();
   for (const k of [
     'upstream',
@@ -153,7 +153,7 @@ export async function barrier(io, before, finish) {
   if (finish) await finish();
   const cache = uncachedLeg(io.engine, before, await io.cache());
   check(cache.valid, 'cache evidence');
-  await io.seal();
+  await io.seal(timing);
   await io.reset();
   check(await io.fresh());
   return { before: cache.before, after: cache.after };
@@ -218,6 +218,7 @@ export async function block(io, plan, receipt, release) {
         ? await readers(io, controller)
         : null;
       const origin = io.now();
+      let end;
       if (phase === 'warm') {
         const result = await io.warm(search);
         check(result?.ok === true && result.path === search, 'warm');
@@ -243,14 +244,16 @@ export async function block(io, plan, receipt, release) {
         out[phase] = { rows };
       } else {
         const { signal } = controller;
-        users =
-          phase === 'B' ? null : interactive(io, calls, origin, signal);
+        users = phase === 'B' ? null : interactive(io, calls, origin, signal);
         const upload = async () => io.upload(data.csv, origin, signal);
         // The first fault of either stream or of an observer ends the phase.
         const [rows, job] = await Promise.race([
           Promise.all([users, phase === 'U' ? null : upload()]),
           aborted(signal),
         ]);
+        // The mixed clock stops when both streams finish. Job wall alone
+        // excludes any interactive tail. Leave validation outside the clock.
+        end = io.now();
         if (job) {
           job.wire = job.wire.map((b) => ({
             ...b,
@@ -268,13 +271,14 @@ export async function block(io, plan, receipt, release) {
               )
             : null;
         if (mix) check(mix.intersections > 0);
-        out[phase] = { rows, job, mix };
+        out[phase] = { rows, job, mix, phaseMs: end - origin };
       }
       check(io.now() <= deadline);
       const cache = await barrier(
         io,
         before,
         finish && (() => finish(out[phase].job)),
+        { phase, origin, end: end ?? io.now() },
       );
       out[phase] = { ...out[phase], cache };
       offset += (P.block[phase] + 20) * 1000;
@@ -300,15 +304,17 @@ export function persist(dir, engine, release, out) {
     out[phase].rows.map((r) => ({ phase, ...r })),
   );
   const wire = ['B', 'M'].flatMap((phase) =>
-    out[phase].job.wire.map(({ batch, items, failed, attempt, start, end }) => ({
-      phase,
-      batch,
-      items,
-      failures: failed,
-      attempt,
-      start,
-      end,
-    })),
+    out[phase].job.wire.map(
+      ({ batch, items, failed, attempt, start, end }) => ({
+        phase,
+        batch,
+        items,
+        failures: failed,
+        attempt,
+        start,
+        end,
+      }),
+    ),
   );
   const counters = (x) =>
     Object.fromEntries(
@@ -333,8 +339,17 @@ export function persist(dir, engine, release, out) {
   files['block.json'] = artifact('block.json', {
     engine: name,
     release: digest(release),
+    phaseMs: Object.fromEntries(
+      ['U', 'B', 'M'].map((phase) => [phase, out[phase].phaseMs]),
+    ),
     B: job(out.B.job),
-    M: { ...job(out.M.job), overlap: intersections, quarters, drain, sustained },
+    M: {
+      ...job(out.M.job),
+      overlap: intersections,
+      quarters,
+      drain,
+      sustained,
+    },
     files: Object.fromEntries(
       Object.entries(files).map(([k, bytes]) => [k, sha(bytes)]),
     ),

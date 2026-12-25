@@ -1,0 +1,387 @@
+// One host-side wrapper per Docker exec. Read cgroup files directly. Acknowledge
+// both boundaries, including for sub-second work. Never parse application logs.
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
+import { check } from './reframe.mjs';
+import { capture, memoryPoint, resolveRole } from './linux-counters.mjs';
+import {
+  consumption,
+  continuity,
+  rates,
+  resourceTable,
+} from './phase-resources.mjs';
+
+export const intervalMs = 2000;
+export const memoryIntervalMs = 100;
+const phases = (mode, arg) =>
+  ({
+    ingest: ['indexing'],
+    indexed: ['snapshot', 'restore'],
+    serve: arg === '--terms' ? ['diagnostic'] : ['U', 'B', 'M'],
+  })[mode];
+const roles = (mode) =>
+  mode === 'serve'
+    ? ['engine', 'backend', 'redis', 'driver']
+    : ['engine', 'dataprep', 'driver'];
+
+export async function supervise(child, expected, take, memory) {
+  const events = createInterface({ input: child.stdout });
+  const exit = once(child, 'close').catch(() => [null]);
+  const windows = {};
+  let receipt, active, timer, fast, failed;
+  const abort = () => {
+    failed = true;
+    child.kill();
+  };
+  child.stdin.on('error', abort);
+  try {
+    for await (const line of events) {
+      check(!failed && !receipt);
+      if (line.startsWith('@start ')) {
+        const name = line.slice(7);
+        check(!active && expected[Object.keys(windows).length] === name);
+        active = name;
+        const samples = [take(true)];
+        const engineMemory = [];
+        windows[name] = { samples, engineMemory };
+        fast = setInterval(() => {
+          try {
+            engineMemory.push(memory());
+          } catch {
+            clearInterval(fast);
+            abort();
+          }
+        }, memoryIntervalMs);
+        timer = setInterval(() => {
+          try {
+            samples.push(take(false));
+          } catch {
+            clearInterval(timer);
+            abort();
+          }
+        }, intervalMs);
+      } else if (line.startsWith('@end ')) {
+        clearInterval(timer);
+        clearInterval(fast);
+        const [, name, micros] = /^@end (\w+) ([1-9]\d*)$/.exec(line) ?? [];
+        check(active && active === name && Number.isSafeInteger(+micros));
+        windows[name].samples.push(take(false));
+        windows[name].wallUs = +micros;
+        active = null;
+      } else {
+        check(!active && expected.length === Object.keys(windows).length);
+        receipt = JSON.parse(line);
+        child.stdin.end();
+        continue;
+      }
+      child.stdin.write('ok\n');
+    }
+    const [code] = await exit;
+    check(
+      code === 0 && !failed && !active && receipt,
+      'incomplete measured command',
+    );
+    return { windows, receipt };
+  } finally {
+    clearInterval(timer);
+    clearInterval(fast);
+    if (child.exitCode === null) child.kill();
+    await exit.catch(() => {});
+  }
+}
+
+const load = (dir, file) =>
+  JSON.parse(readFileSync(dir + '/' + file + '.json', 'utf8'));
+const save = (dir, file, data) =>
+  writeFileSync(dir + '/' + file + '.json', JSON.stringify(data) + '\n', {
+    flag: 'wx',
+    mode: 0o600,
+  });
+const output = { ingest: 'clock', indexed: 'index', serve: 'search' };
+
+async function run(dir, tag, side, mode, arg) {
+  check(/^bench-[a-f0-9-]{36}$/.test(tag) && ['es', 'surch'].includes(side));
+  const groups = Object.fromEntries(
+    roles(mode).map((k) => [k, resolveRole(tag, k)]),
+  );
+  const program =
+    mode === 'ingest'
+      ? [groups.dataprep.id, 'node', '/bench/campaign/index-clock.mjs', arg]
+      : [
+          groups.driver.id,
+          'node',
+          '/bench/campaign/live-rehearsal.mjs',
+          mode,
+          side,
+          arg,
+        ];
+  const child = spawn('docker', ['exec', '-i', ...program], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const { windows, receipt } = await supervise(
+    child,
+    phases(mode, arg),
+    (first) => capture(groups, first),
+    () => memoryPoint(groups.engine),
+  );
+  for (const group of Object.values(groups)) group.verify();
+  if (mode === 'indexed')
+    receipt.wallMs = load(dir, side + '-clock').wallUs / 1000;
+  save(dir, side + '-' + mode + '-samples', windows);
+  save(dir, side + '-' + output[mode], receipt);
+}
+
+export function phaseResult(engine, phase, window, groupNames, units) {
+  const { wallUs, samples, engineMemory } = window;
+  check(Number.isSafeInteger(wallUs) && wallUs > 0);
+  const groups = {};
+  for (const role of groupNames) {
+    const usage = consumption(samples, role);
+    const a = samples[0][role],
+      z = samples.at(-1)[role];
+    for (const key of ['periods', 'throttledPeriods']) {
+      let last = 0;
+      for (const sample of samples) {
+        const value = sample[role][key];
+        check(Number.isSafeInteger(value) && value >= last);
+        last = value;
+      }
+      usage[key] = z[key] - a[key];
+    }
+    groups[role] = usage;
+  }
+  const usage = groups.engine;
+  let prev = samples[0].engine.at;
+  for (const point of engineMemory) {
+    check(
+      Number.isSafeInteger(point.memory) &&
+        point.memory > 0 &&
+        point.at > prev &&
+        point.at < samples.at(-1).engine.at,
+    );
+    usage.maxMemory = Math.max(usage.maxMemory, point.memory);
+    prev = point.at;
+  }
+  const readings = [...samples, ...engineMemory];
+  for (const point of readings)
+    check(
+      Number.isSafeInteger(point.samplerCpuUs) &&
+        point.samplerCpuUs >= 0 &&
+        Number.isFinite(point.sampleMs) &&
+        point.sampleMs >= 0,
+    );
+  const wallSeconds = wallUs / 1e6;
+  const boundaryMs = (usage.elapsedSeconds - wallSeconds) * 1000;
+  // The host brackets the worker clock. Allow only rounding below zero.
+  check(boundaryMs >= -0.01 && boundaryMs < 10000, 'boundary skew');
+  return {
+    engine,
+    phase,
+    wallSeconds,
+    sampleCount: samples.length,
+    groups,
+    boundaryMs,
+    extraMemorySamples: engineMemory.length,
+    samplerCpuSeconds: readings.reduce((n, s) => n + s.samplerCpuUs, 0) / 1e6,
+    sampleReadMs: readings.reduce((n, s) => n + s.sampleMs, 0),
+    ...rates(wallSeconds, units, usage.cpuSeconds),
+  };
+}
+
+function overhead(results) {
+  const lines = [
+    '### Sampling overhead',
+    '',
+    'Reads include all roles. Sampler CPU excludes daemon and child processes. The clock column measures log polling inside dataprep. Boundary time is the counter span minus client wall time.',
+    '',
+    '| Engine | Phase | Full samples | Extra memory samples | Reads ms | Sampler CPU ms | Boundary ms | Clock CPU ms | Completion gap ms |',
+    '|---|---|---:|---:|---:|---:|---:|---:|---:|',
+  ];
+  for (const r of results) {
+    const ms = (x) => (x == null ? '—' : x.toFixed(3));
+    lines.push(
+      '| ' +
+        [
+          r.engine,
+          r.phase,
+          r.sampleCount,
+          r.extraMemorySamples,
+          ms(r.sampleReadMs),
+          ms(r.samplerCpuSeconds * 1000),
+          ms(r.boundaryMs),
+          ms(r.pollCpuMs),
+          ms(r.completionGapMs),
+        ].join(' | ') +
+        ' |',
+    );
+  }
+  return lines.join('\n') + '\n';
+}
+
+export function report(dir, speed, verify = false) {
+  check(['--u100', '--fast', '--terms'].includes(speed));
+  const results = [];
+  const { first, profile } = load(dir, 'run');
+  check(
+    ['es', 'surch'].includes(first) && ['monthly', 'sample'].includes(profile),
+  );
+  for (const side of [first, first === 'es' ? 'surch' : 'es']) {
+    const read = (part) => load(dir, side + '-' + part);
+    const clock = read('clock'),
+      index = read('index'),
+      search = read('search');
+    check(
+      index.side === side &&
+        index.snapshot &&
+        index.restore &&
+        index.docs === (profile === 'monthly' ? 29357141 : 27005),
+    );
+    check(Math.abs(clock.wallUs - index.wallMs * 1000) < 0.001);
+    for (const key of [
+      'lastNegativeUs',
+      'maxGapUs',
+      'polls',
+      'bytesRead',
+      'pollCpuUs',
+      'pollReadUs',
+    ])
+      check(Number.isSafeInteger(clock[key]) && clock[key] >= 0);
+    check(
+      clock.polls > 0 &&
+        clock.bytesRead > 0 &&
+        clock.lastNegativeUs < clock.wallUs &&
+        clock.maxGapUs >= clock.wallUs - clock.lastNegativeUs &&
+        clock.pollMs === 50,
+    );
+    let previous;
+    for (const mode of ['ingest', 'indexed', 'serve']) {
+      const raw = read(mode + '-samples');
+      check(Object.keys(raw).join() === phases(mode, speed).join());
+      for (const [phase, window] of Object.entries(raw)) {
+        const units = {};
+        if (mode !== 'serve') {
+          units.docs = index.docs;
+          if (phase === 'indexing') {
+            check(window.wallUs >= clock.wallUs - 1);
+            window.wallUs = clock.wallUs;
+          }
+        } else if (phase === 'diagnostic') {
+          check(search.sourceRecords === index.docs);
+          units.docs = search.sourceRecords;
+        } else {
+          check(search.side === side && search.speed === speed);
+          const leg = search[phase];
+          if (phase !== 'B') {
+            check(
+              leg.unitary.requests === 466 &&
+                leg.unitary.cursorsClosed === 151 &&
+                leg.searches === 213 &&
+                leg.identifiers === 21,
+            );
+            units.requests = leg.unitary.requests;
+            units.searches = leg.searches;
+          }
+          if (phase !== 'U') {
+            check(leg.bulk.rows === 1100 && leg.bulk.batches === 22);
+            units.rows = leg.bulk.rows;
+          }
+          if (phase === 'M') check(leg.overlap > 0);
+        }
+        const result = phaseResult(side, phase, window, roles(mode), units);
+        const start = window.samples[0].engine;
+        if (previous) {
+          check(start.at > previous.at);
+          continuity(previous, start);
+        }
+        previous = window.samples.at(-1).engine;
+        if (phase === 'indexing') {
+          result.pollCpuMs = clock.pollCpuUs / 1000;
+          result.completionGapMs = (clock.wallUs - clock.lastNegativeUs) / 1000;
+          result.upperDocsPerSecond =
+            clock.lastNegativeUs > 0
+              ? (units.docs * 1e6) / clock.lastNegativeUs
+              : null;
+        }
+        if (units.rows) {
+          const ms = search[phase].bulk.wallMs;
+          check(
+            Number.isFinite(ms) &&
+              ms > 0 &&
+              ms <= result.wallSeconds * 1000 + 1,
+          );
+          result.jobRowsPerSecond = (units.rows * 1000) / ms;
+        }
+        results.push(result);
+      }
+    }
+  }
+  const table =
+    resourceTable(results.map((r) => ({ ...r, usage: r.groups.engine }))) +
+    '\n' +
+    overhead(results);
+  const summary = {
+    schema: 1,
+    profile,
+    speed,
+    intervalMs,
+    memoryIntervalMs,
+    results,
+  };
+  if (verify) {
+    check(
+      JSON.stringify(load(dir, 'resources')) === JSON.stringify(summary),
+      'resource summary mismatch',
+    );
+    check(
+      readFileSync(dir + '/resources.md', 'utf8') === table,
+      'resource table mismatch',
+    );
+  } else {
+    save(dir, 'resources', summary);
+    writeFileSync(dir + '/resources.md', table, { flag: 'wx', mode: 0o600 });
+  }
+  return table;
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  const [dir, action, ...args] = process.argv.slice(2);
+  try {
+    if (action === 'report' || action === 'verify')
+      console.log(report(dir, args[0], action === 'verify'));
+    else await run(dir, action, ...args);
+  } catch (error) {
+    // Never forward child output, raw paths or service errors to the log.
+    const safe = [
+      'container state',
+      'container changed',
+      'cgroup lookup',
+      'counter unavailable',
+      'process RSS unavailable',
+      'empty process list',
+      'swap or OOM',
+      'incomplete measured command',
+      'boundary skew',
+      'missing resource counter',
+      'resource sampling gap',
+      'resource counter reset',
+      'resource summary mismatch',
+      'resource table mismatch',
+    ];
+    const reason = safe.includes(error.message)
+      ? error.message
+      : ['ENOENT', 'EACCES', 'EPERM', 'EEXIST'].includes(error.code)
+        ? error.code
+        : 'invalid evidence';
+    const mode = ['ingest', 'indexed', 'serve'].includes(args[1])
+      ? args[1]
+      : 'report';
+    console.error('phase measurement failed', mode, reason);
+    process.exitCode = 1;
+  }
+}

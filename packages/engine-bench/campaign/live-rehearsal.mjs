@@ -16,11 +16,11 @@ import { lookup } from 'node:dns/promises';
 import { cacheSnapshot } from './timed-search.mjs';
 import { createSinkServer } from '../smtp-sink.mjs';
 import { check, digest, sha } from './reframe.mjs';
+import { measurePhase } from './phase-client.mjs';
 const [mode, side, speed] = process.argv.slice(2);
 const reference = side === (process.env.PAIR_FIRST || 'es');
 let engine = 'http://engine:9200';
 let api = 'http://backend:8080/deces/api/v1';
-const dp = 'http://dataprep:8081/matchID/api/v0';
 const full = process.env.REHEARSAL_PROFILE === 'monthly';
 const expected = full ? 29357141 : 27005;
 const seed = plan(7, process.env.INPUT_ROOT);
@@ -84,22 +84,7 @@ async function ready(url) {
   }
   throw Error('unready');
 }
-async function trigger() {
-  const c = await ready(dp + '/connectors/');
-  phase = 'connector';
-  check(
-    +c.upload.chunk === 75000 &&
-      +c.elasticsearch.thread_count === 30 &&
-      +c.elasticsearch.chunk === 500,
-  );
-  phase = 'trigger';
-  save('time', Number(process.hrtime.bigint() / 1000000n));
-  const res = await send(dp + '/recipes/deces_dataprep/run', { method: 'PUT' });
-  check(res.ok);
-  await res.arrayBuffer();
-}
 async function indexed() {
-  const wallMs = Number(process.hrtime.bigint() / 1000000n) - read('time');
   phase = 'refresh';
   await json(engine + '/deces/_refresh', null, 'POST');
   phase = 'count';
@@ -167,19 +152,23 @@ async function indexed() {
     'PUT',
   );
   phase = 'snapshot';
-  const snap = await json(
-    engine + '/_snapshot/bench/build?wait_for_completion=true',
-    { indices: 'deces', include_global_state: false },
-    'PUT',
+  const snap = await measurePhase('snapshot', () =>
+    json(
+      engine + '/_snapshot/bench/build?wait_for_completion=true',
+      { indices: 'deces', include_global_state: false },
+      'PUT',
+    ),
   );
   check(snap.snapshot?.state === 'SUCCESS');
   phase = 'restore';
   const dst = 'deces-rehearsal';
   const body = restoreBody(dst);
   if (side === 'surch') delete body.index_settings;
-  const r = await json(
-    engine + '/_snapshot/bench/build/_restore?wait_for_completion=true',
-    body,
+  const r = await measurePhase('restore', () =>
+    json(
+      engine + '/_snapshot/bench/build/_restore?wait_for_completion=true',
+      body,
+    ),
   );
   check(!r.snapshot?.shards?.failed);
   phase = 'restored count';
@@ -199,7 +188,6 @@ async function indexed() {
   return {
     side,
     docs,
-    wallMs,
     threads: 30,
     chunk: 500,
     subchunks: Number(process.argv[4]),
@@ -767,7 +755,7 @@ async function serve() {
   await observer.drain();
   if (speed === '--terms') {
     phase = 'diagnostic';
-    return diagnoseTerms(observer);
+    return measurePhase('diagnostic', () => diagnoseTerms(observer));
   }
   phase = 'pool';
   const data = materialize(seed, readFileSync('/ram/pool'), key);
@@ -782,11 +770,14 @@ async function serve() {
     phase = leg;
     console.error(side, leg, 'start');
     const stop = leg === 'U' ? null : await arm();
-    const origin = performance.now();
-    const streams = await Promise.allSettled([
-      leg !== 'B' && interactive(data, origin),
-      leg !== 'U' && bulk(data, index, observer, stop),
-    ]);
+    let origin;
+    const streams = await measurePhase(leg, () => {
+      origin = performance.now();
+      return Promise.allSettled([
+        leg !== 'B' && interactive(data, origin),
+        leg !== 'U' && bulk(data, index, observer, stop),
+      ]);
+    });
     for (const s of streams) if (s.status === 'rejected') throw s.reason;
     const [u, b] = streams.map((s) => s.value);
     const attempts = await observer.drain();
@@ -878,8 +869,11 @@ async function serve() {
   return report;
 }
 try {
-  const receipt = await { trigger, indexed, serve }[mode]();
-  if (receipt) console.log(JSON.stringify(receipt));
+  const receipt = await { indexed, serve }[mode]();
+  if (receipt)
+    await new Promise((resolve) =>
+      process.stdout.write(JSON.stringify(receipt) + '\n', resolve),
+    );
   process.exit(0);
 } catch (err) {
   console.error(

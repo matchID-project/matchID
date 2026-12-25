@@ -39,13 +39,26 @@ status=0
 bash "$entry" --rehearse-pair >scratch/replay 2>&1 || status=$?
 [[ $status == 1 && $(cat scratch/replay) == *"already claimed"* ]]
 echo 'ok lock released, persistent claim refused replay'
+collected=run/paired/collected/rehearsal
+run=$(jq -er .runId "$collected/DONE.json")
+test -s "$collected/$run/resources.md"
+node "$B/paired-meter.mjs" "$collected/$run" verify "${PAIR_MODE:---u100}" >/dev/null
+expected='["indexing","snapshot","restore","U","B","M"]'
+if [[ ${PAIR_MODE:---u100} == --terms ]]; then expected='["indexing","snapshot","restore","diagnostic"]'; fi
 for side in es surch; do
+  jq -e --arg side "$side" --argjson expected "$expected" '
+    [.results[] | select(.engine==$side)] |
+    map(.phase)==$expected and all(.sampleCount>=2 and .wallSeconds>0 and
+      .groups.engine.cpuSeconds>=0 and .groups.engine.meanCores>=0 and
+      .groups.engine.maxMemory>0 and .groups.engine.lifetimePeak>0 and
+      .groups.engine.throttledSeconds>=0 and (.perSecond|all(.>0)))' \
+    "$collected/$run/resources.json" >/dev/null
   jq -e '.docs==27005 and .subchunks==55 and .restore and .snapshot' "run/paired/evidence/$side-index.json" >/dev/null
   if [[ ${PAIR_MODE:---u100} == --terms ]]; then
     jq -e '.controls | .docs==14 and .expectedBuckets==11 and
       ([.before,.after] | all(.buckets==11 and .unexpected==0 and .failures==[]))' "run/paired/evidence/$side-search.json" >/dev/null
   else
-    jq -e '.speed=="--u100" and .U.searches==213 and .M.searches==213 and
+    jq -e --arg expected "${PAIR_MODE:---u100}" '.speed==$expected and .U.searches==213 and .M.searches==213 and
       .U.identifiers==21 and .M.identifiers==21 and .M.overlap>0 and
       .B.bulk and .M.bulk' "run/paired/evidence/$side-search.json" >/dev/null
   fi

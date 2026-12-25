@@ -23,6 +23,8 @@ export function manifest({
   engine = 'surch',
   serving = false,
   block = 'a',
+  wall = 2,
+  snapshot = false,
   phase = serving ? 'U' : 'build',
 } = {}) {
   const groups = serving
@@ -39,15 +41,23 @@ export function manifest({
       : {}),
     ...(k === 'engine' ? { cpuUs: 2e6 * i } : {}),
   });
-  const samples = [0, 1].map((i) => ({
+  const samples = Array.from({ length: Math.ceil(wall / 10) + 1 }, (_, i) => ({
     inventory: digest(i),
-    t: 2 * i,
+    t: (serving ? 4 : 0) + Math.min(i * 10, wall),
     engines: [engine],
     available: 2e9,
     swap: 0,
     steal: 1,
-    ...Object.fromEntries(groups.map((k) => [k, container(k, i)])),
+    ...Object.fromEntries(
+      groups.map((k) => [k, container(k, serving ? i + 1 : i)]),
+    ),
   }));
+  function shift(sample, t, offset) {
+    const s = structuredClone(sample);
+    s.t = t;
+    s.engine.cpuUs += offset * 2e6;
+    return s;
+  }
   return {
     engine,
     serving,
@@ -77,6 +87,23 @@ export function manifest({
     })),
     quotas: Object.fromEntries(groups.map((k) => [k, samples[0][k].quota])),
     samples,
+    windows: {
+      ...(serving
+        ? {
+            restore: samples.slice(0, 2).map((s, i) => shift(s, 2 * i, -1)),
+            B: samples.map((s) => shift(s, s.t + wall + 2, samples.length)),
+            M: samples.map((s) =>
+              shift(s, s.t + 2 * (wall + 2), 2 * samples.length),
+            ),
+          }
+        : snapshot
+          ? {
+              snapshot: samples
+                .slice(-2)
+                .map((s, i) => shift(s, wall + 2 + 2 * i, 1)),
+            }
+          : {}),
+    },
     bootId: '11111111-2222-3333-4444-555555555555',
     zone: P.zone,
     flavor: P.roles[serving ? 'serve' : 'builder'][0],

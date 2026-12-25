@@ -10,6 +10,7 @@ import { producer } from './monthly.mjs';
 import { coverage } from './comparison.mjs';
 import { uncachedLeg } from './timed-search.mjs';
 import { gate as physicalGate } from './physical.mjs';
+import { rates, resourceTable } from './phase-resources.mjs';
 const sorted = (xs) => [...xs].sort((a, b) => a - b);
 const median = (xs) => sorted(xs)[1];
 const status = (ok) => (ok ? 'PASS' : 'FAIL');
@@ -240,8 +241,7 @@ function leg(phase, { e, s, plan, parity, business }, context, out) {
   );
   const rows = plan.filter(
     (r) =>
-      (r.form === 'version' || forms.includes(r.form)) &&
-      !blocked.has(r.chain),
+      (r.form === 'version' || forms.includes(r.form)) && !blocked.has(r.chain),
   );
   out.planned = rows.length;
   out.omitted = plan.length - rows.length;
@@ -322,15 +322,79 @@ function leg(phase, { e, s, plan, parity, business }, context, out) {
   }
   if (['B', 'M'].includes(phase)) {
     check(
-      [e, s].every(
-        (x) => x.valid === 1100 && x.wall > 0 && x.wall <= 150000,
-      ),
+      [e, s].every((x) => x.valid === 1100 && x.wall > 0 && x.wall <= 150000),
     );
     out.P2 = status(s.wall <= e.wall && business === true);
     gates.push(out.P2);
   }
   return gates;
 }
+// A phase time series is not a count of completed work. Join the verified
+// workload receipts, including any exclusions, before publishing rates.
+function resources(d, result, measured) {
+  const builders = [
+    ...d.builds,
+    ...d.points,
+    ...(d.reference ? [d.reference] : []),
+  ];
+  const rows = [];
+  for (const { phase, engine, block, usage } of measured) {
+    let name = phase,
+      wallSeconds = usage.elapsedSeconds;
+    const units = {};
+    const build = builders.find((x) => x.block === block);
+    let jobRowsPerSecond;
+    if (phase === 'build' || phase === 'scale') {
+      const run = producer(build.run, build.plan);
+      name = build.plan.subset ? 'scale' : 'indexing';
+      units.docs = run.docs;
+      wallSeconds = run.wall;
+      check(
+        Math.abs(wallSeconds - usage.elapsedSeconds) <= 1,
+        'builder clock mismatch',
+      );
+    } else if (phase === 'snapshot' || phase === 'restore') {
+      units.docs = P.docs;
+    } else {
+      const leg = result[phase];
+      if (leg?.C3 !== 'PASS') continue;
+      const side = d[phase][engine === 'surch' ? 's' : 'e'];
+      wallSeconds = side.phaseMs / 1000;
+      check(
+        wallSeconds > 0 && Math.abs(wallSeconds - usage.elapsedSeconds) <= 1,
+        'serving clock mismatch',
+      );
+      if (phase !== 'B') {
+        check(side.rows.every((r) => r.complete <= side.phaseMs + 1));
+        units.requests = leg.planned;
+        units.searches = leg.report.search.e.n;
+      }
+      if (phase !== 'U') {
+        check(
+          side.valid === 1100 && side.wall > 0 && side.wall <= side.phaseMs + 1,
+        );
+        units.rows = side.valid;
+        jobRowsPerSecond = (side.valid * 1000) / side.wall;
+      }
+    }
+    rows.push({
+      engine,
+      phase: name,
+      ...(['S-A', 'S-B', 'S-C', 'E-new'].includes(build?.slot) && {
+        slot: build.slot,
+      }),
+      ...(units.docs &&
+        build &&
+        phase !== 'snapshot' && { writers: build.plan.threads }),
+      wallSeconds,
+      usage,
+      ...(jobRowsPerSecond && { jobRowsPerSecond }),
+      ...rates(wallSeconds, units, usage.cpuSeconds),
+    });
+  }
+  return rows;
+}
+
 export function decision(d) {
   const result = { decision: 'OPEN', P3: 'OPEN' };
   try {
@@ -363,19 +427,25 @@ export function decision(d) {
       );
       if (out.planned !== undefined) result[phase] = out;
     }
+    const measured = [];
     result.gates = {
       // Sealed again from the raw manifests. A declared status is no evidence.
       physical: attempt(
         () =>
-          physicalGate(d.physical, [
-            ...[...d.builds, ...d.points].map(({ block }) => ({
-              block,
-              engine: 'surch',
-            })),
-            ...(d.reference
-              ? [{ block: d.reference.block, engine: 'ES' }]
-              : []),
-          ]),
+          physicalGate(
+            d.physical,
+            [
+              ...[...d.builds, ...d.points].map(({ block, slot, plan }) => ({
+                block,
+                engine: 'surch',
+                snapshot: slot === 'S-A' && !plan.subset,
+              })),
+              ...(d.reference
+                ? [{ block: d.reference.block, engine: 'ES', snapshot: true }]
+                : []),
+            ],
+            measured,
+          ),
         'OPEN',
       ),
       ...Object.fromEntries(
@@ -385,6 +455,11 @@ export function decision(d) {
         ]),
       ),
     };
+    if (result.gates.physical === 'PASS') {
+      const rows = attempt(() => resources(d, result, measured), null);
+      if (rows) result.resources = rows;
+      else result.gates.physical = 'OPEN';
+    }
     gates.push(...Object.values(result.gates));
     result.decision = gates.includes('FAIL')
       ? 'FAIL'
@@ -417,6 +492,7 @@ function raw(dir, engine, release) {
     const mine = requests.filter((r) => r.phase === phase),
       wire = batches.filter((r) => r.phase === phase),
       out = { cache: stats.legs[phase] };
+    if (phase !== 'panel') out.phaseMs = block.phaseMs?.[phase];
     if (phase !== 'B') out.rows = mine;
     if (wire.length) {
       out.valid = wire.reduce((n, b) => n + b.items - b.failures, 0);
@@ -472,6 +548,7 @@ function markdown(result) {
           [['full', es.wall, surch.median, surch.range, result.index.ratio]],
         )
       : []),
+    ...(result.resources ? [resourceTable(result.resources)] : []),
     '## Forms and routes',
     '',
     'Times are the p95 in ms. A dash has no speed to report.',

@@ -133,7 +133,8 @@ test('the first sample has a usable time', () => {
 test('an OOM or a restart is a breach, not a gap', () => {
   for (const change of [{ oom: 1 }, { restarts: 1 }])
     assert.throws(
-      () => m.physical(edit(p, 1, (s) => ({ engine: { ...s.engine, ...change } }))),
+      () =>
+        m.physical(edit(p, 1, (s) => ({ engine: { ...s.engine, ...change } }))),
       { message: 'hard failure' },
     );
   assert.throws(() => m.physical({ ...p, drop: false }), {
@@ -263,11 +264,13 @@ test('the CLI publishes a sealed manifest through the allowlist', (t) => {
   const out = JSON.parse(readFileSync(dir + '/pass-manifest.json'));
   assert.equal(out.bootId, p.bootId);
   assert.equal(seal({ ...p, priorBlocks: ['a'] }), 2);
+  // An unknown phase is now rejected before publication as well.
+  assert.throws(() => m.seal({ ...p, phase: 'canary' }));
+  assert.equal(seal({ ...p, phase: 'canary', priorBlocks: [] }), 2);
   // Non-empty, sealed, and still not publishable.
   for (const change of [
     { mountOptions: 'rw,user=Dupont Marie' },
     { kernel: 'https://example.invalid' },
-    { phase: 'canary' },
   ]) {
     m.seal({ ...p, ...change });
     assert.equal(seal({ ...p, ...change, priorBlocks: [] }), 2);
@@ -335,7 +338,10 @@ test('sampler inventory captures live ports, RSS, cache, images and restarts', (
     },
   ]);
   for (const f of ['processes', 'containers'])
-    assert.doesNotMatch(readFileSync(dir + '/' + f + '.ndjson', 'utf8'), /canary/);
+    assert.doesNotMatch(
+      readFileSync(dir + '/' + f + '.ndjson', 'utf8'),
+      /canary/,
+    );
 });
 test('the inventory CLI runs only as the main module', (t) => {
   const dir = scratch(t, '.inventory-');
@@ -376,6 +382,13 @@ test('the campaign gate reseals every expected pass', () => {
     (x) => void (x[0] = manifest({ engine: 'ES', block: 'x' })),
     (x) => void (x[3].cache[0].after = 9),
     (x) => void (x[1].zone = 'nl-ams-1'),
+    (x) => void delete x[2].windows.B,
+    (x) => void delete x[3].windows.M,
+    (x) => void delete x[3].windows.restore,
+    (x) => void (x[2].windows.B = x[2].samples),
+    (x) => void (x[3].windows.M[1].engine.throttled = -1),
+    (x) => void (x[3].windows.M[0].engine.throttled = 1),
+    (x) => void (x[2].windows.restore[0].engine.peak = 20),
   ])
     assert.equal(gate(change), 'OPEN', String(change));
   const crash = (x) => void (x[3].samples[1].engine.oom = 1);

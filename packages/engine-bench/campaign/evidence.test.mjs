@@ -44,7 +44,24 @@ const audits = Object.fromEntries(
     .split(' ')
     .map((k) => [k, true]),
 );
-const group = { cores: [1.5], cpuSeconds: 3, maxRss: 4, maxMemory: 5 };
+const group = {
+  cores: [1.5],
+  cpuSeconds: 3,
+  maxRss: 4,
+  maxMemory: 5,
+  elapsedSeconds: 2,
+  maxGapSeconds: 2,
+  meanCores: 1.5,
+  p50Cores: 1.5,
+  p95Cores: 1.5,
+  maxCores: 1.5,
+  throttledSeconds: 0,
+  startMemory: 4,
+  endMemory: 5,
+  maxAnon: 3,
+  maxFile: 2,
+  lifetimePeak: 6,
+};
 // One complete value per non-marker artifact. Each reaches the content check.
 const documents = {
   'es-audit.json': {
@@ -83,6 +100,7 @@ const documents = {
     iops: 5000,
     source: h,
     summary: { engine: group, producer: group },
+    windows: {},
     sealed: h,
   },
   'phase-0.json': await run(io, {
@@ -98,7 +116,13 @@ const documents = {
     P3: 'OPEN',
     forms: ['F1', 'csv'],
     excluded: [
-      { form: 'F5', feature: 'sort', reason: 'unsupported', release: h, owner: h },
+      {
+        form: 'F5',
+        feature: 'sort',
+        reason: 'unsupported',
+        release: h,
+        owner: h,
+      },
     ],
     index: {
       P4: 'PASS',
@@ -200,9 +224,7 @@ test('artifacts need a value, a known name and a matching marker', () => {
   );
 });
 test('counts are integers, run is an identifier, tokens take plain JSON', async () => {
-  for (const key of 'ordinal group bytes items retries failures'.split(
-    ' ',
-  ))
+  for (const key of 'ordinal group bytes items retries failures'.split(' '))
     assert.throws(() => m.encode([{ [key]: 1.5 }]), key);
   for (const run of [1, 1.5, 'E21', 'canary'])
     assert.throws(() => m.encode([{ run }]));

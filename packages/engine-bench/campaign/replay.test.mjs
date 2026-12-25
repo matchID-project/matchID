@@ -496,7 +496,8 @@ test('replay-run executes R1a, R1b (concurrency=3), R2x1, R2x4, R3 against mock 
     // Synthetic cgroup dir.
     const cgDir = join(root, 'cgroup');
     await mkdir(cgDir, { recursive: true });
-    await writeFile(join(cgDir, 'cpu.stat'), 'usage_usec 100000\n');
+    await writeFile(join(cgDir, 'cpu.stat'), 'usage_usec 100000\nthrottled_usec 10\n');
+    await writeFile(join(cgDir, 'cgroup.procs'), String(process.pid));
     await writeFile(join(cgDir, 'memory.current'), '52428800\n');
     await writeFile(join(cgDir, 'memory.peak'), '62914560\n');
     await writeFile(join(cgDir, 'memory.stat'), 'anon 31457280\n');
@@ -512,6 +513,12 @@ test('replay-run executes R1a, R1b (concurrency=3), R2x1, R2x4, R3 against mock 
       cgroupDir: cgDir,
     });
     assert.equal(res.ok, true);
+    for (const meta of res.workloads) {
+      assert.equal(meta.cgroupPhasePeakBytes, 52428800);
+      assert.equal(meta.cgroupLifetimePeakBytes, 62914560);
+      assert.ok(meta.rssFinalBytes > 0 && meta.rssPeakBytes >= meta.rssFinalBytes);
+      assert.ok(meta.counterMs > 0 && meta.throttledUsecDelta === 0);
+    }
     assert.equal(seen.bulkMaxInFlight, 3); // R1b must hit 3 in flight!
     assert.ok(seen.scrollIdsSeen.includes('LIVE_SERVER_SCROLL_XYZ'));
     assert.equal(seen.deleteScrollCalled, true);
@@ -578,6 +585,10 @@ test('replay-report computes percentiles, parity classes, and gates G1..G5 with 
   ];
 
   const passReport = buildReport({ esRecords, baselineRecords: baseRecords, candidateRecords: candPass });
+  assert.equal(passReport.engines.es.R2x1.rssPeakBytes, null);
+  assert.equal(passReport.engines.es.R2x1.cgroupFinalBytes, 90);
+  assert.equal(passReport.engines.es.R2x1.requestsPerSecond, 12);
+  assert.equal(passReport.engines.es.R1b.rowsPerSecond, 10);
   assert.equal(passReport.gates.G1.status, 'pass'); // 12.5 / 5 = 2.5x >= 2.0x
   assert.equal(passReport.gates.G2.status, 'pass');
   assert.equal(passReport.gates.G3.status, 'pass');
@@ -586,6 +597,7 @@ test('replay-report computes percentiles, parity classes, and gates G1..G5 with 
 
   const md = renderMarkdown(passReport);
   assert.match(md, /# Run M Replay Summary/);
+  assert.match(md, /Phase max MiB/);
   assert.match(md, /G1.*PASS/);
   assert.match(md, /Prod ES Reference Context/);
   assert.equal(JSON.stringify(passReport).includes('topKIds'), false);

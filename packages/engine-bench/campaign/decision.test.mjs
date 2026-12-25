@@ -225,9 +225,15 @@ async function evidence({
     }),
   );
   data.physical = [
-    ...[...data.builds, ...data.points].map(({ block }) => manifest({ block })),
-    manifest({ serving: true, engine: 'ES', block: 'serve-es' }),
-    manifest({ serving: true, block: 'serve-surch' }),
+    ...[...data.builds, ...data.points].map(({ block, slot, plan, run }) =>
+      manifest({
+        block,
+        wall: run.polls.at(-1).end - run.trigger,
+        snapshot: slot === 'S-A' && !plan.subset,
+      }),
+    ),
+    manifest({ serving: true, engine: 'ES', block: 'serve-es', wall: 100 }),
+    manifest({ serving: true, block: 'serve-surch', wall: 100 }),
   ];
   for (const phase of ['U', 'M', 'B', 'panel']) {
     const plan =
@@ -251,6 +257,7 @@ async function evidence({
       rows: rows.map((r) => ({ ...r, client: 2, service: 1, complete: 100 })),
       valid: 1100,
       wall: 100000,
+      phaseMs: 100000,
       cache: { before: counters(engine), after: counters(engine) },
       telemetry: 'PASS',
       barrier: 'PASS',
@@ -273,13 +280,7 @@ async function evidence({
   }
   return data;
 }
-const gates = [
-  'restoreE',
-  'restoreS',
-  'mirror',
-  'cleanup',
-  'offline',
-];
+const gates = ['restoreE', 'restoreS', 'mirror', 'cleanup', 'offline'];
 const complete = await evidence();
 const decide = (change = () => {}, data = complete) => {
   const d = structuredClone(data);
@@ -308,6 +309,57 @@ for (const k of gates)
     assert.equal(decide((d) => (d[k] = 'FAIL')).decision, 'FAIL');
   });
 test('physical controls are recomputed from the pass manifests', () => {
+  const report = decide();
+  assert.deepEqual(
+    report.resources
+      .filter((r) => r.engine === 'ES')
+      .map((r) => r.phase)
+      .sort(),
+    ['B', 'M', 'U', 'restore'],
+  );
+  assert.equal(
+    report.resources.find((r) => r.phase === 'M').perSecond.rows,
+    11,
+  );
+  assert.equal(
+    report.resources.find((r) => r.phase === 'U').perSecond.requests,
+    4.66,
+  );
+  assert.equal(decide((d) => delete d.M.e.phaseMs).gates.physical, 'OPEN');
+  assert.equal(decide((d) => (d.M.s.phaseMs = 90000)).gates.physical, 'OPEN');
+  assert.equal(decide((d) => (d.B.s.wall = 120000)).gates.physical, 'OPEN');
+  assert.equal(
+    report.resources.find((r) => r.phase === 'indexing').perSecond.docs,
+    P.docs / 650,
+  );
+  assert.deepEqual(
+    report.resources.filter((r) => r.phase === 'indexing').map((r) => r.slot),
+    ['S-A', 'S-B', 'S-C'],
+  );
+  assert.deepEqual(
+    [
+      ...new Set(
+        report.resources
+          .filter((r) => r.phase === 'scale')
+          .map((r) => r.writers),
+      ),
+    ].sort((a, b) => a - b),
+    [1, 8, 30],
+  );
+  for (const key of ['restore', 'B', 'M']) {
+    assert.equal(
+      decide((d) => delete d.physical.at(-1).windows[key]).gates.physical,
+      'OPEN',
+    );
+  }
+  assert.equal(
+    decide((d) => delete d.physical[0].windows.snapshot).gates.physical,
+    'OPEN',
+  );
+  assert.equal(
+    decide((d) => d.physical[0].samples.pop()).gates.physical,
+    'OPEN',
+  );
   for (const value of ['PASS', 'FAIL', undefined, null, true, []])
     assert.equal(decide((d) => (d.physical = value)).decision, 'OPEN');
   assert.equal(decide((d) => d.physical.pop()).decision, 'OPEN');
@@ -796,10 +848,10 @@ test('strict gain needs one campaign, one driver and one boot per builder', () =
   for (const x of [undefined, null, 42, [], { error: 0.721 }]) {
     const bare = (b) => ({ ...b, plan: { ...b.plan, clock: x } });
     assert.deepEqual(verdict(E21, three.map(bare)), ['PASS', 'OPEN']);
-    assert.deepEqual(
-      verdict(E21, [bare(three[0]), ...three.slice(1)]),
-      ['PASS', 'OPEN'],
-    );
+    assert.deepEqual(verdict(E21, [bare(three[0]), ...three.slice(1)]), [
+      'PASS',
+      'OPEN',
+    ]);
     assert.deepEqual(verdict(closed, three, bare(fresh)), ['PASS', 'OPEN']);
   }
 });
@@ -814,6 +866,12 @@ test('hard failures attribute both sides, metadata drain does not change search 
   assert.equal(
     decide((d) => {
       d.M.s.rows.find((r) => r.route === 'version').complete = 105000;
+      d.M.s.phaseMs = 105000;
+      const samples = d.physical.at(-1).windows.M;
+      samples.push({
+        ...structuredClone(samples.at(-1)),
+        t: samples.at(-1).t + 5,
+      });
     }).decision,
     'PASS',
   );
@@ -860,15 +918,14 @@ function block(data, side, change = () => {}) {
     const { rows, cache } = (data[phase] ?? data.U)[side];
     out[phase] = {
       cache: structuredClone(cache),
+      phaseMs: 100000,
       ...(['warm', 'B'].includes(phase)
         ? {}
         : {
             rows: rows.map(({ ordinal, form, route, ...r }) => ({
               ordinal,
               form,
-              ...(route
-                ? { route, client: r.client, service: r.service }
-                : {}),
+              ...(route ? { route, client: r.client, service: r.service } : {}),
               complete: r.complete,
               start: 98,
               end: 100,
@@ -923,11 +980,7 @@ test('results are recomputed from the raw files of both blocks', async (t) => {
   const cli = (script, dir) =>
     spawnSync(
       process.execPath,
-      [
-        fileURLToPath(new URL(script, import.meta.url)),
-        '--results',
-        dir,
-      ],
+      [fileURLToPath(new URL(script, import.meta.url)), '--results', dir],
       {
         env: {
           BENCH_PROFILE: 'reframe',
@@ -954,6 +1007,11 @@ test('results are recomputed from the raw files of both blocks', async (t) => {
   assert.equal(saved.decision, 'PASS');
   assert.equal(saved.M.report.search.e.n, 213);
   const text = readFileSync(join(good, 'decision.md'), 'utf8');
+  assert.match(text, /Throttled s .*Phase max MiB .*Lifetime peak MiB/);
+  assert.equal(
+    saved.resources.find((r) => r.phase === 'restore').units.docs,
+    P.docs,
+  );
   for (const want of [
     /\| Strict gain \(informational\) \| OPEN \|/,
     /\| P4 \| PASS \|/,

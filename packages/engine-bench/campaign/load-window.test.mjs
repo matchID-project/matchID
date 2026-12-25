@@ -2,7 +2,13 @@ import { driver, queues } from './load.fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as m from './load-window.mjs';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { plan } from './u100-plan.mjs';
@@ -527,12 +533,14 @@ test('a failed job stops interactive admission and its requests', async () => {
   const issued = io.signals.length - io.sent.length - 466;
   assert.ok(issued > 0 && issued <= due);
   // Every live cursor is closed before the stack is cancelled.
-  assert.equal(new Set(io.closed).size, 161 + io.sent
-    .slice(466)
-    .filter(({ ordinal }) => {
-      const c = work.calls.find((x) => x.ordinal === ordinal);
-      return c.open || c.form === 'scroll';
-    }).length);
+  assert.equal(
+    new Set(io.closed).size,
+    161 +
+      io.sent.slice(466).filter(({ ordinal }) => {
+        const c = work.calls.find((x) => x.ordinal === ordinal);
+        return c.open || c.form === 'scroll';
+      }).length,
+  );
 });
 test('an observer fault stops the phase when it happens', async () => {
   for (const [phase, uploads] of [
@@ -603,7 +611,9 @@ test('the panel returns its rows and ends within 120 s', async () => {
   await assert.rejects(paced(120001 - 143 * 833));
 });
 test('a block persists what the offline decision needs', async (t) => {
-  const dir = mkdtempSync(fileURLToPath(new URL('./.window-', import.meta.url)));
+  const dir = mkdtempSync(
+    fileURLToPath(new URL('./.window-', import.meta.url)),
+  );
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const out = await block(host()),
     to = join(dir, 'es');
@@ -647,6 +657,15 @@ test('a block persists what the offline decision needs', async (t) => {
   });
   const block_ = JSON.parse(read('block.json'));
   assert.equal(block_.release, digest(release));
+  assert.equal(block_.phaseMs.B, 99000);
+  assert.equal(
+    block_.phaseMs.M,
+    Math.max(...out.M.rows.map((r) => r.complete), out.M.job.wall),
+  );
+  assert.equal(
+    block_.phaseMs.U,
+    Math.max(...out.U.rows.map((r) => r.complete)),
+  );
   assert.deepEqual(block_.B, { wall: 99000, valid: 1100 });
   assert.equal(block_.M.overlap, out.M.mix.intersections);
   assert.deepEqual(block_.M.quarters, out.M.mix.quarters);
