@@ -2,11 +2,29 @@ import { P, check, sha } from './reframe.mjs';
 import { materialize } from './u100-plan.mjs';
 import { pathToFileURL } from 'node:url';
 import { readFileSync } from 'node:fs';
+const slots = [...Object.keys(P.builds), 'serve', 'driver'];
+const boots = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const journal = /^journal\/\d{4}-\d{8}T\d{6}Z\.log$/;
+// Reads one key as a boot signal: who sent it, during which boot, which kind.
+function signal(run, prefix, key) {
+  if (!key.startsWith(run + '/' + prefix + '/')) return null;
+  const [slot, ...rest] = key.slice(run.length + prefix.length + 2).split('/');
+  if (!slots.includes(slot)) return null;
+  if (prefix === 'signals')
+    return rest.join('/') === 'startup' ? { slot, once: true } : null;
+  const [folder, boot, ...name] = rest;
+  if (prefix !== 'results' || folder !== 'signals' || !boots.test(boot))
+    return null;
+  if (name.join('/') === 'START.json') return { slot, boot, once: true };
+  return journal.test(name.join('/')) ? { slot, boot } : null;
+}
 export async function fresh(list, run, slot, startup) {
   for (const prefix of ['results', 'snap', 'signals', 'sync', 'parts']) {
     const tokens = new Set();
     let token,
       own = false;
+    const known =
+      slot && startup?.run === run && startup.slot === slot ? startup : null;
     do {
       const page = await list(run + '/' + prefix + '/', token);
       check(
@@ -15,25 +33,15 @@ export async function fresh(list, run, slot, startup) {
           Array.isArray(page.keys),
       );
       for (const key of page.keys) {
+        const x = signal(run, prefix, key);
+        check(known && x, 'stale destination');
+        // The fleet boots in parallel. A sibling answers for its own signals.
+        if (x.slot !== slot) continue;
         check(
-          slot &&
-            !own &&
-            ((prefix === 'signals' &&
-              key === run + '/signals/' + slot + '/startup') ||
-              (prefix === 'results' &&
-                startup?.runId &&
-                key ===
-                  run +
-                    '/results/' +
-                    slot +
-                    '/signals/' +
-                    startup.runId +
-                    '/START.json')) &&
-            startup?.run === run &&
-            startup.slot === slot,
+          (prefix === 'signals' || x.boot === known.runId) && !(x.once && own),
           'stale destination',
         );
-        own = true;
+        own ||= Boolean(x.once);
       }
       if (!page.truncated) break;
       token = page.next;
@@ -42,7 +50,6 @@ export async function fresh(list, run, slot, startup) {
     } while (true);
   }
 }
-const slots = [...Object.keys(P.builds), 'serve', 'driver'];
 export function readiness(s) {
   // An unnamed role would skip the driver checks below.
   check(slots.includes(s.slot), 'unknown slot');
@@ -67,6 +74,11 @@ export function readiness(s) {
         s.mount === '/srv/bench' &&
         s.iops === 5000,
     );
+  else
+    check(
+      ['device', 'attached', 'mount', 'iops'].every((k) => s[k] === undefined),
+      'stray Block',
+    );
   if (s.slot !== 'driver') check(!s.materialized && !s.seed);
   else
     check(
@@ -89,7 +101,8 @@ export async function boot(io, release) {
     startup?.run &&
       startup.run === release.run &&
       slots.includes(startup.slot) &&
-      startup.runId,
+      typeof startup.runId === 'string' &&
+      boots.test(startup.runId),
   );
   check(
     (await io.timer()) === true &&
