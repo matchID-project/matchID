@@ -10,15 +10,70 @@ export const hash = (x) => typeof x === 'string' && /^[a-f0-9]{64}$/.test(x);
 const pinned = JSON.parse(
   readFileSync(new URL('./criteres.json', import.meta.url)),
 ).reframe;
-export function timeline(p, state) {
+export function timeline(p, state, rows) {
   let start = 0;
-  return Object.entries(p[state].serve).map(([phase, duration]) => {
-    check(duration > 0);
+  const required = {
+    boot: 300,
+    restoreE: 660,
+    restoreS: 360,
+    S: 690,
+    E: 690,
+    proof: 240,
+    seal: 210,
+    reap: 150,
+    ...(state === 'PASS'
+      ? { switchS: 90, switchProof: 90, reopen: 120 }
+      : { wait: 1230, switchE: 90 }),
+  };
+  const phases =
+    state === 'PASS'
+      ? 'boot restoreE E switchS restoreS S switchProof reopen proof seal reap'
+      : 'boot wait restoreS S switchE restoreE E proof seal reap';
+  check(Object.keys(p[state].serve).join(' ') === phases, 'phases');
+  const expected = Object.entries(p[state].serve).map(([phase, duration]) => {
+    check(duration === required[phase], 'phase duration');
     return { phase, start, end: (start += duration) };
   });
+  if (rows) check(equal(expected, rows), 'overlap or gap');
+  return expected;
 }
 export function profile(p = structuredClone(pinned)) {
-  check(equal(p, pinned), 'profile drift');
+  check(
+    p.files === 224 &&
+      p.bytes === 1222304503 &&
+      p.zone === 'fr-par-2' &&
+      p.ceiling === 7,
+    'inputs',
+  );
+  check(
+    p.routes.POST + p.routes.GET === p.searches &&
+      Object.values(p.routes).reduce((a, b) => a + b, 0) === 466 &&
+      p.routes.id === 21 &&
+      p.routes.agg === 11 &&
+      p.routes.HEAD === 0 &&
+      p.routes.version === 221 &&
+      p.origins === 151 &&
+      p.continuations === 10 &&
+      p.csv.join() === '22,50',
+    'population',
+  );
+  check(
+    equal(
+      p.forms,
+      Array.from({ length: 18 }, (_, i) => 'F' + (i + 1)),
+    ),
+    'forms',
+  );
+  const l = p.limits;
+  check(
+    l.backend.join() === '1.5,2048' &&
+      l.redis.join() === '0.1,512' &&
+      l.proxy.join() === '0.25,256' &&
+      l.heapMiB === 3072 &&
+      l.workers.join() === '6,3' &&
+      l.anonymous === 1e6,
+    'caps',
+  );
   const { warm, U, B, M, panel, barrier, spare } = p.block;
   check(
     p.docs === 29357141 &&
@@ -54,6 +109,7 @@ export function profile(p = structuredClone(pinned)) {
         ),
     );
   }
+  check(equal(p, pinned), 'profile drift');
   return p;
 }
 export const P = profile();
