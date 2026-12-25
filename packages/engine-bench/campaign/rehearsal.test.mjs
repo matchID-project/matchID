@@ -224,6 +224,9 @@ test('no order without detached receipt and total cleanup after third builder re
   const release = {
     ...ref,
     t0: 0,
+    run: scope.run,
+    zone: scope.zone,
+    project: scope.project,
     receipt: receipt.id,
     pins,
     exclusions: [],

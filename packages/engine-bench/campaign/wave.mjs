@@ -55,27 +55,42 @@ export async function wave(io, release, receipt, reaper) {
   const plan = schedule(release.audit, release.snapshot);
   validateArm(reaper.receipt ?? release.arm, reaper.scope);
   check(
-    reaper.scope.expiry === release.t0 + plan.expiry &&
+    ['run', 'project', 'zone'].every((k) => release[k] === reaper.scope[k]) &&
+      release.zone === P.zone &&
+      reaper.scope.expiry === release.t0 + plan.expiry &&
       release.rehearsed === digest(plan) &&
       !reaper.frozen,
   );
   if (plan.state === 'FAIL') await io.claimOnce(release.audit.id);
   const controller = new AbortController();
+  const snapshots = new Map();
   const run = async (slot, w) => {
     await io.until(w.start, controller.signal);
     check(!controller.signal.aborted && io.now() <= w.end);
+    if (slot === 'control') check(snapshots.has('S-A'));
     const r = await io.run(slot, w, controller.signal);
     check(r.ok && io.now() <= w.end);
+    if (w.phase === 'snapshot') {
+      check(hash(r.snapshot));
+      snapshots.set(slot, r.snapshot);
+    }
   };
   try {
     const slots = [...plan.builders.map((b) => b.slot), 'serve', 'driver'];
-    await Promise.all(
+    const created = await Promise.allSettled(
       slots.map(async (slot) => {
-        const resources = await io.create(slot);
-        check(resources.some((x) => x.kind === 'server'));
-        for (const x of resources) await reaper.register(x);
+        try {
+          const resources = await io.create(slot, controller.signal);
+          for (const x of resources) await reaper.register(x);
+          check(resources.some((x) => x.kind === 'server'));
+        } catch (e) {
+          controller.abort();
+          throw e;
+        }
       }),
     );
+    const failed = created.find((x) => x.status === 'rejected');
+    if (failed) throw failed.reason;
     check((await io.ready(slots, 180, 295)) && io.now() <= 295);
     await Promise.all([
       ...plan.builders.map(async (b) => {
@@ -101,8 +116,15 @@ export async function wave(io, release, receipt, reaper) {
           (x) => !['boot', 'wait', 'reap'].includes(x.phase),
         )) {
           await io.until(w.start, controller.signal);
-          if (w.phase === 'restoreS' || w.phase === 'restoreE')
-            check(await io.handoff(w.phase));
+          if (w.phase === 'restoreS' || w.phase === 'restoreE') {
+            const generation =
+              w.phase === 'restoreS'
+                ? snapshots.get('S-A')
+                : plan.state === 'FAIL'
+                  ? snapshots.get('E-new')
+                  : release.snapshot.generation;
+            check(hash(generation) && (await io.handoff(w.phase, generation)));
+          }
           await run('serve', w);
         }
       })(),
@@ -118,8 +140,21 @@ if (
 ) {
   try {
     preflight();
-    const r = JSON.parse(readFileSync(process.env.REFRAME_RELEASE));
-    console.log(JSON.stringify(schedule(r.audit, r.snapshot)));
+    if (process.argv[2] === '--wave') {
+      const { io, release, receipt } = await (
+        await import('./release-adapter.mjs')
+      ).context('wave', process.argv[3]);
+      const { Reaper } = await import('./reaper.mjs');
+      await wave(
+        io,
+        release,
+        receipt,
+        new Reaper(io.provider, release.arm, release.scope),
+      );
+    } else {
+      const r = JSON.parse(readFileSync(process.env.REFRAME_RELEASE));
+      console.log(JSON.stringify(schedule(r.audit, r.snapshot)));
+    }
   } catch {
     console.error('Schedule gated');
     process.exitCode = 2;

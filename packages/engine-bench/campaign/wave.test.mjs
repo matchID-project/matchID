@@ -64,6 +64,9 @@ async function campaign(branch, patch = {}) {
   const release = {
     ...ref,
     t0: 0,
+    run: scope.run,
+    zone: scope.zone,
+    project: scope.project,
     receipt: receipt.id,
     pins,
     exclusions: [],
@@ -116,7 +119,7 @@ async function campaign(branch, patch = {}) {
     async run(slot, w) {
       log.push(['run ' + w.phase, slot, c.now(), w.threads]);
       await c.until(w.end);
-      return { ok: true };
+      return { ok: true, snapshot: digest(slot) };
     },
     handoff: (phase) => log.push(['handoff ' + phase, 'serve', c.now()]) > 0,
     claimOnce: (id) => claims.push(id),
@@ -140,50 +143,56 @@ async function campaign(branch, patch = {}) {
 const timeline = (x, slot) =>
   x.of('run', slot).map(([k, , t, threads]) => [k.slice(4), t, threads]);
 for (const branch of ['PASS', 'FAIL'])
-  test(branch + ' wave follows the frozen schedule through cleanup', async () => {
-    const x = await campaign(branch);
-    await x.start();
-    const plan = m.schedule(x.release.audit, x.release.snapshot);
-    // The reaper is armed first, then every role is ordered once at T0.
-    const slots = [...plan.builders.map((b) => b.slot), 'serve', 'driver'];
-    assert.deepEqual(x.of('create'), slots.map((s) => ['create', s, 0]));
-    assert.equal(x.of('register').length, 2 * slots.length);
-    assert.equal(x.claims.length, branch === 'FAIL' ? 1 : 0);
-    assert.equal(slots.includes('E-new'), branch === 'FAIL');
-    for (const b of plan.builders)
+  test(
+    branch + ' wave follows the frozen schedule through cleanup',
+    async () => {
+      const x = await campaign(branch);
+      await x.start();
+      const plan = m.schedule(x.release.audit, x.release.snapshot);
+      // The reaper is armed first, then every role is ordered once at T0.
+      const slots = [...plan.builders.map((b) => b.slot), 'serve', 'driver'];
       assert.deepEqual(
-        timeline(x, b.slot).map(([phase, , threads]) => [phase, threads]),
-        b.windows.map((w) => [w.phase, w.threads]),
+        x.of('create'),
+        slots.map((s) => ['create', s, 0]),
       );
-    for (const { slot, trigger, windows } of plan.builders) {
-      assert.equal(timeline(x, slot)[0][1], trigger - 5);
-      // Released on its own handoff, well before the global cleanup.
-      const [, , at] = x.of('remove', slot)[0];
-      assert.ok(at <= windows.at(-1).end && at <= 3420);
-    }
-    const serving = plan.serve.filter(
-      (w) => !['boot', 'wait', 'reap'].includes(w.phase),
-    );
-    assert.deepEqual(
-      timeline(x, 'serve').map(([phase, t]) => [phase, t]),
-      serving.map((w) => [w.phase, w.start]),
-    );
-    assert.deepEqual(timeline(x, 'control'), [['handoff', 1470, undefined]]);
-    assert.deepEqual(
-      x.of('handoff').map(([k, , t]) => [k.slice(8), t]),
-      branch === 'PASS'
-        ? [
-            ['restoreE', 300],
-            ['restoreS', 1740],
-          ]
-        : [
-            ['restoreS', 1530],
-            ['restoreE', 2670],
-          ],
-    );
-    assert.equal(x.left().length, 0);
-    assert.ok(x.of('freeze')[0][2] <= plan.expiry);
-  });
+      assert.equal(x.of('register').length, 2 * slots.length);
+      assert.equal(x.claims.length, branch === 'FAIL' ? 1 : 0);
+      assert.equal(slots.includes('E-new'), branch === 'FAIL');
+      for (const b of plan.builders)
+        assert.deepEqual(
+          timeline(x, b.slot).map(([phase, , threads]) => [phase, threads]),
+          b.windows.map((w) => [w.phase, w.threads]),
+        );
+      for (const { slot, trigger, windows } of plan.builders) {
+        assert.equal(timeline(x, slot)[0][1], trigger - 5);
+        // Released on its own handoff, well before the global cleanup.
+        const [, , at] = x.of('remove', slot)[0];
+        assert.ok(at <= windows.at(-1).end && at <= 3420);
+      }
+      const serving = plan.serve.filter(
+        (w) => !['boot', 'wait', 'reap'].includes(w.phase),
+      );
+      assert.deepEqual(
+        timeline(x, 'serve').map(([phase, t]) => [phase, t]),
+        serving.map((w) => [w.phase, w.start]),
+      );
+      assert.deepEqual(timeline(x, 'control'), [['handoff', 1470, undefined]]);
+      assert.deepEqual(
+        x.of('handoff').map(([k, , t]) => [k.slice(8), t]),
+        branch === 'PASS'
+          ? [
+              ['restoreE', 300],
+              ['restoreS', 1740],
+            ]
+          : [
+              ['restoreS', 1530],
+              ['restoreE', 2670],
+            ],
+      );
+      assert.equal(x.left().length, 0);
+      assert.ok(x.of('freeze')[0][2] <= plan.expiry);
+    },
+  );
 test('scale rotations are frozen per host and ES runs no subset', async () => {
   const x = await campaign('FAIL');
   await x.start();
@@ -251,7 +260,10 @@ const stop = async (branch, patch, last) => {
   await assert.rejects(x.start());
   assert.equal(x.left().length, 0);
   assert.equal(x.of('freeze').length, 1);
-  assert.equal(new Set(x.of('create').map(([, s]) => s)).size, x.of('create').length);
+  assert.equal(
+    new Set(x.of('create').map(([, s]) => s)).size,
+    x.of('create').length,
+  );
   // Phases already in flight end, but no lane starts another one.
   const started = x.of('run').length;
   await x.io.drive(x.io.sleep(9999));
@@ -280,7 +292,7 @@ const slow = (slot, phase, duration) => (x) => {
     if (s !== slot || w.phase !== phase) return run(s, w, signal);
     x.log.push(['run ' + phase, s, x.io.now(), w.threads]);
     await x.io.sleep(duration);
-    return { ok: true };
+    return { ok: true, snapshot: digest(slot) };
   };
 };
 for (const [name, branch, slot, phase, limit, next] of [
@@ -294,9 +306,7 @@ for (const [name, branch, slot, phase, limit, next] of [
     slow(slot, phase, limit)(x);
     await x.start();
     const y = await stop(branch, slow(slot, phase, limit + 1), next);
-    const [, , started] = y
-      .of('run ' + phase, slot)
-      .at(-1);
+    const [, , started] = y.of('run ' + phase, slot).at(-1);
     assert.equal(y.of('freeze')[0][2], started + limit + 1);
   });
 test('a phase cannot start after its window', async () => {
@@ -343,4 +353,34 @@ test('partial stock and an answer without server reap the wave', async () => {
     });
     assert.equal(x.of('run').length, 0);
   }
+});
+
+test('late provisioning registers before final inventory and receives abort', async () => {
+  const x = await campaign('PASS'),
+    create = x.io.create;
+  let signal;
+  x.io.create = async (slot, s) => {
+    if (slot === 'S-C') throw Error('stock');
+    if (slot === 'S-A') {
+      signal = s;
+      await x.io.until(10);
+    }
+    return create(slot);
+  };
+  await assert.rejects(x.start());
+  assert.ok(signal?.aborted);
+  assert.equal(x.of('register', 'S-A').length, 2);
+  assert.equal(x.left().length, 0);
+});
+test('scope mismatch and unverified snapshots stop the wave', async () => {
+  const x = await campaign('PASS');
+  await assert.rejects(x.start({ ...x.release, project: 'other' }));
+  assert.equal(x.of('create').length, 0);
+  const y = await campaign('FAIL'),
+    run = y.io.run;
+  y.io.run = async (s, w) => {
+    const r = await run(s, w);
+    return w.phase === 'snapshot' ? { ok: true } : r;
+  };
+  await assert.rejects(y.start());
 });
