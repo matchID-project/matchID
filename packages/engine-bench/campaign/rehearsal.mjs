@@ -12,7 +12,7 @@ import { plan } from './u100-plan.mjs';
 import { io } from './phase-adapter.fixture.mjs';
 import { pathToFileURL } from 'node:url';
 import { audit, monthlySettings } from './es-audit.mjs';
-import { pack, verify as verifyPart } from './handoff.mjs';
+import { files as members, pack, verify as verifyPart } from './handoff.mjs';
 
 // A synthetic handoff is local to this test. It never confers launch authority.
 export function reference(branch) {
@@ -268,6 +268,9 @@ export async function simulate(branch, options = {}) {
       phase: engines.length,
     };
     const part = pack(identity, {
+      ...Object.fromEntries(
+        members.driver.map((k) => [k, [{ status: 'OPEN' }]]),
+      ),
       requests: U.rows.map(({ ordinal, form, route }) => ({
         ordinal,
         form,

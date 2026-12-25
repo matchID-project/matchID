@@ -4,7 +4,7 @@ Description=Verify one staged benchmark increment
 Type=oneshot
 Environment=BENCH_PROFILE=reframe
 EnvironmentFile=/etc/bench/mirror
-ExecStart=/opt/bench/collect.sh ${SOURCE} ${PIN} ${DESTINATION}
+ExecStart=/opt/bench/collect.sh --source ${SOURCE} --pin ${PIN} --out ${DESTINATION} --since ${SINCE_MS}
 NoNewPrivileges=true
 PrivateNetwork=true
 User=bench-collector
