@@ -205,6 +205,8 @@ export async function simulate(branch, options = {}) {
   }
   const base = { path: 'base', bytes: 1, sha256: root };
   const tree = {
+    draft: false,
+    missing: [],
     slots,
     files: [base, { ...base, path: 'driver.seed' }],
     images: [

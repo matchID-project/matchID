@@ -1,22 +1,26 @@
 import { check, hash, digest, sha } from './reframe.mjs';
 import { readFileSync, lstatSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { readdirSync, mkdirSync, writeFileSync, copyFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { preflight } from './phase-gate.mjs';
-export function assemble({ files, images, slots }, pins) {
+export function assemble({ files, images, slots, draft, missing }, pins) {
+  check(draft === false && Array.isArray(missing) && !missing.length, 'draft');
+  check(!images.length || pins.images, 'image pins');
   const entries = new Map();
   for (const f of [...files, ...images]) {
     check(
-      /^[\w.-]+(?:\/[\w.-]+)*$/.test(f.path) &&
+      /^[\w.@-]+(?:\/[\w.@-]+)*$/.test(f.path) &&
         !f.path.split('/').some((p) => p === '.' || p === '..') &&
         hash(f.sha256) &&
         Number.isSafeInteger(f.bytes) &&
-        f.bytes > 0,
+        f.bytes >= 0,
     );
     const item = {
       path: f.path,
       sha256: f.sha256,
       bytes: f.bytes,
+      roles: [...new Set(f.roles ?? [])].sort(),
       requires: [...new Set(f.requires ?? [])].sort(),
     };
     if (images.includes(f)) {
@@ -28,11 +32,20 @@ export function assemble({ files, images, slots }, pins) {
       );
       Object.assign(item, { config: f.config, platform: f.platform });
     }
-    check(
-      !entries.has(f.path) || digest(entries.get(f.path)) === digest(item),
-      'conflicting member',
-    );
-    entries.set(f.path, item);
+    const prior = entries.get(f.path);
+    if (prior) {
+      check(
+        prior.bytes === item.bytes &&
+          prior.sha256 === item.sha256 &&
+          (!prior.config ||
+            !item.config ||
+            (prior.config === item.config && prior.platform === item.platform)),
+        'conflicting member',
+      );
+      for (const key of ['requires', 'roles'])
+        item[key] = [...new Set([...prior[key], ...item[key]])].sort();
+    }
+    entries.set(f.path, { ...prior, ...item });
   }
   const roles = {};
   check(
@@ -40,6 +53,7 @@ export function assemble({ files, images, slots }, pins) {
       digest(Object.keys(pins.slots).sort()),
   );
   for (const role of Object.keys(slots).sort()) {
+    check(/^(S-[ABC]|E-new|serve|driver)$/.test(role));
     const { roots, userData } = slots[role];
     check(
       sha(userData) === pins.slots[role].userData &&
@@ -70,12 +84,64 @@ export function assemble({ files, images, slots }, pins) {
   return roles;
 }
 export function validate(root, role) {
+  check(lstatSync(root).isDirectory());
+  const names = new Set(role.files.map((x) => x.path));
+  for (const path of readdirSync(root, { recursive: true })) {
+    const s = lstatSync(join(root, path));
+    check(
+      s.isDirectory()
+        ? [...names].some((k) => k.startsWith(path + '/'))
+        : s.isFile() && names.has(path),
+    );
+  }
   for (const f of role.files) {
     const file = join(realpathSync(root), f.path);
     check(lstatSync(file).isFile() && realpathSync(file) === file);
     const bytes = readFileSync(file);
     check(bytes.length === f.bytes && sha(bytes) === f.sha256);
   }
+}
+export function validateRelease(out, roles) {
+  for (const [slot, role] of Object.entries(roles)) {
+    const dir = join(out, slot);
+    validate(join(dir, 'files'), role);
+    for (const [name, pin] of [
+      ['user-data', role.userData],
+      ['manifest.json', sha(JSON.stringify(role))],
+    ]) {
+      const f = join(dir, name);
+      check(lstatSync(f).isFile() && sha(readFileSync(f)) === pin);
+    }
+  }
+}
+export async function bundle(tree, pins, src, out) {
+  const roles = assemble(tree, pins);
+  for (const image of tree.images) {
+    const { identiteArchive } = await import('./image-digests.mjs');
+    const x = await identiteArchive(join(src, image.path));
+    check(
+      x.platform.os === 'linux' &&
+        x.platform.architecture === 'amd64' &&
+        x.config_sha256 === x.config_digest &&
+        x.config_digest === 'sha256:' + image.config &&
+        x.manifest_digest === 'sha256:' + image.platform,
+    );
+  }
+  mkdirSync(out);
+  for (const [slot, role] of Object.entries(roles)) {
+    const dir = join(out, slot);
+    for (const f of role.files) {
+      const path = join(dir, 'files', f.path);
+      mkdirSync(dirname(path), { recursive: true });
+      copyFileSync(join(src, f.path), path);
+    }
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify(role));
+    writeFileSync(join(dir, 'user-data'), tree.slots[slot].userData, {
+      mode: 0o700,
+    });
+  }
+  validateRelease(out, roles);
+  return roles;
 }
 if (
   process.argv[1] &&
@@ -84,11 +150,13 @@ if (
   try {
     preflight();
     const release = JSON.parse(readFileSync(process.env.REFRAME_RELEASE));
-    const roles = assemble(
-      JSON.parse(readFileSync(process.argv[2])),
-      release.inventory,
-    );
-    for (const r of Object.values(roles)) validate(process.argv[3], r);
+    const build = process.argv[2] === '--assemble';
+    const [spec, dir, out] = process.argv.slice(build ? 3 : 2);
+    const tree = JSON.parse(readFileSync(spec));
+    const roles = build
+      ? await bundle(tree, release.inventory, dir, out)
+      : assemble(tree, release.inventory);
+    if (!build) validateRelease(dir, roles);
     console.log(JSON.stringify(roles));
   } catch {
     console.error('Release verification failed');

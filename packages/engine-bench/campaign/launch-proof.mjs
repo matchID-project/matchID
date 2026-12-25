@@ -112,6 +112,8 @@ export function release() {
     key,
     bytes,
     tree: {
+      draft: false,
+      missing: [],
       files: files.map(sized),
       images: [{ ...sized({ path: 'producer', requires: [] }), ...image }],
       slots,
@@ -302,8 +304,7 @@ export const negatives = {
   'duplicate backend': [
     'S-A',
     {
-      release: (r) =>
-        r.tree.images.push({ ...r.tree.images[0], bytes: 1 }),
+      release: (r) => r.tree.images.push({ ...r.tree.images[0], bytes: 1 }),
     },
     /conflicting member/,
   ],
@@ -352,11 +353,7 @@ export const negatives = {
     { boot: { peakBytes: 20e9 + 1 } },
     /boot 2 Boot gated/,
   ],
-  'unmounted Block': [
-    'S-C',
-    { boot: { device: 'root' } },
-    /boot 2 Boot gated/,
-  ],
+  'unmounted Block': ['S-C', { boot: { device: 'root' } }, /boot 2 Boot gated/],
   'wrong IOPS class': ['S-C', { boot: { iops: 15000 } }, /boot 2 Boot gated/],
   'missing credentials': [
     'E-new',

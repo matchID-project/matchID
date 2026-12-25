@@ -8,7 +8,10 @@ const h = sha('x'),
   slot = { roots: ['driver.seed'], userData: 'x' },
   pins = { slots: { driver: { ...slot, userData: h } }, seed: h };
 const build = (files) =>
-  m.assemble({ files, images: [], slots: { driver: slot } }, pins);
+  m.assemble(
+    { draft: false, missing: [], files, images: [], slots: { driver: slot } },
+    pins,
+  );
 test('canonical', () =>
   assert.deepEqual(build([base, file]), build([file, base, base])));
 for (const files of [
@@ -42,6 +45,8 @@ function release() {
     };
   return {
     tree: {
+      draft: false,
+      missing: [],
       files: [base, file],
       images: Object.entries(images).map(([path, pin]) => ({
         path,
@@ -71,10 +76,7 @@ test('seed and images reach only their roles', () => {
   assert.deepEqual(paths(roles.driver), ['base', 'driver.seed']);
   assert.deepEqual(paths(roles.serve), ['base', 'es']);
   assert.deepEqual(paths(roles['S-A']), ['base', 'producer']);
-  assert.equal(
-    roles['S-A'].files[1].config,
-    pins.images.producer.config,
-  );
+  assert.equal(roles['S-A'].files[1].config, pins.images.producer.config);
   assert.equal(roles.driver.userData, sha('driver'));
 });
 const setRoots = (slot, roots) => (r) => {
@@ -88,8 +90,7 @@ for (const [name, change] of Object.entries({
     r.tree.images[1].requires.push('driver.seed'),
   'driver without its seed': setRoots('driver', ['base']),
   'unpinned seed digest': (r) => (r.pins.seed = sha('other')),
-  'oversized seed': (r) =>
-    (r.tree.files[1] = { ...file, bytes: 16777217 }),
+  'oversized seed': (r) => (r.tree.files[1] = { ...file, bytes: 16777217 }),
   'altered user-data': (r) => (r.tree.slots.serve.userData += '\n'),
   'unpinned roots': (r) => r.tree.slots.serve.roots.push('base'),
   'missing slot': (r) => delete r.tree.slots.serve,
@@ -155,4 +156,37 @@ test('validate rehashes every member of the role', (t) => {
   assert.throws(() =>
     m.validate(root, { files: [{ ...role.files[0], path: 'link/a' }] }),
   );
+});
+
+test('files and pinned images merge roles without accepting drafts', () => {
+  const { tree, pins } = release();
+  tree.files.push({ path: 'producer', bytes: 1, sha256: h, roles: ['build'] });
+  tree.images[0].roles = ['replacement'];
+  const p = m.assemble(tree, pins)['S-A'].files.at(-1);
+  assert.deepEqual(p.roles, ['build', 'replacement']);
+  for (const change of [{ draft: true }, { missing: ['base'] }])
+    assert.throws(() => m.assemble({ ...tree, ...change }, pins));
+});
+test('strict staged role checks unexpected members', (t) => {
+  const root = mkdtempSync('./.tree-');
+  t.after(() => rmSync(root, { recursive: true }));
+  writeFileSync(join(root, 'base'), 'x');
+  writeFileSync(join(root, 'unexpected'), 'x');
+  assert.throws(() => m.validate(root, { files: [base] }));
+});
+test('bundle renders user data and validates disk bytes', async (t) => {
+  const root = mkdtempSync('./.tree-');
+  t.after(() => rmSync(root, { recursive: true }));
+  writeFileSync(join(root, 'base'), 'x');
+  writeFileSync(join(root, 'driver.seed'), 'x');
+  const tree = {
+    draft: false,
+    missing: [],
+    files: [base, file],
+    images: [],
+    slots: { driver: slot },
+  };
+  await m.bundle(tree, pins, root, root + '/out');
+  writeFileSync(root + '/out/driver/user-data', 'bad');
+  assert.throws(() => m.validateRelease(root + '/out', m.assemble(tree, pins)));
 });

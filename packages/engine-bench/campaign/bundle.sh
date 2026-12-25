@@ -82,6 +82,7 @@
 # depuis son emplacement d'origine, et vérifié par son empreinte.
 if [[ ${BENCH_PROFILE:-} == reframe ]]; then
   if [[ ${1:-} == --schedule ]]; then exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/wave.mjs"; fi
+  if [[ ${1:---assemble} == --assemble ]]; then exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/release-tree.mjs" "$@"; fi
   if [[ ${1:-} == --inventory ]]; then shift; exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/release-tree.mjs" "$@"; fi
   exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/phase-gate.mjs" "$@"
 fi
