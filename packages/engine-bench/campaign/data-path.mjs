@@ -35,7 +35,7 @@ export async function adapter({ tamper, engines = {} } = {}) {
     const e = await double({ kind: name.toLowerCase(), ...engines[name] });
     sides[name] = {
       e,
-      p: await serve(proxy(new URL(e.url), () => true)),
+      p: await serve(proxy(new URL(e.url), () => true, e.index)),
       lazyProved: false,
     };
   }

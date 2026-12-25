@@ -64,11 +64,15 @@ async function csvStack(t, options, header = {}) {
   const e = await engine(options),
     events = [];
   const p = await serve(
-    proxy(new URL(e.url), (event) => {
-      const x = receive(event);
-      if (x) events.push(x);
-      return true;
-    }),
+    proxy(
+      new URL(e.url),
+      (event) => {
+        const x = receive(event);
+        if (x) events.push(x);
+        return true;
+      },
+      e.index,
+    ),
   );
   const jobs = new Map();
   let uploads = 0,
@@ -92,7 +96,10 @@ async function csvStack(t, options, header = {}) {
       const form = await new Response(Buffer.concat(chunks), {
         headers: { 'content-type': req.headers['content-type'] },
       }).formData();
-      const lines = (await form.get('file').text()).trimEnd().split('\n').slice(1);
+      const lines = (await form.get('file').text())
+        .trimEnd()
+        .split('\n')
+        .slice(1);
       const size = Number(form.get('chunkSize')),
         id = sha('job' + ++uploads);
       res.end(JSON.stringify({ msg: 'started', id }));
@@ -110,6 +117,10 @@ async function csvStack(t, options, header = {}) {
           )
           .join('');
         const r = await fetch(p.url + '/_msearch', { method: 'POST', body });
+        if (!r.ok) {
+          jobs.set(id, []);
+          return;
+        }
         await r.json();
         active--;
         for (let j = i; j < Math.min(i + size, lines.length); j++)
@@ -133,8 +144,7 @@ async function csvStack(t, options, header = {}) {
       score: (x) => x,
       sleep: () => new Promise((r) => setTimeout(r, 5)),
       wire: () => {
-        const of = (kind) =>
-          events.slice(from).filter((x) => x.kind === kind);
+        const of = (kind) => events.slice(from).filter((x) => x.kind === kind);
         batch = of('end').map((end, i) => ({
           batch: i,
           items: end.results.length,
@@ -160,29 +170,34 @@ async function csvStack(t, options, header = {}) {
   return { e, job, snapshot, stats: () => ({ uploads, peak, batch }) };
 }
 for (const kind of ['es', 'surch']) {
-  test('repeated CSV job keeps chunk bytes and zero hits on ' + kind, async (t) => {
-    const s = await csvStack(t, { kind });
-    const x = await repeatUncached(kind, s.snapshot, s.job);
-    assert.equal(x.valid, true);
-    assert.equal(x.request_cache_hit_delta, 0);
-    assert.equal(s.stats().uploads, 2);
-    assert.equal(s.stats().peak, 1);
-    assert.equal(s.stats().batch.length, 22);
-    for (const r of s.e.state.requests) {
-      assert.equal(r.url, '/_msearch');
-      headers(r.body, s.e.index);
-    }
-  });
-  test('repeated CSV job served from a cache is refused on ' + kind, async (t) => {
-    const s = await csvStack(t, { kind, cacheMsearch: true });
-    const x = await repeatUncached(kind, s.snapshot, s.job);
-    assert.equal(x.request_cache_hit_delta, 1100);
-    assert.equal(x.valid, false);
-  });
+  test(
+    'repeated CSV job keeps chunk bytes and zero hits on ' + kind,
+    async (t) => {
+      const s = await csvStack(t, { kind });
+      const x = await repeatUncached(kind, s.snapshot, s.job);
+      assert.equal(x.valid, true);
+      assert.equal(x.request_cache_hit_delta, 0);
+      assert.equal(s.stats().uploads, 2);
+      assert.equal(s.stats().peak, 1);
+      assert.equal(s.stats().batch.length, 22);
+      for (const r of s.e.state.requests) {
+        assert.equal(r.url, '/_msearch');
+        headers(r.body, s.e.index);
+      }
+    },
+  );
+  test(
+    'repeated CSV job served from a cache is refused on ' + kind,
+    async (t) => {
+      const s = await csvStack(t, { kind, cacheMsearch: true });
+      const x = await repeatUncached(kind, s.snapshot, s.job);
+      assert.equal(x.request_cache_hit_delta, 1100);
+      assert.equal(x.valid, false);
+    },
+  );
 }
 test('cache opt-in in an item header is refused', async (t) => {
   const s = await csvStack(t, {}, { request_cache: true });
-  const x = await repeatUncached('es', s.snapshot, s.job);
-  assert.equal(x.valid, false);
-  assert.throws(() => headers(s.e.state.requests[0].body, s.e.index));
+  await assert.rejects(s.job);
+  assert.equal(s.e.state.requests.length, 0);
 });

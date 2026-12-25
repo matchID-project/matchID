@@ -62,7 +62,10 @@ async function setup(t, options) {
       ...extra,
     });
   const post = (base, path, body) => async () => {
-    const r = await fetch(base + '/' + e.index + path, { method: 'POST', body });
+    const r = await fetch(base + '/' + e.index + path, {
+      method: 'POST',
+      body,
+    });
     assert.equal(r.status, 200);
     await r.text();
     return digest(e.state.requests.at(-1));
@@ -106,21 +109,28 @@ for (const kind of ['es', 'surch']) {
     assert.ok(x.request_cache_hit_delta > 0);
     assert.equal(x.valid, false);
   });
-  test('missing, reset or unrepeated evidence is invalid on ' + kind, async (t) => {
-    const { e, p, snapshot, post } = await setup(t, { kind });
-    const send = post(p.url, '/_search', agg);
-    let n = 0;
-    const varied = () => post(p.url, '/_search', JSON.stringify({ n: n++ }))();
-    assert.equal((await repeatUncached(kind, snapshot, varied)).valid, false);
-    assert.equal((await repeatUncached(kind, snapshot, send, 1)).valid, false);
-    const good = await snapshot();
-    assert.equal(
-      uncachedLeg(kind, { ...good, request_cache_hits: 3 }, good).valid,
-      false,
-    );
-    e.state.scrape = false;
-    assert.equal((await repeatUncached(kind, snapshot, send)).valid, false);
-  });
+  test(
+    'missing, reset or unrepeated evidence is invalid on ' + kind,
+    async (t) => {
+      const { e, p, snapshot, post } = await setup(t, { kind });
+      const send = post(p.url, '/_search', agg);
+      let n = 0;
+      const varied = () =>
+        post(p.url, '/_search', JSON.stringify({ n: n++ }))();
+      assert.equal((await repeatUncached(kind, snapshot, varied)).valid, false);
+      assert.equal(
+        (await repeatUncached(kind, snapshot, send, 1)).valid,
+        false,
+      );
+      const good = await snapshot();
+      assert.equal(
+        uncachedLeg(kind, { ...good, request_cache_hits: 3 }, good).valid,
+        false,
+      );
+      e.state.scrape = false;
+      assert.equal((await repeatUncached(kind, snapshot, send)).valid, false);
+    },
+  );
 }
 test('ES policies must be read back on both sides', async (t) => {
   const { e, snapshot } = await setup(t, {});
@@ -143,4 +153,87 @@ test('absent surch series needs the positive control', async (t) => {
   assert.equal(unproved.request_cache_hits, null);
   assert.equal(uncachedLeg('surch', unproved, unproved).valid, false);
   assert.equal((await snapshot()).request_cache_hits, 0);
+});
+
+import { receive } from './observer-worker.mjs';
+import { cacheReady, cacheEvidence } from './timed-search.mjs';
+test('N2 labeled counters and malformed samples never become lazy zeros', async (t) => {
+  for (const [v, n] of [
+    ['{a="b"} 12.0', 12],
+    [' 1.2e1', 12],
+    [' NaN', null],
+  ]) {
+    const mock = t.mock.method(
+      globalThis,
+      'fetch',
+      async () =>
+        new Response('# TYPE up gauge\nsurch_search_cache_hit_total' + v),
+    );
+    assert.equal(
+      (
+        await cacheSnapshot('x', 'i', 'surch', {
+          profile: 'reframe',
+          lazyProved: true,
+        })
+      ).request_cache_hits,
+      n,
+    );
+    mock.mock.restore();
+  }
+});
+test('scroll and ambiguous paths', () => {
+  assert.equal(
+    timedSearchUrl('http://x', 'i', '_search/scroll', 'es', 'reframe'),
+    'http://x/i/_search/scroll',
+  );
+  for (const p of ['/i/_search/', '/i/%5Fsearch', '/i/_SEARCH'])
+    assert.throws(() => m.uncached(p));
+});
+test('unknown policies and string counters are invalid', () => {
+  const x = {
+    query_cache_enabled: false,
+    query_cache_hits: 0,
+    request_cache_hits: 0,
+  };
+  assert.equal(cacheReady('es', x), false);
+  assert.equal(cacheEvidence('es', x, x).valid, false);
+  assert.equal(cacheReady('surch', { request_cache_hits: '0' }), false);
+});
+test('proxy rejects opt-in and cross-index before forwarding', async (t) => {
+  const { e, p } = await setup(t, {});
+  for (const h of [{ index: e.index, request_cache: true }, { index: 'other' }])
+    assert.equal(
+      (
+        await fetch(p.url + '/' + e.index + '/_msearch', {
+          method: 'POST',
+          body: JSON.stringify(h) + '\n{}\n',
+        })
+      ).status,
+      400,
+    );
+  assert.equal(e.state.requests.length, 0);
+  m.headers('{"request_cache":false}\n{}\n', e.index, true);
+});
+test('cancel releases worker state and HTML faults retain status', () => {
+  for (let sequence = 1; sequence < 140; sequence++)
+    for (const kind of ['start', 'cancelled']) receive({ sequence, kind });
+  let event;
+  for (const kind of ['start', 'response', 'output', 'end'])
+    event = receive({
+      kind,
+      sequence: 200,
+      operation: '_search',
+      status: 502,
+      data: Buffer.from('html'),
+    });
+  assert.equal(event.status, 502);
+  assert.equal(event.failed, true);
+});
+test('stream joins require every chunk and wire attempt', () => {
+  const events = (job) =>
+    ['active', 'completed'].map((event) => ({ event, job }));
+  const wire = Array.from({ length: 22 }, (_, i) => ({ chunk: String(i) }));
+  const chunks = wire.flatMap((x) => events(x.chunk));
+  m.joinQueues(events('a'), chunks, 'a', wire);
+  assert.throws(() => m.joinQueues(events('a'), chunks.slice(1), 'a', wire));
 });

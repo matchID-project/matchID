@@ -124,11 +124,15 @@ test('wire policy, bounded projection and hidden 429', async (t) => {
   );
   const events = [];
   const base = await listen(
-    proxy(new URL(upstream), (e) => {
-      const x = receive(e);
-      if (x) events.push(x);
-      return true;
-    }),
+    proxy(
+      new URL(upstream),
+      (e) => {
+        const x = receive(e);
+        if (x) events.push(x);
+        return true;
+      },
+      'test',
+    ),
     t,
   );
   const csv = '{"index":"test"}\n{}\n'.repeat(50);
@@ -551,7 +555,10 @@ const script = async (name, args, env = {}) => {
   return {
     status,
     stderr,
-    rows: stdout.split('\n').filter(Boolean).map((l) => JSON.parse(l)),
+    rows: stdout
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l)),
   };
 };
 test('empty PATH runs the three rehearsal scripts to a verified end', async () => {
@@ -570,7 +577,10 @@ test('empty PATH runs the three rehearsal scripts to a verified end', async () =
     Object.keys(proof.negatives),
   );
   assert.equal(slot.status, 0, slot.stderr);
-  assert.deepEqual(slot.rows.map((x) => x.slot), ['driver']);
+  assert.deepEqual(
+    slot.rows.map((x) => x.slot),
+    ['driver'],
+  );
   assert.equal(data.status, 0, data.stderr);
   assert.deepEqual(
     data.rows.filter((x) => x.proof === 'data-path').map((x) => x.seconds),

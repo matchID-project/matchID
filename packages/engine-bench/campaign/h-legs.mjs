@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { readBodies } from './g-cpu.mjs';
 import { lireNdjson } from './realq.mjs';
-import { cacheEvidence, cacheReady, cacheSnapshot, postSearch, searchResult, timedSearchUrl } from './timed-search.mjs';
+import { legacyEvidence as cacheEvidence, legacyReady as cacheReady, legacySnapshot as cacheSnapshot, postSearch, searchResult, timedSearchUrl } from './timed-search.mjs';
 
 const CONCURRENCIES = [1, 4, 8, 16];
 const BATCH_SIZE = 50;

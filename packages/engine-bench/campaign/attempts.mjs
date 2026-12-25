@@ -8,6 +8,13 @@ const limit = 16 * 1024 ** 2;
 export function uncached(path) {
   const url = new URL(path, 'http://localhost');
   check(path.startsWith('/') && !path.startsWith('//') && !url.hash);
+  check(
+    !/[%\\]/.test(path.split('?')[0]) &&
+      !/\/_(?:m?search)\/$/i.test(url.pathname) &&
+      !(
+        /\/_m?search$/i.test(url.pathname) && !/\/_m?search$/.test(url.pathname)
+      ),
+  );
   const cache = url.searchParams.getAll('request_cache');
   if (url.pathname.endsWith('/_search')) {
     check(!cache.length || (cache.length === 1 && cache[0] === 'false'));
@@ -26,15 +33,92 @@ export function decode(bytes, encoding) {
 }
 export function headers(body, index, direct = false) {
   const lines = body.trimEnd().split('\n');
-  check(lines.length === 100);
-  for (let i = 0; i < 100; i += 2) {
+  check(
+    index &&
+      body.endsWith('\n') &&
+      (direct
+        ? lines.length > 0 && lines.length % 2 === 0
+        : lines.length === 100),
+  );
+  for (let i = 0; i < lines.length; i += 2) {
     const h = JSON.parse(lines[i]);
     check(
-      h.index === index &&
-        Object.keys(h).length === (direct ? 2 : 1) &&
-        (!direct || h.request_cache === false),
+      direct
+        ? h.request_cache === false &&
+            (h.index === undefined || h.index === index) &&
+            Object.keys(h).every((k) => ['index', 'request_cache'].includes(k))
+        : h.index === index && Object.keys(h).length === 1,
+    );
+    check(JSON.parse(lines[i + 1])?.constructor === Object);
+  }
+}
+export function redisReader(client) {
+  return {
+    async info(key) {
+      try {
+        const data = await client.xinfo('STREAM', key);
+        const field = (k) => data[data.indexOf(k) + 1];
+        check(
+          data.includes('entries-added') && data.includes('last-generated-id'),
+        );
+        return {
+          id: field('last-generated-id'),
+          added: Number(field('entries-added')),
+        };
+      } catch (e) {
+        if (/no such key/.test(e.message)) return { id: '0-0', added: 0 };
+        throw e;
+      }
+    },
+    async xread(key, id, ms) {
+      const data = await client.xread('BLOCK', ms, 'STREAMS', key, id);
+      return (data?.[0][1] ?? []).map(([id, fields]) => ({
+        id,
+        event: fields[fields.indexOf('event') + 1],
+        jobId: fields[fields.indexOf('jobId') + 1],
+      }));
+    },
+  };
+}
+export function joinQueues(jobs, chunks, parent, wire) {
+  check(
+    parent &&
+      wire.length === 22 &&
+      new Set(wire.map((x) => x.chunk)).size === 22,
+  );
+  for (const [events, ids] of [
+    [jobs, [parent]],
+    [chunks, wire.map((x) => x.chunk)],
+  ]) {
+    check(events.length === ids.length * 2);
+    ids.forEach((id, i) =>
+      check(
+        id &&
+          ['active', 'completed'].every(
+            (event, j) =>
+              events[2 * i + j].event === event && events[2 * i + j].job === id,
+          ),
+      ),
     );
   }
+}
+function clean(headers) {
+  const h = { ...headers };
+  for (const k of [
+    'host',
+    'connection',
+    'keep-alive',
+    'transfer-encoding',
+    'upgrade',
+    'te',
+    'trailer',
+    'proxy-authorization',
+    'proxy-authenticate',
+    'accept-encoding',
+    ...(h.connection ?? '').toLowerCase().split(/,\s*/),
+  ])
+    delete h[k];
+  return h;
 }
 export function outcome(response, index, count = 1) {
   const rows = response.responses ?? [response];
@@ -105,11 +189,11 @@ export async function observe(redis, queue, arm, signal) {
   }
 }
 // The observer owns a single mTLS stream. Backpressure invalidates the leg.
-export function proxy(upstream, emit) {
+export function proxy(upstream, emit, index = process.env.EXT_INDEX) {
   let sequence = 0,
     failed = false,
     inflight = 0;
-  return http.createServer((req, res) => {
+  return http.createServer(async (req, res) => {
     if (req.url === '/__bench_proxy/health') return res.end('{}');
     if (failed || req.url.startsWith('/__bench_proxy')) {
       res.writeHead(403);
@@ -121,6 +205,33 @@ export function proxy(upstream, emit) {
     } catch {
       res.writeHead(400);
       return res.end();
+    }
+    let batch;
+    if (path.split('?')[0].endsWith('/_msearch')) {
+      try {
+        const target = path.split('?')[0].split('/').at(-2);
+        check(!target || !index || target === index);
+        const chunks = [];
+        let size = 0;
+        for await (const b of req) {
+          size += b.length;
+          check(size <= limit);
+          chunks.push(b);
+        }
+        batch = Buffer.concat(chunks);
+        const body = decode(batch, req.headers['content-encoding']);
+        headers(
+          body,
+          index || target,
+          Boolean(
+            target &&
+              Object.hasOwn(JSON.parse(body.split('\n')[0]), 'request_cache'),
+          ),
+        );
+      } catch {
+        res.writeHead(400);
+        return res.end();
+      }
     }
     const id = ++sequence;
     inflight++;
@@ -145,13 +256,19 @@ export function proxy(upstream, emit) {
         ? endpoint
         : 'control',
     });
+    let finished = false;
+    function finish(kind) {
+      if (finished) return;
+      finished = true;
+      inflight--;
+      send(kind);
+    }
     function tap(stream, kind) {
       stream.on('data', (chunk) => {
         if (!failed) send(kind, { data: chunk });
       });
       stream.on('error', () => {
-        send('error');
-        failed = true;
+        finish('error');
       });
     }
     const out = http.request(
@@ -160,10 +277,14 @@ export function proxy(upstream, emit) {
         port: upstream.port,
         path,
         method: req.method,
-        headers: req.headers,
+        headers: {
+          ...clean(req.headers),
+          host: upstream.host,
+          'accept-encoding': 'identity',
+        },
       },
       (r) => {
-        res.writeHead(r.statusCode, r.headers);
+        res.writeHead(r.statusCode, clean(r.headers));
         send('response', {
           status: r.statusCode,
           encoding: r.headers['content-encoding'],
@@ -171,29 +292,38 @@ export function proxy(upstream, emit) {
         tap(r, 'output');
         r.pipe(res);
         r.on('end', () => {
-          inflight--;
-          send('end');
+          finish('end');
         });
-        r.on('aborted', () => res.destroy());
+        r.on('aborted', () => {
+          finish('error');
+          res.destroy();
+        });
       },
     );
     out.on('error', () => {
-      inflight--;
-      send('error');
-      failed = true;
+      finish('error');
       res.destroy();
     });
     req.on('aborted', () => out.destroy());
-    res.on('close', () => send(res.writableFinished ? 'closed' : 'cancelled'));
+    res.on('close', () =>
+      res.writableFinished
+        ? send('closed')
+        : (finish('cancelled'), out.destroy()),
+    );
     send('request', { encoding: req.headers['content-encoding'] });
-    tap(req, 'input');
-    req.pipe(out);
+    if (batch) {
+      send('input', { data: batch });
+      out.end(batch);
+    } else {
+      tap(req, 'input');
+      req.pipe(out);
+    }
   });
 }
 export function listen(upstream, port) {
   const load = (name) => readFileSync('/run/tls/' + name + '.pem');
   let stream;
-  https
+  const tls = https
     .createServer(
       {
         cert: load('server'),
@@ -214,7 +344,8 @@ export function listen(upstream, port) {
           return res.end();
         }
         stream = res;
-        res.setTimeout(30000, () => res.destroy());
+        res.setTimeout(0);
+        res.on('close', stop);
         res.flushHeaders();
       },
     )
@@ -241,7 +372,8 @@ export function listen(upstream, port) {
       return stop();
     stream.write(line);
   });
-  proxy(new URL(upstream), (event) => {
+  const server = proxy(new URL(upstream), (event) => {
+    if (!stream && !broken) return true;
     queued += event.data?.length ?? 0;
     if (!stream || broken || stream.destroyed || queued > limit) {
       stop();
@@ -249,5 +381,16 @@ export function listen(upstream, port) {
     }
     worker.postMessage(event);
     return true;
-  }).listen(port);
+  }).listen(port, () =>
+    console.log(JSON.stringify({ proxy: 'listening', port })),
+  );
+  function close() {
+    stop();
+    server.close();
+    tls.close();
+    server.closeAllConnections();
+    tls.closeAllConnections();
+  }
+  for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, close);
+  return { server, tls, close };
 }

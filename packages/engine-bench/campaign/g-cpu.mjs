@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { lireNdjson } from './realq.mjs';
-import { cacheEvidence, cacheReady, cacheSnapshot, postSearch, searchResult, timedSearchUrl } from './timed-search.mjs';
+import { legacyEvidence as cacheEvidence, legacyReady as cacheReady, legacySnapshot as cacheSnapshot, postSearch, searchResult, timedSearchUrl } from './timed-search.mjs';
 
 export const PASSES = 3;
 const KINDS = ['slow', 'total_mismatch', 'median'];

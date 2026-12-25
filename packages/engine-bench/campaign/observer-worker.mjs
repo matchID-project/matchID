@@ -39,7 +39,14 @@ export function receive(event) {
     });
   }
   const stream = streams.get(sequence);
-  if (kind === 'closed' || kind === 'cancelled') return event;
+  if (kind === 'closed' || kind === 'cancelled') {
+    if (stream) {
+      streams.delete(sequence);
+      retained -= stream.bytes;
+    }
+    return event;
+  }
+  if (kind === 'response') stream.status = event.status;
   check(stream);
   if (kind === 'request' || kind === 'response') stream[kind] = event.encoding;
   if (kind === 'input' || kind === 'output') {
@@ -54,22 +61,28 @@ export function receive(event) {
     streams.delete(sequence);
     retained -= stream.bytes;
     if (kind === 'end' && stream.operation !== 'control') {
-      const body = decode(Buffer.concat(stream.input), stream.request);
-      const response = JSON.parse(
-        decode(Buffer.concat(stream.output), stream.response),
-      );
-      // Only the authenticated volatile join sees the canonical engine request.
-      event.request =
-        stream.operation === '_msearch'
-          ? body
-              .trim()
-              .split('\n')
-              .filter(Boolean)
-              .map((line) => JSON.parse(line))
-          : body
-            ? JSON.parse(body)
-            : null;
-      event.results = (response.responses ?? [response]).map(project);
+      event.status = stream.status;
+      if (stream.status !== 200) return { ...event, failed: true };
+      try {
+        const body = decode(Buffer.concat(stream.input), stream.request);
+        const response = JSON.parse(
+          decode(Buffer.concat(stream.output), stream.response),
+        );
+        // Only the authenticated volatile join sees the canonical engine request.
+        event.request =
+          stream.operation === '_msearch'
+            ? body
+                .trim()
+                .split('\n')
+                .filter(Boolean)
+                .map((line) => JSON.parse(line))
+            : body
+              ? JSON.parse(body)
+              : null;
+        event.results = (response.responses ?? [response]).map(project);
+      } catch {
+        return { ...event, failed: true };
+      }
     }
   }
   return event;
