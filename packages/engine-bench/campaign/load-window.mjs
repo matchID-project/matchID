@@ -1,32 +1,58 @@
-import { check, digest, P } from './reframe.mjs';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { artifact, encode } from './evidence.mjs';
+import { check, digest, sha, P } from './reframe.mjs';
 import { verify } from './phase-gate.mjs';
 import { batches } from './link-client.mjs';
 import { materialize } from './u100-plan.mjs';
 import { observe, joinQueues, uncached } from './attempts.mjs';
 import { cacheReady, uncachedLeg } from './timed-search.mjs';
 export function overlap(search, bulk) {
+  for (const r of [...search, ...bulk])
+    check(
+      Number.isFinite(r.start) &&
+        Number.isFinite(r.end) &&
+        r.start >= 0 &&
+        r.end >= r.start,
+      'interval',
+    );
   let intersections = 0;
   for (const s of search)
     for (const b of bulk)
       if (Math.max(s.start, b.start) < Math.min(s.end, b.end)) intersections++;
-  const quarters = Array.from({ length: 4 }, (_, i) =>
+  const completed = (from, to) =>
     [search, bulk].map(
-      (rows) =>
-        rows.filter(
-          (r) =>
-            r.end >= 25000 * i &&
-            (i === 3 ? r.end <= 150000 : r.end < 25000 * (i + 1)),
-        ).length,
-    ),
+      (rows) => rows.filter((r) => r.end >= from && r.end < to).length,
+    );
+  const quarters = Array.from({ length: 4 }, (_, i) =>
+    completed(25000 * i, 25000 * (i + 1)),
   );
   return {
     intersections,
     quarters,
+    // Completions after admission stops at 100 s.
+    drain: completed(100000, Infinity),
     sustained: quarters.every((q) => q.every(Boolean)),
   };
 }
-export async function interactive(io, calls, origin) {
+// Rejects as soon as the signal aborts, with the reason of the abort.
+function aborted(signal) {
+  const fault = new Promise((_, reject) => {
+    const stop = () => reject(signal.reason);
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
+  });
+  fault.catch(() => {});
+  return fault;
+}
+export async function interactive(
+  io,
+  calls,
+  origin,
+  signal = new AbortController().signal,
+) {
   let failure;
+  const fault = aborted(signal);
   const pending = new Set(),
     handles = new Map(),
     rows = [],
@@ -34,7 +60,7 @@ export async function interactive(io, calls, origin) {
     all = new Set();
   try {
     for (const c of calls) {
-      await io.until(origin + c.offset);
+      await Promise.race([io.until(origin + c.offset), fault]);
       if (failure) throw failure;
       const sent = io.now() - origin,
         prior = handles.get(c.chain);
@@ -58,7 +84,11 @@ export async function interactive(io, calls, origin) {
         continue;
       }
       const task = (async () => {
-        const r = await io.request(c, prior?.id, AbortSignal.timeout(10000));
+        const r = await io.request(
+          c,
+          prior?.id,
+          AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+        );
         const complete = io.now() - origin;
         if (r.cursor) {
           all.add(r.cursor);
@@ -66,6 +96,14 @@ export async function interactive(io, calls, origin) {
             handles.set(c.chain, { id: r.cursor, at: sent });
         }
         check(r.ok && complete - c.offset <= 10000 && complete <= 110000);
+        check(
+          Number.isFinite(r.start) &&
+            Number.isFinite(r.end) &&
+            sent <= r.start - origin &&
+            r.start <= r.end &&
+            r.end - origin <= complete,
+          'service time',
+        );
         rows.push({
           route: c.route,
           form: c.form,
@@ -89,7 +127,7 @@ export async function interactive(io, calls, origin) {
         },
       );
     }
-    await Promise.all(pending);
+    await Promise.race([Promise.all(pending), fault]);
     if (failure) throw failure;
     if (missed.length) throw Object.assign(Error('missed issue'), { missed });
     return rows.sort((a, b) => a.ordinal - b.ordinal);
@@ -120,31 +158,32 @@ export async function barrier(io, before, finish) {
   check(await io.fresh());
   return { before: cache.before, after: cache.after };
 }
+// An observer fault aborts the phase through its controller.
 async function readers(io, controller) {
-  const reads = [];
+  const reads = [],
+    stop = new AbortController(),
+    signal = AbortSignal.any([controller.signal, stop.signal]);
   await Promise.all(
     ['jobs', 'chunks'].map(
       (queue) =>
         new Promise((resolve, reject) => {
-          const r = observe(
-            io.redis(queue, controller.signal),
-            queue,
-            resolve,
-            controller.signal,
-          );
-          r.catch(reject);
+          const r = observe(io.redis(queue, signal), queue, resolve, signal);
+          r.catch((e) => {
+            controller.abort(e);
+            reject(e);
+          });
           reads.push(r);
         }),
     ),
   );
   return async (job) => {
-    controller.abort();
+    stop.abort();
     const [jobs, chunks] = await Promise.all(reads);
     joinQueues(jobs, chunks, job.parent, job.wire);
   };
 }
 export async function block(io, plan, receipt, release) {
-  check(digest(plan) === release.pins.plan);
+  check(digest(plan) === release.pins.plan && typeof io.redis === 'function');
   const forms = verify(receipt, release, ['csv']);
   const { bytes, key } = await io.seed(plan);
   const data = materialize(plan, bytes, key);
@@ -164,7 +203,8 @@ export async function block(io, plan, receipt, release) {
   const base = io.now(),
     out = {};
   let offset = 0,
-    controller;
+    controller,
+    users;
   try {
     for (const phase of ['warm', 'U', 'B', 'M', 'panel']) {
       const start = base + offset;
@@ -178,23 +218,38 @@ export async function block(io, plan, receipt, release) {
         ? await readers(io, controller)
         : null;
       const origin = io.now();
-      if (phase === 'warm') await io.warm(search);
-      else if (phase === 'panel') {
+      if (phase === 'warm') {
+        const result = await io.warm(search);
+        check(result?.ok === true && result.path === search, 'warm');
+      } else if (phase === 'panel') {
+        const rows = [];
         for (let i = 0; i < 8; i++)
-          for (const f of forms.filter((x) => P.forms.includes(x))) {
-            check(io.now() - origin < 120000);
+          for (const f of P.forms.filter((x) => forms.includes(x))) {
+            const start = io.now() - origin;
+            check(start < 120000);
             const result = await io.direct(f, i, search);
+            const end = io.now() - origin;
             check(
               result?.ok === true &&
                 result.path === search &&
                 result.cold === (i === 0),
               'panel',
             );
+            check(end <= 120000, 'panel overrun');
+            // The place in the full panel, whatever forms are excluded.
+            const ordinal = i * P.forms.length + P.forms.indexOf(f);
+            rows.push({ ordinal, form: f, start, end });
           }
+        out[phase] = { rows };
       } else {
-        const [rows, job] = await Promise.all([
-          phase === 'B' ? null : interactive(io, calls, origin),
-          phase === 'U' ? null : io.upload(data.csv, origin),
+        const { signal } = controller;
+        users =
+          phase === 'B' ? null : interactive(io, calls, origin, signal);
+        const upload = async () => io.upload(data.csv, origin, signal);
+        // The first fault of either stream or of an observer ends the phase.
+        const [rows, job] = await Promise.race([
+          Promise.all([users, phase === 'U' ? null : upload()]),
+          aborted(signal),
         ]);
         if (job) {
           job.wire = job.wire.map((b) => ({
@@ -227,10 +282,69 @@ export async function block(io, plan, receipt, release) {
     }
     return out;
   } catch (e) {
-    controller?.abort();
+    controller?.abort(e);
+    // Admission has stopped and live cursors are closed before the stack goes.
+    await Promise.allSettled([users]);
     await io.cancel();
     throw e;
   }
+}
+// Claimed before any traffic. An empty directory is a block without evidence.
+export function reserve(dir) {
+  mkdirSync(dir, { mode: 0o700 });
+}
+// The raw rows and counter pairs the offline decision reads. Every byte goes
+// through the evidence allowlist. `block.json` comes last and pins the rest.
+export function persist(dir, engine, release, out) {
+  const rows = ['U', 'M', 'panel'].flatMap((phase) =>
+    out[phase].rows.map((r) => ({ phase, ...r })),
+  );
+  const wire = ['B', 'M'].flatMap((phase) =>
+    out[phase].job.wire.map(({ batch, items, failed, attempt, start, end }) => ({
+      phase,
+      batch,
+      items,
+      failures: failed,
+      attempt,
+      start,
+      end,
+    })),
+  );
+  const counters = (x) =>
+    Object.fromEntries(
+      Object.entries(x).filter(([k]) => /^(request|query)_cache_/.test(k)),
+    );
+  const name = engine === 'es' ? 'ES' : engine;
+  const files = {
+    'requests.ndjson': encode(rows),
+    'batches.ndjson': encode(wire),
+    'cache-stats.json': artifact('cache-stats.json', {
+      engine: name,
+      legs: Object.fromEntries(
+        Object.entries(out).map(([phase, { cache }]) => [
+          phase,
+          { before: counters(cache.before), after: counters(cache.after) },
+        ]),
+      ),
+    }),
+  };
+  const job = ({ wall, valid }) => ({ wall, valid });
+  const { intersections, quarters, drain, sustained } = out.M.mix;
+  files['block.json'] = artifact('block.json', {
+    engine: name,
+    release: digest(release),
+    B: job(out.B.job),
+    M: { ...job(out.M.job), overlap: intersections, quarters, drain, sustained },
+    files: Object.fromEntries(
+      Object.entries(files).map(([k, bytes]) => [k, sha(bytes)]),
+    ),
+  });
+  for (const [file, bytes] of Object.entries(files))
+    writeFileSync(join(dir, file), bytes, {
+      flag: 'wx',
+      mode: 0o600,
+      flush: true,
+    });
 }
 export async function proofs(io, controls, disputes, capacity) {
   const start = io.now();

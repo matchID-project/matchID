@@ -2,8 +2,11 @@ import { driver, queues } from './load.fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as m from './load-window.mjs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { plan } from './u100-plan.mjs';
-import { P, digest } from './reframe.mjs';
+import { P, digest, sha } from './reframe.mjs';
 import { run } from './phase-0.mjs';
 import { io as adapter } from './phase-adapter.fixture.mjs';
 import { clock } from './clock.fixture.mjs';
@@ -48,6 +51,7 @@ function host({ service = () => 5, batch = () => 4500, ...patch } = {}) {
       redis: queues,
       log,
       sent: [],
+      signals: [],
       closed: [],
       uploads: 0,
       cache: () => log.push('cache') && counters,
@@ -55,13 +59,19 @@ function host({ service = () => 5, batch = () => 4500, ...patch } = {}) {
         origin = c.now();
         log.push('arm ' + phase);
       },
-      warm() {},
+      paths: [],
+      warm(path) {
+        io.paths.push(path);
+        return { ok: true, path };
+      },
       direct: async (f, i, path) => {
+        io.paths.push(path);
         await c.sleep(10);
         return { ok: true, cold: i === 0, path };
       },
-      async request(call, id) {
+      async request(call, id, signal) {
         const start = c.now() - origin;
+        io.signals.push(signal);
         io.sent.push({ ordinal: call.ordinal, at: start, id });
         await c.sleep(service(call));
         return {
@@ -98,7 +108,10 @@ function host({ service = () => 5, batch = () => 4500, ...patch } = {}) {
       seal: () => log.push('seal'),
       reset: () => log.push('reset'),
       fresh: () => log.push('fresh') > 0,
-      cancel: () => log.push('cancel'),
+      cancel() {
+        log.push('cancel');
+        io.cancelled = c.now();
+      },
       ...patch,
     };
   return io;
@@ -425,10 +438,45 @@ test('expiry starts at issue, rejection stops admission', async () => {
   await assert.rejects(interactive(io), /first/);
   assert.equal(n, 1);
 });
-test('drain counts, invalid panel, missing observer, and unresolved proof', async () => {
-  assert.equal(m.overlap([{ end: 101000 }], []).quarters[3][0], 1);
+test('quarters last 25 s and drain is counted apart', () => {
+  const at = (...ends) => ends.map((end) => ({ start: end - 1, end }));
+  const x = m.overlap(
+    at(1, 24999, 25000, 74999, 75000, 99999, 100000, 101000),
+    at(10, 30000, 60000, 149000),
+  );
+  assert.deepEqual(x.quarters, [
+    [2, 1],
+    [1, 1],
+    [1, 1],
+    [2, 0],
+  ]);
+  assert.deepEqual(x.drain, [2, 1]);
+  // Tail work after admission stops is no sustained contention.
+  assert.equal(x.sustained, false);
+  assert.equal(
+    m.overlap(at(1, 25000, 50000, 75000), at(1, 25000, 50000, 75000)).sustained,
+    true,
+  );
+  for (const bad of [
+    { end: 5 },
+    { start: 0 },
+    { start: NaN, end: 5 },
+    { start: 0, end: Infinity },
+    { start: 6, end: 5 },
+    { start: -1, end: 5 },
+  ]) {
+    assert.throws(() => m.overlap([bad], at(5)));
+    assert.throws(() => m.overlap(at(5), [bad]));
+  }
+});
+test('invalid panel, missing observer, and unresolved proof', async () => {
   await assert.rejects(block(host({ direct: () => false })));
-  await assert.rejects(block(host({ redis: null })));
+  for (const redis of [null, undefined, {}]) {
+    const io = host({ redis });
+    await assert.rejects(block(io));
+    // Refused before the first phase, not when B first needs the reader.
+    assert.deepEqual(io.log, []);
+  }
   assert.equal((await proofs(1, ['x'], 15).result).status, 'OPEN');
 });
 test('materialized requests and enforced path', async () => {
@@ -439,4 +487,177 @@ test('materialized requests and enforced path', async () => {
     return request(call, ...args);
   };
   await block(io);
+  assert.equal(io.paths.length, 145);
+  assert.deepEqual(
+    [...new Set(io.paths)],
+    ['/deces-test/_search?request_cache=false'],
+  );
+  for (const warm of [
+    () => undefined,
+    () => ({ ok: false, path: '/deces-test/_search?request_cache=false' }),
+    () => ({ ok: true, path: '/deces-test/_search' }),
+  ]) {
+    const io = host({ warm });
+    await assert.rejects(block(io), /warm/);
+    assert.ok(!io.log.includes('arm U'));
+  }
+});
+test('a failed job stops interactive admission and its requests', async () => {
+  const io = host(),
+    { upload } = io;
+  io.upload = async (...args) => {
+    if (!io.uploads) return upload(...args);
+    await io.sleep(30000);
+    throw Error('job lost');
+  };
+  const { request } = io;
+  io.request = (call, id, signal) => {
+    io.signals.push(signal);
+    if (!io.log.includes('arm M') || io.now() < 379000)
+      return request(call, id, signal);
+    // Held open until the phase is cancelled.
+    return new Promise((_, reject) =>
+      signal.addEventListener('abort', () => reject(signal.reason)),
+    );
+  };
+  await assert.rejects(block(io), /job lost/);
+  assert.equal(io.cancelled, 380000);
+  assert.ok(io.signals.at(-1).aborted);
+  const due = work.calls.filter((c) => c.offset < 30000).length;
+  const issued = io.signals.length - io.sent.length - 466;
+  assert.ok(issued > 0 && issued <= due);
+  // Every live cursor is closed before the stack is cancelled.
+  assert.equal(new Set(io.closed).size, 161 + io.sent
+    .slice(466)
+    .filter(({ ordinal }) => {
+      const c = work.calls.find((x) => x.ordinal === ordinal);
+      return c.open || c.form === 'scroll';
+    }).length);
+});
+test('an observer fault stops the phase when it happens', async () => {
+  for (const [phase, uploads] of [
+    ['B', 1],
+    ['M', 2],
+  ])
+    for (const broken of ['jobs', 'chunks']) {
+      const io = host();
+      let start;
+      io.redis = (queue, signal) => {
+        const reader = queues(queue, signal);
+        if (queue !== broken || !io.log.includes('arm ' + phase)) return reader;
+        start = io.now();
+        return {
+          ...reader,
+          async xread() {
+            await io.sleep(20000);
+            throw Error('reader lost');
+          },
+        };
+      };
+      await assert.rejects(block(io), /reader lost/);
+      assert.equal(io.uploads, uploads);
+      assert.equal(io.cancelled, start + 20000);
+      assert.equal(io.log.at(-1), 'cancel');
+    }
+});
+test('service times come from inside the call', async () => {
+  const one = [{ ordinal: 0, offset: 10 }];
+  for (const change of [
+    { start: undefined },
+    { end: undefined },
+    { start: NaN },
+    { start: 9 },
+    { end: 11 },
+    { end: 16 },
+    { start: '10' },
+  ]) {
+    const io = host(),
+      { request } = io;
+    io.request = async (...args) => ({
+      ...(await request(...args)),
+      start: 12,
+      end: 14,
+      ...change,
+    });
+    await assert.rejects(interactive(io, one), JSON.stringify(change));
+  }
+});
+test('the panel returns its rows and ends within 120 s', async () => {
+  const { panel } = await block(host());
+  assert.equal(panel.rows.length, 144);
+  panel.rows.forEach((r, i) => {
+    assert.equal(r.ordinal, i);
+    assert.equal(r.form, P.forms[i % 18]);
+    assert.equal(r.end - r.start, 10);
+  });
+  const paced = (last) => {
+    const io = host();
+    let n = 0;
+    io.direct = async (f, i, path) => {
+      await io.sleep(++n === 144 ? last : 833);
+      return { ok: true, cold: i === 0, path };
+    };
+    return block(io);
+  };
+  await paced(120000 - 143 * 833);
+  await assert.rejects(paced(120001 - 143 * 833));
+});
+test('a block persists what the offline decision needs', async (t) => {
+  const dir = mkdtempSync(fileURLToPath(new URL('./.window-', import.meta.url)));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const out = await block(host()),
+    to = join(dir, 'es');
+  m.reserve(to);
+  assert.equal(statSync(to).mode & 0o777, 0o700);
+  assert.throws(() => m.reserve(to));
+  m.persist(to, 'es', release, out);
+  assert.deepEqual(readdirSync(to).sort(), [
+    'batches.ndjson',
+    'block.json',
+    'cache-stats.json',
+    'requests.ndjson',
+  ]);
+  const read = (name) => {
+    assert.equal(statSync(join(to, name)).mode & 0o777, 0o600);
+    return readFileSync(join(to, name), 'utf8');
+  };
+  const rows = (name) => read(name).trimEnd().split('\n').map(JSON.parse);
+  const requests = rows('requests.ndjson');
+  for (const [phase, n] of [
+    ['U', 466],
+    ['M', 466],
+    ['panel', 144],
+  ]) {
+    const mine = requests.filter((r) => r.phase === phase);
+    assert.equal(mine.length, n);
+    assert.deepEqual(
+      mine.map(({ phase, ...r }) => r),
+      out[phase].rows,
+    );
+  }
+  assert.equal(rows('batches.ndjson').length, 44);
+  assert.deepEqual(JSON.parse(read('cache-stats.json')), {
+    engine: 'ES',
+    legs: Object.fromEntries(
+      ['warm', 'U', 'B', 'M', 'panel'].map((p) => [
+        p,
+        { before: counters, after: counters },
+      ]),
+    ),
+  });
+  const block_ = JSON.parse(read('block.json'));
+  assert.equal(block_.release, digest(release));
+  assert.deepEqual(block_.B, { wall: 99000, valid: 1100 });
+  assert.equal(block_.M.overlap, out.M.mix.intersections);
+  assert.deepEqual(block_.M.quarters, out.M.mix.quarters);
+  for (const [name, hash] of Object.entries(block_.files))
+    assert.equal(hash, sha(read(name)));
+  // Nothing outside the allowlist is written, and no half block looks whole.
+  const leak = structuredClone(out);
+  leak.U.rows[0].form = 'DUPONT';
+  const other = join(dir, 'leak');
+  m.reserve(other);
+  assert.throws(() => m.persist(other, 'es', release, leak));
+  assert.deepEqual(readdirSync(other), []);
+  assert.throws(() => m.persist(to, 'es', release, out));
 });

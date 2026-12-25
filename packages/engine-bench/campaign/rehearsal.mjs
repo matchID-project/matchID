@@ -105,7 +105,7 @@ export function virtual(engine = 'es') {
       t = Math.max(t, time);
     },
     arm() {},
-    warm() {},
+    warm: (path) => ({ ok: true, path }),
     direct(f, i, path) {
       panelRows.push({ ordinal: panelRows.length, form: f });
       t += 2;
@@ -114,10 +114,11 @@ export function virtual(engine = 'es') {
     request(c, id) {
       if (c.form === 'scroll') check(id === 'cursor-' + c.chain);
       const start = t;
+      t += 2;
       return {
         ok: true,
         start,
-        end: start + 2,
+        end: t,
         cursor: c.open ? 'cursor-' + (c.chain ?? c.ordinal + 100) : undefined,
       };
     },

@@ -2,7 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import https from 'node:https';
 import { engine } from './engine.fixture.mjs';
@@ -46,7 +52,14 @@ for (const kind of ['surch', 'es'])
     );
     writeFileSync(dir + '/receipt', JSON.stringify(receipt));
     writeFileSync(dir + '/adapter', code);
-    async function replay(index, engine = kind === 'es' ? 'ES' : kind) {
+    let runs = 0,
+      out;
+    async function replay(
+      index,
+      engine = kind === 'es' ? 'ES' : kind,
+      to = dir + '/out-' + runs++,
+    ) {
+      out = to;
       const release = {
         pins,
         work: receipt.authorized,
@@ -65,6 +78,7 @@ for (const kind of ['surch', 'es'])
         [
           fileURLToPath(new URL('./replay-run.mjs', import.meta.url)),
           '--block',
+          ...(out ? ['--out', out] : []),
         ],
         {
           env: {
@@ -88,7 +102,25 @@ for (const kind of ['surch', 'es'])
     assert.equal(await replay(e.index), 2);
     assert.equal(e.state.requests.length, 0);
     e.state.scrape = true;
+    // Without a fresh private directory no request is sent.
+    assert.equal(await replay(e.index, undefined, null), 2);
+    assert.equal(await replay(e.index, undefined, dir), 2);
+    assert.equal(e.state.requests.length, 0);
     assert.equal(await replay(e.index), 0);
+    const done = JSON.parse(readFileSync(out + '/block.json'));
+    const { legs } = JSON.parse(readFileSync(out + '/cache-stats.json'));
+    assert.equal(done.engine, kind === 'es' ? 'ES' : kind);
+    assert.equal(done.release, digest(JSON.parse(readFileSync(dir + '/release'))));
+    for (const phase of ['warm', 'U', 'B', 'M', 'panel'])
+      assert.equal(
+        legs[phase].after.request_cache_hits,
+        legs[phase].before.request_cache_hits,
+      );
+    assert.equal(
+      readFileSync(out + '/requests.ndjson', 'utf8').trimEnd().split('\n')
+        .length,
+      466 + 466 + 144,
+    );
     assert.equal(e.state.requests.length, 144);
     assert.ok(
       e.state.requests.every(
@@ -99,6 +131,7 @@ for (const kind of ['surch', 'es'])
     leak = true;
     assert.equal(await replay(e.index), 2);
     assert.equal(e.state.hits, 144);
+    assert.deepEqual(readdirSync(out), []);
   });
 test(
   'mTLS refuses unobserved searches while allowing startup and preserving faults',

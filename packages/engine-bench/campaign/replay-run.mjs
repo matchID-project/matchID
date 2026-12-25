@@ -1204,10 +1204,15 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       if (process.argv[2] === '--verify') console.log(JSON.stringify(forms));
       else {
         if (process.argv[2] !== '--block') throw Error();
+        const args = process.argv.slice(3);
+        const [out] = args.splice(-1);
+        // --block [ADAPTER-ARG] --out DIR
+        if (args.pop() !== '--out' || !out || args.length > 1) throw Error();
+        const { reserve, persist } = await import('./load-window.mjs');
         const { context } = await import('./release-adapter.mjs');
         const { cacheSnapshot } = await import('./timed-search.mjs');
         const { redisReader } = await import('./attempts.mjs');
-        const { io, receipt, release } = await context('block', process.argv[3]);
+        const { io, receipt, release } = await context('block', args[0]);
         if (
           !forms.every((f) => release.work.includes(f)) ||
           io.index !== release.restore.index ||
@@ -1220,7 +1225,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
           profile: 'reframe',
           lazyProved: receipt.cache.some((r) => r.engine === 'surch' && r.control),
         });
-        await runReframe(io, io.plan, receipt, release);
+        reserve(out);
+        persist(out, io.engine, release, await runReframe(io, io.plan, receipt, release));
         console.log(JSON.stringify({ status: 'complete' }));
       }
     } catch {

@@ -61,7 +61,7 @@ const enums = {
   policy: ['exact', 'disabled', 'default'],
 };
 const numeric = new Set(
-  'ordinal group page batch attempt sequence start end scheduled sent completed planned attempted compared count total http bytes items retries failures rss cpu peak usage steal time docs wall lag'.split(
+  'ordinal group page batch attempt sequence start end scheduled sent completed complete client service planned attempted compared count total http bytes items retries failures rss cpu peak usage steal time docs wall lag'.split(
     ' ',
   ),
 );
@@ -208,7 +208,36 @@ const leg = object(
     ),
   },
 );
+const legs = ['warm', 'U', 'B', 'M', 'panel'];
+const counters = object(
+  { request_cache_hits: maybe(int), query_cache_hits: maybe(int) },
+  {
+    request_cache_enabled: maybe(flag),
+    query_cache_enabled: maybe(flag),
+    request_cache_series: one('absent'),
+  },
+);
+const job = { wall: num, valid: int };
 const schemas = {
+  'cache-stats.json': object({
+    engine,
+    legs: object(all(legs, object({ before: counters, after: counters }))),
+  }),
+  'block.json': object({
+    engine,
+    release: ref,
+    B: object(job),
+    M: object({
+      ...job,
+      overlap: int,
+      quarters: list(list(int, 2), 4),
+      drain: list(int, 2),
+      sustained: flag,
+    }),
+    files: object(
+      all(['requests.ndjson', 'batches.ndjson', 'cache-stats.json'], ref),
+    ),
+  }),
   'es-audit.json': object(
     {
       run: one('E21', 'E-new'),
