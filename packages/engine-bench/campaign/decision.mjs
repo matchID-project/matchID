@@ -1,9 +1,10 @@
-import { verifiedReference } from './es-audit.mjs';
+import { closedFailure, verifiedReference } from './es-audit.mjs';
 import { artifact } from './evidence.mjs';
+import { overlap } from './load-window.mjs';
 import { join } from 'node:path';
-import { writeFileSync, readFileSync } from 'node:fs';
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { plan as generate } from './u100-plan.mjs';
-import { P, check, digest, hash } from './reframe.mjs';
+import { P, check, digest, hash, sha } from './reframe.mjs';
 import { verify } from './phase-gate.mjs';
 import { producer } from './monthly.mjs';
 import { coverage } from './comparison.mjs';
@@ -12,6 +13,13 @@ import { gate as physicalGate } from './physical.mjs';
 const sorted = (xs) => [...xs].sort((a, b) => a - b);
 const median = (xs) => sorted(xs)[1];
 const status = (ok) => (ok ? 'PASS' : 'FAIL');
+const attempt = (work, fallback) => {
+  try {
+    return work();
+  } catch {
+    return fallback;
+  }
+};
 export function indexing(audit, builds, reference) {
   const open = { P4: 'OPEN', strict: 'OPEN', dispersion: 'not measured' };
   const { id, ...body } = audit;
@@ -25,11 +33,7 @@ export function indexing(audit, builds, reference) {
   let e;
   if (verifiedReference(audit)) e = audit;
   else if (
-    audit.status === 'FAIL' &&
-    audit.failure?.reconciled &&
-    hash(audit.failure.proof) &&
-    audit.failure.run === 'E21' &&
-    ['corrupt', 'lost', 'incompatible'].includes(audit.failure.reason) &&
+    closedFailure(audit) &&
     reference?.slot === 'E-new' &&
     reference.audit === id &&
     reference.comparable === true &&
@@ -107,7 +111,13 @@ export function scaling(points, full = []) {
       (p) =>
         p.flavor !== 'PRO2-L' ||
         p.comparable !== true ||
-        full.some((x) => x?.block === p.block),
+        !p.host ||
+        // The same host as the full build of this slot, on another Block and
+        // with another input.
+        full.find((x) => x?.slot === p.slot)?.host !== p.host ||
+        full.some(
+          (x) => x && (x.block === p.block || x.plan.root === p.plan.root),
+        ),
     ) ||
     new Set(points.map((x) => x.block)).size !== 9 ||
     new Set(points.map((x) => x.plan.root)).size !== 1 ||
@@ -128,10 +138,17 @@ export function scaling(points, full = []) {
 }
 function distribution(rows, key) {
   const x = sorted(rows.map((r) => r[key]));
-  check(x.every((t) => Number.isFinite(t) && t >= 0));
+  check(x.length && x.every((t) => Number.isFinite(t) && t >= 0));
   return [50, 95, 99].map((p) => x[Math.ceil((p * x.length) / 100) - 1]);
 }
 export function latency(plan, e, s) {
+  // The runner's own deadline, checked again on the raw rows.
+  check(
+    [...e, ...s].every(
+      (r) =>
+        Number.isFinite(r.complete) && r.complete >= 0 && r.complete <= 110000,
+    ),
+  );
   const search = (x) => ['GET', 'POST'].includes(x.route);
   const rows = plan.filter(search);
   const classes = { search };
@@ -145,6 +162,8 @@ export function latency(plan, e, s) {
       n = expected.length;
     const gate = ['search', 'POST'].includes(name) || n >= 100;
     if (gate && n < 100) return { P1: 'OPEN' };
+    // An exclusion can empty a sparse route. It then has no percentile.
+    if (!n) continue;
     const [a, b] = [e, s].map((side) => {
       const actual = side.filter(filter);
       check(
@@ -182,150 +201,176 @@ export function latency(plan, e, s) {
     report,
   };
 }
+const lifecycle = ['restoreE', 'restoreS', 'mirror', 'cleanup', 'offline'];
+// One leg of the serving block. Returns its gates and fills `out` as it goes.
+function leg(phase, { e, s, plan, parity, business }, context, out) {
+  const { forms, schedule, walked } = context,
+    gates = [];
+  if (phase === 'U' || phase === 'M')
+    check(digest(plan) === digest(schedule.calls));
+  if (phase === 'B')
+    check(
+      plan.length === 1100 &&
+        plan.every((r, i) => r.form === 'csv' && r.ordinal === i + 1),
+    );
+  if (phase === 'panel')
+    check(
+      plan.length === 144 &&
+        P.forms.every((f) => plan.filter((r) => r.form === f).length === 8),
+    );
+  const blocked = new Set(
+    plan
+      .filter((c) => c.chain !== undefined && !forms.includes(c.form))
+      .map((c) => c.chain),
+  );
+  const rows = plan.filter(
+    (r) =>
+      (r.form === 'version' || forms.includes(r.form)) &&
+      !blocked.has(r.chain),
+  );
+  out.planned = rows.length;
+  out.omitted = plan.length - rows.length;
+  const legs = [
+    ['es', e],
+    ['surch', s],
+  ];
+  const failures = legs.filter(([engine, x]) => {
+    const { before, after } = x.cache ?? {};
+    return (
+      [x.telemetry, x.cache, x.barrier].includes('FAIL') ||
+      x.errors > 0 ||
+      x.retries > 0 ||
+      [before, after].some(
+        (y) =>
+          y?.request_cache_enabled === true || y?.query_cache_enabled === true,
+      ) ||
+      [
+        'request_cache_hits',
+        ...(engine === 'es' ? ['query_cache_hits'] : []),
+      ].some(
+        (k) =>
+          Number.isSafeInteger(before?.[k]) &&
+          Number.isSafeInteger(after?.[k]) &&
+          after[k] > before[k],
+      )
+    );
+  });
+  if (failures.length) {
+    out.fault = failures.length === 2 ? 'shared' : failures[0][0];
+    out.C3 = 'FAIL';
+    // No speed or parity is read from a failed leg.
+    return ['FAIL'];
+  }
+  for (const [engine, side] of legs) {
+    // Recomputed from the counter pair. A declared verdict is no evidence.
+    check(
+      uncachedLeg(engine, side.cache?.before, side.cache?.after).valid &&
+        side.telemetry === 'PASS' &&
+        side.barrier === 'PASS',
+    );
+    check(side.errors === 0 && side.retries === 0);
+  }
+  if (phase !== 'B')
+    for (const side of [e, s]) {
+      const actual = new Map(side.rows.map((x) => [x.ordinal, x.form]));
+      check(
+        actual.size === rows.length &&
+          side.rows.length === rows.length &&
+          rows.every((x) => actual.get(x.ordinal) === x.form),
+      );
+      // F7 sorts by date. Phase 0 says whether that is a proved walk case.
+      const walks = walked
+        ? side.rows.filter((r) => r.form === 'F7').length
+        : 0;
+      check(side.sortCases === walks);
+      if (side === s && walks)
+        check(Number.isSafeInteger(side.walkDelta) && side.walkDelta > 0);
+    }
+  if (phase === 'M') check(e.overlap > 0 && s.overlap > 0);
+  out.C3 = 'PASS';
+  out.parity = {};
+  const compare = (form, n) => {
+    const cases = parity[form];
+    const result =
+      ['F6', 'F16', 'F17'].includes(form) && cases.includes('FAIL')
+        ? 'FAIL'
+        : coverage(n, cases);
+    out.parity[form] = { n, status: result };
+    gates.push(result);
+  };
+  for (const form of new Set(rows.map((x) => x.form)))
+    compare(form, rows.filter((r) => r.form === form).length);
+  if (phase === 'M') compare('csv', 1100);
+  if (['U', 'M'].includes(phase)) {
+    Object.assign(out, latency(rows, e.rows, s.rows));
+    gates.push(out.P1);
+  }
+  if (['B', 'M'].includes(phase)) {
+    check(
+      [e, s].every(
+        (x) => x.valid === 1100 && x.wall > 0 && x.wall <= 150000,
+      ),
+    );
+    out.P2 = status(s.wall <= e.wall && business === true);
+    gates.push(out.P2);
+  }
+  return gates;
+}
 export function decision(d) {
   const result = { decision: 'OPEN', P3: 'OPEN' };
   try {
     const forms = verify(d.receipt, d.release);
     result.forms = forms;
     result.excluded = d.receipt.exclusions;
-    result.index = indexing(d.release.audit, d.builds, d.reference);
-    result.scale = scaling(d.points, [...d.builds, d.reference]);
+    result.index = attempt(
+      () => indexing(d.release.audit, d.builds, d.reference),
+      { P4: 'OPEN', strict: 'OPEN', dispersion: 'not measured' },
+    );
+    result.scale = attempt(
+      () => scaling(d.points, [...d.builds, d.reference]),
+      'OPEN',
+    );
     const schedule = generate(d.seed, d.release.audit.root);
     check(digest(schedule) === d.release.pins.plan);
-    const gates = [result.index.P4, result.scale];
     if (!forms.includes('csv')) return result;
+    const walked = d.receipt.sorts
+      .flat()
+      .some((c) => c.field === 'DATE_NAISSANCE_NORM' && c.eligible && c.walk);
+    const gates = [result.index.P4, result.scale];
+    // Every phase is judged. One failure or gap never hides another.
     for (const phase of ['U', 'B', 'M', 'panel']) {
-      const { e, s, plan } = d[phase];
-      if (phase === 'U' || phase === 'M')
-        check(digest(plan) === digest(schedule.calls));
-      if (phase === 'B')
-        check(
-          plan.length === 1100 &&
-            plan.every((r, i) => r.form === 'csv' && r.ordinal === i + 1),
-        );
-      if (phase === 'panel')
-        check(
-          plan.length === 144 &&
-            P.forms.every((f) => plan.filter((r) => r.form === f).length === 8),
-        );
-      const blocked = new Set(
-        plan
-          .filter((c) => c.chain !== undefined && !forms.includes(c.form))
-          .map((c) => c.chain),
+      const out = {};
+      gates.push(
+        ...attempt(
+          () => leg(phase, d[phase], { forms, schedule, walked }, out),
+          ['OPEN'],
+        ),
       );
-      const rows = plan.filter(
-        (r) =>
-          (r.form === 'version' || forms.includes(r.form)) &&
-          !blocked.has(r.chain),
-      );
-      const out = (result[phase] = {
-        planned: rows.length,
-        omitted: plan.length - rows.length,
-      });
-      const legs = [
-        ['es', e],
-        ['surch', s],
-      ];
-      const failures = legs.filter(([engine, x]) => {
-        const { before, after } = x.cache ?? {};
-        return (
-          [x.telemetry, x.cache, x.barrier].includes('FAIL') ||
-          x.errors > 0 ||
-          x.retries > 0 ||
-          [before, after].some(
-            (y) =>
-              y?.request_cache_enabled === true ||
-              y?.query_cache_enabled === true,
-          ) ||
-          [
-            'request_cache_hits',
-            ...(engine === 'es' ? ['query_cache_hits'] : []),
-          ].some(
-            (k) =>
-              Number.isSafeInteger(before?.[k]) &&
-              Number.isSafeInteger(after?.[k]) &&
-              after[k] > before[k],
-          )
-        );
-      });
-      if (failures.length) {
-        out.fault = failures.length === 2 ? 'shared' : failures[0][0];
-        out.C3 = 'FAIL';
-        result.decision = 'FAIL';
-        return result;
-      }
-      for (const [engine, side] of [
-        ['es', e],
-        ['surch', s],
-      ]) {
-        // Recomputed from the counter pair. A declared verdict is no evidence.
-        check(
-          uncachedLeg(engine, side.cache?.before, side.cache?.after).valid &&
-            side.telemetry === 'PASS' &&
-            side.barrier === 'PASS',
-        );
-        check(side.errors === 0 && side.retries === 0);
-      }
-      if (phase === 'panel' || phase === 'U' || phase === 'M') {
-        for (const side of [e, s]) {
-          const actual = new Map(side.rows.map((x) => [x.ordinal, x.form]));
-          check(
-            actual.size === rows.length &&
-              side.rows.length === rows.length &&
-              rows.every((x) => actual.get(x.ordinal) === x.form),
-          );
-          const walks = side.rows.filter((r) => r.form === 'F7').length;
-          check(side.sortCases === walks);
-          check(Number.isSafeInteger(walks) && walks >= 0);
-          if (side === s && walks) check(side.walkDelta > 0);
-        }
-      }
-      if (phase === 'M') check(e.overlap > 0 && s.overlap > 0);
-      for (const form of new Set(rows.map((x) => x.form))) {
-        const n = rows.filter((r) => r.form === form).length;
-        const cases = d[phase].parity[form];
-        gates.push(
-          ['F6', 'F16', 'F17'].includes(form) && cases.includes('FAIL')
-            ? 'FAIL'
-            : coverage(n, cases),
-        );
-      }
-      if (['U', 'M'].includes(phase)) {
-        Object.assign(out, latency(rows, e.rows, s.rows));
-        gates.push(out.P1);
-      }
-      if (['B', 'M'].includes(phase)) {
-        check(
-          e.valid === 1100 &&
-            s.valid === 1100 &&
-            e.wall > 0 &&
-            s.wall > 0 &&
-            e.wall <= 150000 &&
-            s.wall <= 150000,
-        );
-        gates.push(coverage(1100, d[phase].parity.csv));
-        out.P2 = status(s.wall <= e.wall && d[phase].business === true);
-        gates.push(out.P2);
-      }
+      if (out.planned !== undefined) result[phase] = out;
     }
-    // Sealed again from the raw manifests. A declared status is no evidence.
-    gates.push(
-      physicalGate(d.physical, [
-        ...[...d.builds, ...d.points].map(({ block }) => ({
-          block,
-          engine: 'surch',
-        })),
-        ...(d.reference ? [{ block: d.reference.block, engine: 'ES' }] : []),
-      ]),
-    );
-    for (const k of [
-      'restoreE',
-      'restoreS',
-      'mirror',
-      'cleanup',
-      'offline',
-    ])
-      gates.push(d[k]);
+    result.gates = {
+      // Sealed again from the raw manifests. A declared status is no evidence.
+      physical: attempt(
+        () =>
+          physicalGate(d.physical, [
+            ...[...d.builds, ...d.points].map(({ block }) => ({
+              block,
+              engine: 'surch',
+            })),
+            ...(d.reference
+              ? [{ block: d.reference.block, engine: 'ES' }]
+              : []),
+          ]),
+        'OPEN',
+      ),
+      ...Object.fromEntries(
+        lifecycle.map((k) => [
+          k,
+          ['PASS', 'FAIL'].includes(d[k]) ? d[k] : 'OPEN',
+        ]),
+      ),
+    };
+    gates.push(...Object.values(result.gates));
     result.decision = gates.includes('FAIL')
       ? 'FAIL'
       : gates.every((g) => g === 'PASS')
@@ -336,57 +381,165 @@ export function decision(d) {
   }
   return result;
 }
-
-export function report(path) {
+// The files of one `replay-run.mjs --block` run, bound to this release.
+function raw(dir, engine, release) {
+  const read = (name) => readFileSync(join(dir, name), 'utf8');
+  const rows = (name) => read(name).trimEnd().split('\n').map(JSON.parse);
+  const block = JSON.parse(read('block.json')),
+    name = engine === 'es' ? 'ES' : engine;
+  check(
+    block.engine === name &&
+      block.release === digest(release) &&
+      Object.keys(block.files).sort().join() ===
+        'batches.ndjson,cache-stats.json,requests.ndjson' &&
+      Object.entries(block.files).every(([k, pin]) => sha(read(k)) === pin),
+  );
+  const requests = rows('requests.ndjson'),
+    batches = rows('batches.ndjson'),
+    stats = JSON.parse(read('cache-stats.json'));
+  check(stats.engine === name);
+  return (phase) => {
+    const mine = requests.filter((r) => r.phase === phase),
+      wire = batches.filter((r) => r.phase === phase),
+      out = { cache: stats.legs[phase] };
+    if (phase !== 'B') out.rows = mine;
+    if (wire.length) {
+      out.valid = wire.reduce((n, b) => n + b.items - b.failures, 0);
+      // The job cannot be shorter than the batches it sent.
+      out.wall =
+        block[phase].wall >= Math.max(...wire.map((b) => b.end))
+          ? block[phase].wall
+          : null;
+    }
+    if (phase === 'M')
+      out.overlap = overlap(
+        mine.filter((r) => ['POST', 'GET'].includes(r.route)),
+        wire,
+      ).intersections;
+    return out;
+  };
+}
+function markdown(result) {
+  const table = (head, rows) => [
+    '| ' + head.join(' | ') + ' |',
+    '|' + head.map(() => '---|').join(''),
+    ...rows.map((r) => '| ' + r.map((x) => x ?? 'OPEN').join(' | ') + ' |'),
+    '',
+  ];
+  const phases = ['U', 'B', 'M', 'panel'].filter((k) => result[k]);
+  const { es, surch } = result.index ?? {};
+  return [
+    '# Benchmark decision',
+    '',
+    ...table(
+      ['Gate', 'Result'],
+      [
+        ['Decision', result.decision],
+        ['P4', result.index?.P4],
+        ['Strict gain (informational)', result.index?.strict],
+        ['Scaling', result.scale],
+        ['P3', result.P3],
+        ...['U', 'B', 'M', 'panel'].map((k) => [k + ' C3', result[k]?.C3]),
+        ...['U', 'M'].map((k) => [k + ' P1', result[k]?.P1]),
+        ...['B', 'M'].map((k) => [k + ' P2', result[k]?.P2]),
+        ...['physical', ...lifecycle].map((k) => [k, result.gates?.[k]]),
+      ],
+    ),
+    'Excluded forms: ' +
+      (result.excluded
+        ? result.excluded.map((x) => x.form + ' (' + x.reason + ')').join() ||
+          'none'
+        : 'OPEN'),
+    '',
+    ...(surch
+      ? table(
+          ['Index wall (s)', 'ES', 'S median', 'S range', 'S/E rate'],
+          [['full', es.wall, surch.median, surch.range, result.index.ratio]],
+        )
+      : []),
+    '## Forms and routes',
+    '',
+    'Times are the p95 in ms. A dash has no speed to report.',
+    '',
+    ...table(
+      [
+        'Phase',
+        'Class',
+        'n',
+        'ES client',
+        'S client',
+        'ES service',
+        'S service',
+        'Speed',
+        'Parity',
+      ],
+      phases.flatMap((k) => {
+        const { report = {}, parity = {}, fault } = result[k];
+        const names = new Set([...Object.keys(report), ...Object.keys(parity)]);
+        if (!names.size)
+          return [
+            [
+              k,
+              'all',
+              result[k].planned,
+              ...Array(5).fill('-'),
+              fault ? 'fault on ' + fault : 'OPEN',
+            ],
+          ];
+        return [...names].map((name) => {
+          const r = report[name];
+          return [
+            k,
+            name,
+            r?.e.n ?? parity[name].n,
+            ...['client', 'service'].flatMap((t) =>
+              ['e', 's'].map((side) => (r ? r[side][t][1] : '-')),
+            ),
+            r?.status ?? '-',
+            parity[name]?.status ?? '-',
+          ];
+        });
+      }),
+    ),
+  ].join('\n');
+}
+// Readers see the previous report or the whole new one.
+function replace(file, body) {
+  const stage = file + '.stage-' + process.pid;
   try {
-    const dir = path === '--results' ? process.argv[3] : null;
+    writeFileSync(stage, body, { flag: 'wx', mode: 0o600, flush: true });
+    renameSync(stage, file);
+  } finally {
+    rmSync(stage, { force: true });
+  }
+}
+// `report(FILE)` or `report('--results', DIR)`. DIR holds evidence.json and
+// the `es` and `surch` output directories of the two serving blocks.
+export function report(path, results) {
+  try {
+    const dir = path === '--results' ? results : null;
+    check(path !== '--results' || (typeof dir === 'string' && dir));
     const evidence = JSON.parse(
       readFileSync(dir ? join(dir, 'evidence.json') : path),
     );
-    if (dir)
-      for (const phase of ['U', 'M', 'panel'])
-        for (const side of ['e', 's']) {
-          const raw = readFileSync(
-            join(dir, phase + '-' + side + '.ndjson'),
-            'utf8',
-          );
-          evidence[phase][side].rows = raw
-            .trimEnd()
-            .split('\n')
-            .map((line) => JSON.parse(line));
-        }
     check(
       hash(process.env.REFRAME_RELEASE_SHA) &&
         digest(evidence.release) === process.env.REFRAME_RELEASE_SHA,
     );
+    if (dir)
+      for (const [side, engine] of [
+        ['e', 'es'],
+        ['s', 'surch'],
+      ]) {
+        const measured = raw(join(dir, engine), engine, evidence.release);
+        for (const phase of ['U', 'B', 'M', 'panel'])
+          Object.assign(evidence[phase][side], measured(phase));
+      }
     const result = decision(evidence);
     if (dir) {
-      const table = [
-        '# Benchmark decision',
-        '',
-        '| Gate | Result |',
-        '|---|---|',
-        ...Object.entries({
-          Decision: result.decision,
-          P4: result.index?.P4,
-          'Strict gain (informational)': result.index?.strict,
-          Scaling: result.scale,
-          P3: result.P3,
-          'U P1': result.U?.P1,
-          'M P1': result.M?.P1,
-          'B P2': result.B?.P2,
-          'M P2': result.M?.P2,
-        }).map(([k, v]) => '| ' + k + ' | ' + (v ?? 'OPEN') + ' |'),
-        '',
-      ];
-      writeFileSync(
-        join(dir, 'decision.json'),
-        artifact('decision.json', result) + '\n',
-        { mode: 0o600 },
-      );
-      writeFileSync(join(dir, 'decision.md'), table.join('\n'), {
-        mode: 0o600,
-      });
+      const saved = artifact('decision.json', result) + '\n';
+      replace(join(dir, 'decision.md'), markdown(result));
+      replace(join(dir, 'decision.json'), saved);
     }
     console.log(JSON.stringify(result));
     return result.decision === 'PASS' ? 0 : result.decision === 'FAIL' ? 1 : 3;

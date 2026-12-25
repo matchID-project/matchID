@@ -3122,7 +3122,7 @@ function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  if (process.env.BENCH_PROFILE === "reframe") process.exit((await import("./decision.mjs")).report(process.argv[2]));
+  if (process.env.BENCH_PROFILE === "reframe") process.exit((await import("./decision.mjs")).report(...process.argv.slice(2, 4)));
   main();
 }
 

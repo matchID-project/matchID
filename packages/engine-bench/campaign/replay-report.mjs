@@ -1979,7 +1979,7 @@ function parseCli(argv) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.env.BENCH_PROFILE === "reframe") process.exit((await import("./decision.mjs")).report(process.argv[2]));
+  if (process.env.BENCH_PROFILE === "reframe") process.exit((await import("./decision.mjs")).report(...process.argv.slice(2, 4)));
   try {
     const cli = parseCli(process.argv.slice(2));
     const esRecords = await readNdjson(cli.es);

@@ -1,3 +1,19 @@
+import { spawnSync } from 'node:child_process';
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { controls } from './contracts.mjs';
+import { artifact } from './evidence.mjs';
+import { persist, reserve } from './load-window.mjs';
+import { run } from './phase-0.mjs';
+import { io } from './phase-adapter.fixture.mjs';
 import { diagnostics } from './monthly.fixture.mjs';
 import { manifest } from './physical.fixture.mjs';
 import { reference } from './rehearsal.mjs';
@@ -94,8 +110,6 @@ test('P1 populations', () => {
     'FAIL',
   );
 });
-import { run } from './phase-0.mjs';
-import { io } from './phase-adapter.fixture.mjs';
 const counters = (engine) => ({
   request_cache_hits: 3,
   ...(engine === 'es'
@@ -104,7 +118,7 @@ const counters = (engine) => ({
         request_cache_enabled: false,
         query_cache_enabled: false,
       }
-    : {}),
+    : { query_cache_hits: null }),
 });
 // Complete evidence for one release. An excluded form is unsupported on surch
 // in Phase 0 and absent from every measured row, as the runner omits it.
@@ -112,6 +126,7 @@ async function evidence({
   exclude,
   owner = root,
   walls = [650, 655, 660],
+  adapter = {},
 } = {}) {
   const work = plan(7, root);
   const pins = {
@@ -133,6 +148,7 @@ async function evidence({
           ? { ...io.probe(x), http: 429, errors: 1, result: undefined }
           : io.probe(x),
       restart: io.restart,
+      ...adapter,
     },
     pins,
     exclusions,
@@ -412,6 +428,37 @@ test('masked errors and retries fail the leg and suppress its speeds', () => {
           assert.equal(x[phase][k], undefined);
       }
 });
+test('ordered walks follow the controls proved in Phase 0', async () => {
+  const proved = (field) =>
+    evidence({
+      adapter: {
+        controls: () =>
+          controls.map((x) => ({
+            ...x,
+            eligible: x.field !== field,
+            delta: Number(x.field !== field),
+          })),
+      },
+    });
+  const data = await proved('DATE_NAISSANCE_NORM');
+  // An ineligible date sort has no walk to show, and may claim none.
+  for (const [cases, delta, want] of [
+    [0, 0, 'PASS'],
+    [0, undefined, 'PASS'],
+    [data.U.s.sortCases, 1, 'OPEN'],
+  ])
+    assert.equal(
+      decide((d) => {
+        for (const phase of ['U', 'M', 'panel'])
+          for (const side of ['e', 's'])
+            Object.assign(d[phase][side], {
+              sortCases: cases,
+              walkDelta: delta,
+            });
+      }, data).decision,
+      want,
+    );
+});
 test('ordered walks are required only on eligible surch cases', () => {
   for (const phase of ['U', 'M', 'panel']) {
     const set = (side, sortCases, walkDelta) => (d) =>
@@ -419,6 +466,12 @@ test('ordered walks are required only on eligible surch cases', () => {
     for (const [side, cases, delta, want] of [
       ['s', 1, 0, 'OPEN'],
       ['s', 1, undefined, 'OPEN'],
+      ...[Infinity, NaN, 1.5, -1, '1'].map((delta) => [
+        's',
+        complete[phase].s.sortCases,
+        delta,
+        'OPEN',
+      ]),
       ['s', undefined, 1, 'OPEN'],
       ['s', 0, 0, 'OPEN'],
       ['s', 0, undefined, 'OPEN'],
@@ -426,6 +479,60 @@ test('ordered walks are required only on eligible surch cases', () => {
     ])
       assert.equal(decide(set(side, cases, delta)).decision, want);
   }
+});
+test('a failure in one phase never hides another', () => {
+  const x = decide((d) => {
+    d.U.s.errors = 1;
+    d.B.s.wall = 100001;
+    d.M.e.retries = 1;
+    d.panel.parity.F16[0] = 'FAIL';
+    d.physical.at(-1).samples[1].engine.oom = 1;
+    d.restoreS = 'FAIL';
+  });
+  assert.equal(x.decision, 'FAIL');
+  assert.deepEqual([x.U.C3, x.U.fault], ['FAIL', 'surch']);
+  assert.deepEqual([x.B.C3, x.B.P2], ['PASS', 'FAIL']);
+  assert.deepEqual([x.M.C3, x.M.fault], ['FAIL', 'es']);
+  assert.equal(x.panel.C3, 'PASS');
+  assert.deepEqual(x.panel.parity.F16, { n: 8, status: 'FAIL' });
+  assert.equal(x.gates.physical, 'FAIL');
+  assert.equal(x.gates.restoreS, 'FAIL');
+  assert.equal(x.gates.restoreE, 'PASS');
+  // Unreadable evidence leaves its phase OPEN and the other failure visible.
+  const y = decide((d) => {
+    d.U.s.rows = null;
+    d.M.s.errors = 1;
+  });
+  assert.equal(y.decision, 'FAIL');
+  assert.equal(y.M.C3, 'FAIL');
+  assert.equal(y.U.P1, undefined);
+  assert.equal(
+    decide((d) => {
+      d.points[0].run = null;
+      d.M.s.errors = 1;
+    }).M.C3,
+    'FAIL',
+  );
+  assert.equal(decide((d) => (d.points[0].run = null)).decision, 'OPEN');
+  assert.equal(decide((d) => (d.B = null)).decision, 'OPEN');
+});
+test('a response after the drain deadline voids the latency', () => {
+  for (const complete of [110000.5, -1, NaN, undefined])
+    for (const side of ['e', 's']) {
+      const x = decide((d) => (d.U[side].rows[0].complete = complete));
+      assert.equal(x.decision, 'OPEN');
+      assert.equal(x.U.P1, undefined);
+    }
+});
+test('an empty route is absent, never a missing percentile', () => {
+  const only = complete.U.plan.filter((r) => r.route !== 'agg');
+  const rows = complete.U.e.rows.filter((r) => r.route !== 'agg');
+  const { P1, report } = m.latency(only, rows, rows);
+  assert.equal(P1, 'PASS');
+  assert.equal(report.agg, undefined);
+  for (const { e, s } of Object.values(report))
+    for (const x of [e, s])
+      assert.ok([...x.client, ...x.service].every(Number.isFinite));
 });
 test('P1 and P2 gate each phase separately', () => {
   for (const phase of ['U', 'M']) {
@@ -516,10 +623,6 @@ test('the Lot 11 verifier runs first', () => {
     assert.equal(x.U, undefined);
   }
 });
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 for (const script of ['replay-report.mjs', 'verdict.mjs'])
   test(script + ' delegates the reframe profile to decision()', async (t) => {
     const module = await import('./' + script);
@@ -596,8 +699,6 @@ test('strict gain ignores a self-reported clock error and P4 stands', () => {
     ['PASS', 'OPEN'],
   );
 });
-
-import { readFileSync } from 'node:fs';
 test('hard failures attribute both sides, metadata drain does not change search goodput', () => {
   for (const key of ['telemetry', 'barrier', 'cache']) {
     const x = decide((d) => {
@@ -624,40 +725,225 @@ test('scale cannot reuse full block or a different flavor', () => {
     { flavor: 'other' },
     { comparable: false },
     { block: complete.builds[0].block },
+    { host: 'elsewhere' },
+    { host: complete.builds[1].host },
+    { host: undefined },
   ])
     assert.equal(
       decide((d) => Object.assign(d.points[0], patch)).scale,
       'OPEN',
     );
+  // Every point still carries one common root here: that of the full input.
+  assert.equal(
+    decide((d) => {
+      for (const p of d.points) p.plan.root = p.run.root = root;
+    }).scale,
+    'OPEN',
+  );
 });
-test('results directory recomputes from raw phase rows and publishes both reports', (t) => {
-  const dir = mkdtempSync('./.results-');
-  t.after(() => rmSync(dir, { recursive: true }));
-  const data = structuredClone(complete);
-  for (const phase of ['U', 'M', 'panel'])
-    for (const side of ['e', 's']) {
-      const x = data[phase][side];
-      writeFileSync(
-        join(dir, phase + '-' + side + '.ndjson'),
-        x.rows.map((r) => JSON.stringify(r)).join('\n') + '\n',
-      );
-      delete x.rows;
-    }
-  writeFileSync(join(dir, 'evidence.json'), JSON.stringify(data));
-  for (const script of ['verdict.mjs', 'replay-report.mjs']) {
-    const x = spawnSync(process.execPath, [script, '--results', dir], {
-      env: {
-        BENCH_PROFILE: 'reframe',
-        REFRAME_RELEASE_SHA: digest(data.release),
-      },
-    });
-    assert.equal(x.status, 0, String(x.stderr));
-    assert.match(readFileSync(join(dir, 'decision.md'), 'utf8'), /Strict gain/);
-    assert.equal(
-      JSON.parse(readFileSync(join(dir, 'decision.json'))).decision,
-      'PASS',
-    );
+// What `replay-run.mjs --block` leaves for one engine, from the same evidence.
+function block(data, side, change = () => {}) {
+  const wire = Array.from({ length: 22 }, (_, batch) => ({
+    batch,
+    items: 50,
+    failed: 0,
+    attempt: 1,
+    start: 4500 * batch,
+    end: 4500 * batch + 4000,
+  }));
+  const out = {};
+  for (const phase of ['warm', 'U', 'B', 'M', 'panel']) {
+    const { rows, cache } = (data[phase] ?? data.U)[side];
+    out[phase] = {
+      cache: structuredClone(cache),
+      ...(['warm', 'B'].includes(phase)
+        ? {}
+        : {
+            rows: rows.map(({ ordinal, form, route, ...r }) => ({
+              ordinal,
+              form,
+              ...(route
+                ? { route, client: r.client, service: r.service }
+                : {}),
+              complete: r.complete,
+              start: 98,
+              end: 100,
+            })),
+          }),
+      ...(['B', 'M'].includes(phase)
+        ? { job: { wall: 100000, valid: 1100, wire: structuredClone(wire) } }
+        : {}),
+    };
   }
+  out.M.mix = {
+    intersections: 1,
+    quarters: [],
+    drain: [],
+    sustained: false,
+  };
+  change(out);
+  return out;
+}
+test('results are recomputed from the raw files of both blocks', async (t) => {
+  const home = mkdtempSync(
+    fileURLToPath(new URL('./.results-', import.meta.url)),
+  );
+  t.after(() => rmSync(home, { recursive: true }));
+  let n = 0;
+  const { report } = m;
+  const results = (change, tamper = () => {}) => {
+    const dir = join(home, String(n++));
+    reserve(dir);
+    const data = structuredClone(complete);
+    for (const [side, engine] of [
+      ['e', 'es'],
+      ['s', 'surch'],
+    ]) {
+      reserve(join(dir, engine));
+      persist(
+        join(dir, engine),
+        engine,
+        data.release,
+        block(data, side, side === 's' ? change : undefined),
+      );
+    }
+    // Declared summaries are no evidence once the raw files are there.
+    for (const phase of ['U', 'B', 'M', 'panel'])
+      for (const side of ['e', 's'])
+        for (const key of ['rows', 'cache', 'valid', 'wall', 'overlap'])
+          delete data[phase][side][key];
+    writeFileSync(join(dir, 'evidence.json'), JSON.stringify(data));
+    tamper(dir);
+    return dir;
+  };
+  const cli = (script, dir) =>
+    spawnSync(
+      process.execPath,
+      [
+        fileURLToPath(new URL(script, import.meta.url)),
+        '--results',
+        dir,
+      ],
+      {
+        env: {
+          BENCH_PROFILE: 'reframe',
+          REFRAME_RELEASE_SHA: digest(complete.release),
+        },
+        encoding: 'utf8',
+      },
+    );
+  const good = results();
+  for (const script of ['verdict.mjs', 'replay-report.mjs']) {
+    const x = cli(script, good);
+    assert.equal(x.status, 0, x.stderr);
+    assert.deepEqual(readdirSync(good).sort(), [
+      'decision.json',
+      'decision.md',
+      'es',
+      'evidence.json',
+      'surch',
+    ]);
+  }
+  for (const file of ['decision.json', 'decision.md'])
+    assert.equal(statSync(join(good, file)).mode & 0o777, 0o600);
+  const saved = JSON.parse(readFileSync(join(good, 'decision.json')));
+  assert.equal(saved.decision, 'PASS');
+  assert.equal(saved.M.report.search.e.n, 213);
+  const text = readFileSync(join(good, 'decision.md'), 'utf8');
+  for (const want of [
+    /\| Strict gain \(informational\) \| OPEN \|/,
+    /\| P4 \| PASS \|/,
+    /\| physical \| PASS \|/,
+    /\| cleanup \| PASS \|/,
+    /\| M C3 \| PASS \|/,
+    /\| M P2 \| PASS \|/,
+    /\| U \| search \| 213 \| 2 \| 2 \|/,
+    /\| panel \| F18 \| 8 \|/,
+    /Excluded forms: none/,
+  ])
+    assert.match(text, want);
+
+  // The directory is an argument, not something read from the command line.
+  const pinned = process.env.REFRAME_RELEASE_SHA;
+  process.env.REFRAME_RELEASE_SHA = digest(complete.release);
+  const { log, error } = console;
+  console.log = console.error = () => {};
+  try {
+    for (const [change, code, check] of [
+      [(o) => {}, 0, (r) => r.decision === 'PASS'],
+      [(o) => (o.B.job.wall = 100001), 1, (r) => r.B.P2 === 'FAIL'],
+      [
+        (o) => (o.M.cache.after.request_cache_hits = 9),
+        1,
+        (r) => r.M.C3 === 'FAIL',
+      ],
+      [
+        (o) => o.U.rows.forEach((r) => (r.service *= 2)),
+        1,
+        (r) => r.U.P1 === 'FAIL',
+      ],
+      [(o) => o.panel.rows.pop(), 3, (r) => r.decision === 'OPEN'],
+      // The counted overlap comes from the rows, whatever the block declares.
+      [
+        (o) => o.M.rows.forEach((r) => (r.start = r.end = 109999)),
+        3,
+        (r) => r.decision === 'OPEN',
+      ],
+      // A job cannot end before its last batch.
+      [(o) => (o.B.job.wall = 90000), 3, (r) => r.decision === 'OPEN'],
+      [(o) => o.B.job.wire.pop(), 3, (r) => r.decision === 'OPEN'],
+    ]) {
+      const dir = results(change);
+      assert.equal(report('--results', dir), code, String(change));
+      assert.ok(
+        check(JSON.parse(readFileSync(join(dir, 'decision.json')))),
+        String(change),
+      );
+    }
+    for (const tamper of [
+      (dir) => rmSync(join(dir, 'surch/block.json')),
+      (dir) => rmSync(join(dir, 'es/cache-stats.json')),
+      (dir) =>
+        writeFileSync(
+          join(dir, 'es/requests.ndjson'),
+          readFileSync(join(dir, 'es/requests.ndjson'), 'utf8').replace(
+            '"service":1',
+            '"service":9',
+          ),
+        ),
+      // Two directories of one engine are no comparison.
+      (dir) => {
+        for (const file of readdirSync(join(dir, 'es')))
+          writeFileSync(
+            join(dir, 'surch', file),
+            readFileSync(join(dir, 'es', file)),
+          );
+      },
+    ]) {
+      const dir = results(undefined, tamper);
+      assert.equal(report('--results', dir), 2, String(tamper));
+      assert.ok(!readdirSync(dir).includes('decision.json'));
+    }
+    assert.equal(report('--results'), 2);
+  } finally {
+    Object.assign(console, { log, error });
+    if (pinned === undefined) delete process.env.REFRAME_RELEASE_SHA;
+    else process.env.REFRAME_RELEASE_SHA = pinned;
+  }
+});
+test('every decision fits its published schema', async () => {
+  for (const x of [
+    decide(),
+    decide((d) => (d.U.s.errors = 1)),
+    decide((d) => delete d.receipt),
+    decide((d) => (d.points = null)),
+    decide(undefined, await evidence({ exclude: 'F5' })),
+    decide(undefined, await evidence({ exclude: 'csv' })),
+  ])
+    assert.deepEqual(
+      JSON.parse(artifact('decision.json', x)),
+      JSON.parse(JSON.stringify(x)),
+    );
 });
 test('closed failure requires an independent comparable E-new', () => {
   const { audit } = reference('FAIL'),
@@ -670,6 +956,19 @@ test('closed failure requires an independent comparable E-new', () => {
     host: 'new',
   };
   assert.equal(m.indexing(audit, all, ref).P4, 'PASS');
+  // An unsigned or unproved failure opens no replacement.
+  for (const change of [
+    { reviewer: null },
+    { failure: { ...audit.failure, evidence: undefined } },
+  ]) {
+    const { id: _, ...body } = { ...audit, ...change };
+    const open = { ...body, id: digest(body) };
+    assert.equal(
+      m.indexing(open, all, { ...ref, audit: open.id }).P4,
+      'OPEN',
+      JSON.stringify(change),
+    );
+  }
   for (const change of [
     { flavor: 'small' },
     { comparable: false },

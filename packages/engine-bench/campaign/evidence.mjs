@@ -199,6 +199,10 @@ const leg = object(
     C3: verdict,
     P1: verdict,
     P2: verdict,
+    parity: object(
+      {},
+      all([...forms, 'version'], object({ n: int, status: verdict })),
+    ),
     report: object(
       {},
       all(
@@ -428,6 +432,19 @@ const schemas = {
         },
       ),
       scale: verdict,
+      gates: object(
+        all(
+          [
+            'physical',
+            'restoreE',
+            'restoreS',
+            'mirror',
+            'cleanup',
+            'offline',
+          ],
+          verdict,
+        ),
+      ),
       ...all(['U', 'B', 'M', 'panel'], leg),
     },
   ),
