@@ -282,8 +282,8 @@ test('claim is exclusive and a PASS never permits a new order', () => {
   try {
     const path = join(dir, 'claim');
     assert.throws(() => claim(reference('PASS').audit, path));
-    claim(reference('FAIL').audit, path);
-    assert.throws(() => claim(reference('FAIL').audit, path));
+    claim(reference('FAIL').audit, path, dir);
+    assert.throws(() => claim(reference('FAIL').audit, path, dir));
   } finally {
     rmSync(dir, { recursive: true });
   }

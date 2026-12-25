@@ -1,3 +1,4 @@
+import { files, deps, root as monthlyRoot } from './audit.fixture.mjs';
 import { driver, queues } from './load.fixture.mjs';
 import { check, P, digest, sha } from './reframe.mjs';
 import { schedule } from './wave.mjs';
@@ -15,7 +16,7 @@ import { pack, verify as verifyPart } from './handoff.mjs';
 
 // A synthetic handoff is local to this test. It never confers launch authority.
 export function reference(branch) {
-  const root = digest('fixture'),
+  const root = monthlyRoot,
     image = { platform: root, config: root };
   const trace = {
     root,
@@ -32,9 +33,14 @@ export function reference(branch) {
     lost: 0,
     failed: 0,
     heap: 62000,
+    xms: 62000,
+    translog: 'request',
+    retries: 0,
+    recovered: 0,
+    oom: 0,
     quiet: true,
     refreshed: true,
-    counts: [1, 2].map((time) => ({ time, docs: P.docs, shards: 1 })),
+    counts: [1, 31].map((time) => ({ time, docs: P.docs, shards: 1 })),
     host: 'PRO2-L',
     coverage: true,
     engines: ['ES'],
@@ -44,7 +50,13 @@ export function reference(branch) {
       ),
     ),
   };
-  const pins = { ...trace, reviewer: 'fixture', handoff: digest(trace) };
+  const pins = {
+    ...trace,
+    files,
+    deps,
+    reviewer: digest('fixture'),
+    handoff: digest(trace),
+  };
   if (branch === 'FAIL')
     pins.failure = {
       run: 'E21',

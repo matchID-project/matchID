@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { P, digest, hash, check, sha } from './reframe.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -49,7 +50,11 @@ export const conforms = (s) =>
   Object.entries(monthlySettings).every(([k, v]) => s?.[k] === v);
 export function lower(t) {
   if (!(t.error >= 0 && Number.isFinite(t.error))) return null;
-  if (t.lastNegative >= 0 && t.lastNegative <= t.wall)
+  if (
+    Number.isFinite(t.lastNegative) &&
+    t.lastNegative >= 0 &&
+    t.lastNegative <= t.wall
+  )
     return Math.max(0, t.lastNegative - t.error);
   if (
     t.interval &&
@@ -61,13 +66,24 @@ export function lower(t) {
   )
     return Math.max(
       0,
-      t.wall - t.error - Object.values(t.interval).reduce((a, b) => a + b, 0),
+      t.wall -
+        t.error -
+        ['checks', 'sleep', 'stats', 'counts', 'scheduling'].reduce(
+          (a, k) => a + t.interval[k],
+          0,
+        ),
     );
-  if (hash(t.containmentProof) && t.log > 0 && t.log <= t.wall)
+  if (
+    Number.isFinite(t.log) &&
+    hash(t.containmentProof) &&
+    t.log > 0 &&
+    t.log <= t.wall
+  )
     return Math.max(0, t.log - t.error);
   return null;
 }
 export function audit(trace, pins) {
+  const replacement = pins.run === 'E-new';
   const t = trace ?? {},
     checks = {};
   for (const k of [
@@ -80,8 +96,20 @@ export function audit(trace, pins) {
   ])
     checks[k] =
       hash(pins.artifacts?.[k]) && pins.artifacts[k] === t.artifacts?.[k];
+  checks.reviewer = hash(pins.reviewer);
+  try {
+    checks.monthly = monthly(pins.files, pins.deps) === pins.root;
+  } catch {
+    checks.monthly = false;
+  }
   checks.identity =
-    t.run === 'E21' &&
+    (replacement
+      ? t.run === 'E-new' &&
+        closedFailure(pins.prior) &&
+        pins.prior.root === pins.root &&
+        pins.claim?.id === t.claim &&
+        digest(reservation(pins.prior)) === t.claim
+      : t.run === 'E21') &&
     hash(pins.root) &&
     pins.root === t.root &&
     ['engine', 'producer'].every((k) =>
@@ -91,45 +119,85 @@ export function audit(trace, pins) {
     );
   checks.clock =
     t.continuous === true &&
-    t.endMs - t.startMs === 690758 &&
-    t.wall === 690.758 &&
+    Number.isFinite(t.startMs) &&
+    Number.isFinite(t.endMs) &&
+    (t.endMs - t.startMs) / 1000 === t.wall &&
+    (replacement ? t.wall > 0 && t.wall <= 840 : t.wall === 690.758) &&
+    Number.isFinite(t.log) &&
     t.log > 0 &&
     t.terminal === 'success';
   checks.recipe =
-    conforms(t.settings) && t.lost === 0 && t.failed === 0 && t.heap === 62000;
+    conforms(t.settings) &&
+    t.lost === 0 &&
+    t.failed === 0 &&
+    t.heap === 62000 &&
+    t.xms === 62000 &&
+    t.translog === 'request' &&
+    Number.isSafeInteger(t.retries) &&
+    t.retries >= 0 &&
+    t.retries === t.recovered &&
+    t.oom === 0;
   checks.count =
     t.refreshed === true &&
     t.quiet === true &&
-    t.counts?.length >= 2 &&
+    Array.isArray(t.counts) &&
+    ((t.counts.length >= 2 &&
+      t.counts.at(-1)?.time - t.counts[0]?.time >= 30) ||
+      (t.counts.length >= 1 &&
+        t.flushed === true &&
+        hash(t.reopenProof) &&
+        t.reopenProof === pins.reopenProof)) &&
     t.counts.every(
       (c, i) =>
+        Number.isFinite(c?.time) &&
+        c.time >= 0 &&
         c.docs === P.docs &&
         c.shards === 1 &&
         (!i || c.time > t.counts[i - 1].time),
     );
   checks.isolation =
-    t.host === 'PRO2-L' && t.coverage === true && t.engines?.join() === 'ES';
+    t.host === 'PRO2-L' &&
+    t.coverage === true &&
+    Array.isArray(t.engines) &&
+    t.engines.length === 1 &&
+    t.engines.join() === 'ES';
   const pass =
     Object.values(checks).every(Boolean) &&
     hash(pins.handoff) &&
     digest(t) === pins.handoff;
   const f = pins.failure,
     closed =
+      !replacement &&
       !pass &&
+      checks.reviewer &&
+      hash(pins.root) &&
       f?.run === 'E21' &&
       f.reconciled === true &&
       hash(f.proof) &&
       ['corrupt', 'incompatible', 'lost'].includes(f.reason);
   const receipt = {
-    run: 'E21',
-    reviewer: pins.reviewer,
+    run: replacement ? 'E-new' : 'E21',
+    ...(replacement ? { claim: hash(t.claim) ? t.claim : null } : {}),
+    reviewer: checks.reviewer ? pins.reviewer : null,
+    details: Object.fromEntries(
+      Object.entries(checks).map(([k, v]) => [
+        k,
+        {
+          observed: Boolean(v),
+          expected: true,
+          reason: v ? 'verified' : 'missing-or-mismatch',
+        },
+      ]),
+    ),
     checks,
     status: pass ? 'PASS' : closed ? 'FAIL' : 'OPEN',
-    failure: closed ? f : null,
+    failure: closed
+      ? { run: f.run, proof: f.proof, reconciled: true, reason: f.reason }
+      : null,
     wall: pass ? t.wall : null,
     L: pass ? lower(t) : null,
-    root: pins.root,
-    handoff: pins.handoff,
+    root: hash(pins.root) ? pins.root : null,
+    handoff: hash(pins.handoff) ? pins.handoff : null,
   };
   return { ...receipt, id: digest(receipt) };
 }
@@ -138,9 +206,16 @@ export function verifiedReference(ref) {
   const { id, ...body } = ref;
   return (
     id === digest(body) &&
-    ref.run === 'E21' &&
+    hash(ref.reviewer) &&
+    ref.checks?.monthly === true &&
     ref.status === 'PASS' &&
-    ref.wall === 690.758 &&
+    (ref.run === 'E21'
+      ? ref.wall === 690.758
+      : ref.run === 'E-new' &&
+        hash(ref.claim) &&
+        Number.isFinite(ref.wall) &&
+        ref.wall > 0 &&
+        ref.wall <= 840) &&
     hash(ref.root) &&
     hash(ref.handoff) &&
     [
@@ -171,11 +246,42 @@ export function generation(g, ref) {
     g.immutable === true
   );
 }
-export function claim(ref, file) {
-  check(
-    ref.status === 'FAIL' && ref.failure?.reconciled && hash(ref.failure.proof),
+export function closedFailure(ref) {
+  if (!ref) return false;
+  const { id, ...body } = ref,
+    f = body.failure;
+  return (
+    digest(body) === id &&
+    body.run === 'E21' &&
+    body.status === 'FAIL' &&
+    hash(body.root) &&
+    hash(body.reviewer) &&
+    f?.run === 'E21' &&
+    f.reconciled === true &&
+    hash(f.proof) &&
+    ['corrupt', 'lost', 'incompatible'].includes(f.reason)
   );
-  writeFileSync(file, ref.id, { flag: 'wx', mode: 0o600 });
+}
+function reservation(ref) {
+  return {
+    run: 'E-new',
+    audit: ref.id,
+    root: ref.root,
+    snapshot: 'snap/E-new/' + ref.id,
+  };
+}
+export function claim(ref, file, ledger = process.env.REFRAME_LEDGER) {
+  check(closedFailure(ref));
+  const body = reservation(ref),
+    result = { ...body, id: digest(body) };
+  // One canonical slot in the operator's ledger regardless of output filename.
+  writeFileSync(join(ledger, ref.id + '.claim'), JSON.stringify(result), {
+    flag: 'wx',
+    mode: 0o600,
+    flush: true,
+  });
+  writeFileSync(file, JSON.stringify(result), { flag: 'wx', mode: 0o600 });
+  return result;
 }
 if (
   process.argv[1] &&
@@ -187,9 +293,14 @@ if (
   try {
     t = read(file);
   } catch (e) {
-    if (e.code !== 'ENOENT') throw e;
+    t = undefined;
   }
-  const pins = read(pinFile);
+  let pins;
+  try {
+    pins = read(pinFile) ?? {};
+  } catch {
+    pins = {};
+  }
   if (t) {
     const observed = {};
     for (const name of [
@@ -213,5 +324,8 @@ if (
     )
       t = undefined;
   }
-  writeFileSync(out, JSON.stringify(audit(t, pins)), { flag: 'wx' });
+  writeFileSync(out, JSON.stringify(audit(t, pins)), {
+    flag: 'wx',
+    mode: 0o600,
+  });
 }
