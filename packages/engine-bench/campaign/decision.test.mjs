@@ -1,3 +1,4 @@
+import { diagnostics } from './monthly.fixture.mjs';
 import { reference } from './rehearsal.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -43,6 +44,7 @@ function builds(w) {
       quiet: true,
       refreshes: 1,
       durable: true,
+      ...diagnostics(wall),
       log: 500,
       error: 0,
       clockProof: root,
@@ -105,7 +107,11 @@ const counters = (engine) => ({
 });
 // Complete evidence for one release. An excluded form is unsupported on surch
 // in Phase 0 and absent from every measured row, as the runner omits it.
-async function evidence({ exclude, owner = root, walls = [650, 655, 660] } = {}) {
+async function evidence({
+  exclude,
+  owner = root,
+  walls = [650, 655, 660],
+} = {}) {
   const work = plan(7, root);
   const pins = {
     release: root,
@@ -123,14 +129,19 @@ async function evidence({ exclude, owner = root, walls = [650, 655, 660] } = {})
       ...io,
       probe: (x) =>
         x.engine === 'surch' && x.form === exclude
-          ? { http: 429, errors: 1 }
+          ? { ...io.probe(x), http: 429, errors: 1, result: undefined }
           : io.probe(x),
-      restart() {},
+      restart: io.restart,
     },
     pins,
     exclusions,
   );
-  const release = { ...reference('PASS'), pins, receipt: receipt.id, exclusions };
+  const release = {
+    ...reference('PASS'),
+    pins,
+    receipt: receipt.id,
+    exclusions,
+  };
   const data = {
     receipt,
     release,
@@ -162,6 +173,7 @@ async function evidence({ exclude, owner = root, walls = [650, 655, 660] } = {})
           final: settings,
           distinct: target,
           actions: target,
+          ...diagnostics(wall, threads),
           log: wall - 4,
           polls: [{ start: wall - 1, end: wall, status: 'success' }],
           counts: x.run.counts.map((c) => ({ ...c, docs: target })),
@@ -196,7 +208,7 @@ async function evidence({ exclude, owner = root, walls = [650, 655, 660] } = {})
       barrier: 'PASS',
       errors: 0,
       retries: 0,
-      sortCases: 1,
+      sortCases: rows.filter((x) => x.form === 'F7').length,
       walkDelta: 1,
       overlap: 1,
     });
@@ -337,7 +349,7 @@ test('cache evidence is recomputed on each leg', () => {
         for (const value of [undefined, null, 0, 9])
           assert.equal(
             decide((d) => (d[phase][side].cache.after[key] = value)).decision,
-            'OPEN',
+            value === 9 ? 'FAIL' : 'OPEN',
           );
       for (const value of ['PASS', undefined, {}])
         assert.equal(
@@ -349,7 +361,7 @@ test('cache evidence is recomputed on each leg', () => {
     for (const value of [true, undefined])
       assert.equal(
         decide((d) => (d.U.e.cache.after[key] = value)).decision,
-        'OPEN',
+        value ? 'FAIL' : 'OPEN',
       );
 });
 test('telemetry or barrier gaps stay OPEN', () => {
@@ -381,9 +393,9 @@ test('ordered walks are required only on eligible surch cases', () => {
       ['s', 1, 0, 'OPEN'],
       ['s', 1, undefined, 'OPEN'],
       ['s', undefined, 1, 'OPEN'],
-      ['s', 0, 0, 'PASS'],
-      ['s', 0, undefined, 'PASS'],
-      ['e', 1, 0, 'PASS'],
+      ['s', 0, 0, 'OPEN'],
+      ['s', 0, undefined, 'OPEN'],
+      ['e', complete[phase].e.sortCases, 0, 'PASS'],
     ])
       assert.equal(decide(set(side, cases, delta)).decision, want);
   }
@@ -400,7 +412,10 @@ test('P1 and P2 gate each phase separately', () => {
         'PASS',
       );
     }
-    const slow = decide((d) => (d[phase].s.rows.at(-1).complete = 100001));
+    const slow = decide(
+      (d) =>
+        (d[phase].s.rows.findLast((r) => r.route === 'POST').complete = 100001),
+    );
     assert.equal(slow[phase].P1, 'FAIL');
   }
   for (const phase of ['B', 'M']) {
@@ -444,7 +459,10 @@ test('indexing and scaling gate the decision without the strict claim', async ()
   const loss = decide(undefined, await evidence({ walls: [600, 691, 700] }));
   assert.equal(loss.index.P4, 'FAIL');
   assert.equal(loss.decision, 'FAIL');
-  const equal = decide(undefined, await evidence({ walls: [600, 690.758, 700] }));
+  const equal = decide(
+    undefined,
+    await evidence({ walls: [600, 690.758, 700] }),
+  );
   assert.equal(equal.index.P4, 'PASS');
   assert.equal(equal.index.strict, 'OPEN');
   assert.equal(equal.decision, 'PASS');
@@ -528,7 +546,10 @@ test('strict gain ignores a self-reported clock error and P4 stands', () => {
     );
     return [P4, strict];
   };
-  assert.deepEqual(status(() => ({})), ['PASS', 'PASS']);
+  assert.deepEqual(
+    status(() => ({})),
+    ['PASS', 'PASS'],
+  );
   for (const error of [0, 1, 100])
     for (const clockProof of [undefined, digest('claimed')])
       assert.deepEqual(
@@ -547,4 +568,104 @@ test('strict gain ignores a self-reported clock error and P4 stands', () => {
     })),
     ['PASS', 'OPEN'],
   );
+});
+
+import { readFileSync } from 'node:fs';
+test('hard failures attribute both sides, metadata drain does not change search goodput', () => {
+  for (const key of ['telemetry', 'barrier', 'cache']) {
+    const x = decide((d) => {
+      d.U.s[key] = d.U.e[key] = 'FAIL';
+    });
+    assert.equal(x.decision, 'FAIL');
+    assert.equal(x.U.fault, 'shared');
+  }
+  assert.equal(
+    decide((d) => {
+      d.M.s.rows.find((r) => r.route === 'version').complete = 105000;
+    }).decision,
+    'PASS',
+  );
+  assert.equal(
+    decide((d) => {
+      d.U.s.sortCases = 0;
+    }).decision,
+    'OPEN',
+  );
+});
+test('scale cannot reuse full block or a different flavor', () => {
+  for (const patch of [
+    { flavor: 'other' },
+    { comparable: false },
+    { block: complete.builds[0].block },
+  ])
+    assert.equal(
+      decide((d) => Object.assign(d.points[0], patch)).scale,
+      'OPEN',
+    );
+});
+test('results directory recomputes from raw phase rows and publishes both reports', (t) => {
+  const dir = mkdtempSync('./.results-');
+  t.after(() => rmSync(dir, { recursive: true }));
+  const data = structuredClone(complete);
+  for (const phase of ['U', 'M', 'panel'])
+    for (const side of ['e', 's']) {
+      const x = data[phase][side];
+      writeFileSync(
+        join(dir, phase + '-' + side + '.ndjson'),
+        x.rows.map((r) => JSON.stringify(r)).join('\n') + '\n',
+      );
+      delete x.rows;
+    }
+  writeFileSync(join(dir, 'evidence.json'), JSON.stringify(data));
+  for (const script of ['verdict.mjs', 'replay-report.mjs']) {
+    const x = spawnSync(process.execPath, [script, '--results', dir], {
+      env: {
+        BENCH_PROFILE: 'reframe',
+        REFRAME_RELEASE_SHA: digest(data.release),
+      },
+    });
+    assert.equal(x.status, 0, String(x.stderr));
+    assert.match(readFileSync(join(dir, 'decision.md'), 'utf8'), /Strict gain/);
+    assert.equal(
+      JSON.parse(readFileSync(join(dir, 'decision.json'))).decision,
+      'PASS',
+    );
+  }
+});
+test('closed failure requires an independent comparable E-new', () => {
+  const { audit } = reference('FAIL'),
+    all = builds([600, 601, 602]);
+  const ref = {
+    ...builds([690])[0],
+    audit: audit.id,
+    slot: 'E-new',
+    block: 'fresh',
+    host: 'new',
+  };
+  assert.equal(m.indexing(audit, all, ref).P4, 'PASS');
+  for (const change of [
+    { flavor: 'small' },
+    { comparable: false },
+    { block: 'b0' },
+    { host: 'h2' },
+  ])
+    assert.equal(m.indexing(audit, all, { ...ref, ...change }).P4, 'OPEN');
+});
+test('sparse routes stay visible without a speed gate', () => {
+  const { plan, e, s } = complete.U;
+  const result = m.latency(
+    plan,
+    e.rows,
+    s.rows.map((r) => (r.route === 'agg' ? { ...r, service: 500 } : r)),
+  );
+  assert.equal(result.P1, 'PASS');
+  for (const [route, n] of [
+    ['GET', 48],
+    ['id', 21],
+    ['agg', 11],
+  ]) {
+    const row = result.report[route];
+    assert.equal(row.status, 'N/A');
+    assert.equal(row.s.n, n);
+  }
 });
