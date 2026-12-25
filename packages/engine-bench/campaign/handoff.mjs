@@ -2,19 +2,20 @@ import { encode, artifact } from './evidence.mjs';
 import { check, sha, digest, hash } from './reframe.mjs';
 import {
   rmSync,
+  constants,
   existsSync,
+  fstatSync,
+  linkSync,
   openSync,
   closeSync,
   fsyncSync,
   readFileSync,
   writeFileSync,
-  mkdirSync,
   renameSync,
   chmodSync,
   mkdtempSync,
-  lstatSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const common = [
   'pass-manifest',
@@ -62,11 +63,26 @@ export const files = {
     'repeat',
   ],
 };
+const slots = {
+  build: ['S-A', 'S-B', 'S-C', 'E-new'],
+  serve: ['serve'],
+  driver: ['driver'],
+};
 const limit = 8 * 1024 * 1024;
+// Every set ends with the marker of the guest that sealed it: its status and
+// the Unix second of sealing. The pinned root covers both.
+function terminal(rows, partial) {
+  check(rows?.length === 1);
+  const [marker] = rows,
+    status = partial ? 'PARTIAL' : 'DONE';
+  check(marker.status === status && Number.isSafeInteger(marker.end));
+  artifact(status + '.json', marker);
+}
 export function pack(identity, rows, partial = false, max = limit) {
   check(
     Object.hasOwn(files, identity.role) &&
-      Object.keys(identity).sort().join() === 'host,phase,role,run' &&
+      Object.keys(identity).sort().join() === 'host,phase,role,run,slot' &&
+      slots[identity.role].includes(identity.slot) &&
       identity.phase >= 0 &&
       typeof partial === 'boolean' &&
       hash(identity.host) &&
@@ -75,19 +91,18 @@ export function pack(identity, rows, partial = false, max = limit) {
       max > 0 &&
       max <= limit,
   );
-  if (partial) artifact('PARTIAL.json', rows.terminal?.[0]);
+  terminal(rows.terminal, partial);
   let total = 0;
   const parts = [];
-  const names = partial
-    ? [
-        'terminal',
-        ...files[identity.role].filter((k) => Object.hasOwn(rows, k)),
-      ]
-    : files[identity.role];
+  const names = [
+    ...files[identity.role].filter((k) => !partial || Object.hasOwn(rows, k)),
+    'terminal',
+  ];
   check(Object.keys(rows).length === names.length);
   for (const name of names) {
     check(Array.isArray(rows[name]) && rows[name].length);
     let bytes = '',
+      size = 0,
       n = 0;
     const close = () => {
       check(parts.length < 4096);
@@ -97,13 +112,16 @@ export function pack(identity, rows, partial = false, max = limit) {
         bytes,
       });
       bytes = '';
+      size = 0;
     };
     for (const row of rows[name]) {
       const line = encode([row]);
-      total += Buffer.byteLength(line);
-      check(total <= 32 * 1024 ** 2 && line.length <= max);
-      if (bytes.length + line.length > max) close();
+      const width = Buffer.byteLength(line);
+      total += width;
+      check(total <= 32 * 1024 ** 2 && width <= max);
+      if (size + width > max) close();
       bytes += line;
+      size += width;
     }
     close();
   }
@@ -129,7 +147,7 @@ export function verify({ archive, root }, pin) {
         /^[a-z-]+\.\d+\.ndjson$/.test(p.name) &&
         !seen.has(p.name) &&
         sha(p.bytes) === p.sha256 &&
-        p.bytes.length <= limit,
+        Buffer.byteLength(p.bytes) <= limit,
     );
     seen.add(p.name);
     const name = p.name.split('.')[0];
@@ -155,16 +173,52 @@ export function verify({ archive, root }, pin) {
   }
   return { ...rows };
 }
-export function mirror(source, pin, destination, since = 0) {
-  const st = lstatSync(source);
-  check(
-    st.size <= 80 * 1024 ** 2 &&
-      st.mtimeMs >= since &&
-      !existsSync(destination),
-  );
-  check(lstatSync(source).isFile() && lstatSync(source).nlink === 1);
-  const doc = JSON.parse(readFileSync(source));
-  verify(doc, pin);
+// One descriptor for the checks and the bytes, so the file cannot be swapped.
+function read(path) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const st = fstatSync(fd);
+    check(st.isFile() && st.nlink === 1 && st.size <= 80 * 1024 ** 2);
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+function sync(path) {
+  const fd = openSync(path, 'r');
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+const sidecar = (path, bytes) => sha(bytes) + '  ' + basename(path) + '\n';
+// The archive appears whole or not at all and never replaces another. Its
+// sidecar comes last, so an archive without one is an interrupted upload.
+export function publish(path, packed) {
+  const bytes = JSON.stringify(packed);
+  for (const [to, body] of [
+    [path, bytes],
+    [path + '.sha256', sidecar(path, bytes)],
+  ]) {
+    const stage = to + '.stage-' + process.pid;
+    try {
+      writeFileSync(stage, body, { flag: 'wx', mode: 0o600, flush: true });
+      linkSync(stage, to);
+    } finally {
+      rmSync(stage, { force: true });
+    }
+    sync(dirname(to));
+  }
+}
+// `since` is a Unix second compared with the pinned sealing time. File times
+// change with every copy and are no evidence.
+export function mirror(source, pin, destination, since) {
+  check(Number.isSafeInteger(since) && since >= 0 && !existsSync(destination));
+  const bytes = read(source);
+  check(read(source + '.sha256').equals(Buffer.from(sidecar(source, bytes))));
+  const doc = JSON.parse(bytes);
+  check(verify(doc, pin).terminal[0].end >= since, 'stale archive');
   const dir = mkdtempSync(destination + '.stage-');
   try {
     for (const p of doc.archive.parts)
@@ -178,14 +232,6 @@ export function mirror(source, pin, destination, since = 0) {
       mode: 0o400,
       flag: 'wx',
     });
-    const sync = (path) => {
-      const fd = openSync(path, 'r');
-      try {
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-    };
     sync(dir);
     chmodSync(dir, 0o500);
     renameSync(dir, destination);
@@ -204,55 +250,41 @@ if (
 ) {
   try {
     const [mode, ...args] = process.argv.slice(2);
+    const needed = {
+      pack: ['--role', '--slot', '--source', '--out'],
+      collect: ['--role', '--slot', '--source', '--out', '--pin', '--since'],
+    }[mode];
+    check(needed);
     const opts = {};
-    if (args.includes('--source')) {
-      if (!args[0].startsWith('--')) args.shift();
-      while (args.length) {
-        const key = args.shift();
-        check(
-          [
-            '--role',
-            '--source',
-            '--out',
-            '--slot',
-            '--since',
-            '--pin',
-          ].includes(key) &&
-            args.length &&
-            !opts[key],
-        );
+    let partial = false;
+    while (args.length) {
+      const key = args.shift();
+      if (mode === 'pack' && key === '--partial' && !partial) partial = true;
+      else {
+        check(needed.includes(key) && args.length && !opts[key]);
         opts[key] = args.shift();
       }
     }
-    const [path, pin, dest] = opts['--source']
-      ? [
-          opts['--source'],
-          mode === 'pack' ? opts['--out'] : opts['--pin'],
-          opts['--out'],
-        ]
-      : args;
-    const read = (f) => {
-      check(lstatSync(f).size <= 80 * 1024 ** 2);
-      const x = JSON.parse(readFileSync(f));
-      if (opts['--role']) check(x.identity.role === opts['--role']);
-      if (opts['--slot'])
-        check(
-          (x.identity.role === 'build'
-            ? ['S-A', 'S-B', 'S-C', 'E-new']
-            : [x.identity.role]
-          ).includes(opts['--slot']),
-        );
+    check(needed.every((key) => opts[key]));
+    // The operator names the role and slot. Both must be the pinned ones.
+    const load = (path) => {
+      const x = JSON.parse(read(path));
+      check(
+        x.identity.role === opts['--role'] &&
+          x.identity.slot === opts['--slot'],
+      );
       return x;
     };
     if (mode === 'collect')
-      mirror(path, read(pin), dest, Number(opts['--since'] ?? 0));
+      mirror(
+        opts['--source'],
+        load(opts['--pin']),
+        opts['--out'],
+        Number(opts['--since']),
+      );
     else {
-      check(mode === 'pack');
-      const { identity, rows, partial } = read(path);
-      writeFileSync(pin, JSON.stringify(pack(identity, rows, partial)), {
-        flag: 'wx',
-        mode: 0o600,
-      });
+      const { identity, rows } = load(opts['--source']);
+      publish(opts['--out'], pack(identity, rows, partial));
     }
   } catch {
     console.error('Handoff rejected');

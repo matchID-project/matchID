@@ -290,7 +290,7 @@ import { settings } from './serving.mjs';
 import { claim } from './es-audit.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { mirror, pack } from './handoff.mjs';
+import { mirror, pack, publish } from './handoff.mjs';
 import { writeFileSync, readFileSync } from 'node:fs';
 const scratch = () =>
   mkdtempSync(fileURLToPath(new URL('./.rehearsal-', import.meta.url)));
@@ -312,13 +312,18 @@ test('mirror nested checksums offline', () => {
       run: digest(1),
       host: digest(2),
       role: 'build',
+      slot: 'S-A',
       phase: 0,
     };
-    const part = pack(identity, { terminal: [{ status: 'PARTIAL' }] }, true);
+    const part = pack(
+      identity,
+      { terminal: [{ status: 'PARTIAL', end: 5 }] },
+      true,
+    );
     const src = join(dir, 'archive'),
       dst = join(dir, 'mirror');
-    writeFileSync(src, JSON.stringify(part));
-    mirror(src, { identity, root: part.root }, dst);
+    publish(src, part);
+    mirror(src, { identity, root: part.root }, dst, 5);
     assert.equal(
       readFileSync(join(dst, 'SHA256SUMS'), 'utf8'),
       part.archive.sums,
@@ -327,9 +332,11 @@ test('mirror nested checksums offline', () => {
       mirror(
         src,
         { identity: { ...identity, host: digest(3) }, root: part.root },
-        dst,
+        dst + '-other',
+        5,
       ),
     );
+    assert.ok(!existsSync(dst + '-other'));
   } finally {
     const dst = join(dir, 'mirror');
     if (existsSync(dst)) chmodSync(dst, 0o700);
@@ -675,11 +682,17 @@ test('full-size native rehearsal requires a verified reopen within 120 s', async
 test('mirror verifies DONE and rejects interrupted and altered uploads', async () => {
   const { files } = await import('./handoff.mjs');
   const root = scratch(),
-    identity = { run: digest(1), host: digest(2), role: 'build', phase: 0 };
-  const part = pack(
-    identity,
-    Object.fromEntries(files.build.map((k) => [k, [{ status: 'OPEN' }]])),
-  );
+    identity = {
+      run: digest(1),
+      host: digest(2),
+      role: 'build',
+      slot: 'S-A',
+      phase: 0,
+    };
+  const part = pack(identity, {
+    ...Object.fromEntries(files.build.map((k) => [k, [{ status: 'OPEN' }]])),
+    terminal: [{ status: 'DONE', end: 5 }],
+  });
   const src = join(root, 'archive'),
     dst = join(root, 'mirror'),
     pin = { identity, root: part.root };
@@ -689,11 +702,14 @@ test('mirror verifies DONE and rejects interrupted and altered uploads', async (
       JSON.stringify(part).replace('OPEN', 'FAIL'),
     ]) {
       writeFileSync(src, body);
-      assert.throws(() => mirror(src, pin, dst));
+      writeFileSync(src + '.sha256', sha(body) + '  archive\n');
+      assert.throws(() => mirror(src, pin, dst, 5));
       assert.equal(existsSync(dst), false);
     }
-    writeFileSync(src, JSON.stringify(part));
-    mirror(src, pin, dst);
+    rmSync(src);
+    rmSync(src + '.sha256');
+    publish(src, part);
+    mirror(src, pin, dst, 5);
     assert.equal(
       readFileSync(join(dst, 'SHA256SUMS'), 'utf8'),
       part.archive.sums,

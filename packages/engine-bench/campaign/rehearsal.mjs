@@ -317,6 +317,7 @@ export async function simulate(branch, options = {}) {
     const identity = {
       host: digest(phase),
       role: 'driver',
+      slot: 'driver',
       run: root,
       phase: engines.length,
     };
@@ -333,6 +334,7 @@ export async function simulate(branch, options = {}) {
       batches: B.job.wire.map(({ batch, items }) => ({ batch, items })),
       parity: [{ status: 'OPEN' }],
       repeat: [{ status: 'OPEN' }],
+      terminal: [{ status: 'DONE', end: engines.length }],
     });
     verifyPart(part, { identity, root: part.root });
     engines.push({ phase, ...metrics });
