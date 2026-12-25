@@ -98,7 +98,11 @@ export async function boot(io, release) {
   );
   const { assemble, validateRelease } = await import('./release-tree.mjs');
   const roles = assemble(await io.manifest(), release.inventory);
-  validateRelease(io.root, { [startup.slot]: roles[startup.slot] });
+  validateRelease(
+    io.root,
+    { [startup.slot]: roles[startup.slot] },
+    { exact: false },
+  );
   await fresh(io.list, release.run, startup.slot, startup);
   let data;
   if (startup.slot === 'driver') {

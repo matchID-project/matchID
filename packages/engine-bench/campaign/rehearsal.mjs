@@ -201,7 +201,10 @@ export async function simulate(branch, options = {}) {
   verify(receipt, release);
   const slots = {},
     lock = {
-      images: { producer: { config: root, platform: root } },
+      images: {
+        producer: { config: root, platform: root },
+        engine: { config: root, platform: root },
+      },
       seed: root,
       slots: {},
     };
@@ -210,7 +213,7 @@ export async function simulate(branch, options = {}) {
       name === 'driver'
         ? ['driver.seed']
         : name === 'serve'
-          ? ['base']
+          ? ['engine']
           : ['producer'];
     const userData = 'fixture-' + name;
     slots[name] = { roots, userData };
@@ -222,14 +225,12 @@ export async function simulate(branch, options = {}) {
     missing: [],
     slots,
     files: [base, { ...base, path: 'driver.seed' }],
-    images: [
-      {
-        ...base,
-        path: 'producer',
-        ...lock.images.producer,
-        requires: ['base'],
-      },
-    ],
+    images: Object.entries(lock.images).map(([path, pin]) => ({
+      ...base,
+      path,
+      ...pin,
+      requires: ['base'],
+    })),
   };
   options.mutate?.(tree);
   const roles = assemble(tree, lock);

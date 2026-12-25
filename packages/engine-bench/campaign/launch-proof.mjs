@@ -73,6 +73,7 @@ export function release() {
   const bytes = new Map([
     ['driver.seed', seed],
     ['producer', Buffer.from('fixture image archive')],
+    ['engine', Buffer.from('fixture engine archive')],
   ]);
   const files = [];
   // The shell guard needs only the boot module. Legacy tools stay out.
@@ -93,7 +94,12 @@ export function release() {
     sha256: sha(bytes.get(f.path)),
     bytes: bytes.get(f.path).length,
   });
-  const image = { config: sha('config'), platform: sha('platform') };
+  const images = Object.fromEntries(
+    ['producer', 'engine'].map((k) => [
+      k,
+      { config: sha(k + ' config'), platform: sha(k + ' platform') },
+    ]),
+  );
   const slots = Object.fromEntries(
     roles.map((slot) => [
       slot,
@@ -103,7 +109,7 @@ export function release() {
           ...(slot === 'driver'
             ? ['driver.seed']
             : slot === 'serve'
-              ? []
+              ? ['engine']
               : ['producer']),
         ],
         userData: userData(slot),
@@ -118,12 +124,15 @@ export function release() {
       draft: false,
       missing: [],
       files: files.map(sized),
-      images: [{ ...sized({ path: 'producer', requires: [] }), ...image }],
+      images: Object.entries(images).map(([path, pin]) => ({
+        ...sized({ path, requires: [] }),
+        ...pin,
+      })),
       slots,
     },
     pins: {
       seed: sha(seed),
-      images: { producer: image },
+      images,
       slots: Object.fromEntries(
         Object.entries(slots).map(([k, s]) => [
           k,
@@ -330,7 +339,7 @@ export const negatives = {
         (r.tree.files.find((f) => f.path === 'driver.seed').bytes =
           16 * 1024 ** 2 + 1),
     },
-    /invalid evidence/,
+    /^seed size$/,
   ],
   'incomplete delta': [
     'S-A',
@@ -364,7 +373,7 @@ export const negatives = {
       store: (s, { input }) =>
         s.put(input + 'campaign/bootstrap.sh', 'exit 0\n'),
     },
-    /invalid evidence/,
+    /^member digest$/,
   ],
   'altered manifest': [
     'serve',
@@ -374,7 +383,7 @@ export const negatives = {
   'altered user-data': [
     'serve',
     { release: (r) => (r.tree.slots.serve.userData += 'exit 0\n') },
-    /invalid evidence/,
+    /^user-data digest$/,
   ],
   'seed on a builder': [
     'S-B',
@@ -384,7 +393,7 @@ export const negatives = {
           x.slots['S-B'].roots = [...x.slots['S-B'].roots, 'driver.seed'];
       },
     },
-    /invalid evidence/,
+    /^seed role$/,
   ],
   'wrong seed key': [
     'driver',

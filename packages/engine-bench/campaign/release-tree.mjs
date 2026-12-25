@@ -7,6 +7,13 @@ import { preflight } from './phase-gate.mjs';
 export function assemble({ files, images, slots, draft, missing }, pins) {
   check(draft === false && Array.isArray(missing) && !missing.length, 'draft');
   check(!images.length || pins.images, 'image pins');
+  // Every pin names an image of this release. A leftover pin hides a gap.
+  check(
+    Object.keys(pins.images ?? {}).every((k) =>
+      images.some((x) => x.path === k),
+    ),
+    'unused image pin',
+  );
   const entries = new Map();
   for (const f of [...files, ...images]) {
     check(
@@ -55,10 +62,8 @@ export function assemble({ files, images, slots, draft, missing }, pins) {
   for (const role of Object.keys(slots).sort()) {
     check(/^(S-[ABC]|E-new|serve|driver)$/.test(role));
     const { roots, userData } = slots[role];
-    check(
-      sha(userData) === pins.slots[role].userData &&
-        digest(roots) === digest(pins.slots[role].roots),
-    );
+    check(sha(userData) === pins.slots[role].userData, 'user-data digest');
+    check(digest(roots) === digest(pins.slots[role].roots), 'slot roots');
     const seen = new Set();
     function visit(path) {
       if (seen.has(path)) return;
@@ -68,14 +73,21 @@ export function assemble({ files, images, slots, draft, missing }, pins) {
       f.requires.forEach(visit);
     }
     roots.forEach(visit);
-    check(seen.has('driver.seed') === (role === 'driver'));
-    if (role === 'driver')
-      check(
-        entries.get('driver.seed').sha256 === pins.seed &&
-          entries.get('driver.seed').bytes <= 16777216,
-      );
+    check(seen.has('driver.seed') === (role === 'driver'), 'seed role');
+    if (role === 'driver') {
+      check(entries.get('driver.seed').bytes <= 16777216, 'seed size');
+      check(entries.get('driver.seed').sha256 === pins.seed, 'seed digest');
+    }
     if (/^S-|^E-new$/.test(role))
-      check(seen.has('producer') && entries.get('producer').config);
+      check(
+        seen.has('producer') && entries.get('producer').config,
+        'producer image',
+      );
+    if (role === 'serve')
+      check(
+        [...seen].some((k) => k !== 'producer' && entries.get(k).config),
+        'engine image',
+      );
     roles[role] = {
       userData: sha(userData),
       files: [...seen].sort().map((k) => entries.get(k)),
@@ -84,7 +96,8 @@ export function assemble({ files, images, slots, draft, missing }, pins) {
   return roles;
 }
 export function validate(root, role) {
-  check(lstatSync(root).isDirectory());
+  // lstat does not follow a link, so a linked directory is refused here.
+  check(lstatSync(root).isDirectory(), 'linked directory');
   const names = new Set(role.files.map((x) => x.path));
   for (const path of readdirSync(root, { recursive: true })) {
     const s = lstatSync(join(root, path));
@@ -98,12 +111,24 @@ export function validate(root, role) {
     const file = join(realpathSync(root), f.path);
     check(lstatSync(file).isFile() && realpathSync(file) === file);
     const bytes = readFileSync(file);
-    check(bytes.length === f.bytes && sha(bytes) === f.sha256);
+    check(bytes.length === f.bytes && sha(bytes) === f.sha256, 'member digest');
   }
 }
-export function validateRelease(out, roles) {
+// A guest root also holds the operator's files beside its one slot. Everywhere
+// else the release directory is exactly its slots.
+export function validateRelease(out, roles, { exact = true } = {}) {
+  const only = (dir, names) => {
+    check(lstatSync(dir).isDirectory(), 'linked directory');
+    check(
+      digest(readdirSync(dir).sort()) === digest([...names].sort()),
+      'unexpected member',
+    );
+  };
+  if (exact) only(out, Object.keys(roles));
+  else check(lstatSync(out).isDirectory(), 'linked directory');
   for (const [slot, role] of Object.entries(roles)) {
     const dir = join(out, slot);
+    only(dir, ['files', 'manifest.json', 'user-data']);
     validate(join(dir, 'files'), role);
     for (const [name, pin] of [
       ['user-data', role.userData],
@@ -124,7 +149,9 @@ export async function bundle(tree, pins, src, out) {
         x.platform.architecture === 'amd64' &&
         x.config_sha256 === x.config_digest &&
         x.config_digest === 'sha256:' + image.config &&
-        x.manifest_digest === 'sha256:' + image.platform,
+        x.manifest_digest === 'sha256:' + image.platform &&
+        x.diff_ids.length > 0,
+      'image identity',
     );
   }
   mkdirSync(out);
