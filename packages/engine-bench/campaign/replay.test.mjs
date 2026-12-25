@@ -37,6 +37,8 @@ import {
   parseMsearchWindows,
   parseSearchWindow,
   readProcStatSteal,
+  pollReplay,
+  replayDelta,
   runReplay,
   sanitizeEndpoint,
   scaleOffsetMs,
@@ -1719,7 +1721,8 @@ test('L2 replay-run executes fleet workloads (warmup, S1, S2, G5_abba, R1b_full)
 
     const cgDir = join(root, 'cgroup');
     await mkdir(cgDir, { recursive: true });
-    await writeFile(join(cgDir, 'cpu.stat'), 'usage_usec 100000\n');
+    await writeFile(join(cgDir, 'cpu.stat'), 'usage_usec 100000\nthrottled_usec 1\n');
+    await writeFile(join(cgDir, 'cgroup.procs'), String(process.pid));
     await writeFile(join(cgDir, 'memory.current'), '52428800\n');
     await writeFile(join(cgDir, 'memory.peak'), '62914560\n');
     await writeFile(join(cgDir, 'memory.stat'), 'anon 31457280\n');
@@ -2855,4 +2858,24 @@ test('CUTOFF runReplay publishes the cut-off per row, batch and workload, and na
     server.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('legacy container replay requires counters and a serialized memory reader', async () => {
+  await assert.rejects(runReplay({ container: 'synthetic' }), /requires cgroup/);
+  assert.throws(() => replayDelta(3, 2), /reset/);
+  assert.throws(() => replayDelta(3, null), /reset/);
+  assert.equal(replayDelta(2, 7), 5);
+  let release, calls = 0;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const delay = () => new Promise(resolve => setTimeout(resolve, 20));
+  const stop = pollReplay(async () => { calls++; await blocked; }, 1);
+  await delay();
+  const done = stop();
+  release();
+  await done;
+  await delay();
+  assert.equal(calls, 1);
+  const fail = pollReplay(async () => { throw new Error(); }, 1);
+  await delay();
+  await assert.rejects(fail(), /incomplete/);
 });

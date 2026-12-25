@@ -247,8 +247,7 @@ async function readCgroupNumber(dir, file, pattern) {
       const m = pattern.exec(text);
       return m ? Number(m[1]) : null;
     }
-    const n = Number(text.trim());
-    return Number.isFinite(n) ? n : null;
+    return /^\d+$/.test(text.trim()) ? Number(text.trim()) : null;
   } catch {
     return null;
   }
@@ -256,7 +255,7 @@ async function readCgroupNumber(dir, file, pattern) {
 
 // Process RSS is separate from the cgroup charge, which includes file cache.
 // Legacy replay can also run offline without a visible PID namespace.
-async function readGroupRss(dir) {
+async function readGroupRss(dir, retry = true) {
   if (!dir) return null;
   try {
     const pids = (await readFile(join(dir, 'cgroup.procs'), 'utf8')).trim().split(/\s+/);
@@ -269,9 +268,38 @@ async function readGroupRss(dir) {
       rss += Number(value[1]) * 1024;
     }
     return rss;
-  } catch {
+  } catch (error) {
+    if (retry && error.code === 'ENOENT') return readGroupRss(dir, false);
     return null;
   }
+}
+
+// Schedule the next read only after this one completes. Join any in-flight
+// read before using the maxima or starting another workload.
+export function pollReplay(read, interval = 500) {
+  let timer, pending, stopped = false, failed = false;
+  function schedule() {
+    timer = setTimeout(() => {
+      pending = Promise.resolve().then(read).then(() => {
+        if (!stopped) schedule();
+      }, () => { failed = true; });
+    }, interval);
+    timer.unref();
+  }
+  schedule();
+  return async () => {
+    stopped = true;
+    clearTimeout(timer);
+    await pending;
+    if (failed) throw new Error('incomplete replay memory sample');
+  };
+}
+
+export function replayDelta(before, after) {
+  if (before === null && after === null) return null; // offline without a container
+  if (!Number.isSafeInteger(before) || !Number.isSafeInteger(after) || before < 0 || after < before)
+    throw new Error('invalid or reset replay counter');
+  return after - before;
 }
 
 async function readCgroupSnapshot(dir) {
@@ -296,6 +324,9 @@ async function readCgroupSnapshot(dir) {
     readCgroupNumber(dir, 'cpu.stat', /^throttled_usec (\d+)$/m),
     readGroupRss(dir),
   ]);
+  if (![cpuUsec, memCurrent, memPeak, memAnon, oomKill, throttledUsec, rss]
+    .every(n => Number.isSafeInteger(n) && n >= 0) || !memCurrent || !memPeak || !rss)
+    throw new Error('incomplete replay cgroup snapshot');
   return { at, cpuUsec, memCurrent, memPeak, memAnon, oomKill, throttledUsec, rss };
 }
 
@@ -913,6 +944,7 @@ export async function runReplay({
   abbaPass = null,
   procStatPath = '/proc/stat',
 }) {
+  if (container && !cgroupDir) throw new Error('container replay requires cgroup counters');
   const absPack = resolve(packDir);
   const absOut = resolve(outFile);
   if (!Array.isArray(workloads) || workloads.length === 0) {
@@ -992,6 +1024,7 @@ export async function runReplay({
     ws.write(JSON.stringify(rec) + '\n');
   };
 
+  let stopPoll;
   try {
     const workloadSummaries = [];
     for (const workload of workloads) {
@@ -1004,18 +1037,19 @@ export async function runReplay({
       let sampledMemPeak = beforeCg.memCurrent;
       let rssPeakBytes = beforeCg.rss;
       const observe = (cur, rss) => {
+        if (cgroupDir && (!Number.isSafeInteger(cur) || cur <= 0 || !Number.isSafeInteger(rss) || rss <= 0))
+          throw new Error('incomplete replay memory sample');
         if (cur !== null) sampledMemPeak = Math.max(cur, sampledMemPeak ?? 0);
         if (rss !== null) rssPeakBytes = Math.max(rss, rssPeakBytes ?? 0);
       };
-      const pollTimer = cgroupDir
-        ? setInterval(async () => {
+      stopPoll = cgroupDir
+        ? pollReplay(async () => {
             observe(...await Promise.all([
               readCgroupNumber(cgroupDir, 'memory.current', null),
               readGroupRss(cgroupDir),
             ]));
-          }, 500)
+          })
         : null;
-      pollTimer?.unref?.();
 
       const originPerf = performance.now();
       let bulkRes = { requests: 0, items: 0, errors: 0, timeouts: 0, cutoffPages: 0, cutoffUnclassifiable: 0 };
@@ -1089,21 +1123,23 @@ export async function runReplay({
 
       // Snapshot cgroup/CPU/memory/restart/steal counters BEFORE scroll cleanup
       // so DELETE /_search/scroll work is excluded from workload CPU and wall time.
-      if (pollTimer) clearInterval(pollTimer);
-      const afterCg = await readCgroupSnapshot(cgroupDir);
-      observe(afterCg.memCurrent, afterCg.rss);
-      const afterRestarts = readContainerRestarts(container);
-      const afterDmesgOom = readDmesgOomCount();
-      const afterSteal = readProcStatSteal(procStatPath);
-
-      await cleanupScrollContexts(url, scrollMapper, timeoutMs);
-
-      const delta = (a, b) => a !== null && b !== null && b >= a ? b - a : null;
-      const cpuUsecDelta = delta(beforeCg.cpuUsec, afterCg.cpuUsec);
-      const throttledUsecDelta = delta(beforeCg.throttledUsec, afterCg.throttledUsec);
-      const oomKillDelta = beforeCg.oomKill !== null && afterCg.oomKill !== null
-        ? Math.max(0, afterCg.oomKill - beforeCg.oomKill)
-        : null;
+      let afterCg, afterRestarts, afterDmesgOom, afterSteal;
+      try {
+        const stop = stopPoll;
+        stopPoll = null;
+        await stop?.();
+        afterCg = await readCgroupSnapshot(cgroupDir);
+        observe(afterCg.memCurrent, afterCg.rss);
+        afterRestarts = readContainerRestarts(container);
+        afterDmesgOom = readDmesgOomCount();
+        afterSteal = readProcStatSteal(procStatPath);
+      } finally {
+        await cleanupScrollContexts(url, scrollMapper, timeoutMs);
+      }
+      const cpuUsecDelta = replayDelta(beforeCg.cpuUsec, afterCg.cpuUsec);
+      const throttledUsecDelta = replayDelta(beforeCg.throttledUsec, afterCg.throttledUsec);
+      const oomKillDelta = replayDelta(beforeCg.oomKill, afterCg.oomKill);
+      replayDelta(beforeCg.memPeak, afterCg.memPeak);
       const dmesgOomDelta = beforeDmesgOom !== null && afterDmesgOom !== null
         ? Math.max(0, afterDmesgOom - beforeDmesgOom)
         : null;
@@ -1120,6 +1156,7 @@ export async function runReplay({
         cpuUsecDelta,
         throttledUsecDelta,
         counterMs: cgroupDir ? afterCg.at - beforeCg.at : null,
+        measured: Boolean(cgroupDir),
         stealPct,
         cgroupPhasePeakBytes: sampledMemPeak,
         cgroupLifetimePeakBytes: afterCg.memPeak,
@@ -1152,7 +1189,8 @@ export async function runReplay({
     }
     return { ok: true, engine, workloads: workloadSummaries };
   } finally {
-    await new Promise((res) => ws.end(res));
+    try { await stopPoll?.(); }
+    finally { await new Promise((res) => ws.end(res)); }
   }
 }
 

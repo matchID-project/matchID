@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { check } from './reframe.mjs';
 import { capture, memoryPoint, resolveRole } from './linux-counters.mjs';
@@ -31,10 +32,15 @@ export async function supervise(child, expected, take, memory) {
   const events = createInterface({ input: child.stdout });
   const exit = once(child, 'close').catch(() => [null]);
   const windows = {};
-  let receipt, active, timer, fast, failed;
-  const abort = () => {
-    failed = true;
-    child.kill();
+  let receipt, active, timer, fast, failed, pending, killTimer;
+  const abort = (error) => {
+    if (failed) return;
+    failed = error ?? Error('meter missing');
+    clearInterval(timer);
+    clearInterval(fast);
+    if (child.stdin.writable) child.stdin.end('abort\n');
+    killTimer = setTimeout(() => child.kill('SIGKILL'), 1000);
+    killTimer.unref();
   };
   child.stdin.on('error', abort);
   try {
@@ -44,31 +50,35 @@ export async function supervise(child, expected, take, memory) {
         const name = line.slice(7);
         check(!active && expected[Object.keys(windows).length] === name);
         active = name;
-        const samples = [take(true)];
+        const samples = [await take(true)];
         const engineMemory = [];
         windows[name] = { samples, engineMemory };
         fast = setInterval(() => {
           try {
             engineMemory.push(memory());
-          } catch {
-            clearInterval(fast);
-            abort();
+          } catch (error) {
+            abort(error);
           }
         }, memoryIntervalMs);
         timer = setInterval(() => {
-          try {
-            samples.push(take(false));
-          } catch {
-            clearInterval(timer);
-            abort();
-          }
+          if (pending) return;
+          pending = Promise.resolve()
+            .then(() => take(false))
+            .then((sample) => samples.push(sample))
+            .catch(abort)
+            .finally(() => {
+              pending = undefined;
+            });
         }, intervalMs);
       } else if (line.startsWith('@end ')) {
         clearInterval(timer);
         clearInterval(fast);
         const [, name, micros] = /^@end (\w+) ([1-9]\d*)$/.exec(line) ?? [];
         check(active && active === name && Number.isSafeInteger(+micros));
-        windows[name].samples.push(take(false));
+        // Timestamp the end immediately even if a preceding RSS read is pending.
+        const [, last] = await Promise.all([pending, take(false)]);
+        if (failed) throw failed;
+        windows[name].samples.push(last);
         windows[name].wallUs = +micros;
         active = null;
       } else {
@@ -80,6 +90,7 @@ export async function supervise(child, expected, take, memory) {
       child.stdin.write('ok\n');
     }
     const [code] = await exit;
+    if (failed) throw failed;
     check(
       code === 0 && !failed && !active && receipt,
       'incomplete measured command',
@@ -88,8 +99,9 @@ export async function supervise(child, expected, take, memory) {
   } finally {
     clearInterval(timer);
     clearInterval(fast);
-    if (child.exitCode === null) child.kill();
-    await exit.catch(() => {});
+    if (child.exitCode === null && !child.signalCode) abort();
+    await Promise.all([exit, pending]);
+    clearTimeout(killTimer);
   }
 }
 
@@ -138,8 +150,17 @@ export function phaseResult(engine, phase, window, groupNames, units) {
   const { wallUs, samples, engineMemory } = window;
   check(Number.isSafeInteger(wallUs) && wallUs > 0);
   const groups = {};
+  const rssReads = { proc: 0, dockerTop: 0 };
   for (const role of groupNames) {
     const usage = consumption(samples, role);
+    for (const sample of samples) {
+      const c = sample[role];
+      check(
+        ['proc', 'docker-top'].includes(c.rssSource) && c.rss > 0,
+        'process RSS unavailable',
+      );
+      rssReads[c.rssSource === 'proc' ? 'proc' : 'dockerTop']++;
+    }
     const a = samples[0][role],
       z = samples.at(-1)[role];
     for (const key of ['periods', 'throttledPeriods']) {
@@ -183,6 +204,7 @@ export function phaseResult(engine, phase, window, groupNames, units) {
     wallSeconds,
     sampleCount: samples.length,
     groups,
+    rssReads,
     boundaryMs,
     extraMemorySamples: engineMemory.length,
     samplerCpuSeconds: readings.reduce((n, s) => n + s.samplerCpuUs, 0) / 1e6,
@@ -195,10 +217,10 @@ function overhead(results) {
   const lines = [
     '### Sampling overhead',
     '',
-    'Reads include all roles. Sampler CPU excludes daemon and child processes. The clock column measures log polling inside dataprep. Boundary time is the counter span minus client wall time.',
+    'Reads cover all roles. Sampler CPU covers host Node reads only. Docker CLI and shared daemon CPU are unmeasured when top calls are nonzero. Clock CPU measures log polling in dataprep. Boundary time is the counter span minus client wall time.',
     '',
-    '| Engine | Phase | Full samples | Extra memory samples | Reads ms | Sampler CPU ms | Boundary ms | Clock CPU ms | Completion gap ms |',
-    '|---|---|---:|---:|---:|---:|---:|---:|---:|',
+    '| Engine | Phase | Full samples | Extra memory samples | Proc RSS reads | Docker top calls | Reads ms | Sampler CPU ms | Boundary ms | Clock CPU ms | Clock reads ms | Completion gap ms |',
+    '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
   ];
   for (const r of results) {
     const ms = (x) => (x == null ? '—' : x.toFixed(3));
@@ -209,11 +231,40 @@ function overhead(results) {
           r.phase,
           r.sampleCount,
           r.extraMemorySamples,
+          r.rssReads.proc,
+          r.rssReads.dockerTop,
           ms(r.sampleReadMs),
           ms(r.samplerCpuSeconds * 1000),
           ms(r.boundaryMs),
           ms(r.pollCpuMs),
+          ms(r.pollReadMs),
           ms(r.completionGapMs),
+        ].join(' | ') +
+        ' |',
+    );
+  }
+  lines.push(
+    '',
+    '### Sampled memory and secondary rates',
+    '',
+    'RSS, anonymous and file memory use full samples at both boundaries and every 2 s. Short spikes can be missed. File charges may persist across this warm sequence. Only the engine memory.current total gets extra 100 ms reads.',
+    '',
+    '| Engine | Phase | Max anon MiB | Max file MiB | Job rows/s | Upper docs/s |',
+    '|---|---|---:|---:|---:|---:|',
+  );
+  for (const r of results) {
+    const u = r.groups.engine;
+    lines.push(
+      '| ' +
+        [
+          r.engine,
+          r.phase,
+          ...[
+            u.maxAnon / 1048576,
+            u.maxFile / 1048576,
+            r.jobRowsPerSecond,
+            r.upperDocsPerSecond,
+          ].map((x) => (x == null ? '—' : x.toFixed(3))),
         ].join(' | ') +
         ' |',
     );
@@ -224,10 +275,23 @@ function overhead(results) {
 export function report(dir, speed, verify = false) {
   check(['--u100', '--fast', '--terms'].includes(speed));
   const results = [];
-  const { first, profile } = load(dir, 'run');
+  const { first, profile, surch, surchRevision } = load(dir, 'run');
+  const identity = load(dir, 'surch-identity');
+  check(
+    /^sha256:[a-f0-9]{64}$/.test(identity.digest) &&
+      /^sha256:[a-f0-9]{64}$/.test(identity.imageId) &&
+      /^[0-9a-f]{64}$/.test(identity.containerId) &&
+      identity.platform === 'linux/amd64' &&
+      surch === 'ghcr.io/rhanka/surch@' + identity.digest &&
+      identity.reference === surch &&
+      /^[a-f0-9]{40}$/.test(surchRevision) &&
+      identity.ociRevision === surchRevision,
+    'surch image mismatch',
+  );
   check(
     ['es', 'surch'].includes(first) && ['monthly', 'sample'].includes(profile),
   );
+  let driver;
   for (const side of [first, first === 'es' ? 'surch' : 'es']) {
     const read = (part) => load(dir, side + '-' + part);
     const clock = read('clock'),
@@ -256,11 +320,13 @@ export function report(dir, speed, verify = false) {
         clock.maxGapUs >= clock.wallUs - clock.lastNegativeUs &&
         clock.pollMs === 50,
     );
-    let previous;
+    const previous = { driver };
     for (const mode of ['ingest', 'indexed', 'serve']) {
       const raw = read(mode + '-samples');
-      check(Object.keys(raw).join() === phases(mode, speed).join());
-      for (const [phase, window] of Object.entries(raw)) {
+      const expected = phases(mode, speed);
+      check(Object.keys(raw).length === expected.length);
+      for (const phase of expected) {
+        const window = raw[phase];
         const units = {};
         if (mode !== 'serve') {
           units.docs = index.docs;
@@ -291,14 +357,20 @@ export function report(dir, speed, verify = false) {
           if (phase === 'M') check(leg.overlap > 0);
         }
         const result = phaseResult(side, phase, window, roles(mode), units);
-        const start = window.samples[0].engine;
-        if (previous) {
-          check(start.at > previous.at);
-          continuity(previous, start);
+        for (const role of roles(mode)) {
+          const start = window.samples[0][role];
+          if (role === 'engine' && side === 'surch')
+            check(start.id === identity.containerId, 'surch image mismatch');
+          if (previous[role]) {
+            check(start.at > previous[role].at, 'overlapping windows');
+            continuity(previous[role], start);
+          }
+          previous[role] = window.samples.at(-1)[role];
         }
-        previous = window.samples.at(-1).engine;
+        driver = previous.driver;
         if (phase === 'indexing') {
           result.pollCpuMs = clock.pollCpuUs / 1000;
+          result.pollReadMs = clock.pollReadUs / 1000;
           result.completionGapMs = (clock.wallUs - clock.lastNegativeUs) / 1000;
           result.upperDocsPerSecond =
             clock.lastNegativeUs > 0
@@ -319,11 +391,17 @@ export function report(dir, speed, verify = false) {
     }
   }
   const table =
+    'surch ' +
+    surch +
+    ' revision ' +
+    surchRevision +
+    '\n\n' +
     resourceTable(results.map((r) => ({ ...r, usage: r.groups.engine }))) +
     '\n' +
     overhead(results);
   const summary = {
-    schema: 1,
+    schema: 2,
+    surchIdentity: identity,
     profile,
     speed,
     intervalMs,
@@ -332,7 +410,7 @@ export function report(dir, speed, verify = false) {
   };
   if (verify) {
     check(
-      JSON.stringify(load(dir, 'resources')) === JSON.stringify(summary),
+      isDeepStrictEqual(load(dir, 'resources'), summary),
       'resource summary mismatch',
     );
     check(
@@ -360,6 +438,9 @@ if (
     const safe = [
       'container state',
       'container changed',
+      'surch image mismatch',
+      'overlapping windows',
+      'meter missing',
       'cgroup lookup',
       'counter unavailable',
       'process RSS unavailable',

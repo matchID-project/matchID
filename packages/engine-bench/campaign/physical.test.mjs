@@ -44,6 +44,7 @@ for (const [name, target, groups] of [
         { cpuUs: -1 },
         { rss: undefined },
         { psi: null },
+        { io: null },
       ])
         assert.throws(
           () =>
@@ -200,6 +201,11 @@ test('a restricted build is refused', () => {
   x.quotas.engine = '2';
   for (const s of x.samples) s.engine.quota = '2';
   assert.throws(() => m.physical(x));
+});
+test('adjacent windows must have distinct boundary timestamps', () => {
+  const x = structuredClone(serving);
+  x.windows.B[0].t = x.samples.at(-1).t;
+  assert.throws(() => m.seal(x), /overlapping windows/);
 });
 test('a sealed pass manifest binds identity, observations and summary', () => {
   for (const x of [p, serving, manifest({ engine: 'ES' })]) {

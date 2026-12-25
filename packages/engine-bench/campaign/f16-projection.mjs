@@ -1,17 +1,34 @@
 // Private sample driver only. The first engine's hashed maps stay on the
 // driver's tmpfs. Only the final comparison of counts may leave the driver.
 import { check, digest } from './reframe.mjs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import { pathToFileURL } from 'node:url';
 
 const field = 'COMMUNE_NAISSANCE';
 const restored = '/deces-rehearsal';
 const size = 10000;
+// The five other array-producing branches of the monthly recipe.
+export const controls = {
+  deathCity: 'COMMUNE_DECES.raw',
+  birthPostal: 'CODE_POSTAL_NAISSANCE',
+  deathPostal: 'CODE_POSTAL_DECES',
+  birthHistory: 'CODE_INSEE_NAISSANCE_HISTORIQUE',
+  deathHistory: 'CODE_INSEE_DECES_HISTORIQUE',
+};
 
 // Use the existing sample scroll. Bind identity to the unmodified field,
 // including order, repetitions, explicit null and absence. The model needs
 // the source of just one engine, conditional on this cross-check.
-export async function scan(request, expected, keepValues = false) {
+export async function scan(
+  request,
+  expected,
+  keepValues = false,
+  additional = [],
+) {
   const source = new Map();
   const records = [];
+  const extra = [];
   let cursor;
   try {
     for (let page = 0; page <= Math.ceil(expected / 1000); page++) {
@@ -21,7 +38,7 @@ export async function scan(request, expected, keepValues = false) {
             size: 1000,
             sort: ['UID'],
             query: { match_all: {} },
-            _source: ['UID', field],
+            _source: ['UID', field, ...additional],
           });
       check(!res._shards?.failed && !res.timed_out);
       if (res._scroll_id) cursor = res._scroll_id;
@@ -31,6 +48,8 @@ export async function scan(request, expected, keepValues = false) {
         const uid = digest(x.UID);
         check(!source.has(uid));
         source.set(uid, digest([Object.hasOwn(x, field), x[field]]));
+        if (additional.length)
+          extra.push([uid, ...additional.map((name) => x[name])]);
         if (keepValues) {
           const values = [x[field]].flat(Infinity).filter((v) => v != null);
           check(values.every((v) => typeof v === 'string'));
@@ -45,7 +64,22 @@ export async function scan(request, expected, keepValues = false) {
       await request('/_search/scroll', { scroll_id: [cursor] }, 'DELETE');
   }
   check(source.size === expected);
-  return { source, records };
+  // Compare sources independently of engine page order. Only a single
+  // digest per extra field survives the scan, never the values themselves.
+  extra.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const fields = additional.map((_, i) => {
+    const rows = extra.map((row) => row[i + 1]);
+    const multiple = rows.filter(
+      (v) =>
+        Array.isArray(v) &&
+        new Set(v.flat(Infinity).filter((x) => x != null)).size > 1,
+    ).length;
+    return {
+      multiple,
+      hash: digest(rows.map((v) => (v === undefined ? [] : [v]))),
+    };
+  });
+  return { source, records, fields };
 }
 
 // Ask the actual restored keyword normalizer once per distinct scalar. No
@@ -152,19 +186,33 @@ export function buckets(response, expected) {
 
 export async function observe(request, side, expected) {
   check(['es', 'surch'].includes(side) && expected === 27005);
-  const { source, records } = await scan(request, expected, side === 'es');
+  const names = Object.values(controls).map((f) => f.split('.')[0]);
+  const { source, records, fields } = await scan(
+    request,
+    expected,
+    side === 'es',
+    names,
+  );
   const models =
     side === 'es'
       ? histograms(records, await normalize(request, records))
       : undefined;
-  const actual = buckets(
-    await request('/deces/_search?request_cache=false', {
-      size: 0,
-      aggs: { termsTest: { terms: { field: field + '.raw', size } } },
-    }),
-    expected,
-  );
-  return { side, source: [...source], actual, models };
+  const terms = async (name) =>
+    buckets(
+      await request('/deces/_search?request_cache=false', {
+        size: 0,
+        aggs: { termsTest: { terms: { field: name, size } } },
+      }),
+      expected,
+    );
+  const actual = await terms(field + '.raw');
+  const other = {};
+  for (const [i, [key, name]] of Object.entries(controls).entries()) {
+    // A missing or truncated auxiliary panel must not discard the main result.
+    const rows = await terms(name).catch(() => null);
+    other[key] = { ...fields[i], rows };
+  }
+  return { side, source: [...source], actual, models, other };
 }
 
 // All directions are left -> right, independent of which engine ran first.
@@ -221,6 +269,25 @@ export function compare(a, b) {
   };
   const valid =
     !sourceUidMissing && !sourceCityChanged && !comparisons.allVsEs.mismatches;
+  const other = {};
+  for (const key of Object.keys(controls)) {
+    const left = es.other[key],
+      right = surch.other[key];
+    if (!left.rows || !right.rows) {
+      other[key] = { multiple: left.multiple, incomplete: 1, matchesEs: 0 };
+      continue;
+    }
+    const delta = difference(new Map(left.rows), new Map(right.rows));
+    const sameSource = Number(!sourceUidMissing && left.hash === right.hash);
+    other[key] = {
+      multiple: left.multiple,
+      sameSource,
+      es: left.rows.length,
+      surch: right.rows.length,
+      ...delta,
+      matchesEs: Number(sameSource && !delta.mismatches),
+    };
+  }
   const supportsLast =
     valid &&
     multiple > 0 &&
@@ -250,7 +317,104 @@ export function compare(a, b) {
       surch: s.size,
     },
     ...comparisons,
+    other,
+    matchesEs: Number(valid && !comparisons.esVsSurch.mismatches),
     supportsLast: Number(supportsLast),
     refutesLast: Number(refutesLast),
   };
+}
+
+// A passing harness and an aggregation match are separate results.
+export function parity(f16, first, second) {
+  const status = (ok) => (ok ? 'MATCH' : 'DIFFER');
+  const api = {};
+  for (const field of [
+    'birthCity',
+    'birthDepartment',
+    'sex',
+    'deathAge',
+    'firstName',
+    'lastName',
+  ]) {
+    const a = first.terms[field],
+      b = second.terms[field];
+    check(a.buckets > 0 && b.buckets > 0 && typeof b.sameOrder === 'boolean');
+    api[field] = status(
+      a.ordered &&
+        b.ordered &&
+        b.sameOrder &&
+        b.missing === 0 &&
+        b.extra === 0 &&
+        b.changed === 0 &&
+        a.buckets === b.buckets,
+    );
+  }
+  const timed = {};
+  for (const phase of ['U', 'M']) {
+    const differences = second[phase].unitary.differences;
+    timed[phase] = Object.entries(differences)
+      .filter(([name]) => name.startsWith('F16-'))
+      .reduce((n, [, count]) => n + count, 0);
+  }
+  const comparable =
+    f16.records === 27005 &&
+    f16.sourceUidMissing === 0 &&
+    f16.sourceCityChanged === 0 &&
+    f16.allVsEs.mismatches === 0;
+  const wide = comparable
+    ? status(f16.esVsSurch.mismatches === 0)
+    : 'INCONCLUSIVE';
+  const F16 = !comparable
+    ? 'INCONCLUSIVE'
+    : status(
+        wide === 'MATCH' &&
+          Object.values(api).every((v) => v === 'MATCH') &&
+          !timed.U &&
+          !timed.M,
+      );
+  const multivalued = {};
+  for (const name of Object.keys(controls)) {
+    const c = f16.other[name];
+    if (!c.sameSource) multivalued[name] = 'INCONCLUSIVE';
+    else if (!c.multiple && c.mismatches === 0) multivalued[name] = 'NO_MULTI';
+    else multivalued[name] = status(c.mismatches === 0);
+  }
+  return {
+    F16,
+    birthCityWide: wide,
+    api,
+    timedDifferences: timed,
+    multivalued,
+  };
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  const [dir, mode] = process.argv.slice(2);
+  const read = (name) =>
+    JSON.parse(readFileSync(dir + '/' + name + '.json', 'utf8'));
+  try {
+    const { first } = read('run');
+    check(['es', 'surch'].includes(first));
+    const result = parity(
+      read('f16'),
+      read(first + '-search'),
+      read((first === 'es' ? 'surch' : 'es') + '-search'),
+    );
+    if (mode === 'verify') {
+      check(isDeepStrictEqual(result, read('parity')));
+      console.log(JSON.stringify(result));
+    } else {
+      check(mode === 'report');
+      writeFileSync(dir + '/parity.json', JSON.stringify(result) + '\n', {
+        mode: 0o600,
+        flag: 'wx',
+      });
+    }
+  } catch {
+    console.error('F16 parity evidence invalid');
+    process.exitCode = 1;
+  }
 }

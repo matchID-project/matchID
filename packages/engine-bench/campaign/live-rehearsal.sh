@@ -3,9 +3,12 @@
 set -Eeuo pipefail
 umask 077
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-[[ $# -le 1 && ${1:---u100} =~ ^--(u100|fast|terms)$ ]] || exit 2
+. "$B/pair-config.sh"
+pair_select_image
+[[ $# -le 1 && ${1:---u100} =~ ^--(u100|fast|terms)$ ]] || pair_error 'unknown paired mode'
 unset BENCH_PROFILE
-[[ ${VM_SLOT:-} =~ ^paired-(sample|monthly)$ && $OUT == "$ROOT/run/paired" ]]
+[[ ${VM_SLOT:-} =~ ^paired-(sample|monthly)$ && ${OUT:-} == "${ROOT:-}/run/paired" ]] ||
+  pair_error 'use the paired bootstrap entry point'
 slot_locked "$lock" || { log "missing bootstrap lock"; exit 1; }
 profile=${VM_SLOT#paired-}
 storage=volume
@@ -13,14 +16,16 @@ PAIR_FIRST=${PAIR_FIRST:-es}
 case "$PAIR_FIRST" in
   es) order=(es surch) ;;
   surch) order=(surch es) ;;
-  *) exit 2 ;;
+  *) pair_error 'PAIR_FIRST must be es or surch' ;;
 esac
 export PAIR_FIRST
-for cmd in docker node jq sha256sum zstd openssl tar timeout flock cmp hostname; do command -v "$cmd" >/dev/null; done
+for cmd in docker node jq sha256sum zstd openssl tar timeout flock cmp hostname; do
+  command -v "$cmd" >/dev/null || pair_error "required command missing: $cmd"
+done
 node -e 'process.exit(+ (parseInt(process.versions.node, 10) < 18))' ||
   { log "need Node 18+ for the host sampler"; exit 1; }
 [[ -r /sys/fs/cgroup/cgroup.controllers ]] || { log "need cgroup v2"; exit 1; }
-read -r ncpu mem < <(docker info --format '{{.NCPU}} {{.MemTotal}}')
+read -r ncpu mem < <(docker info --format '{{.NCPU}} {{.MemTotal}}') || pair_error 'Docker capacity unavailable'
 # The sample peaks at 9 GiB in containers. Allow for reserved pages on
 # 16 decimal GB machines and insist on 2 GiB of available headroom.
 (( ncpu >= 4 && mem >= 12 * 1024**3 )) || { log "need 4 CPUs and 12 GiB visible"; exit 1; }
@@ -28,12 +33,12 @@ awk '/^MemAvailable:/ {ok=$2>=11*1024*1024} END {exit !ok}' /proc/meminfo ||
   { log "need 11 GiB available"; exit 1; }
 node_img=node@sha256:8094c002d08262dba12645a3b4a15cd6cd627d30bc782f53229a2ec13ee22a00
 es=docker.elastic.co/elasticsearch/elasticsearch@sha256:159534b0af912835c708face6c4620029adbbd0d27c8cccd34968d2dba8d74b8
-surch=ghcr.io/rhanka/surch@sha256:04f6882d8d5a6727207a9c8d054e5eaae2daec4c178e879d7a8f91111c1f1dad
 tag=bench-$(cat /proc/sys/kernel/random/uuid)
 label="matchid.rehearsal=$tag"
 net=
 guard() {
-  slot_locked "$lock" && "$storage_probe" "${1:-run}"
+  slot_locked "$lock" || pair_error 'lost bootstrap lock'
+  "$storage_probe" "${1:-run}" || pair_error "storage or load guard refused ${1:-run}"
 }
 remove_volumes() {
   local volumes vol
@@ -65,35 +70,38 @@ for ref in "$node_img" "$es" "$surch"; do
   fi
   timeout 300 docker pull --platform linux/amd64 --quiet "$ref" >/dev/null
 done
+pair_check_image
 dp=matchid_matchid-backend_0.4.0-300ef7.tar
 api=matchid_deces-backend_engine-bench-ref10k.tar
 cache=redis_7.2-alpine.tar
 archive() {
   guard
-  echo "$2  $BUNDLE_SRC/inputs/images/$1" | sha256sum -c --status
+  echo "$2  $BUNDLE_SRC/inputs/images/$1" | sha256sum -c --status || pair_error "archive checksum failed for $1"
 }
 archive "$dp" c93540572c9339c59cf2cf1a237836627e128cd8a6c18b6c2d501671fb0ef294
 archive "$api" 5868f9f271966f4270fa476e6f3ebba2e143b5b34f93f0fe024f62bd160ac051
 archive "$cache" c5a6c7a3c593cbdd0f6a9614cbf5b21d8728d5a8bfcbef85878ebce3d243468a
-(cd "$BENCH_REFS_DIR" && sha256sum --strict -c --status "$B/rehearsal-refs.sha256")
+(cd "$BENCH_REFS_DIR" && sha256sum --strict -c --status "$B/rehearsal-refs.sha256") ||
+  pair_error 'frozen reference data checksum failed'
 filter='deces-1970\.txt\.gz'
 workers=2 engine_cpu=1.5 engine_mem=4g heap=1g dp_cpu=1.5 dp_mem=4g deadline=180
 if [[ $profile == monthly ]]; then
   # Only reachable via --rehearse-monthly on the spending owner's VM.
-  [[ $(awk '/MemTotal/ {print $2}' /proc/meminfo) -ge 126000000 && $(nproc) -ge 14 ]]
+  [[ $(awk '/MemTotal/ {print $2}' /proc/meminfo) -ge 126000000 && $(nproc) -ge 14 ]] ||
+    pair_error 'monthly requires 14 CPUs and 126000000 KiB of RAM'
   workers=14 engine_cpu=14 engine_mem=74g heap=62000m dp_cpu=14 dp_mem=42g deadline=2700
   filter='deces-((19[7-9][0-9]|20(0[0-9]|1[0-9]|2[0-4]))|202[56]-m(0[1-9]|1[0-2]))\.txt\.gz'
   manifest=$B/monthly-input.sha256
-  [[ $(wc -l < "$manifest") == 224 && $(find "$SAMPLE" -mindepth 1 -maxdepth 1 | wc -l) == 224 ]]
-  [[ -z $(find "$SAMPLE" -mindepth 1 ! -type f -print -quit) ]]
-  [[ $(find "$SAMPLE" -type f -printf '%s\n' | awk '{n+=$1} END{printf "%.0f",n}') == 1222304503 ]]
-  (cd "$SAMPLE" && sha256sum --strict -c --status "$manifest")
+  [[ $(wc -l < "$manifest") == 224 && $(find "$SAMPLE" -mindepth 1 -maxdepth 1 | wc -l) == 224 ]] ||
+    pair_error 'monthly manifest and input must each contain 224 entries'
+  [[ $(find "$SAMPLE" -type f -printf '%s\n' | awk '{n+=$1} END{printf "%.0f",n}') == 1222304503 ]] ||
+    pair_error 'monthly input byte count differs from the frozen set'
 else
   manifest=$B/rehearsal-input.sha256
-  [[ $(find "$SAMPLE" -mindepth 1 | wc -l) == 2 ]]
-  (cd "$SAMPLE" && sha256sum --strict -c --status "$manifest")
+  [[ $(find "$SAMPLE" -mindepth 1 | wc -l) == 2 ]] || pair_error 'sample requires exactly two input files'
 fi
-[[ -z $(find "$SAMPLE" -mindepth 1 ! -type f -print -quit) ]]
+[[ -z $(find "$SAMPLE" -mindepth 1 ! -type f -print -quit) ]] || pair_error 'non-regular input file'
+(cd "$SAMPLE" && sha256sum --strict -c --status "$manifest") || pair_error 'input manifest checksum failed'
 guard
 slot_claim || { log "already claimed"; exit 1; }
 mkdir -m 700 "$OUT"
@@ -103,8 +111,8 @@ printf 'Disposable Docker rehearsal\n' > "$OUT/evidence/runner.log"
 INPUT_ROOT=$(sha256sum "$manifest" | cut -d' ' -f1)
 export INPUT_ROOT
 jq -n --arg first "$PAIR_FIRST" --arg profile "$profile" --arg storage "$storage" --arg root "$INPUT_ROOT" \
-  --arg es "$es" --arg surch "$surch" --arg node "$node_img" \
-  '{first:$first,profile:$profile,storage:$storage,inputs:$root,es:$es,surch:$surch,node:$node}' > "$OUT/evidence/run.json"
+  --arg es "$es" --arg surch "$surch" --arg revision "$PAIR_SURCH_REVISION" --arg node "$node_img" \
+  '{first:$first,profile:$profile,storage:$storage,inputs:$root,es:$es,surch:$surch,surchRevision:$revision,node:$node}' > "$OUT/evidence/run.json"
 net=$(docker network create --internal --label "$label" "$tag")
 start() {
   local role=$1 cpu=$2 mem=$3 caps
@@ -113,7 +121,8 @@ start() {
   docker run -d --pull=never --network "$net" --network-alias "$role" --name "$tag-$role" \
     --label "$label" --log-driver none --cpus "$cpu" --memory "$mem" --memory-swap "$mem" "$@" >/dev/null
   caps=$(docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' "$tag-$role")
-  awk -v c="$cpu" -v m="$mem" 'BEGIN{bytes=m*(m~/g$/?1073741824:1048576)} {exit !($1==c*1e9 && $2==bytes && $3==bytes)}' <<<"$caps"
+  awk -v c="$cpu" -v m="$mem" 'BEGIN{bytes=m*(m~/g$/?1073741824:1048576)} {exit !($1==c*1e9 && $2==bytes && $3==bytes)}' <<<"$caps" ||
+    pair_error "unexpected CPU, memory or swap cap for $role"
   printf '%s %s %s\n' "$side" "$role" "$caps" >> "$OUT/evidence/limits.txt"
 }
 ram() {
@@ -147,6 +156,8 @@ side=both
 ram driver "$api" 0.75 1g --network-alias elasticsearch --network-alias smtp-sink \
   -v "$B/..:/bench:ro" -e BACKEND_TOKEN_KEY -e PAIR_FIRST -e INPUT_ROOT -e "REHEARSAL_PROFILE=$profile"
 wait_for driver 90 test -e /ram/ready
+docker exec "$tag-driver" node -e 'process.exit(Number(parseInt(process.versions.node,10)<18))' ||
+  pair_error 'driver and producer image requires Node 18+'
 measure() { node "$B/paired-meter.mjs" "$OUT/evidence" "$tag" "$side" "$@"; }
 engine_storage() {
   local uid=$1 data=$2 vol
@@ -181,6 +192,7 @@ for side in "${order[@]}"; do
       -e SURCH_SOURCE_COMPRESS=1 -e SURCH_IDMAP_DISK=1 -e SURCH_PREFIX_DISK=1 \
       -e SURCH_FLUSH_BUDGET_BYTES=268435456 -e SURCH_MERGE_FANIN=8 \
       -e SURCH_MERGE_MAX_DOCS=7000000 -e SURCH_DENSIFY_BUDGET_DOCS=1000000 "$surch"
+    pair_record_container > "$OUT/evidence/surch-identity.json"
   fi
   wait_for driver 240 node -e 'fetch("http://engine:9200/",{signal:AbortSignal.timeout(1000)}).then(x=>process.exit(+!x.ok),()=>process.exit(1))'
   ram dataprep "$dp" "$dp_cpu" "$dp_mem" -v "$B/../../deces-dataprep/projects/deces-dataprep:/project:ro" \
@@ -253,6 +265,9 @@ done
 remove_role driver
 unset BACKEND_TOKEN_KEY
 node "$B/paired-meter.mjs" "$OUT/evidence" report "${1:---u100}"
+if [[ $projection == done ]]; then
+  node "$B/f16-projection.mjs" "$OUT/evidence" report || projection=failed
+fi
 slot=rehearsal
 mkdir -p "$OUT/results/$slot"
 S3_ENV_FILE=/dev/null BENCH_OUT="$OUT/evidence" BENCH_RUN="$OUT/run" RUN_ID="$tag" bash "$B/pack.sh" --role j --slot "$slot" --no-push
@@ -268,4 +283,5 @@ echo 'teardown verified'
 if [[ $projection != off ]]; then
   [[ $projection == done ]] || { log 'F16 incomplete, resource evidence collected'; exit 1; }
   jq -c . "$OUT/collected/$slot/$tag/f16.json"
+  node "$B/f16-projection.mjs" "$OUT/collected/$slot/$tag" verify
 fi

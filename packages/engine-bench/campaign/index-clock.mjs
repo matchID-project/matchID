@@ -10,12 +10,14 @@ export function terminalReader(dir) {
   const seen = new Map(),
     buf = Buffer.alloc(65536);
   const marker = 'end of all';
-  let bytes = 0;
+  let bytes = 0,
+    terminal = false;
   return {
     get bytes() {
       return bytes;
     },
     poll() {
+      if (terminal) return true;
       for (const file of readdirSync(dir)) {
         if (!file.includes('deces_dataprep')) continue;
         const fd = openSync(dir + '/' + file, 'r');
@@ -35,7 +37,11 @@ export function terminalReader(dir) {
             bytes += n;
             cursor.pos += n;
             const text = cursor.tail + buf.toString('latin1', 0, n);
-            if (text.includes(marker)) return true;
+            if (text.includes(marker)) {
+              seen.set(file, cursor);
+              terminal = true;
+              return true;
+            }
             cursor.tail = text.slice(1 - marker.length);
           }
           seen.set(file, cursor);
@@ -79,7 +85,8 @@ export async function timeIndex(
     pollReadUs += wallUs - before;
     maxGapUs = Math.max(maxGapUs, wallUs - lastNegativeUs);
     polls++;
-    check(!failed && wallUs <= deadline * 1e6, 'index deadline');
+    check(!failed, 'producer PUT failed');
+    check(wallUs <= deadline * 1e6, 'index deadline');
     if (done)
       return {
         request,
@@ -125,18 +132,22 @@ async function run() {
   const reader = terminalReader('/ram/root/matchID/log');
   check(!reader.poll(), 'old marker');
   const trigger = async () => {
+    // The control-plane response can trail a successful trigger. Never
+    // retry this PUT. Polling and the recipe deadline start immediately.
     const res = await fetch(api + '/recipes/deces_dataprep/run', {
       method: 'PUT',
       redirect: 'error',
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(30000),
     });
-    check(res.ok);
+    check(res.ok, 'producer PUT failed');
     await res.arrayBuffer();
   };
   const { request, clock } = await measurePhase('indexing', () =>
     timeIndex(reader, trigger, deadline),
   );
-  await request;
+  await request.catch(() => {
+    throw Error('producer PUT failed');
+  });
   await new Promise((resolve) =>
     process.stdout.write(JSON.stringify(clock) + '\n', resolve),
   );
@@ -148,8 +159,19 @@ if (
 ) {
   run().then(
     () => process.exit(0),
-    () => {
-      console.error('producer trigger or terminal measurement failed');
+    (error) => {
+      const safe = [
+        'index deadline',
+        'log changed',
+        'meter missing',
+        'old marker',
+        'producer PUT failed',
+      ];
+      console.error(
+        safe.includes(error.message)
+          ? error.message
+          : 'producer trigger or terminal measurement failed',
+      );
       process.exit(1);
     },
   );

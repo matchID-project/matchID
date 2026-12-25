@@ -1,22 +1,44 @@
 #!/usr/bin/env bash
-# Real, opt-in integration test. Supply the same three source directories as
-# stage-rehearsal.sh. Only the host bindings differ from the VM command.
+# Usage: rehearse-pair.test.sh [sha256:<digest> <full-revision>]
+# Only the host bindings differ from the VM command.
 set -Eeuo pipefail
 umask 077
 B=$(cd -- "$(dirname -- "$0")" && pwd -P)
-[[ ${DOCKER_CONTEXT:-} == kiri && $EUID != 0 && -z ${DOCKER_HOST:-} ]]
+. "$B/pair-config.sh"
+case $# in
+  0) unset PAIR_SURCH_DIGEST PAIR_SURCH_REVISION ;;
+  2) PAIR_SURCH_DIGEST=$1 PAIR_SURCH_REVISION=$2 ;;
+  *) pair_error 'usage: rehearse-pair.test.sh [sha256:<digest> <full-revision>]' ;;
+esac
+pair_select_image
+[[ ${DOCKER_CONTEXT:-} == kiri && $EUID != 0 && -z ${DOCKER_HOST:-} ]] ||
+  pair_error 'require a non-root user, DOCKER_CONTEXT=kiri and DOCKER_HOST unset'
+[[ ${PAIR_MODE:---u100} =~ ^--(u100|fast|terms)$ && ${PAIR_FIRST:-es} =~ ^(es|surch)$ ]] ||
+  pair_error 'invalid PAIR_MODE or PAIR_FIRST'
+node -e 'process.exit(Number(parseInt(process.versions.node, 10) < 18))' ||
+  pair_error 'need Node 18+ for the sampler and receipt checks'
+common=$(git -C "$B" rev-parse --path-format=absolute --git-common-dir) ||
+  pair_error 'cannot locate the shared checkout'
+main=$(dirname "$common")
+export BUNDLE_SRC=${BUNDLE_SRC:-"$main/tmp/worktrees/run-m-fleet-ingest/tmp/run-mm3-prep/bundle-mm3"}
+export SAMPLE=${SAMPLE:-"$BUNDLE_SRC/../../dataprep-sample"}
+export BENCH_REFS_DIR=${BENCH_REFS_DIR:-"$main/packages/deces-backend/backend/data"}
+for input in BUNDLE_SRC SAMPLE BENCH_REFS_DIR; do
+  [[ -d ${!input} ]] || pair_error "missing input directory for $input"
+done
 mkdir -p "$B/../../../tmp"
 base=$(cd "$B/../../../tmp" && pwd -P)
-[[ $base == /home/*/tmp ]]
-(( $(df -B1 --output=avail / | tail -1) >= 52000000000 ))
-awk '{exit $1 >= 18}' /proc/loadavg
+[[ $base == /home/*/tmp ]] || pair_error 'scratch must be the worktree tmp directory below /home'
+pair_workstation_guard 52000000000
+printf 'surch %s revision %s\n' "$PAIR_SURCH_DIGEST" "$PAIR_SURCH_REVISION"
 BENCH_ROOT=$(mktemp -d "$base/pair.XXXXXXXX")
 export BENCH_ROOT
 cd "$BENCH_ROOT"
 echo "private receipts: $BENCH_ROOT/run/paired"
 install -d -m 0700 scratch stage
 export TMPDIR=$BENCH_ROOT/scratch TMP=$BENCH_ROOT/scratch TEMP=$BENCH_ROOT/scratch
-bash "$B/stage-rehearsal.sh" sample | tar -xf - -C stage
+bash "$B/stage-rehearsal.sh" sample | tar -xf - -C stage ||
+  pair_error 'sample staging failed, check the frozen inputs, image archives and references'
 unset BUNDLE_SRC SAMPLE BENCH_REFS_DIR BENCH_PROFILE VM_SLOT VM_ROLE
 entry=stage/packages/engine-bench/campaign/bootstrap.sh
 lock=$base/bench-bootstrap.lock
@@ -41,6 +63,9 @@ bash "$entry" --rehearse-pair >scratch/replay 2>&1 || status=$?
 echo 'ok lock released, persistent claim refused replay'
 collected=run/paired/collected/rehearsal
 run=$(jq -er .runId "$collected/DONE.json")
+jq -e --arg digest "$PAIR_SURCH_DIGEST" --arg rev "$PAIR_SURCH_REVISION" \
+  '.digest==$digest and .ociRevision==$rev' "$collected/$run/surch-identity.json" >/dev/null ||
+  pair_error 'collected surch identity disagrees with launch arguments'
 test -s "$collected/$run/resources.md"
 node "$B/paired-meter.mjs" "$collected/$run" verify "${PAIR_MODE:---u100}" >/dev/null
 expected='["indexing","snapshot","restore","U","B","M"]'

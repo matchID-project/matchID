@@ -29,6 +29,7 @@ fi
 # Rien n'est écrit dans /tmp. Aucune valeur de secret : le fichier s3.env de la
 # répétition ne contient que des valeurs factices.
 set -uo pipefail
+export LC_ALL=C
 
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 . "$B/host-guard.sh" || exit 2

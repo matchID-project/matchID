@@ -88,6 +88,7 @@ if [[ ${BENCH_PROFILE:-} == reframe ]]; then
   exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/phase-gate.mjs" "$@"
 fi
 set -euo pipefail
+export LC_ALL=C
 
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 MATCHID_SRC=$(cd -- "$B/../../.." && pwd)

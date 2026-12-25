@@ -71,6 +71,7 @@ if [[ ${BENCH_PROFILE:-} == reframe ]]; then
   exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/boot-check.mjs" "$@"
 fi
 set -Eeuo pipefail
+export LC_ALL=C
 
 # cloud-init ne pose pas HOME (`cloud-final.service` n'a pas de `User=`, et
 # systemd ne renseigne HOME que pour ces unités) : `fair-ab.sh@d209516:32` lit
@@ -1686,15 +1687,17 @@ kiri_storage() {
     small-pull) minimum=51500000000 ;;
   esac
   for ((i=0; i<120; i++)); do
-    read -r load _ < /proc/loadavg
-    free=$(df -B1 --output=avail / | tail -1) || return 1
-    if (( free >= minimum )) && awk -v n="$load" 'BEGIN{exit n>=18}'; then
+    read -r load _ < /proc/loadavg || { log "cannot read /proc/loadavg"; return 1; }
+    free=$(df -B1 --output=avail / | tail -1) || { log "cannot read disk space"; return 1; }
+    [[ $load =~ ^[0-9]+([.][0-9]+)?$ ]] || { log "invalid /proc/loadavg"; return 1; }
+    if (( free >= minimum )) && awk -v n="$load" 'BEGIN{exit !(n+0 < 18)}'; then
       log "kiri guard $1 free=$free load=$load"
       return 0
     fi
-    if (( i % 20 == 0 )); then log "waiting: $1 free=$free load=$load"; fi
+    if (( i % 20 == 0 )); then log "waiting: $1 free=$free minimum=$minimum load=$load need load <18"; fi
     sleep 3
   done
+  log "kiri guard timed out: $1 free=$free minimum=$minimum load=$load need load <18"
   return 1
 }
 
@@ -1704,7 +1707,7 @@ scaleway_host() {
 
 pair_host() {
   if [[ $ROOT == /srv/bench ]]; then
-    scaleway_host || return 1
+    scaleway_host || { log 'expected a Scaleway host, root and cloud-init identity'; return 1; }
     export DOCKER_CONTEXT=default
     endpoint=unix:///var/run/docker.sock
     lock=/run/bench-bootstrap.lock
@@ -1712,19 +1715,22 @@ pair_host() {
   else
     [[ $EUID != 0 && ${DOCKER_CONTEXT:-} == kiri && $VM_SLOT == paired-sample &&
        $ROOT =~ ^/home/[^,[:space:]]+/tmp/pair\.[a-zA-Z0-9]{8}$ &&
-       $ROOT == "$(pwd -P)" && -O $ROOT && $(stat -c %a "$ROOT") == 700 ]] || return 1
+       $ROOT == "$(pwd -P)" && -O $ROOT && $(stat -c %a "$ROOT") == 700 ]] ||
+      { log 'kiri requires non-root, sample mode and an owned 0700 pair directory under worktree tmp'; return 1; }
     endpoint=unix:///run/kiri/docker.sock
     lock=${ROOT%/*}/bench-bootstrap.lock
     storage_probe=kiri_storage
   fi
-  [[ $(docker context inspect "$DOCKER_CONTEXT" --format '{{.Endpoints.docker.Host}}') == "$endpoint" ]]
+  [[ $(docker context inspect "$DOCKER_CONTEXT" --format '{{.Endpoints.docker.Host}}') == "$endpoint" ]] ||
+    { log 'unexpected Docker context endpoint'; return 1; }
 }
 
 if [[ $MODE == rehearse-pair || $MODE == rehearse-monthly ]]; then
   # No S3 keys and no power commands. The external owner schedules deletion
   # before creation. The same admission code guards both VM paths.
   umask 077
-  [[ $# == 1 && -z ${DOCKER_HOST:-} && -z $VM_SLOT && -z $VM_ROLE ]] || exit 2
+  [[ $# == 1 && -z ${DOCKER_HOST:-} && -z $VM_SLOT && -z $VM_ROLE ]] ||
+    { log 'paired bootstrap requires one mode and no DOCKER_HOST, VM_SLOT or VM_ROLE'; exit 2; }
   VM_SLOT=paired-sample
   if [[ $MODE == rehearse-monthly ]]; then VM_SLOT=paired-monthly; fi
   pair_host || { log "unrecognized rehearsal host"; exit 2; }

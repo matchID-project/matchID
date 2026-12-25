@@ -31,6 +31,7 @@ const expected = full ? 29357141 : 27005;
 const seed = plan(7, process.env.INPUT_ROOT);
 const key = Buffer.from(process.env.BACKEND_TOKEN_KEY, 'hex');
 function failure(e) {
+  if (e.message === 'meter missing') return 'meter missing';
   if (/^HTTP \d+$/.test(e.message)) return e.message;
   if (e.name === 'TimeoutError') return 'deadline';
   if (e.message === 'invalid evidence') return 'validation';

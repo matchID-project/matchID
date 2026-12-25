@@ -145,7 +145,7 @@ export function seal(p, seen = new Set()) {
     const samples = primary ? p.samples : p.windows?.[phase];
     if (!primary) windows[phase] = physical({ ...p, phase, samples });
     if (last) {
-      check(samples[0].t >= last.t, 'overlapping windows');
+      check(samples[0].t > last.t, 'overlapping windows');
       continuity(last.engine, samples[0].engine);
     }
     last = samples.at(-1);

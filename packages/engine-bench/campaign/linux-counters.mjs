@@ -1,6 +1,7 @@
 // Host only. Resolve the immutable container ID once, outside every timed leg.
 // Do not expose the daemon socket or host /proc inside a measured container.
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { check } from './reframe.mjs';
 
@@ -63,7 +64,16 @@ function fields(text) {
 
 // A PID namespace can hide the daemon's PIDs (including cgroup.procs = 0).
 // Docker filters ps by the PID column. Drop that column before saving anything.
-export function resident({ dir, id }, proc = '/proc', top = docker) {
+const exec = promisify(execFile);
+async function dockerTop(...args) {
+  const { stdout } = await exec('docker', args, {
+    timeout: 1250,
+    killSignal: 'SIGKILL',
+    encoding: 'utf8',
+  });
+  return stdout;
+}
+export async function resident({ dir, id }, proc = '/proc', top = dockerTop) {
   const pids = read(dir + '/cgroup.procs').split(/\s+/);
   if (pids.every((p) => /^[1-9]\d*$/.test(p))) {
     let total = 0;
@@ -79,7 +89,9 @@ export function resident({ dir, id }, proc = '/proc', top = docker) {
     }
     if (total) return { rss: total, rssSource: 'proc' };
   }
-  const [title, ...rows] = top('top', id, '-eo', 'pid,rss').trim().split('\n');
+  const [title, ...rows] = (await top('top', id, '-eo', 'pid,rss'))
+    .trim()
+    .split('\n');
   check(
     /^PID\s+RSS$/.test(title.trim()) && rows.length,
     'process RSS unavailable',
@@ -163,19 +175,24 @@ function host() {
   };
 }
 
-export function capture(groups, first, readResident = resident) {
+export async function capture(groups, first, readResident = resident) {
   const started = now();
   const cpu = process.cpuUsage();
   const roles = Object.keys(groups);
   const values = {};
-  const getRss = () =>
-    Object.fromEntries(roles.map((k) => [k, readResident(groups[k])]));
+  // Concurrent bounded fallbacks leave the fast memory timer free to run.
+  const getRss = async () =>
+    Object.fromEntries(
+      await Promise.all(
+        roles.map(async (k) => [k, await readResident(groups[k])]),
+      ),
+    );
   // Keep engine CPU boundaries innermost even with the slower RSS fallback.
-  const before = first && getRss();
+  const before = first && (await getRss());
   const system = first && host();
   for (const role of first ? [...roles].reverse() : roles)
     values[role] = counters(groups[role]);
-  const rss = before || getRss();
+  const rss = before || (await getRss());
   for (const role of roles) Object.assign(values[role], rss[role]);
   const machine = system || host();
   const cost = process.cpuUsage(cpu);

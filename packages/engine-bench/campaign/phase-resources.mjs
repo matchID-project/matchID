@@ -6,6 +6,13 @@ const number = (n) => Number.isFinite(n) && n >= 0;
 const counter = (n) => Number.isSafeInteger(n) && n >= 0;
 
 export function continuity(previous, c) {
+  for (const key of ['faults', 'psi', 'io', 'periods', 'throttledPeriods']) {
+    if (previous[key] == null && c[key] == null) continue;
+    check(
+      counter(previous[key]) && counter(c[key]) && c[key] >= previous[key],
+      'resource counter reset',
+    );
+  }
   check(
     c.id === previous.id &&
       c.quota === previous.quota &&

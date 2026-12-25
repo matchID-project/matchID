@@ -4,7 +4,9 @@
 # This test never executes the legacy runner's power or cleanup handlers.
 set -Eeuo pipefail
 B=$(cd -- "$(dirname -- "$0")" && pwd)
-[[ ${DOCKER_CONTEXT:-} == kiri && $(docker context inspect kiri --format '{{.Endpoints.docker.Host}}') == unix:///run/kiri/docker.sock ]] || exit 2
+. "$B/pair-config.sh"
+[[ ${DOCKER_CONTEXT:-} == kiri && $(docker context inspect kiri --format '{{.Endpoints.docker.Host}}') == unix:///run/kiri/docker.sock ]] ||
+  pair_error 'slot test requires the kiri context and socket'
 eval "$(awk '/^(builder_leftovers|preflight)\(\) \{/,/^}/' "$B/run-b.sh")"
 eval "$(awk '/^builder_names\(\) \{/,/^}/' "$B/run-j.sh")"
 IN=${BUNDLE_SRC:?}/inputs
@@ -20,14 +22,13 @@ die() {
 builder_names
 prior=$NET-dataprep-surch-w30
 image=$(sed -n 's/^node_img=//p' "$B/live-rehearsal.sh")
-SURCH_IMAGE=$(sed -n 's/^surch=//p' "$B/live-rehearsal.sh")
+unset PAIR_SURCH_DIGEST PAIR_SURCH_REVISION
+pair_select_image
+SURCH_IMAGE=$surch
 CHOWN_IMAGE=$image
-[[ $image =~ ^node@sha256:[a-f0-9]{64}$ ]]
+[[ $image =~ ^node@sha256:[a-f0-9]{64}$ ]] || pair_error 'missing pinned node image'
 for ref in "$image" "$SURCH_IMAGE"; do
-  df -B1 /
-  cat /proc/loadavg
-  (( $(df -B1 --output=avail / | tail -1) > 55000000000 ))
-  awk '{exit $1>=18}' /proc/loadavg
+  pair_workstation_guard 55000000001
   docker pull --platform linux/amd64 --quiet "$ref" >/dev/null
 done
 if [[ ! -e $IN/manifest.json ]]; then

@@ -20,6 +20,7 @@ import {
   resident,
 } from './linux-counters.mjs';
 import { report, supervise, phaseResult } from './paired-meter.mjs';
+import { controls } from './f16-projection.mjs';
 import { terminalReader, timeIndex } from './index-clock.mjs';
 
 const cwd = fileURLToPath(new URL('.', import.meta.url));
@@ -34,7 +35,7 @@ const read = (file) => JSON.parse(readFileSync(file));
 const write = (file, value) => writeFileSync(file, JSON.stringify(value));
 const id = 'a'.repeat(64);
 
-test('v2 layouts, kernel units, swap refusal and namespace-hidden PID fallback', (t) => {
+test('v2 layouts, kernel units, swap refusal and namespace-hidden PID fallback', async (t) => {
   const root = scratch(t);
   assert.throws(() => cgroupPath(id, root));
   for (const [i, path] of [
@@ -85,21 +86,28 @@ test('v2 layouts, kernel units, swap refusal and namespace-hidden PID fallback',
         rss: 100,
         rssSource: 'proc',
       }));
-    const a = take(true),
-      z = take(false);
+    const a = await take(true),
+      z = await take(false);
+    let starts = 0;
+    await capture({ engine: group, driver: group }, false, async () => {
+      starts++;
+      await Promise.resolve();
+      assert.equal(starts, 2);
+      return { rss: 400, rssSource: 'docker-top' };
+    });
     assert.ok(a.ticks > 0 && a.available > 0 && a.driver.at <= a.engine.at);
     assert.ok(z.engine.at <= z.driver.at && z.engine.at > a.engine.at);
     rmSync(join(dir, 'io.stat'));
     assert.equal(counters(group).io, null);
     assert.deepEqual(
-      resident(group, base, (...args) => {
+      await resident(group, base, (...args) => {
         assert.deepEqual(args, ['top', id, '-eo', 'pid,rss']);
         return 'PID     RSS\n 3   5\n 11 7';
       }),
       { rss: 12288, rssSource: 'docker-top' },
     );
     writeFileSync(join(dir, 'cgroup.procs'), String(process.pid));
-    const rss = resident(group, '/proc', () => assert.fail());
+    const rss = await resident(group, '/proc', () => assert.fail());
     assert.ok(rss.rss > 0 && rss.rssSource === 'proc');
     writeFileSync(join(dir, 'memory.swap.current'), '1');
     assert.throws(() => counters(group), /swap/);
@@ -129,6 +137,8 @@ test('terminal poll consumes incremental bytes, new files, split marker and an o
     },
   );
   assert.equal(result.request, request);
+  assert.ok(r.poll());
+  assert.equal(r.bytes, 10);
   done();
   const { wallUs, lastNegativeUs, maxGapUs, polls, bytesRead } = result.clock;
   assert.deepEqual(
@@ -158,6 +168,10 @@ const counter = (at) => ({
   cpuUs: at * 500000,
   throttled: at * 10000,
   rss: 100,
+  rssSource: 'proc',
+  faults: at,
+  psi: at,
+  io: at,
   anon: 120,
   file: 60,
   memory: 200,
@@ -172,6 +186,7 @@ const sample = (at, roles = ['engine']) => ({
 test('mean cores use elapsed time, throttle is a delta, sampled and cumulative peaks stay distinct', () => {
   const samples = [sample(0), sample(1), sample(4)];
   samples[1].engine.cpuUs = 1250000;
+  samples[1].engine.rssSource = 'docker-top';
   const result = phaseResult(
     'es',
     'M',
@@ -184,6 +199,7 @@ test('mean cores use elapsed time, throttle is a delta, sampled and cumulative p
     { rows: 1100, requests: 466, searches: 213 },
   );
   const u = result.groups.engine;
+  assert.deepEqual(result.rssReads, { proc: 2, dockerTop: 1 });
   assert.deepEqual(
     [
       u.cpuSeconds,
@@ -207,6 +223,11 @@ test('mean cores use elapsed time, throttle is a delta, sampled and cumulative p
   assert.equal(result.cpuSecondsPerUnit, undefined);
   assert.equal(rates(2, { docs: 10 }, 3).cpuSecondsPerUnit, 0.3);
   for (const change of [
+    { faults: 0 },
+    { psi: 0 },
+    { io: 0 },
+    { periods: 0 },
+    { throttledPeriods: 0 },
     { at: 12 },
     { id: 'new' },
     { quota: 'max' },
@@ -265,7 +286,23 @@ test('real child pipes bracket consecutive short phases, deliver a receipt and f
 function paired(t, profile = 'sample') {
   const dir = scratch(t);
   const docs = profile === 'monthly' ? 29357141 : 27005;
-  write(join(dir, 'run.json'), { first: 'surch', profile });
+  const digest = 'sha256:' + 'b'.repeat(64),
+    surch = 'ghcr.io/rhanka/surch@' + digest,
+    surchRevision = 'c'.repeat(40);
+  write(join(dir, 'run.json'), {
+    first: 'surch',
+    profile,
+    surch,
+    surchRevision,
+  });
+  write(join(dir, 'surch-identity.json'), {
+    containerId: id,
+    platform: 'linux/amd64',
+    reference: surch,
+    digest,
+    ociRevision: surchRevision,
+    imageId: 'sha256:' + id,
+  });
   for (const side of ['es', 'surch']) {
     const put = (part, v) => write(join(dir, side + '-' + part + '.json'), v);
     put('clock', {
@@ -299,7 +336,7 @@ function paired(t, profile = 'sample') {
       B,
       M: { ...U, ...B, overlap: 1 },
     });
-    let origin = 0;
+    let origin = side === 'surch' ? 0 : 30;
     const window = (serve = false) => {
       const roles = serve
         ? ['engine', 'driver', 'backend', 'redis']
@@ -321,8 +358,12 @@ function paired(t, profile = 'sample') {
 test('two engines, all six phases, publication and local archive round trip', (t) => {
   const dir = paired(t);
   const table = report(dir, '--u100');
+  const file = join(dir, 'resources.json');
+  write(file, Object.fromEntries(Object.entries(read(file)).reverse()));
   assert.equal(report(dir, '--u100', true), table);
   assert.match(table, /Sampling overhead/);
+  assert.match(table, /Docker top calls/);
+  assert.match(table, /Max file MiB/);
   const { results } = read(join(dir, 'resources.json'));
   assert.equal(results.length, 12);
   for (const side of ['surch', 'es']) {
@@ -339,6 +380,47 @@ test('two engines, all six phases, publication and local archive round trip', (t
     assert.ok(table.includes('| ' + side + ' | M |'));
   }
   writeFileSync(join(dir, 'runner.log'), 'counter fixtures\n');
+  for (const side of ['es', 'surch']) {
+    const path = join(dir, side + '-search.json');
+    const data = read(path);
+    data.terms = Object.fromEntries(
+      [
+        'birthCity',
+        'birthDepartment',
+        'sex',
+        'deathAge',
+        'firstName',
+        'lastName',
+      ].map((k) => [
+        k,
+        {
+          ordered: true,
+          buckets: 1,
+          ...(side === 'es' && {
+            sameOrder: true,
+            missing: 0,
+            extra: 0,
+            changed: 0,
+          }),
+        },
+      ]),
+    );
+    for (const phase of ['U', 'M']) data[phase].unitary.differences = {};
+    write(path, data);
+  }
+  write(join(dir, 'f16.json'), {
+    records: 27005,
+    sourceUidMissing: 0,
+    sourceCityChanged: 0,
+    allVsEs: { mismatches: 0 },
+    esVsSurch: { mismatches: 0 },
+    other: Object.fromEntries(
+      Object.keys(controls).map((k) => [
+        k,
+        { multiple: 1, sameSource: 1, mismatches: 0 },
+      ]),
+    ),
+  });
   const root = scratch(t);
   execFileSync(
     'bash',
@@ -347,11 +429,14 @@ test('two engines, all six phases, publication and local archive round trip', (t
       `
     mkdir -p "$BENCH_RUN" "$root/results/rehearsal"
     since=$(date -u +%FT%TZ)
+    node f16-projection.mjs "$BENCH_OUT" report
     bash pack.sh --role j --slot rehearsal --no-push
     cp "$BENCH_OUT/pack/"{DONE.json,"$RUN_ID".tar.zst,"$RUN_ID".tar.zst.sha256} "$root/results/rehearsal/"
     bash collect.sh j --slot rehearsal --source "local:$root" --once --since "$since" --expect-host "$(hostname -s)" --out "$root/collected"
     for file in "$BENCH_OUT"/{*.json,resources.md}; do cmp "$file" "$root/collected/rehearsal/$RUN_ID/$(basename "$file")"; done
     node paired-meter.mjs "$root/collected/rehearsal/$RUN_ID" verify --u100 > "$root/table"
+    node f16-projection.mjs "$root/collected/rehearsal/$RUN_ID" verify |
+      jq -e '.F16=="MATCH" and (.multivalued|length==5 and all(.[]; .=="MATCH"))' >/dev/null
     jq -e '.profile=="sample" and .speed=="--u100" and (.results|length)==12' "$root/collected/rehearsal/$RUN_ID/resources.json" >/dev/null
   `,
     ],
@@ -413,5 +498,46 @@ test('monthly count is distinct, missing phases and swapped engines cannot publi
     mutate(raw);
     write(file, raw);
     assert.throws(() => report(invalid, '--u100'));
+  }
+});
+
+test('abort reaches the workload even while its promise is pending', async () => {
+  const child = client(
+    "await measurePhase('U',()=>new Promise(r=>setTimeout(r,30000)))",
+  );
+  await assert.rejects(
+    supervise(
+      child,
+      ['U'],
+      () => sample(1),
+      () => {
+        throw Error('lost sample');
+      },
+    ),
+    /lost sample/,
+  );
+  assert.equal(child.exitCode, 1);
+  assert.equal(child.signalCode, null);
+});
+test('summary binds OCI revision, container identity and the driver across engines', (t) => {
+  for (const [part, mutate] of [
+    ['surch-identity', (r) => (r.ociRevision = '0'.repeat(40))],
+    ['surch-identity', (r) => (r.containerId = '1'.repeat(64))],
+    ['surch-identity', (r) => (r.digest = 'sha256:' + '2'.repeat(64))],
+    [
+      'es-ingest-samples',
+      (r) => r.indexing.samples.forEach((s) => (s.driver.id = 'new')),
+    ],
+    [
+      'surch-indexed-samples',
+      (r) => (r.snapshot.samples[0].engine.periods = 0),
+    ],
+  ]) {
+    const dir = paired(t);
+    const file = join(dir, part + '.json');
+    const data = read(file);
+    mutate(data);
+    write(file, data);
+    assert.throws(() => report(dir, '--u100'));
   }
 });

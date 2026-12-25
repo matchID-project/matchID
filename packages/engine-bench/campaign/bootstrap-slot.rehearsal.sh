@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export LC_ALL=C
 if [[ ${BENCH_PROFILE:-} == reframe ]]; then
   exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/rehearse.mjs" --launch "$@"
 fi

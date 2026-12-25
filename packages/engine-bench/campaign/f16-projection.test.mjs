@@ -5,6 +5,8 @@ import { readFileSync } from 'node:fs';
 import {
   buckets,
   compare,
+  controls,
+  parity,
   difference,
   histograms,
   normalize,
@@ -157,6 +159,15 @@ function mock(side) {
       return fold(body.text);
     }
     if (path === '/deces/_search?request_cache=false') {
+      if (body.aggs.termsTest.terms.field !== field + '.raw') {
+        assert.ok(
+          Object.values(controls).includes(body.aggs.termsTest.terms.field),
+        );
+        return payload([
+          ['0', 1],
+          ['1', 1],
+        ]);
+      }
       assert.deepEqual(body, {
         size: 0,
         aggs: { termsTest: { terms: { field: field + '.raw', size: 10000 } } },
@@ -180,13 +191,21 @@ function mock(side) {
       return;
     }
     if (calls.pages) assert.equal(body.scroll_id, String(calls.pages));
-    else assert.deepEqual(body._source, ['UID', field]);
+    else
+      assert.deepEqual(body._source, [
+        'UID',
+        field,
+        ...Object.values(controls).map((s) => s.split('.')[0]),
+      ]);
     const offset = 1000 * calls.pages++;
     const hits = Array.from(
       { length: Math.min(1000, 27005 - offset) },
       (_, i) => {
         const index = offset + i;
         const x = { UID: String(index) };
+        if (!index)
+          for (const name of Object.values(controls))
+            x[name.split('.')[0]] = ['0', '1'];
         if (index < examples.length) x[field] = examples[index];
         return { _source: x };
       },
@@ -198,7 +217,16 @@ function mock(side) {
   };
   return { request, calls };
 }
-const source = (side) => ({ side, source: [[digest(0), digest(1)]] });
+const source = (side) => ({
+  side,
+  source: [[digest(0), digest(1)]],
+  other: Object.fromEntries(
+    Object.keys(controls).map((k) => [
+      k,
+      { hash: digest(2), multiple: 1, rows: [[digest(3), 1]] },
+    ]),
+  ),
+});
 function pair() {
   const map = new Map(['0', '1'].map((v) => [v, digest(v)]));
   const models = histograms([['0', '1']], map);
@@ -224,6 +252,11 @@ test('full sample page count, both orders, numeric-only receipt and live shell c
   const report = compare(...observations);
   assert.deepEqual(report, compare(observations[1], observations[0]));
   assert.equal(report.multiple, 3);
+  assert.ok(
+    Object.values(report.other).every(
+      (c) => c.multiple === 1 && c.matchesEs === 1,
+    ),
+  );
   assert.deepEqual(report.keys, {
     all: 4,
     last: 2,
@@ -322,4 +355,58 @@ test('matching both orderings or only the nonempty variant is inconclusive', () 
     const result = compare(es, s);
     assert.deepEqual([result.supportsLast, result.refutesLast], [0, 0]);
   }
+});
+
+test('parity separates the wide panel, API order, timed requests and other multivalued fields', () => {
+  const [es, s] = pair();
+  s.actual = es.models.all;
+  s.other.birthPostal.rows[0][1] = 2;
+  s.other.deathCity.hash = digest(99);
+  es.other.birthHistory.multiple = 0;
+  es.other.deathHistory.rows = null;
+  const f = compare(es, s);
+  assert.equal(f.matchesEs, 1);
+  f.records = 27005;
+  const terms = Object.fromEntries(
+    [
+      'birthCity',
+      'birthDepartment',
+      'sex',
+      'deathAge',
+      'firstName',
+      'lastName',
+    ].map((k) => [
+      k,
+      {
+        ordered: true,
+        buckets: 1,
+        sameOrder: true,
+        missing: 0,
+        extra: 0,
+        changed: 0,
+      },
+    ]),
+  );
+  const second = {
+    terms,
+    U: { unitary: { differences: {} } },
+    M: { unitary: { differences: {} } },
+  };
+  const result = () => parity(f, { terms }, second);
+  assert.equal(result().F16, 'MATCH');
+  assert.equal(result().multivalued.birthPostal, 'DIFFER');
+  assert.equal(result().multivalued.deathCity, 'INCONCLUSIVE');
+  assert.equal(result().multivalued.birthHistory, 'NO_MULTI');
+  assert.equal(result().multivalued.deathHistory, 'INCONCLUSIVE');
+  assert.equal(result().multivalued.deathPostal, 'MATCH');
+  second.M.unitary.differences['F16-birthCity-counts'] = 1;
+  assert.equal(result().F16, 'DIFFER');
+  second.M.unitary.differences = {};
+  terms.firstName.sameOrder = false;
+  assert.equal(result().F16, 'DIFFER');
+  terms.firstName.sameOrder = true;
+  f.esVsSurch.mismatches = 1;
+  assert.equal(result().F16, 'DIFFER');
+  f.sourceCityChanged = 1;
+  assert.equal(result().F16, 'INCONCLUSIVE');
 });
