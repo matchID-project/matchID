@@ -46,3 +46,35 @@ test('pool authentication', () => {
     assert.throws(() => m.materialize({ ...p, ...change }, bytes, key));
   assert.throws(() => m.materialize(p, Buffer.alloc(16777217), key));
 });
+
+test('sealed strata use multiple records and reject plan drift', () => {
+  const records = Array.from({ length: 1200 }, (_, i) => ({
+    stratum: i % 6,
+    root: p.root,
+    firstName: 'First',
+    lastName: 'L' + i,
+    birthDate: '19800101',
+    deathDate: '20200101',
+    uid: String(i),
+    birthCity: 'Town',
+    birthDepartment: '75',
+    sex: 'M',
+  }));
+  assert.throws(() => m.seal({ ...p, extraction: 2 }, records, key));
+  const b = m.seal(p, records, key),
+    v = m.materialize(p, b, key);
+  assert.ok(new Set(v.csv.map((x) => x.lastName)).size > 500);
+  assert.equal(
+    v.calls.filter((x) => x.scroll === '60s' && Number.isInteger(x.chain))
+      .length,
+    10,
+  );
+  assert.equal(v.csv.filter((x) => x.birthCity).length > 0, true);
+  assert.throws(() => m.materialize(p, b, Buffer.alloc(32, 1)));
+  b[15] ^= 1;
+  assert.throws(() => m.materialize(p, b, key));
+  assert.throws(() => m.seal(p, [{ ...records[0], uid: '' }, ...records], key));
+  assert.throws(() =>
+    m.seal(p, [{ ...records[0], uid: 'x'.repeat(2 ** 24) }, ...records], key),
+  );
+});

@@ -3,10 +3,19 @@ import { P, digest, hash, check } from './reframe.mjs';
 import { api, displayDate } from './contracts.mjs';
 import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
 const limit = 16 * 1024 ** 2;
-export function plan(seed, root) {
+const census = {
+  POST: 5946,
+  GET: 1714,
+  id: 748,
+  agg: 394,
+  version: 7941,
+  HEAD: 6,
+};
+export function plan(seed, root, { version = 1, extraction = 1 } = {}) {
+  check([version, extraction].every((x) => Number.isSafeInteger(x) && x > 0));
   check(Number.isInteger(seed) && hash(root));
-  const routes = Object.keys(P.routes),
-    counts = repartir([5946, 1714, 748, 394, 7941, 6], 466).planifies;
+  const routes = Object.keys(census),
+    counts = repartir(Object.values(census), 466).planifies;
   const mix = counts.flatMap((n, i) => Array(n).fill(routes[i]));
   let state = seed;
   for (let i = mix.length - 1; i > 0; i--) {
@@ -60,8 +69,8 @@ export function plan(seed, root) {
     stratum: i % 6,
   }));
   return {
-    version: 1,
-    extraction: 1,
+    version,
+    extraction,
     seed,
     root,
     weights: 'synthetic',
@@ -70,8 +79,9 @@ export function plan(seed, root) {
     csv,
   };
 }
-export function seal(plan, records, key) {
-  const pool = Array(6).fill(null);
+export function seal(p, records, key, versions) {
+  check(digest(p) === digest(plan(p.seed, p.root, versions)));
+  const pool = Array.from({ length: 6 }, () => []);
   for (const row of records) {
     const {
       stratum,
@@ -85,12 +95,12 @@ export function seal(plan, records, key) {
       sex,
     } = row;
     check(
-      row.root === plan.root &&
+      row.root === p.root &&
         Number.isInteger(stratum) &&
         stratum >= 0 &&
         stratum < 6,
     );
-    pool[stratum] ??= {
+    const item = {
       firstName,
       lastName,
       birthDate,
@@ -100,24 +110,24 @@ export function seal(plan, records, key) {
       birthCity,
       sex,
     };
+    check(Object.values(item).every((v) => typeof v === 'string' && v.trim()));
+    if (pool[stratum].length < 1100) pool[stratum].push(item);
   }
-  check(
-    pool.every(
-      (p) =>
-        p && Object.values(p).every((x) => typeof x === 'string' && x.length),
-    ),
-  );
+  check(pool.every((x) => x.length));
   const plain = Buffer.from(JSON.stringify(pool));
   check(plain.length <= limit - 28);
   const iv = randomBytes(12),
     cipher = createCipheriv('aes-256-gcm', key, iv);
-  cipher.setAAD(Buffer.from(digest(plan)));
+  cipher.setAAD(Buffer.from(digest(p)));
   const body = Buffer.concat([cipher.update(plain), cipher.final()]);
   plain.fill(0);
   return Buffer.concat([iv, cipher.getAuthTag(), body]);
 }
-export function materialize(p, bytes, key) {
-  check(bytes.length <= limit && digest(p) === digest(plan(p.seed, p.root)));
+export function materialize(p, bytes, key, versions) {
+  check(
+    bytes.length <= limit &&
+      digest(p) === digest(plan(p.seed, p.root, versions)),
+  );
   const decoder = createDecipheriv('aes-256-gcm', key, bytes.subarray(0, 12));
   decoder.setAAD(Buffer.from(digest(p)));
   decoder.setAuthTag(bytes.subarray(12, 28));
@@ -129,7 +139,9 @@ export function materialize(p, bytes, key) {
     const pool = JSON.parse(plain);
     return {
       calls: p.calls.map((r) => {
-        const x = pool[r.stratum];
+        const group = pool[r.stratum],
+          x = group[Math.floor(r.ordinal / 6) % group.length];
+        if (r.form === 'scroll') return { scroll: '60s', chain: r.chain };
         return P.forms.includes(r.form)
           ? {
               ...api(r.form, r.ordinal, x),
@@ -140,10 +152,23 @@ export function materialize(p, bytes, key) {
             : {};
       }),
       csv: p.csv.map(({ ordinal, stratum }) => {
-        const { lastName, firstName, birthDate } = pool[stratum];
+        const group = pool[stratum],
+          x = group[Math.floor((ordinal - 1) / 6) % group.length];
+        const { lastName, firstName, birthDate } = x;
         return {
           ordinal,
-          lastName,
+          lastName:
+            stratum === 4
+              ? 'NoSuchFixture'
+              : stratum === 5
+                ? lastName + '-' + firstName
+                : lastName,
+          birthCity: stratum === 0 ? x.birthCity : '',
+          birthDepartment: stratum === 2 ? x.birthDepartment : '',
+          sex: stratum === 0 ? x.sex : '',
+          deathDate: stratum === 5 ? displayDate(x.deathDate) : '',
+          prune: stratum === 3,
+          multiple: stratum === 1,
           firstName: stratum === 1 ? '' : firstName,
           birthDate: stratum === 2 ? '' : displayDate(birthDate),
           fuzzy: stratum === 3,
