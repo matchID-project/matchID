@@ -732,6 +732,77 @@ test('strict gain ignores a self-reported clock error and P4 stands', () => {
     assert.deepEqual([x.P4, x.strict], ['PASS', strict], String(ms));
   }
 });
+test('strict gain needs one campaign, one driver and one boot per builder', () => {
+  const { id: _, ...body } = { ...reference('PASS').audit, L: 680 };
+  const E21 = { ...body, id: digest(body) },
+    { audit: closed } = reference('FAIL'),
+    three = builds([600, 601, 602]);
+  // E-new proves its own lower bound, on a fourth boot.
+  const [e] = builds([690]),
+    fresh = {
+      ...timed(e, clock(3)),
+      audit: closed.id,
+      slot: 'E-new',
+      block: 'fresh',
+      host: 'new',
+    };
+  fresh.run.polls = [
+    { start: 682, end: 683, status: 'running' },
+    { start: 690, end: 691, status: 'success' },
+  ];
+  const verdict = (...args) => {
+    const { P4, strict } = m.indexing(...args);
+    return [P4, strict];
+  };
+  const other = digest('other');
+  const cases = {
+    'own clocks': [{}, 'PASS'],
+    'another campaign': [{ 2: clock(2, { run: other }) }, 'OPEN'],
+    'another driver': [{ 2: clock(2, { reference: other }) }, 'OPEN'],
+    'a copied record': [{ 2: clock(0) }, 'OPEN'],
+    'a copied boot, probed again': [{ 2: clock(0, { takenAt: 0.75 }) }, 'OPEN'],
+    // Slot 1 would then have vouched for itself.
+    'a builder as the driver': [
+      Object.fromEntries(
+        [0, 1, 2].map((i) => [i, clock(i, { reference: digest('boot 1') })]),
+      ),
+      'OPEN',
+    ],
+    'a builder as the driver of the others': [
+      Object.fromEntries(
+        [0, 2].map((i) => [i, clock(i, { reference: digest('boot 1') })]),
+      ),
+      'OPEN',
+    ],
+  };
+  for (const [name, [change, want]] of Object.entries(cases)) {
+    const all = three.map((b, i) => (change[i] ? timed(b, change[i]) : b));
+    assert.deepEqual(verdict(E21, all), ['PASS', want], name);
+    assert.deepEqual(verdict(closed, all, fresh), ['PASS', want], name);
+  }
+  // The same comparisons with E-new as the odd one out.
+  for (const [name, x] of [
+    ['another campaign', clock(3, { run: other })],
+    ['another driver', clock(3, { reference: other })],
+    ['a copied record', clock(1)],
+    ['a builder as the driver', clock(3, { reference: digest('boot 1') })],
+  ])
+    assert.deepEqual(
+      verdict(closed, three, timed(fresh, x)),
+      ['PASS', 'OPEN'],
+      'E-new, ' + name,
+    );
+  // No clock at all, or a malformed one, on any side.
+  for (const x of [undefined, null, 42, [], { error: 0.721 }]) {
+    const bare = (b) => ({ ...b, plan: { ...b.plan, clock: x } });
+    assert.deepEqual(verdict(E21, three.map(bare)), ['PASS', 'OPEN']);
+    assert.deepEqual(
+      verdict(E21, [bare(three[0]), ...three.slice(1)]),
+      ['PASS', 'OPEN'],
+    );
+    assert.deepEqual(verdict(closed, three, bare(fresh)), ['PASS', 'OPEN']);
+  }
+});
 test('hard failures attribute both sides, metadata drain does not change search goodput', () => {
   for (const key of ['telemetry', 'barrier', 'cache']) {
     const x = decide((d) => {

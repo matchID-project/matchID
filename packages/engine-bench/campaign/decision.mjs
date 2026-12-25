@@ -20,6 +20,19 @@ const attempt = (work, fallback) => {
     return fallback;
   }
 };
+// clockError() reads one build at a time. Only this comparison refuses a record
+// copied from one slot to another, or builders measured against two drivers.
+function clocks(builders) {
+  const values = (k) => new Set(builders.map((b) => b.plan.clock?.[k])),
+    boots = values('builder'),
+    references = values('reference');
+  return (
+    values('run').size === 1 &&
+    boots.size === builders.length &&
+    references.size === 1 &&
+    !boots.has([...references][0])
+  );
+}
 export function indexing(audit, builds, reference) {
   const open = { P4: 'OPEN', strict: 'OPEN', dispersion: 'not measured' };
   const { id, ...body } = audit;
@@ -85,7 +98,9 @@ export function indexing(audit, builds, reference) {
             spread <= 0.05 &&
             e.L > 0 &&
             e.L <= e.wall &&
-            s.every((x) => x.U !== null && x.U < e.L)
+            s.every((x) => x.U !== null && x.U < e.L) &&
+            // E-new is a fourth builder when its own run gives the bound.
+            clocks(e === audit ? builds : [...builds, reference])
           ? 'PASS'
           : 'OPEN',
     ratio,
