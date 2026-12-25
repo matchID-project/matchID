@@ -1,3 +1,5 @@
+import { pathToFileURL } from 'node:url';
+import { readFileSync } from 'node:fs';
 import { check, P } from './reframe.mjs';
 export const settings = {
   'index.number_of_replicas': 0,
@@ -57,4 +59,27 @@ export function stack(s) {
       s.mtls === true &&
       ['redis', 'backend'].every((k) => s[k].device === 'crypt'),
   );
+}
+
+if (
+  process.argv[1] &&
+  pathToFileURL(process.argv[1]).href === import.meta.url
+) {
+  try {
+    if (process.argv[2] === '--check') stack(JSON.parse(readFileSync(0)));
+    else {
+      check(process.argv[2] === '--live');
+      const { io } = await (
+        await import('./release-adapter.mjs')
+      ).context('stack', process.argv[3]);
+      const s = await io.inspect();
+      check(
+        s.index === process.env.REFRAME_INDEX &&
+          s.port === Number(process.env.REFRAME_PORT),
+      );
+      stack(s);
+    }
+  } catch {
+    process.exitCode = 2;
+  }
 }

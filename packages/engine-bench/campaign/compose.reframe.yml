@@ -8,6 +8,7 @@ services:
     volumes: !override
       - ${REFRAME_CRYPT:?}/backend:/data
   backend:
+    read_only: true
     <<: *private
     cpus: 1.5
     mem_limit: 2g
@@ -20,6 +21,8 @@ services:
       - ${BENCH_REFS_DIR:?}:/refs:ro
     tmpfs: ["/tmp"]
   redis:
+    read_only: true
+    tmpfs: ["/tmp"]
     <<: *private
     cpus: 0.1
     mem_limit: 512m
@@ -35,10 +38,15 @@ services:
     cpus: 0.25
     mem_limit: 256m
     memswap_limit: 256m
-    ports: ["127.0.0.1:9443:9443"]
+    ports: ["127.0.0.1:${REFRAME_PORT:?}:9443"]
     environment:
       BENCH_PROFILE: reframe
+      EXT_INDEX: ${REFRAME_INDEX:?}
       REFRAME_RUN: ${REFRAME_RUN:?}
     volumes:
       - ${REFRAME_TLS:?}:/run/tls:ro
       - ${REFRAME_MODULES:?}:/bench/campaign:ro
+
+networks:
+  interne:
+    internal: true

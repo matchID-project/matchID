@@ -668,7 +668,7 @@ ext_compose() {
       [[ $EXT_ENGINE == "bench-$1" && $EXT_INDEX == deces ]] || die "invalid upstream"
       for dir in backend redis; do
         device=$(findmnt -n -o SOURCE -T "${REFRAME_CRYPT:?}/$dir") || die "missing mount"
-        [[ $(lsblk -ndo TYPE "$device") == crypt ]] || die "encrypted scratch required"
+        [[ $(lsblk -ndo TYPE "${device%%\[*}") == crypt ]] || die "encrypted scratch required"
       done
     fi
   fi
@@ -698,6 +698,13 @@ cmd_ext_up() {
     || die "conteneur moteur arrêté : $moteur"
   mkdir -p "$EXT_STATE_DIR"
   chmod 700 "$EXT_STATE_DIR"
+  if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+    [[ $(docker network inspect --format '{{range .Containers}}{{println .Name}}{{end}}' "$reseau") == "$moteur" ]] || die "engine isolation"
+    export REFRAME_PORT=9443
+    if [[ $side == surch ]]; then export REFRAME_PORT=9444; fi
+    [[ ${REFRAME_INDEX:?} =~ ^deces-[a-z0-9-]+$ ]] || die "concrete index required"
+    : "${REFRAME_CRYPT:?}" "${REFRAME_TLS:?}" "${REFRAME_RUN:?}"
+  fi
   # État non secret, relu par ext-down : sans lui, `down` ne saurait plus quel
   # réseau externe déclarer (compose analyse le fichier avant d'arrêter).
   ( umask 077
@@ -708,11 +715,19 @@ export EXT_NETWORK="$reseau"
 export EXT_INDEX="$index"
 export EXT_API_PORT="$(ext_side_port "$side")"
 EXTE
+    if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+      for key in BENCH_PROFILE REFRAME_CRYPT REFRAME_RUN REFRAME_TLS REFRAME_PORT REFRAME_INDEX; do
+        printf 'export %s=%q\n' "$key" "${!key}"
+      done >> "$EXT_STATE_DIR/ext-$side.env"
+    fi
   )
   export EXT_ENGINE="$moteur" EXT_NETWORK="$reseau" EXT_INDEX="$index"
   step "pile backend externe $side : moteur $moteur ($reseau), index $index"
   ext_compose "$side" up -d --remove-orphans
   wait_ready "http://127.0.0.1:$(ext_side_port "$side")" "ext-$side" 240
+  if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+    "${REFRAME_NODE:-/usr/bin/node}" "$B/campaign/serving.mjs" --live "$side" || die "stack admission"
+  fi
 }
 
 cmd_ext_down() {

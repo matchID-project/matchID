@@ -40,7 +40,7 @@ export function createSinkServer({ port = PORT, log = () => {} } = {}) {
           if (line === '.') {
             inData = false;
             messages += 1;
-            log({ event: 'message', messages, from: message.from, recipients: message.recipients });
+            log({ event: 'message', messages });
             message = { from: null, recipients: 0 };
             if (messages > MAX_MESSAGES) {
               write('451 too many messages for the bench sink');
@@ -81,7 +81,7 @@ export function createSinkServer({ port = PORT, log = () => {} } = {}) {
       /* client interrompu : rien à faire */
     });
   });
-  server.on('error', (error) => log({ event: 'error', message: error.message }));
+  server.on('error', () => log({ event: 'error' }));
   return {
     server,
     messages: () => messages,
