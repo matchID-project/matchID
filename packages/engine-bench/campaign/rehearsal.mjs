@@ -1,3 +1,4 @@
+import { driver, queues } from './load.fixture.mjs';
 import { check, P, digest, sha } from './reframe.mjs';
 import { schedule } from './wave.mjs';
 import { builderDigest } from './backend-contract.mjs';
@@ -78,6 +79,9 @@ export function virtual(engine = 'es') {
     active = false;
   return {
     engine,
+    index: 'deces-test',
+    seed: driver,
+    redis: queues,
     cache: () => ({
       request_cache_hits: 0,
       query_cache_hits: 0,
@@ -90,13 +94,14 @@ export function virtual(engine = 'es') {
     },
     arm() {},
     warm() {},
-    direct() {
+    direct(f, i, path) {
       panel++;
       t += 2;
+      return { ok: true, cold: i === 0, path };
     },
     request(c, id) {
       if (c.form === 'scroll') check(id === 'cursor-' + c.chain);
-      const start = c.offset;
+      const start = t;
       return {
         ok: true,
         start,
@@ -107,20 +112,23 @@ export function virtual(engine = 'es') {
     close(ids) {
       closed += ids.length;
     },
-    upload(rows) {
+    upload(rows, origin) {
       check(!active && rows.length === 1100);
       uploads++;
       active = true;
       return {
         wall: 99000,
         valid: 1100,
+        parent: '0',
         wire: Array.from({ length: 22 }, (_, batch) => ({
           batch,
           items: 50,
           failed: 0,
           attempt: 1,
-          start: 4500 * batch,
-          end: 4500 * batch + 4000,
+          index: 'deces-test',
+          chunk: String(batch),
+          start: origin + 4500 * batch,
+          end: origin + 4500 * batch + 4000,
         })),
       };
     },

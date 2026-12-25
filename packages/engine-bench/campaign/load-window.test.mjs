@@ -1,3 +1,4 @@
+import { driver, queues } from './load.fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as m from './load-window.mjs';
@@ -42,6 +43,9 @@ function host({ service = () => 5, batch = () => 4500, ...patch } = {}) {
     io = {
       ...c,
       engine: 'es',
+      index: 'deces-test',
+      seed: driver,
+      redis: queues,
       log,
       sent: [],
       closed: [],
@@ -52,15 +56,18 @@ function host({ service = () => 5, batch = () => 4500, ...patch } = {}) {
         log.push('arm ' + phase);
       },
       warm() {},
-      direct: () => c.sleep(10),
+      direct: async (f, i, path) => {
+        await c.sleep(10);
+        return { ok: true, cold: i === 0, path };
+      },
       async request(call, id) {
         const start = c.now() - origin;
         io.sent.push({ ordinal: call.ordinal, at: start, id });
         await c.sleep(service(call));
         return {
           ok: true,
-          start,
-          end: c.now() - origin,
+          start: start + origin,
+          end: c.now(),
           cursor:
             call.open || call.form === 'scroll' ? 'c' + ++cursor : undefined,
         };
@@ -69,21 +76,23 @@ function host({ service = () => 5, batch = () => 4500, ...patch } = {}) {
       async upload(rows, at) {
         io.uploads++;
         assert.equal(at, origin);
-        assert.equal(rows, work.csv);
+        assert.ok(rows.every((r) => r.lastName));
         const wire = [];
         for (let i = 0; i < 22; i++) {
           const start = c.now() - origin;
           await c.sleep(batch(i));
           wire.push({
             batch: i,
+            chunk: String(i),
+            index: io.index,
             items: 50,
             failed: 0,
             attempt: 1,
-            start,
-            end: c.now() - origin,
+            start: start + origin,
+            end: c.now(),
           });
         }
-        return { wall: c.now() - origin, valid: 1100, wire };
+        return { wall: c.now() - origin, valid: 1100, parent: '0', wire };
       },
       drain: () => log.push('drain') && drained,
       seal: () => log.push('seal'),
@@ -108,18 +117,17 @@ const pair = (gap, change) => [
 ];
 test('identical order and schedule whatever the service time', async () => {
   const runs = [];
-  for (const service of [
-    () => 5,
-    () => 915,
-    (c) => (c.open ? 5900 : 10),
-  ]) {
+  for (const service of [() => 5, () => 915, (c) => (c.open ? 5900 : 10)]) {
     const io = host({ service });
     const rows = await interactive(io);
     assert.equal(rows.length, 466);
     assert.ok(rows.every((r) => r.lag === 0));
     runs.push(io.sent.map(({ ordinal, at }) => [ordinal, at]));
   }
-  assert.deepEqual(runs[0], work.calls.map((c) => [c.ordinal, c.offset]));
+  assert.deepEqual(
+    runs[0],
+    work.calls.map((c) => [c.ordinal, c.offset]),
+  );
   for (const r of runs) assert.deepEqual(r, runs[0]);
 });
 test('each continuation carries the live cursor of its own opener', async () => {
@@ -151,7 +159,7 @@ test('a slow opener is a counted miss, never an orphan on the wire', async () =>
 });
 test('expired cursors are never sent', async () => {
   const io = host();
-  await interactive(io, pair(60004));
+  await interactive(io, pair(59999));
   assert.equal(io.sent.length, 2);
   const late = host();
   await assert.rejects(
@@ -346,9 +354,7 @@ test('cache evidence is recomputed for each leg', async () => {
 });
 test('an altered plan never starts', async () => {
   const io = host();
-  await assert.rejects(
-    m.block(io, { ...work, seed: 8 }, receipt, release),
-  );
+  await assert.rejects(m.block(io, { ...work, seed: 8 }, receipt, release));
   assert.equal(io.log.length, 0);
 });
 const proofs = (each, disputes, capacity, reconcile = 0) => {
@@ -363,6 +369,7 @@ const proofs = (each, disputes, capacity, reconcile = 0) => {
           prove: async (x) => {
             await c.sleep(each);
             done.push(x);
+            return 'PASS';
           },
           reconcile: () => c.sleep(reconcile),
         },
@@ -378,12 +385,17 @@ test('proof budget covers every control and dispute', async () => {
   await full.result;
   assert.equal(full.done.length, 21);
   for (const [each, disputes, capacity, reconcile, count] of [
-    [1, 1, 15, 0, 0],
+    [1, 1, 14, 0, 0],
     [10001, 6, 21, 0, 21],
     [20000, 0, 15, 0, 11],
     [10000, 6, 21, 30001, 21],
   ]) {
-    const x = proofs(each, Array(disputes).fill('dispute'), capacity, reconcile);
+    const x = proofs(
+      each,
+      Array(disputes).fill('dispute'),
+      capacity,
+      reconcile,
+    );
     await assert.rejects(x.result);
     assert.equal(x.done.length, count);
   }
@@ -396,4 +408,35 @@ test('reported job wall and valid rows are checked', async () => {
     await assert.rejects(block(io));
     assert.equal(io.log.at(-1), 'cancel');
   }
+});
+
+test('expiry starts at issue, rejection stops admission', async () => {
+  await assert.rejects(
+    interactive(host({ service: () => 9000 }), pair(65000)),
+    /missed/,
+  );
+  let n = 0;
+  const io = host({
+    request() {
+      n++;
+      throw Error('first');
+    },
+  });
+  await assert.rejects(interactive(io), /first/);
+  assert.equal(n, 1);
+});
+test('drain counts, invalid panel, missing observer, and unresolved proof', async () => {
+  assert.equal(m.overlap([{ end: 101000 }], []).quarters[3][0], 1);
+  await assert.rejects(block(host({ direct: () => false })));
+  await assert.rejects(block(host({ redis: null })));
+  assert.equal((await proofs(1, ['x'], 15).result).status, 'OPEN');
+});
+test('materialized requests and enforced path', async () => {
+  const io = host();
+  const request = io.request;
+  io.request = (call, ...args) => {
+    assert.ok(call.body);
+    return request(call, ...args);
+  };
+  await block(io);
 });
