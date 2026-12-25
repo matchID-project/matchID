@@ -1,12 +1,59 @@
 # Paired benchmark rehearsal · 25 December 2026
 
-**The sample order is ready for a supervised provider check. The rental is on hold.** [VM-ORDER.md](VM-ORDER.md) requires a separate owner release. No provider resources were ordered, created or contacted during this review. The earlier PRO2-L was already destroyed. The full rental remains blocked by a reproducible birth-city aggregation mismatch.
+**HOLD · The instrumented code awaits the local pair.** [VM-ORDER.md](VM-ORDER.md) also requires a separate owner release. No provider resources were ordered, created or contacted. The earlier PRO2-L was already destroyed. The full rental remains blocked by a reproducible birth-city aggregation mismatch.
 
-The [bootstrap](../packages/engine-bench/campaign/bootstrap.sh) and the order now use `6bc5a9052f4180b95610fb92c8f5009e95edd3f1` on `feat/bench-rehearsal`. The local KVM guest used Ubuntu 24.04 and its own Docker daemon. Workstation Docker tests used only kiri. The prior [kiri pair](REHEARSAL-PAIR-EVIDENCE.json) and [direct runs](REHEARSAL-EVIDENCE.json) have separate historical receipts.
+## Instrumentation update · awaiting execution
 
-## Ubuntu 24.04 rehearsal at `6bc5a905`
+The new pin `6b82dce59189175c803c7ab88a6941182801e562` on `feat/bench-rehearsal` applies to both [bootstrap](../packages/engine-bench/campaign/bootstrap.sh) entry points, `--rehearse-pair` and `--rehearse-monthly`. All guest and engine results below this section are historical. The previous timings and caps cannot establish CPU or memory consumption. No Docker commands, engine runs, guest boots, builds or orders during this update. The surch diagnosis has priority on kiri.
 
-[Aggregate evidence](REHEARSAL-NOBLE-EVIDENCE.json) records the five order block hashes, two clocks, guest checks and benchmark receipts. The block hashes cover each Bash body including its final newline. The scripts sent for execution were compared byte for byte against the Markdown and checked with `bash -n`. The order pin is the code commit. The follow-up commit changes only `.lane/`.
+### What the pair will collect
+
+The two engines use the same client clocks, workload counts and host reader. The [meter](../packages/engine-bench/campaign/paired-meter.mjs) brackets each operation with an acknowledged start and end over an already running Docker exec. The worker uses monotonic microseconds. The host reads the engine last on entry and first on exit. The difference between counter span and worker wall time is visible as `boundaryMs`. Client clocks exclude the time spent waiting for acknowledgements.
+
+| Phase | Wall time and completed work | Rates |
+|---|---|---|
+| Indexing | PUT through observation of the terminal log marker, with separate success, retry, subchunk and count checks | Verified documents/s |
+| Snapshot | Native snapshot with wait for completion and success check | Documents represented/s |
+| Restore | Native restore with wait for completion, checked against the reopened count | Documents restored/s |
+| U · unitary | All 466 completed requests, including 213 interactive searches, with 151 cursors closed | Requests/s and searches/s |
+| B · bulk | 1,100 validated input rows in 22 batches and queue reconciliation | Rows/s |
+| M · mixed | Both streams until the later finish, with positive overlap | Requests/s, searches/s and rows/s over one shared interval |
+
+The B and M receipts also give `jobRowsPerSecond` for the CSV job alone. CPU per unit uses docs, requests or rows. Mixed CPU covers both streams together. The separate `--terms` diagnostic exercises a source scan and control cases instead of U/B/M. Its row is labelled diagnostic. A completed rehearsal can still have comparison differences. These are operational rates with no parity verdict.
+
+[Index timing](../packages/engine-bench/campaign/index-clock.mjs) uses the existing Node runtime inside the producer container. It reads only appended log bytes on a 50 ms timer, including markers split across reads, with no log content exported. The indexing rate uses the first positive observation. `*-clock.json` records the last negative poll start, first positive poll end, maximum observed gap, poll count, bytes read and cost. `completionGapMs` is the observed final interval, which can exceed 50 ms under scheduler delay. `upperDocsPerSecond` uses its earlier endpoint when available. The interval bounds marker detection only. It cannot bound application log buffering or prove the time of the last engine write.
+
+### Counters and cost
+
+[Linux counters](../packages/engine-bench/campaign/linux-counters.mjs) read cgroup v2 per role at both boundaries and every 2 s. A 100 ms timer additionally samples engine `memory.current`. Maxima include endpoints and can miss shorter spikes. A separate `memory.peak` is cumulative across the container lifetime. Neither is the configured limit. Retain end and start charges, anonymous and file memory, process RSS, CPU usage and throttled time, periods, faults, pressure, I/O when exposed, host CPU ticks including steal, available memory and swap. RSS sums process resident pages and may count shared pages more than once. When PID namespaces hide these processes the reader requests only PID and RSS from Docker and keeps only the RSS sum. CPU seconds are the `usage_usec` delta divided by a million. Mean occupied cores divide CPU seconds by counter elapsed seconds. Interval p50, p95 and maximum use nearest rank. Identity changes, resets, missing required readings, cgroup swap, OOM and full-sample gaps over ten seconds invalidate the evidence.
+
+The driver includes the proxy and sink work in this paired topology. Dataprep includes the index clock. Backend and Redis have separate serving counters. Full reads use 3 roles during ingest and storage, 4 during serving. The fast timer adds up to ten engine file reads/s. The producer checks the log about twenty times/s. The two boundary exchanges per phase add elapsed time outside the worker clock. The tables expose sampler CPU and read duration, clock polling CPU and the boundary difference. Host sampler CPU excludes external Docker CLI and daemon CPU. No observer slowdown percentage can be inferred from those costs.
+
+Keep the raw `*-{ingest,indexed,serve}-samples.json`, clocks, index and search receipts together with `resources.json` and `resources.md` in the collected run. The JSON has separate phase and role summaries. Markdown has one engine row per phase plus overhead. Collection checks byte equality. From the pinned checkout, `node packages/engine-bench/campaign/paired-meter.mjs "$COLLECTED_RUN" verify --u100` recomputes and checks both files offline. Use the recorded speed flag for a diagnostic run.
+
+### Campaign comparison
+
+The [G0 validator](../packages/engine-bench/campaign/physical.mjs) and [decision](../packages/engine-bench/campaign/decision.mjs) use the same reduction and tables. A serving manifest supplies U in `samples` and restore, B and M in `windows`. A builder supplies build or scale in `samples` and snapshot in `windows` for the publishing S-A build or a new ES reference. Windows must be ordered on the same engine. The release still requires its own isolation, cache, host, quota and sampling checks. Missing required windows leave the gate OPEN. The phase wall in `block.json` covers both streams in M. Release decisions check the producer and serving clocks against counter spans within one second, use completed work after exclusions, and publish `decision.json` and `decision.md`. A failed serving leg earns no rate. The original E21 comparison retains its prescribed five-second polling clock. Archived ES data cannot supply new build or snapshot measurements.
+
+Production depends on the separately pinned release adapters for raw observations. No live adapter or production fleet was exercised. An older adapter providing only one trace per pass cannot establish phase coverage. The older replay command also separates 500 ms sampled cgroup maxima, lifetime peak and real RSS, and reports workload cores, throttling and rates when available. Its historical memory fields do not prove RSS.
+
+### Light checks on this revision
+
+All **176 tests passed** with `node --test --test-concurrency=1` on Node 22.22.1 in `packages/engine-bench/campaign`. The files were `paired-meter.test.mjs`, `physical.test.mjs`, `evidence.test.mjs`, `decision.test.mjs`, `load-window.test.mjs`, `replay-block.test.mjs` and `replay.test.mjs`. All five order blocks and the embedded host check passed Bash syntax validation. A static walk from the meter, producer clock, driver and two observer entry points found all 26 reachable modules in the staging list. No data or Docker archives were staged.
+
+Real local operations used small Node processes, kernel counters for the test process, and a local pack and collect round trip. Ten reads of my own cgroup took 0.501 ms wall and 454 µs process CPU for the fast memory reader and 2.489 ms wall and 2,480 µs process CPU for the counter reader. The latter had no delegated I/O controller. These short observations exclude RSS enumeration, the other groups, Docker, the client exchanges and the timer itself. They are a sanity check only. Production overhead awaits a paired run.
+
+Synthetic inputs supplied the cgroup layouts, hidden PID response, phase workloads, terminal log, sample and monthly receipts, archive contents and G0 manifests. Tests exercised actual child-process signalling, split log markers, timeout handling, unequal sample intervals, counter and quota changes, mixed denominators, missing windows and publication. No simulated engine numbers are presented as measurements.
+
+After the conductor releases the host, rerun the pinned sample through `rehearse-pair.test.sh` on kiri. Check both engines' raw traces, completion uncertainty and overhead, then repeat the changed Ubuntu setup and launch before reconsidering the order. Host cgroup visibility, the Docker exec protocol in the pinned containers, on-engine observer cost, and fresh VM preparation with the added package remain unproven. A rented machine is still required for the provider-specific checks below.
+
+### Prior evidence
+
+The previous Ubuntu 24.04 KVM guest used its own Docker daemon. Workstation Docker tests used only kiri. The prior [kiri pair](REHEARSAL-PAIR-EVIDENCE.json) and [direct runs](REHEARSAL-EVIDENCE.json) have separate historical receipts.
+
+## Historical Ubuntu 24.04 rehearsal at `6bc5a905`
+
+[Aggregate evidence](REHEARSAL-NOBLE-EVIDENCE.json) records the five earlier order block hashes, two clocks, guest checks and benchmark receipts. The block hashes cover each Bash body including its final newline. The scripts sent for execution were compared byte for byte against the Markdown at `80f238ac` and checked with `bash -n`. These hashes predate the current order.
 
 ### Real local environment
 

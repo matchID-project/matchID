@@ -1,10 +1,10 @@
-# HOLD · Sample infrastructure rehearsal
+# HOLD · Awaiting the instrumented local paired run
 
-No rental is authorized. Keep this runbook on hold until a separate owner release. The machine below is for the two-file frozen sample. The birth-city comparison still blocks the full benchmark. See [the rehearsal report](REHEARSAL-REPORT.md) for the local KVM test and provider-only gaps.
+No rental is authorized. Wait for the conductor to resume local testing, a successful run of this pin with all twelve measured phases collected, and a separate owner release. The machine below is for the two-file frozen sample. The birth-city comparison still blocks the full benchmark. The [previous Ubuntu test](REHEARSAL-REPORT.md) predates the meter and the Node.js package addition.
 
 ## Scope after release
 
-Use code `6bc5a9052f4180b95610fb92c8f5009e95edd3f1` on `feat/bench-rehearsal`. The infrastructure operator owns creation, supervision and deletion. Before spending, confirm stock and the total cost including storage and IP within €0.15 before VAT. Assign a fresh suffix, record every resource ID and arrange an independent deletion job scoped by those IDs at creation plus **45 minutes**. Its Unix deadline in seconds is `DELETE_AT`. Keep at least 31 minutes for launch, including the 25-minute foreground limit, 30-second kill grace, five minutes to collect and delete, and 30 seconds of slack. Never extend the deadline or retry on the same disks.
+Use code `6b82dce59189175c803c7ab88a6941182801e562` on `feat/bench-rehearsal`. The infrastructure operator owns creation, supervision and deletion. Before spending, confirm stock and the total cost including storage and IP within €0.15 before VAT. Assign a fresh suffix, record every resource ID and arrange an independent deletion job scoped by those IDs at creation plus **45 minutes**. Its Unix deadline in seconds is `DELETE_AT`. Keep at least 31 minutes for launch, including the 25-minute foreground limit, 30-second kill grace, five minutes to collect and delete, and 30 seconds of slack. Never extend the deadline or retry on the same disks.
 
 - Use fr-par-2, **BASIC3-X4C-16G**, amd64, four vCPUs and nominal 16 GB RAM. Use stock Ubuntu Server 24.04 with its deb822 Ubuntu sources, a fresh system disk and a **new 35 GB encrypted SBS 5k** volume. No preinstalled Docker or containerd.
 - Restrict SSH to the operator. Permit Ubuntu mirrors and public registry egress. Use a temporary IP only if needed. No S3 credentials, application ports, old user-data or competing launcher.
@@ -64,7 +64,7 @@ sed -i -E '/^Components:/ { /[[:space:]]universe([[:space:]]|$)/! s/$/ universe/
 apt=(apt-get -o DPkg::Lock::Timeout=180 -o Acquire::Retries=3 -o APT::Update::Error-Mode=any)
 "${apt[@]}" update -qq
 "${apt[@]}" install -y --no-install-recommends bash coreutils diffutils hostname tar util-linux \
-  curl jq openssl zstd ca-certificates iptables iproute2 containerd docker.io docker-compose-v2
+  curl jq openssl zstd ca-certificates iptables iproute2 nodejs containerd docker.io docker-compose-v2
 if ! command -v docker >/dev/null; then "${apt[@]}" install -y --no-install-recommends docker-cli; fi
 if systemctl is-active --quiet docker.service docker.socket containerd.service; then exit 1; fi
 install -d -m 0755 /etc/docker /etc/containerd
@@ -99,6 +99,9 @@ test "$(stat -c %a scratch)" = 700
 free=$(df -B1 --output=avail "$PWD" | tail -1)
 (( free >= 24000000000 ))
 unset DOCKER_HOST DOCKER_CONTEXT
+node -e 'process.exit(Number(parseInt(process.versions.node, 10) < 18))'
+test -r /sys/fs/cgroup/cgroup.controllers
+test "$(docker --context default info --format '{{.CgroupVersion}}')" = 2
 test "$(docker context inspect default --format '{{.Endpoints.docker.Host}}')" = unix:///var/run/docker.sock
 for unit in docker.service docker.socket containerd.service; do
   systemctl is-enabled --quiet "$unit"
@@ -152,6 +155,7 @@ Stream only the allowlisted inputs over the pinned connection. The sample includ
 set -euo pipefail
 umask 077
 test -d packages/engine-bench/campaign
+node -e 'process.exit(Number(parseInt(process.versions.node, 10) < 18))'
 mkdir -p tmp
 TMPDIR=$(cd tmp && pwd -P)
 export TMPDIR TMP="$TMPDIR" TEMP="$TMPDIR"
@@ -159,7 +163,7 @@ ssh_args=(-T -F "${SSH_CONFIG:?}" -o BatchMode=yes -o StrictHostKeyChecking=yes 
 [[ ${UUID:?} =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]]
 main=/home/antoinefa/src/matchID/matchID
 cd packages/engine-bench/campaign
-git diff --quiet 6bc5a9052f4180b95610fb92c8f5009e95edd3f1 -- ../../engine-bench ../../deces-dataprep/projects/deces-dataprep
+git diff --quiet 6b82dce59189175c803c7ab88a6941182801e562 -- ../../engine-bench ../../deces-dataprep/projects/deces-dataprep
 export BUNDLE_SRC="$main/tmp/worktrees/run-m-fleet-ingest/tmp/run-mm3-prep/bundle-mm3"
 export SAMPLE="$BUNDLE_SRC/../../dataprep-sample"
 export BENCH_REFS_DIR="$main/packages/deces-backend/backend/data"
@@ -192,7 +196,7 @@ The driver uses 0.75 CPU and 1 GiB. Each engine uses 1.5 CPUs and 4 GiB. Datapre
 
 ## Return to the workstation
 
-From the checkout root with `VM` and `SSH_CONFIG` set, import the collected result into a fresh private directory. Verify lock release, DONE, archive hash, the re-extracted evidence, counts and absence of run-labelled Docker objects.
+From the same pinned checkout with Node.js 18+, `VM` and `SSH_CONFIG` set, import the collected result into a fresh private directory. Verify lock release, DONE, archive hash, the re-extracted evidence, counts and absence of run-labelled Docker objects. Recompute the JSON summary and Markdown tables from raw counters and completion receipts using workstation code. A missing phase or mismatch stops verification.
 
 ```bash
 set -euo pipefail
@@ -203,6 +207,7 @@ TMPDIR=$(cd tmp && pwd -P)
 export TMPDIR TMP="$TMPDIR" TEMP="$TMPDIR"
 ssh_args=(-T -F "${SSH_CONFIG:?}" -o BatchMode=yes -o StrictHostKeyChecking=yes "${VM:?}")
 dest=$(mktemp -d "$TMPDIR/returned.XXXXXXXX")
+meter=$PWD/packages/engine-bench/campaign/paired-meter.mjs
 remote_host=$(ssh "${ssh_args[@]}" 'set -eu; flock -n /run/bench-bootstrap.lock true; hostname -s')
 ssh "${ssh_args[@]}" 'cd /srv/bench/run/paired/collected/rehearsal && tar -cf - .' |
   tar --no-same-owner -xf - -C "$dest"
@@ -214,9 +219,13 @@ jq -r '.archive|.sha256+"  "+.file' DONE.json | sha256sum -c --status
 run=$(jq -r .runId DONE.json)
 mkdir verified
 tar --no-same-owner -xf "$run.tar.zst" -C verified
-for file in verified/{*.json,limits.txt}; do cmp "$file" "$run/${file#*/}"; done
+for file in verified/{*.json,limits.txt,resources.md}; do cmp "$file" "$run/${file#*/}"; done
 test "$(wc -l < verified/limits.txt)" = 9
+node "$meter" "$PWD/verified" verify --u100
+jq -e '.profile=="sample" and .speed=="--u100" and (.results|length)==12' verified/resources.json >/dev/null
 for side in es surch; do
+  jq -e --arg side "$side" '[.results[] | select(.engine==$side) | .phase] ==
+    ["indexing","snapshot","restore","U","B","M"]' verified/resources.json >/dev/null
   jq -e '.docs==27005 and .subchunks==55 and .snapshot==true and .restore==true' "verified/$side-index.json" >/dev/null
   jq -e '.speed=="--u100" and .M.overlap>0 and
     ([.U,.M] | all(.searches==213 and .identifiers==21 and .unitary.requests==466 and .unitary.cursorsClosed==151)) and
