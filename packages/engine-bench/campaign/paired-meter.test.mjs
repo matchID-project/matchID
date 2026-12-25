@@ -355,6 +355,68 @@ function paired(t, profile = 'sample') {
   return dir;
 }
 
+test('optional CSV windows are metered after M and verified separately from the twelve benchmark windows', (t) => {
+  const dir = paired(t);
+  const path = (k) => join(dir, k + '.json');
+  write(path('run'), { ...read(path('run')), csvProbe: true });
+  const phases = ['csvAll', 'csvZero', 'csvOther', 'csvOne'];
+  const data = {
+    shape: {
+      items: 1100,
+      batches: 22,
+      zero: 184,
+      other: 916,
+      itemsByBatch: Array(22).fill(50),
+      zeroByBatch: Array.from({ length: 22 }, (_, i) => (i % 3 ? 8 : 9)),
+    },
+    offlineMatch: 1,
+    cacheHits: { query: 0, request: 0 },
+    sameMixed: 1,
+    legs: {},
+  };
+  const roles = ['engine', 'driver', 'backend', 'redis'];
+  for (const side of ['surch', 'es']) {
+    const p = path(side + '-serve-samples');
+    const windows = read(p);
+    let origin = windows.M.samples.at(-1).engine.at;
+    for (const [i, phase] of phases.entries()) {
+      data.legs[phase] = {
+        items: [1100, 184, 916, 184][i],
+        batches: 22,
+        changed: 0,
+        paths: {
+          paths: null,
+          general: null,
+          topkExactBool: null,
+          fullScanFallback: null,
+        },
+      };
+      windows[phase] = {
+        wallUs: 1000000,
+        samples: [sample(++origin, roles), sample(++origin, roles)],
+        engineMemory: [],
+      };
+    }
+    write(p, windows);
+    if (side === 'es')
+      data.differences = Object.fromEntries(phases.map((k) => [k, 0]));
+    const search = path(side + '-search');
+    write(search, { ...read(search), csvProbe: data });
+  }
+  const table = report(dir, '--u100');
+  assert.match(table, /CSV probe/);
+  assert.equal(report(dir, '--u100', true), table);
+  const r = read(path('resources'));
+  assert.equal(r.results.length, 12);
+  assert.equal(r.csvProbe.results.length, 8);
+  assert.equal(r.csvProbe.results[1].perSecond.requests, 184);
+  const p = path('es-serve-samples');
+  const windows = read(p);
+  delete windows.csvOne;
+  write(p, windows);
+  assert.throws(() => report(dir, '--u100', true));
+});
+
 test('two engines, all six phases, publication and local archive round trip', (t) => {
   const dir = paired(t);
   const table = report(dir, '--u100');

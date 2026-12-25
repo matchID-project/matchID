@@ -8,6 +8,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { check } from './reframe.mjs';
 import { capture, memoryPoint, resolveRole } from './linux-counters.mjs';
+import { csvPhases } from './csv-probe.mjs';
+import { csvUnits, contrast, csvTable } from './csv-report.mjs';
 import {
   consumption,
   continuity,
@@ -17,11 +19,14 @@ import {
 
 export const intervalMs = 2000;
 export const memoryIntervalMs = 100;
-const phases = (mode, arg) =>
+const phases = (mode, arg, probe) =>
   ({
     ingest: ['indexing'],
     indexed: ['snapshot', 'restore'],
-    serve: arg === '--terms' ? ['diagnostic'] : ['U', 'B', 'M'],
+    serve:
+      arg === '--terms'
+        ? ['diagnostic']
+        : ['U', 'B', 'M', ...(probe ? csvPhases : [])],
   })[mode];
 const roles = (mode) =>
   mode === 'serve'
@@ -130,12 +135,13 @@ async function run(dir, tag, side, mode, arg) {
           side,
           arg,
         ];
+  const expected = phases(mode, arg, load(dir, 'run').csvProbe);
   const child = spawn('docker', ['exec', '-i', ...program], {
     stdio: ['pipe', 'pipe', 'inherit'],
   });
   const { windows, receipt } = await supervise(
     child,
-    phases(mode, arg),
+    expected,
     (first) => capture(groups, first),
     () => memoryPoint(groups.engine),
   );
@@ -275,7 +281,19 @@ function overhead(results) {
 export function report(dir, speed, verify = false) {
   check(['--u100', '--fast', '--terms'].includes(speed));
   const results = [];
-  const { first, profile, surch, surchRevision } = load(dir, 'run');
+  const {
+    first,
+    profile,
+    surch,
+    surchRevision,
+    csvProbe = false,
+  } = load(dir, 'run');
+  check(
+    typeof csvProbe === 'boolean' &&
+      (!csvProbe || (profile === 'sample' && speed === '--u100')),
+  );
+  const extra = [],
+    probes = {};
   const identity = load(dir, 'surch-identity');
   check(
     /^sha256:[a-f0-9]{64}$/.test(identity.digest) &&
@@ -321,9 +339,10 @@ export function report(dir, speed, verify = false) {
         clock.pollMs === 50,
     );
     const previous = { driver };
+    if (csvProbe) probes[side] = search.csvProbe;
     for (const mode of ['ingest', 'indexed', 'serve']) {
       const raw = read(mode + '-samples');
-      const expected = phases(mode, speed);
+      const expected = phases(mode, speed, csvProbe);
       check(Object.keys(raw).length === expected.length);
       for (const phase of expected) {
         const window = raw[phase];
@@ -337,6 +356,8 @@ export function report(dir, speed, verify = false) {
         } else if (phase === 'diagnostic') {
           check(search.sourceRecords === index.docs);
           units.docs = search.sourceRecords;
+        } else if (csvPhases.includes(phase)) {
+          Object.assign(units, csvUnits(probes[side], phase));
         } else {
           check(search.side === side && search.speed === speed);
           const leg = search[phase];
@@ -386,10 +407,14 @@ export function report(dir, speed, verify = false) {
           );
           result.jobRowsPerSecond = (units.rows * 1000) / ms;
         }
-        results.push(result);
+        if (csvPhases.includes(phase)) {
+          const { changed, paths, batches } = probes[side].legs[phase];
+          extra.push({ ...result, changed, paths, batches });
+        } else results.push(result);
       }
     }
   }
+  const probe = csvProbe ? contrast(first, probes, extra, results) : null;
   const table =
     'surch ' +
     surch +
@@ -398,7 +423,8 @@ export function report(dir, speed, verify = false) {
     '\n\n' +
     resourceTable(results.map((r) => ({ ...r, usage: r.groups.engine }))) +
     '\n' +
-    overhead(results);
+    overhead([...results, ...extra]) +
+    (probe ? csvTable(probe) : '');
   const summary = {
     schema: 2,
     surchIdentity: identity,
@@ -407,6 +433,7 @@ export function report(dir, speed, verify = false) {
     intervalMs,
     memoryIntervalMs,
     results,
+    ...(probe && { csvProbe: probe }),
   };
   if (verify) {
     check(

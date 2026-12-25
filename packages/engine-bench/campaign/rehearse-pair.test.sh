@@ -11,6 +11,7 @@ case $# in
   *) pair_error 'usage: rehearse-pair.test.sh [sha256:<digest> <full-revision>]' ;;
 esac
 pair_select_image
+pair_check_probe sample "${PAIR_MODE:---u100}"
 [[ ${DOCKER_CONTEXT:-} == kiri && $EUID != 0 && -z ${DOCKER_HOST:-} ]] ||
   pair_error 'require a non-root user, DOCKER_CONTEXT=kiri and DOCKER_HOST unset'
 [[ ${PAIR_MODE:---u100} =~ ^--(u100|fast|terms)$ && ${PAIR_FIRST:-es} =~ ^(es|surch)$ ]] ||
@@ -68,6 +69,10 @@ jq -e --arg digest "$PAIR_SURCH_DIGEST" --arg rev "$PAIR_SURCH_REVISION" \
   pair_error 'collected surch identity disagrees with launch arguments'
 test -s "$collected/$run/resources.md"
 node "$B/paired-meter.mjs" "$collected/$run" verify "${PAIR_MODE:---u100}" >/dev/null
+if [[ $PAIR_CSV_PROBE == 1 ]]; then
+  jq -e '.csvProbe.results|length==8' "$collected/$run/resources.json" >/dev/null ||
+    pair_error 'missing measured CSV probe'
+fi
 expected='["indexing","snapshot","restore","U","B","M"]'
 if [[ ${PAIR_MODE:---u100} == --terms ]]; then expected='["indexing","snapshot","restore","diagnostic"]'; fi
 if [[ ${PAIR_MODE:---u100} != --terms ]]; then

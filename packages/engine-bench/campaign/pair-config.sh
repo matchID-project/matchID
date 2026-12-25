@@ -4,6 +4,13 @@ export LC_ALL=C
 
 pair_error() { printf 'paired rehearsal: %s\n' "$1" >&2; return 1; }
 
+pair_check_probe() {
+  PAIR_CSV_PROBE=${PAIR_CSV_PROBE:-0}
+  [[ $PAIR_CSV_PROBE == 0 || ( $PAIR_CSV_PROBE == 1 && $1 == sample && $2 == --u100 ) ]] ||
+    { pair_error 'PAIR_CSV_PROBE must be 0 or 1 and requires the normal --u100 sample'; return 1; }
+  export PAIR_CSV_PROBE
+}
+
 pair_select_image() {
   if [[ ! -v PAIR_SURCH_DIGEST && ! -v PAIR_SURCH_REVISION ]]; then
     PAIR_SURCH_DIGEST=sha256:04f6882d8d5a6727207a9c8d054e5eaae2daec4c178e879d7a8f91111c1f1dad

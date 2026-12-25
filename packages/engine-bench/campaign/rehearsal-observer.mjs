@@ -1,5 +1,6 @@
 // Keep proxy I/O, decompression and JSON parsing away from the load scheduler.
-// The private channel returns only timings, counters and the operation class.
+// With the sample CSV probe enabled the private driver can also retrieve
+// already-parsed requests once, after measurement. No payload leaves it.
 import { workerData } from 'node:worker_threads';
 import { proxy } from './attempts.mjs';
 import { receive } from './observer-worker.mjs';
@@ -13,7 +14,8 @@ export function identifierClause(query) {
   );
 }
 if (workerData?.port) wire(workerData);
-function wire({ port, index, engine }) {
+function wire({ port, index, engine, csvProbe }) {
+  const batches = csvProbe ? [] : null;
   const open = new Map(),
     records = [];
   let fault = false;
@@ -43,7 +45,15 @@ function wire({ port, index, engine }) {
                     x.hits.every((h) => h._index === index),
                 ),
             );
-            if (r.op === '_msearch') r.items = count;
+            if (r.op === '_msearch') {
+              r.items = count;
+              if (batches) {
+                check(
+                  batches.length < 44 && event.request.length === 2 * count,
+                );
+                batches.push(event.request);
+              }
+            }
             if (r.op === '_search') {
               const { query, aggs } = event.request;
               r.id = identifierClause(query);
@@ -69,6 +79,8 @@ function wire({ port, index, engine }) {
 
   server.listen(9200, () => port.postMessage({ ready: true }));
   port.on('message', (op) => {
+    if (op === 'csv' && !fault && !open.size && batches?.length === 44)
+      return port.postMessage({ batches: batches.splice(0) });
     if (fault || (op === 'drain' && open.size))
       return port.postMessage({ fault: true });
     port.postMessage({

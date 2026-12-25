@@ -6,6 +6,8 @@ import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
 import { restoreBody } from './native-restore.mjs';
 import { readback } from './serving.mjs';
+import { selectPool } from './sample-pool.mjs';
+import { probe, compareProbe } from './csv-probe.mjs';
 import { plan, seal, materialize } from './u100-plan.mjs';
 import { api as requestShape } from './contracts.mjs';
 import { issue, download } from './link-client.mjs';
@@ -13,7 +15,7 @@ import { observe, redisReader, joinQueues } from './attempts.mjs';
 import { Worker, MessageChannel } from 'node:worker_threads';
 import { once } from 'node:events';
 import { lookup } from 'node:dns/promises';
-import { cacheSnapshot } from './timed-search.mjs';
+import { cacheSnapshot, cacheEvidence } from './timed-search.mjs';
 import { createSinkServer } from '../smtp-sink.mjs';
 import { check, digest, sha } from './reframe.mjs';
 import { measurePhase } from './phase-client.mjs';
@@ -27,6 +29,7 @@ const reference = side === (process.env.PAIR_FIRST || 'es');
 let engine = 'http://engine:9200';
 let api = 'http://backend:8080/deces/api/v1';
 const full = process.env.REHEARSAL_PROFILE === 'monthly';
+const csvProbe = process.env.PAIR_CSV_PROBE === '1';
 const expected = full ? 29357141 : 27005;
 const seed = plan(7, process.env.INPUT_ROOT);
 const key = Buffer.from(process.env.BACKEND_TOKEN_KEY, 'hex');
@@ -106,48 +109,14 @@ async function indexed() {
   await stable();
   phase = 'pool';
   {
-    const rows = (
+    const hits = (
       await json(engine + '/deces/_search?request_cache=false', {
         size: 2000,
         sort: ['UID'],
         query: { match_all: {} },
       })
-    ).hits.hits
-      .map((h) => h._source)
-      .filter(
-        (x) =>
-          [
-            x.NOM,
-            x.PRENOM,
-            x.COMMUNE_NAISSANCE,
-            x.DEPARTEMENT_NAISSANCE,
-            x.SEXE,
-            x.UID,
-          ].every((v) => typeof v === 'string' && v.trim()) &&
-          [x.DATE_NAISSANCE, x.DATE_DECES].every(
-            (v) =>
-              /^\d{4}(0[1-9]|1[012])(0[1-9]|[12]\d|3[01])$/.test(v) &&
-              !isNaN(Date.parse(v.replace(/^(....)(..)(..)$/, '$1-$2-$3'))) &&
-              new Date(v.replace(/^(....)(..)(..)$/, '$1-$2-$3'))
-                .toISOString()
-                .slice(0, 10)
-                .replaceAll('-', '') === v,
-          ),
-      )
-      .slice(0, 1104)
-      .map((x, i) => ({
-        root: seed.root,
-        stratum: i % 6,
-        firstName: x.PRENOM,
-        lastName: x.NOM,
-        birthDate: x.DATE_NAISSANCE,
-        deathDate: x.DATE_DECES,
-        uid: x.UID,
-        birthDepartment: x.DEPARTEMENT_NAISSANCE,
-        birthCity: x.COMMUNE_NAISSANCE,
-        sex: x.SEXE,
-      }));
-    check(rows.length === 1104);
+    ).hits.hits;
+    const rows = selectPool(hits, seed.root);
     if (reference)
       writeFileSync('/ram/pool', seal(seed, rows, key), { mode: 0o600 });
   }
@@ -206,7 +175,7 @@ async function wire(index) {
   const worker = new Worker(
     new URL('./rehearsal-observer.mjs', import.meta.url),
     {
-      workerData: { port: port2, index, engine },
+      workerData: { port: port2, index, engine, csvProbe },
       transferList: [port2],
     },
   );
@@ -228,6 +197,7 @@ async function wire(index) {
   return {
     drain: async () => (await ask('drain')).rows,
     batches: async () => (await ask('batches')).rows,
+    csv: async () => (await ask('csv')).batches,
   };
 }
 async function interactive(data, origin) {
@@ -855,6 +825,28 @@ async function serve() {
         )
       ? 'differences'
       : 'sample-aligned';
+  if (csvProbe) {
+    phase = 'CSV probe';
+    check(!full && speed === '--u100');
+    const before = await cacheSnapshot(engine, index, side);
+    const result = await probe(engine, side, await observer.csv());
+    report.csvProbe = result.report;
+    const cache = cacheEvidence(
+      side,
+      before,
+      await cacheSnapshot(engine, index, side),
+    );
+    report.csvProbe.cacheHits = {
+      query: cache.query_cache_hit_delta,
+      request: cache.request_cache_hit_delta,
+    };
+    if (reference) save('csv-comparison', result.comparison);
+    else
+      report.csvProbe.differences = compareProbe(
+        read('csv-comparison'),
+        result.comparison,
+      );
+  }
   return report;
 }
 try {

@@ -11,6 +11,7 @@ unset BENCH_PROFILE
   pair_error 'use the paired bootstrap entry point'
 slot_locked "$lock" || { log "missing bootstrap lock"; exit 1; }
 profile=${VM_SLOT#paired-}
+pair_check_probe "$profile" "${1:---u100}"
 storage=volume
 PAIR_FIRST=${PAIR_FIRST:-es}
 case "$PAIR_FIRST" in
@@ -112,7 +113,8 @@ INPUT_ROOT=$(sha256sum "$manifest" | cut -d' ' -f1)
 export INPUT_ROOT
 jq -n --arg first "$PAIR_FIRST" --arg profile "$profile" --arg storage "$storage" --arg root "$INPUT_ROOT" \
   --arg es "$es" --arg surch "$surch" --arg revision "$PAIR_SURCH_REVISION" --arg node "$node_img" \
-  '{first:$first,profile:$profile,storage:$storage,inputs:$root,es:$es,surch:$surch,surchRevision:$revision,node:$node}' > "$OUT/evidence/run.json"
+  --argjson probe "$PAIR_CSV_PROBE" \
+  '{first:$first,profile:$profile,storage:$storage,inputs:$root,es:$es,surch:$surch,surchRevision:$revision,node:$node,csvProbe:($probe==1)}' > "$OUT/evidence/run.json"
 net=$(docker network create --internal --label "$label" "$tag")
 start() {
   local role=$1 cpu=$2 mem=$3 caps
@@ -154,7 +156,7 @@ BACKEND_TOKEN_KEY=$(openssl rand -hex 32)
 export BACKEND_TOKEN_KEY
 side=both
 ram driver "$api" 0.75 1g --network-alias elasticsearch --network-alias smtp-sink \
-  -v "$B/..:/bench:ro" -e BACKEND_TOKEN_KEY -e PAIR_FIRST -e INPUT_ROOT -e "REHEARSAL_PROFILE=$profile"
+  -v "$B/..:/bench:ro" -e BACKEND_TOKEN_KEY -e PAIR_FIRST -e INPUT_ROOT -e PAIR_CSV_PROBE -e "REHEARSAL_PROFILE=$profile"
 wait_for driver 90 test -e /ram/ready
 docker exec "$tag-driver" node -e 'process.exit(Number(parseInt(process.versions.node,10)<18))' ||
   pair_error 'driver and producer image requires Node 18+'

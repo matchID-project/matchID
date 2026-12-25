@@ -13,6 +13,11 @@ reject() {
   [[ $reason == *'paired rehearsal:'* ]]
 }
 for load in 0.01 6.69 17.99; do pair_check_capacity "$load" 52000000000 52000000000; done
+PAIR_CSV_PROBE=0 pair_check_probe monthly --u100
+PAIR_CSV_PROBE=1 pair_check_probe sample --u100
+PAIR_CSV_PROBE=1 reject pair_check_probe monthly --u100
+PAIR_CSV_PROBE=1 reject pair_check_probe sample --terms
+PAIR_CSV_PROBE=2 reject pair_check_probe sample --u100
 for load in 18.00 20.2 100.01 6,69 ''; do reject pair_check_capacity "$load" 52000000000 52000000000; done
 reject pair_check_capacity 6.69 51999999999 52000000000
 # Actual caps predicate, including fractional CPU and MiB units.
