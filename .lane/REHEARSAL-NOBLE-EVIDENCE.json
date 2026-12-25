@@ -1,0 +1,847 @@
+{
+  "revision": "6bc5a9052f4180b95610fb92c8f5009e95edd3f1",
+  "bootstrapSha256": "076b2c6f759ff7385803672dcfeb09e5d05df9b601a8d96340306d2df8733c8e",
+  "scope": "Local KVM, Ubuntu 24.04 amd64, 1970 sample, actual SSH, Docker and systemd. No paid VM.",
+  "simulated": [
+    "Scaleway identity in the positive checks (native NoCloud)",
+    "external deletion deadline",
+    "provider disk identity and control plane"
+  ],
+  "orderBlockSha256": {
+    "prep": "4752b422eca00a9ba1609f0c288e58d82ed83c9aed0988fd8bb5276924d00188",
+    "post": "cb1c8c4f2aa67e9e0e09b7364a3b11d74d7609d02ba92be117bd66beadee5292",
+    "stage": "99a54d450b99a828ee66330f3a5d716a02f43750f820fb8f6c483fcb27c5303e",
+    "launch": "e23b60f8202db4d30bf3e033c2d6d87dd88fbd800f01b2bc5e69016d930e1347",
+    "retr": "78619833fcc7389042ed3601773c139940ef36d4402cca9da33fe6cfe42f223a"
+  },
+  "guest": {
+    "source": "Ubuntu noble-server-cloudimg-amd64.img",
+    "sha256": "8b30889c4dd7210ebb9a875fb57ea0a678064afcbeea2c73fc921352dacf8757",
+    "kvm": true,
+    "cpus": 4,
+    "memoryMiB": 15258,
+    "systemGiB": 16,
+    "dataBytes": 35000000000,
+    "filesystem": "ext4",
+    "docker": "29.1.3",
+    "containerd": "2.2.1",
+    "maskedUnitPresetWarnings": 3,
+    "daemonAndUnitFiles0644": true,
+    "changedBootId": true,
+    "defaultUnixEndpoint": true,
+    "bothRequireMount": true,
+    "openBoltInode": true,
+    "release": "24.04.5"
+  },
+  "hostObservations": {
+    "first": "2026-12-25T17:25:46Z",
+    "last": "2026-12-25T17:38:15Z",
+    "sampleCount": 150,
+    "minFreeBytes": 53815066624,
+    "peakOneMinuteLoad": 20.75,
+    "minAvailableKiB": 10688272,
+    "pauses": [
+      {
+        "stopUTC": "2026-12-25T17:28:26.218Z",
+        "resumeUTC": "2026-12-25T17:29:04.505Z",
+        "seconds": 38.287
+      }
+    ],
+    "scope": "Workstation, sampled about every 5 s from guest creation to foreground exit. Peak occurred while the guest was paused."
+  },
+  "hostClockUTC": {
+    "created": "2026-12-25T17:25:46Z",
+    "prepareStart": "2026-12-25T17:26:06Z",
+    "prepareComplete": "2026-12-25T17:26:36Z",
+    "rebootVerified": "2026-12-25T17:26:51Z",
+    "stageComplete": "2026-12-25T17:27:00Z",
+    "launch": "2026-12-25T17:27:09Z",
+    "exit": "2026-12-25T17:38:16Z",
+    "elapsedSeconds": 667,
+    "launchRemainingSeconds": 2617,
+    "returnVerified": "2026-12-25T17:38:17Z",
+    "guestDisksRemoved": "2026-12-25T17:38:51Z"
+  },
+  "checks": {
+    "before": {
+      "freeBytes": 32362266624,
+      "cpus": 4,
+      "dockerMemoryBytes": 15606112256,
+      "availableKiB": 14546008
+    },
+    "postReboot": {
+      "freeBytes": 32362250240,
+      "cpus": 4,
+      "dockerMemoryBytes": 15606108160,
+      "availableKiB": 14692704
+    },
+    "launch": {
+      "freeBytes": 31718076416,
+      "cpus": 4,
+      "dockerMemoryBytes": 15606108160,
+      "availableKiB": 14508680
+    },
+    "guards": 29,
+    "minFreeBytesObserved": 29402841088,
+    "stagedPackageFiles": 35,
+    "stageBytes": 644017471,
+    "initialImages": 0,
+    "pulls": [
+      {
+        "image": "node",
+        "start": "2026-12-25T17:27:09Z",
+        "nextGuard": "2026-12-25T17:27:14Z",
+        "deltaSeconds": 5
+      },
+      {
+        "image": "es",
+        "start": "2026-12-25T17:27:14Z",
+        "nextGuard": "2026-12-25T17:27:47Z",
+        "deltaSeconds": 33
+      },
+      {
+        "image": "surch",
+        "start": "2026-12-25T17:27:47Z",
+        "nextGuard": "2026-12-25T17:27:49Z",
+        "deltaSeconds": 2
+      }
+    ],
+    "lockExcluded": true,
+    "lockReleased": true,
+    "returnedArchiveChecked": true,
+    "labelledContainersNetworksVolumes": 0,
+    "preflightSecondsRejected": 1859,
+    "negativeTestsInGuest": [
+      "monthly disk rejected",
+      "persistent claim rejected replay",
+      "same-device substituted metadata DB rejected",
+      "boot remounted from fstab, persistent claim retained",
+      "parent guest mount and lock healthy"
+    ],
+    "returnShellHadTmp": false,
+    "stageShellHadTmp": false,
+    "stagedPackageFilesMatched": true,
+    "scopeOfPullDeltas": "Wall time between the cold pull guard and the next storage guard"
+  },
+  "run": {
+    "first": "es",
+    "marker": "DONE",
+    "atGuestUTC": "2026-12-25T17:38:16Z",
+    "evidence_complete": true,
+    "archive": {
+      "bytes": 1516,
+      "sha256": "dfba8ff2fc4f9ab0e83a9f8e14adbe31606721369504bc6671fde461a6be82aa"
+    },
+    "exit": 0,
+    "limits": [
+      {
+        "side": "both",
+        "role": "driver",
+        "cpus": 0.75,
+        "memoryMiB": 1024,
+        "withSwapMiB": 1024
+      },
+      {
+        "side": "es",
+        "role": "engine",
+        "cpus": 1.5,
+        "memoryMiB": 4096,
+        "withSwapMiB": 4096
+      },
+      {
+        "side": "es",
+        "role": "dataprep",
+        "cpus": 1.5,
+        "memoryMiB": 4096,
+        "withSwapMiB": 4096
+      },
+      {
+        "side": "es",
+        "role": "redis",
+        "cpus": 0.25,
+        "memoryMiB": 640,
+        "withSwapMiB": 640
+      },
+      {
+        "side": "es",
+        "role": "backend",
+        "cpus": 1.25,
+        "memoryMiB": 2048,
+        "withSwapMiB": 2048
+      },
+      {
+        "side": "surch",
+        "role": "engine",
+        "cpus": 1.5,
+        "memoryMiB": 4096,
+        "withSwapMiB": 4096
+      },
+      {
+        "side": "surch",
+        "role": "dataprep",
+        "cpus": 1.5,
+        "memoryMiB": 4096,
+        "withSwapMiB": 4096
+      },
+      {
+        "side": "surch",
+        "role": "redis",
+        "cpus": 0.25,
+        "memoryMiB": 640,
+        "withSwapMiB": 640
+      },
+      {
+        "side": "surch",
+        "role": "backend",
+        "cpus": 1.25,
+        "memoryMiB": 2048,
+        "withSwapMiB": 2048
+      }
+    ],
+    "engines": {
+      "es": {
+        "index": {
+          "side": "es",
+          "docs": 27005,
+          "wallMs": 15397,
+          "threads": 30,
+          "chunk": 500,
+          "subchunks": 55,
+          "snapshot": true,
+          "restore": true
+        },
+        "search": {
+          "side": "es",
+          "speed": "--u100",
+          "comparison": "reference",
+          "U": {
+            "searches": 213,
+            "identifiers": 21,
+            "overlap": 0,
+            "batchesByQuarter": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "unitary": {
+              "requests": 466,
+              "cursorsClosed": 151,
+              "searchP95Ms": 24,
+              "maxLagMs": 1
+            }
+          },
+          "B": {
+            "searches": 0,
+            "identifiers": 0,
+            "overlap": 0,
+            "batchesByQuarter": [
+              22,
+              0,
+              0,
+              0
+            ],
+            "bulk": {
+              "rows": 1100,
+              "matched": 944,
+              "wallMs": 3298,
+              "batches": 22
+            }
+          },
+          "M": {
+            "searches": 213,
+            "identifiers": 21,
+            "overlap": 8,
+            "batchesByQuarter": [
+              22,
+              0,
+              0,
+              0
+            ],
+            "unitary": {
+              "requests": 466,
+              "cursorsClosed": 151,
+              "searchP95Ms": 21,
+              "maxLagMs": 2
+            },
+            "bulk": {
+              "rows": 1100,
+              "matched": 944,
+              "wallMs": 2623,
+              "batches": 22
+            }
+          },
+          "before": {
+            "query_cache_enabled": false,
+            "query_cache_hits": 0,
+            "request_cache_hits": 0
+          },
+          "after": {
+            "query_cache_enabled": false,
+            "query_cache_hits": 0,
+            "request_cache_hits": 0
+          },
+          "terms": {
+            "birthCity": {
+              "buckets": 250
+            },
+            "birthDepartment": {
+              "buckets": 95
+            },
+            "deathAge": {
+              "buckets": 80
+            },
+            "firstName": {
+              "buckets": 15
+            },
+            "lastName": {
+              "buckets": 15
+            },
+            "sex": {
+              "buckets": 2
+            }
+          }
+        }
+      },
+      "surch": {
+        "index": {
+          "side": "surch",
+          "docs": 27005,
+          "wallMs": 15548,
+          "threads": 30,
+          "chunk": 500,
+          "subchunks": 55,
+          "snapshot": true,
+          "restore": true
+        },
+        "search": {
+          "side": "surch",
+          "speed": "--u100",
+          "comparison": "differences",
+          "U": {
+            "searches": 213,
+            "identifiers": 21,
+            "overlap": 0,
+            "batchesByQuarter": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "unitary": {
+              "requests": 466,
+              "cursorsClosed": 151,
+              "searchP95Ms": 14,
+              "maxLagMs": 1,
+              "differences": {
+                "F16-birthCity-keys": 1
+              }
+            }
+          },
+          "B": {
+            "searches": 0,
+            "identifiers": 0,
+            "overlap": 0,
+            "batchesByQuarter": [
+              14,
+              8,
+              0,
+              0
+            ],
+            "bulk": {
+              "rows": 1100,
+              "matched": 944,
+              "wallMs": 37013,
+              "batches": 22,
+              "differences": {}
+            }
+          },
+          "M": {
+            "searches": 213,
+            "identifiers": 21,
+            "overlap": 88,
+            "batchesByQuarter": [
+              16,
+              6,
+              0,
+              0
+            ],
+            "unitary": {
+              "requests": 466,
+              "cursorsClosed": 151,
+              "searchP95Ms": 271,
+              "maxLagMs": 1,
+              "differences": {
+                "F16-birthCity-keys": 1
+              }
+            },
+            "bulk": {
+              "rows": 1100,
+              "matched": 944,
+              "wallMs": 33925,
+              "batches": 22,
+              "differences": {}
+            }
+          },
+          "before": {
+            "query_cache_enabled": null,
+            "query_cache_hits": null,
+            "request_cache_hits": null,
+            "request_cache_series": "absent"
+          },
+          "after": {
+            "query_cache_enabled": null,
+            "query_cache_hits": null,
+            "request_cache_hits": null,
+            "request_cache_series": "absent"
+          },
+          "terms": {
+            "birthCity": {
+              "buckets": 250,
+              "missing": 20,
+              "extra": 20,
+              "changed": 0,
+              "boundaryTie": false,
+              "sameOrder": false
+            },
+            "birthDepartment": {
+              "buckets": 95,
+              "missing": 0,
+              "extra": 0,
+              "changed": 0,
+              "boundaryTie": false,
+              "sameOrder": true
+            },
+            "deathAge": {
+              "buckets": 80,
+              "missing": 0,
+              "extra": 0,
+              "changed": 0,
+              "boundaryTie": false,
+              "sameOrder": true
+            },
+            "firstName": {
+              "buckets": 15,
+              "missing": 0,
+              "extra": 0,
+              "changed": 0,
+              "boundaryTie": false,
+              "sameOrder": true
+            },
+            "lastName": {
+              "buckets": 15,
+              "missing": 0,
+              "extra": 0,
+              "changed": 0,
+              "boundaryTie": false,
+              "sameOrder": true
+            },
+            "sex": {
+              "buckets": 2,
+              "missing": 0,
+              "extra": 0,
+              "changed": 0,
+              "boundaryTie": false,
+              "sameOrder": true
+            }
+          }
+        }
+      }
+    }
+  },
+  "incompleteFirstGuest": {
+    "scope": "Earlier preparation loop, no credit. Paused under host pressure. SSH disconnected while the lock remained held. Guest stopped and disks discarded.",
+    "launch": "2026-12-25T17:18:46Z",
+    "exit": "2026-12-25T17:22:29Z",
+    "sshExit": 255,
+    "maxSampledLoad": 24.23,
+    "minSampledFreeBytes": 53914812416,
+    "nativeNoCloudExit": 2,
+    "scratchSymlinkExit": 1,
+    "wasClaimedByEitherNegativeTest": false
+  },
+  "kiriIsolated": {
+    "slotStart": {
+      "passed": 11,
+      "skipped": 0,
+      "exit": 0
+    },
+    "bootstrap": {
+      "passed": 86,
+      "skipped": 1,
+      "exit": 0
+    },
+    "bundle": {
+      "passed": 149,
+      "skipped": 2,
+      "exit": 0
+    },
+    "runJ": {
+      "passed": 58,
+      "skipped": 0,
+      "exit": 0
+    },
+    "storageLost": {
+      "passed": 7,
+      "exit": 0
+    },
+    "lateCredentials": {
+      "passed": 4,
+      "exit": 0
+    },
+    "firstRunJOnWrongTmpfs": {
+      "passed": 56,
+      "failed": 2,
+      "exit": 1
+    },
+    "note": "Network-isolated containers with simulated services and power commands. run-j repeated with a disk work directory."
+  },
+  "controlsPredicate": {
+    "realEarlierReceiptsAccepted": 2,
+    "mutatedReceiptsRejected": 16,
+    "changes": [
+      "bucket count",
+      "unexpected bucket",
+      "nonempty failures",
+      "missing phase"
+    ]
+  },
+  "reverseOnKiri": {
+    "scope": "Separate kiri reverse sample, repeated pulls, same caps",
+    "first": "surch",
+    "marker": "DONE",
+    "at": "2026-12-25T17:47:40Z",
+    "archive": {
+      "bytes": 1494,
+      "sha256": "48c74bdd2b39a4e996c89dbf7b63fbfd1e696a872f3d19714d992b813198db34"
+    },
+    "evidence_complete": true,
+    "exit": 0,
+    "lockExcluded": true,
+    "lockReleased": true,
+    "claimReplayDenied": true,
+    "teardownVerified": true,
+    "hostClockUTC": {
+      "launch": "2026-12-25T17:39:00Z",
+      "exit": "2026-12-25T17:47:40Z",
+      "elapsedSeconds": 520
+    },
+    "minFreeBytes": 53083303936,
+    "peakOneMinuteLoad": 12.22,
+    "limits": [
+      {
+        "side": "both",
+        "role": "driver",
+        "cpus": 0.75,
+        "memoryMiB": 1024,
+        "withSwapMiB": 1024
+      },
+      {
+        "side": "surch",
+        "role": "engine",
+        "cpus": 1.5,
+        "memoryMiB": 4096,
+        "withSwapMiB": 4096
+      },
+      {
+        "side": "surch",
+        "role": "dataprep",
+        "cpus": 1.5,
+        "memoryMiB": 4096,
+        "withSwapMiB": 4096
+      },
+      {
+        "side": "surch",
+        "role": "redis",
+        "cpus": 0.25,
+        "memoryMiB": 640,
+        "withSwapMiB": 640
+      },
+      {
+        "side": "surch",
+        "role": "backend",
+        "cpus": 1.25,
+        "memoryMiB": 2048,
+        "withSwapMiB": 2048
+      },
+      {
+        "side": "es",
+        "role": "engine",
+        "cpus": 1.5,
+        "memoryMiB": 4096,
+        "withSwapMiB": 4096
+      },
+      {
+        "side": "es",
+        "role": "dataprep",
+        "cpus": 1.5,
+        "memoryMiB": 4096,
+        "withSwapMiB": 4096
+      },
+      {
+        "side": "es",
+        "role": "redis",
+        "cpus": 0.25,
+        "memoryMiB": 640,
+        "withSwapMiB": 640
+      },
+      {
+        "side": "es",
+        "role": "backend",
+        "cpus": 1.25,
+        "memoryMiB": 2048,
+        "withSwapMiB": 2048
+      }
+    ],
+    "engines": {
+      "es": {
+        "index": {
+          "side": "es",
+          "docs": 27005,
+          "wallMs": 10112,
+          "threads": 30,
+          "chunk": 500,
+          "subchunks": 55,
+          "snapshot": true,
+          "restore": true
+        },
+        "search": {
+          "side": "es",
+          "speed": "--u100",
+          "comparison": "differences",
+          "U": {
+            "searches": 213,
+            "identifiers": 21,
+            "overlap": 0,
+            "batchesByQuarter": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "unitary": {
+              "requests": 466,
+              "cursorsClosed": 151,
+              "searchP95Ms": 20,
+              "maxLagMs": 1,
+              "differences": {
+                "F16-birthCity-keys": 1
+              }
+            }
+          },
+          "B": {
+            "searches": 0,
+            "identifiers": 0,
+            "overlap": 0,
+            "batchesByQuarter": [
+              22,
+              0,
+              0,
+              0
+            ],
+            "bulk": {
+              "rows": 1100,
+              "matched": 944,
+              "wallMs": 3139,
+              "batches": 22,
+              "differences": {}
+            }
+          },
+          "M": {
+            "searches": 213,
+            "identifiers": 21,
+            "overlap": 10,
+            "batchesByQuarter": [
+              22,
+              0,
+              0,
+              0
+            ],
+            "unitary": {
+              "requests": 466,
+              "cursorsClosed": 151,
+              "searchP95Ms": 19,
+              "maxLagMs": 1,
+              "differences": {
+                "F16-birthCity-keys": 1
+              }
+            },
+            "bulk": {
+              "rows": 1100,
+              "matched": 944,
+              "wallMs": 3132,
+              "batches": 22,
+              "differences": {}
+            }
+          },
+          "before": {
+            "query_cache_enabled": false,
+            "query_cache_hits": 0,
+            "request_cache_hits": 0
+          },
+          "after": {
+            "query_cache_enabled": false,
+            "query_cache_hits": 0,
+            "request_cache_hits": 0
+          },
+          "terms": {
+            "birthCity": {
+              "buckets": 250,
+              "missing": 20,
+              "extra": 20,
+              "changed": 0,
+              "boundaryTie": false,
+              "sameOrder": false
+            },
+            "birthDepartment": {
+              "buckets": 95,
+              "missing": 0,
+              "extra": 0,
+              "changed": 0,
+              "boundaryTie": false,
+              "sameOrder": true
+            },
+            "deathAge": {
+              "buckets": 80,
+              "missing": 0,
+              "extra": 0,
+              "changed": 0,
+              "boundaryTie": false,
+              "sameOrder": true
+            },
+            "firstName": {
+              "buckets": 15,
+              "missing": 0,
+              "extra": 0,
+              "changed": 0,
+              "boundaryTie": false,
+              "sameOrder": true
+            },
+            "lastName": {
+              "buckets": 15,
+              "missing": 0,
+              "extra": 0,
+              "changed": 0,
+              "boundaryTie": false,
+              "sameOrder": true
+            },
+            "sex": {
+              "buckets": 2,
+              "missing": 0,
+              "extra": 0,
+              "changed": 0,
+              "boundaryTie": false,
+              "sameOrder": true
+            }
+          }
+        }
+      },
+      "surch": {
+        "index": {
+          "side": "surch",
+          "docs": 27005,
+          "wallMs": 10137,
+          "threads": 30,
+          "chunk": 500,
+          "subchunks": 55,
+          "snapshot": true,
+          "restore": true
+        },
+        "search": {
+          "side": "surch",
+          "speed": "--u100",
+          "comparison": "reference",
+          "U": {
+            "searches": 213,
+            "identifiers": 21,
+            "overlap": 0,
+            "batchesByQuarter": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "unitary": {
+              "requests": 466,
+              "cursorsClosed": 151,
+              "searchP95Ms": 12,
+              "maxLagMs": 0
+            }
+          },
+          "B": {
+            "searches": 0,
+            "identifiers": 0,
+            "overlap": 0,
+            "batchesByQuarter": [
+              17,
+              5,
+              0,
+              0
+            ],
+            "bulk": {
+              "rows": 1100,
+              "matched": 944,
+              "wallMs": 31860,
+              "batches": 22
+            }
+          },
+          "M": {
+            "searches": 213,
+            "identifiers": 21,
+            "overlap": 83,
+            "batchesByQuarter": [
+              17,
+              5,
+              0,
+              0
+            ],
+            "unitary": {
+              "requests": 466,
+              "cursorsClosed": 151,
+              "searchP95Ms": 250,
+              "maxLagMs": 1
+            },
+            "bulk": {
+              "rows": 1100,
+              "matched": 944,
+              "wallMs": 32308,
+              "batches": 22
+            }
+          },
+          "before": {
+            "query_cache_enabled": null,
+            "query_cache_hits": null,
+            "request_cache_hits": null,
+            "request_cache_series": "absent"
+          },
+          "after": {
+            "query_cache_enabled": null,
+            "query_cache_hits": null,
+            "request_cache_hits": null,
+            "request_cache_series": "absent"
+          },
+          "terms": {
+            "birthCity": {
+              "buckets": 250
+            },
+            "birthDepartment": {
+              "buckets": 95
+            },
+            "deathAge": {
+              "buckets": 80
+            },
+            "firstName": {
+              "buckets": 15
+            },
+            "lastName": {
+              "buckets": 15
+            },
+            "sex": {
+              "buckets": 2
+            }
+          }
+        }
+      }
+    }
+  }
+}
