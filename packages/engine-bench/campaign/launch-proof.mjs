@@ -329,7 +329,6 @@ const without = (path) => (r) =>
   (r.tree.files = r.tree.files.filter((f) => f.path !== path));
 // Each entry: role, fault, expected explanation.
 export const negatives = {
-  // The three failed boots of trial 4.
   'stalled boot': ['serve', { boot: { heartbeat: 181 } }, /boot 2 Boot gated/],
   'wrong role': ['serve', { boot: { slot: 'unknown' } }, /boot 2 Boot gated/],
   'oversized seed': [
@@ -341,6 +340,8 @@ export const negatives = {
     },
     /^seed size$/,
   ],
+  // The three failed boots of trial 4: an incomplete delta, an occupied output
+  // prefix and one image listed twice.
   'incomplete delta': [
     'S-A',
     { store: (s, { input }) => s.remove(input + 'campaign/criteres.json') },
@@ -355,7 +356,7 @@ export const negatives = {
     },
     /stale destination/,
   ],
-  'duplicate backend': [
+  'duplicate producer image': [
     'S-A',
     {
       release: (r) => r.tree.images.push({ ...r.tree.images[0], bytes: 1 }),

@@ -294,7 +294,7 @@ test('no order without detached receipt and total cleanup after third builder re
 });
 
 import { restore } from './native-restore.mjs';
-import { settings } from './serving.mjs';
+import { native } from './native.fixture.mjs';
 import { claim } from './es-audit.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -352,71 +352,6 @@ test('mirror nested checksums offline', () => {
   }
 });
 import { existsSync, chmodSync } from 'node:fs';
-function native(seconds = 120) {
-  let now = 0,
-    engines = [];
-  const h = digest(1),
-    index = 'deces-test';
-  const g = {
-    slot: 'E21',
-    immutable: true,
-    engine: 'ES',
-    prefix: 'run/snap/ES/w30/E21/',
-    codec: '8.6.1',
-    success: true,
-    shards: 1,
-    failed: 0,
-    docs: P.docs,
-    alias: 'deces',
-    generation: h,
-    root: h,
-    image: h,
-    recipe: h,
-    inventory: h,
-  };
-  return {
-    pin: { ...g, index, reference: 'E21' },
-    now: () => now,
-    generation: () => g,
-    engines: () => engines,
-    isolated: () => true,
-    disk: () => ({ volume: 'v', block: 'b', blank: true, fresh: true }),
-    drop: () => true,
-    native() {
-      engines = ['ES'];
-    },
-    reopen() {
-      engines = ['ES'];
-    },
-    inspect: () => ({
-      ...g,
-      index,
-      green: true,
-      readOnly: true,
-      uuid: 'uuid',
-      segments: h,
-      settings: { [index]: { settings } },
-    }),
-    counts: () =>
-      Array.from({ length: 7 }, (_, i) => ({
-        t: 5 * i,
-        docs: P.docs,
-        shards: 1,
-        writes: 0,
-      })),
-    firstQuery: () => {
-      now = seconds;
-      return true;
-    },
-    controls: () => true,
-    baseline: () => ({
-      request_cache_enabled: false,
-      query_cache_enabled: false,
-      query_cache_hits: 0,
-      request_cache_hits: 0,
-    }),
-  };
-}
 test('restore, reopen and isolation negatives', async () => {
   const first = native(660),
     previous = await restore(first, first.pin);
@@ -677,6 +612,68 @@ test('full-size native rehearsal requires a verified reopen within 120 s', async
       };
     if (n === 120) assert.equal((await nativePair(io, first.pin)).reopen, 120);
     else await assert.rejects(nativePair(io, first.pin));
+  }
+  // The same pair through its script, with the adapter the release pins.
+  const dir = scratch();
+  try {
+    const pins = Object.fromEntries(
+        ['release', 'ES', 'surch', 'backend', 'mapping', 'plan'].map((k) => [
+          k,
+          digest(k),
+        ]),
+      ),
+      receipt = await run(io, pins);
+    const pair = async (reopen, { role = 'rehearsal', args = [] } = {}) => {
+      const code =
+        'export async function open(role, { fixture, reopen }) {' +
+        " if (role !== 'rehearsal') throw Error('role');" +
+        ' const { native } = await import(fixture);' +
+        ' const io = native(660);' +
+        ' io.stop = () => Object.assign(io, native(reopen));' +
+        ' return io; }';
+      const release = {
+        pins,
+        exclusions: [],
+        receipt: receipt.id,
+        work: receipt.authorized,
+        restore: native().pin,
+        adapters: { [role]: sha(code) },
+        fixture: new URL('./native.fixture.mjs', import.meta.url).href,
+        reopen,
+      };
+      const save = (name, body) => {
+        writeFileSync(join(dir, name), body);
+        return join(dir, name);
+      };
+      return script('bootstrap.rehearsal.sh', ['--native-pair', ...args], {
+        REFRAME_RELEASE: save('release', JSON.stringify(release)),
+        REFRAME_RELEASE_SHA: digest(release),
+        REFRAME_RECEIPT: save('receipt', JSON.stringify(receipt)),
+        REFRAME_ADAPTER: save('adapter', code),
+      });
+    };
+    const good = await pair(120);
+    assert.equal(good.status, 0, good.stderr);
+    assert.deepEqual(good.rows, [
+      {
+        proof: 'native-pair',
+        ordering: false,
+        generation: digest(1),
+        restore: 660,
+        reopen: 120,
+      },
+    ]);
+    for (const x of [
+      await pair(121),
+      await pair(120, { role: 'restore' }),
+      await pair(120, { args: ['--slot=S-A'] }),
+      await script('bootstrap.rehearsal.sh', ['--native-pair']),
+    ]) {
+      assert.equal(x.status, 2);
+      assert.equal(x.rows.length, 0);
+    }
+  } finally {
+    rmSync(dir, { recursive: true });
   }
   for (const patch of [
     { drop: () => false },

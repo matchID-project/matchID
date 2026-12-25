@@ -85,7 +85,7 @@ export function reference(branch) {
 export function virtual(engine = 'es') {
   let t = 0,
     uploads = 0,
-    panelRows = [],
+    panel = 0,
     closed = 0,
     resets = 0,
     active = false;
@@ -107,7 +107,7 @@ export function virtual(engine = 'es') {
     arm() {},
     warm: (path) => ({ ok: true, path }),
     direct(f, i, path) {
-      panelRows.push({ ordinal: panelRows.length, form: f });
+      panel++;
       t += 2;
       return { ok: true, cold: i === 0, path };
     },
@@ -168,8 +168,7 @@ export function virtual(engine = 'es') {
     cancel() {
       active = false;
     },
-    panelRows,
-    summary: () => ({ uploads, panel: panelRows.length, closed, resets }),
+    summary: () => ({ uploads, panel, closed, resets }),
   };
 }
 export async function nativePair(io, pin) {
@@ -289,7 +288,7 @@ export async function simulate(branch, options = {}) {
     const { U, B, M } = result;
     for (const [key, leg] of Object.entries(legs)) {
       const { rows = [], job, mix, cache } = result[key];
-      const observed = key === 'panel' ? clock.panelRows : rows ?? [];
+      const observed = rows ?? [];
       const walks = observed.filter((x) => x.form === 'F7').length;
       leg[phase.toLowerCase()] = {
         rows: observed,

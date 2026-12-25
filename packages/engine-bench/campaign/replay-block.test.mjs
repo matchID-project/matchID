@@ -11,7 +11,7 @@ import {
 } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import https from 'node:https';
-import { engine } from './engine.fixture.mjs';
+import { engine, observed } from './engine.fixture.mjs';
 import { listen } from './attempts.mjs';
 import { sha, digest } from './reframe.mjs';
 import { plan } from './u100-plan.mjs';
@@ -38,6 +38,8 @@ for (const kind of ['surch', 'es'])
       },
     });
     t.after(() => e.close());
+    const wired = await observed(t, e);
+    await wired.attach();
     const work = plan(7, digest(1)),
       pins = Object.fromEntries(
         ['release', 'ES', 'surch', 'backend', 'mapping'].map((k) => [
@@ -69,6 +71,7 @@ for (const kind of ['surch', 'es'])
         adapters: { block: sha(code) },
         engine: kind,
         url: e.url,
+        proxy: wired.url,
         plan: work,
         fixture: new URL('./rehearsal.mjs', import.meta.url).href,
       };
@@ -90,7 +93,7 @@ for (const kind of ['surch', 'es'])
             REFRAME_ADAPTER: dir + '/adapter',
             REFRAME_RELEASE_SHA: digest(release),
           },
-          timeout: 15000,
+          timeout: 30000,
           stdio: ['ignore', 'ignore', 'inherit'],
         },
       );
@@ -121,16 +124,40 @@ for (const kind of ['surch', 'es'])
         .length,
       466 + 466 + 144,
     );
-    assert.equal(e.state.requests.length, 144);
-    assert.ok(
-      e.state.requests.every(
-        (x) => x.url === '/deces-test/_search?request_cache=false',
-      ),
+    // The whole block crossed the proxy, in the form each route needs.
+    const searches = work.calls.filter(
+      (c) => !['version', 'scroll'].includes(c.form),
+    ).length;
+    const wire = Object.groupBy(e.state.requests, (x) => x.url);
+    assert.deepEqual(
+      Object.fromEntries(Object.entries(wire).map(([k, v]) => [k, v.length])),
+      {
+        '/deces-test/_search?request_cache=false': 145,
+        '/deces/_search?request_cache=false':
+          2 * (searches - work.calls.filter((c) => c.open).length),
+        '/deces/_search?scroll=1m&request_cache=false':
+          2 * work.calls.filter((c) => c.open).length,
+        '/_search/scroll': 20,
+        '/_msearch': 44,
+      },
     );
     assert.equal(e.state.hits, 0);
+    // The observer saw each of them end once, without a gap or a failure.
+    const last = e.state.requests.length;
+    for (let n = 0; n < 100; n++) {
+      if (wired.events.filter((x) => x.kind === 'end').length >= last) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const ends = wired.events.filter((x) => x.kind === 'end');
+    assert.deepEqual(
+      ends.map((x) => x.sequence).sort((a, b) => a - b),
+      Array.from({ length: last }, (_, i) => i + 1),
+    );
+    assert.ok(ends.every((x) => x.results?.every((r) => !r.failed) ?? true));
     leak = true;
     assert.equal(await replay(e.index), 2);
-    assert.equal(e.state.hits, 144);
+    // Refused at the first barrier, before any interactive call.
+    assert.equal(e.state.hits, 1);
     assert.deepEqual(readdirSync(out), []);
   });
 test(
