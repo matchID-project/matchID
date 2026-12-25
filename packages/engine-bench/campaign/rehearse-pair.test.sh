@@ -43,8 +43,8 @@ bash "$B/stage-rehearsal.sh" sample | tar -xf - -C stage ||
 unset BUNDLE_SRC SAMPLE BENCH_REFS_DIR BENCH_PROFILE VM_SLOT VM_ROLE
 entry=stage/packages/engine-bench/campaign/bootstrap.sh
 lock=$base/bench-bootstrap.lock
-# Keep the main allowance and add bounded time for enabled diagnostics.
-minutes=$((25 + 12 * PAIR_WIDE_PROBE + 12 * PAIR_CSV_PROBE))
+# Cover ten wide host deadlines (135 s each) and eight CSV deadlines (767 s each).
+minutes=$((25 + 24 * PAIR_WIDE_PROBE + 104 * PAIR_CSV_PROBE))
 timeout -k 30s "${minutes}m" bash "$entry" --rehearse-pair &
 child=$!
 trap 'kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true' EXIT
@@ -58,7 +58,7 @@ flock -n "$lock" true || status=$?
 echo 'ok external lock excluded during engine run'
 run_status=0
 wait "$child" || run_status=$?
-(( run_status == 0 || run_status == 10 )) || exit "$run_status"
+(( run_status == 0 || run_status == 10 || run_status == 11 )) || exit "$run_status"
 trap - EXIT
 flock -n "$lock" true
 status=0
@@ -107,6 +107,10 @@ for side in es surch; do
       .B.bulk and .M.bulk' "run/paired/evidence/$side-search.json" >/dev/null
   fi
 done
+if (( run_status == 11 )); then
+  jq -e '.engineFaults | length > 0' "$collected/$run/resources.json" >/dev/null
+  exit 11
+fi
 if (( run_status == 10 )); then
   jq -e '[.csvProbe, .wideProbe] | any(.status == "incomplete")' "$collected/$run/resources.json" >/dev/null
   exit 10

@@ -28,22 +28,84 @@ export function cgroupPath(id, root = '/sys/fs/cgroup') {
   return dirs[0];
 }
 
-export function resolveRole(tag, role) {
-  const inspect = () =>
-    docker(
-      'inspect',
-      '-f',
-      '{{.Id}} {{index .Config.Labels "matchid.rehearsal"}} {{.RestartCount}} {{.State.Running}} {{.State.OOMKilled}}',
-      tag + '-' + role,
-    );
+function inspectRole(tag, role) {
+  return docker(
+    'inspect',
+    '-f',
+    '{{.Id}} {{index .Config.Labels "matchid.rehearsal"}} {{.RestartCount}} {{.State.Running}} {{.State.OOMKilled}} {{.State.StartedAt}}',
+    tag + '-' + role,
+  );
+}
+
+export const engineFaultReasons = [
+  'engine stopped',
+  'engine OOM killed',
+  'engine restarted',
+  'engine used swap',
+  'engine OOM',
+];
+
+export function probeEngineState(line, tag, baseline) {
+  const [id, label, restarts, running, killed, started] = line.split(' ');
+  check(
+    /^[a-f0-9]{64}$/.test(id) && label === tag && /^\d+$/.test(restarts) &&
+      [running, killed].every((flag) => ['true', 'false'].includes(flag)) &&
+      Number.isFinite(Date.parse(started)),
+    'container state',
+  );
+  const identity = id + ' ' + started;
+  const reason = killed === 'true' ? 'engine OOM killed'
+    : restarts !== '0' || (baseline && identity !== baseline) ? 'engine restarted'
+    : running === 'false' ? 'engine stopped'
+    : null;
+  return { id, identity, reason };
+}
+
+export function probeEngineBaseline(tag) {
+  const { id, identity, reason } = probeEngineState(inspectRole(tag, 'engine'), tag);
+  check(!reason, 'container state');
+  checkProbeEngineMemory(cgroupPath(id), true);
+  return identity;
+}
+
+class ProbeEngineFault extends Error {}
+
+export function probeEngineFaultReason(error) {
+  return error instanceof ProbeEngineFault ? error.message : null;
+}
+
+export function inspectProbeEngineFault(tag, baseline) {
+  const inspect = () => probeEngineState(inspectRole(tag, 'engine'), tag, baseline);
+  const { id, reason } = inspect();
+  if (reason) return reason;
+  try {
+    checkProbeEngineMemory(cgroupPath(id), true);
+    return null;
+  } catch (error) {
+    const fault = probeEngineFaultReason(error) ?? inspect().reason;
+    if (fault) return fault;
+    throw error;
+  }
+}
+
+export function resolveRole(tag, role, baseline) {
+  const inspect = () => {
+    const line = inspectRole(tag, role);
+    if (baseline) {
+      const { reason } = probeEngineState(line, tag, baseline);
+      if (reason) throw new ProbeEngineFault(reason);
+    }
+    return line;
+  };
   const line = inspect();
-  const id = line.split(' ')[0];
-  check(line === id + ' ' + tag + ' 0 true false', 'container state');
+  const [id, label, restarts, running, killed] = line.split(' ');
+  check(label === tag && restarts === '0' && running === 'true' && killed === 'false', 'container state');
   const dir = cgroupPath(id),
     inode = statSync(dir).ino;
   return {
     id,
     dir,
+    probeEngine: Boolean(baseline),
     verify() {
       check(
         inspect() === line && statSync(dir).ino === inode,
@@ -60,6 +122,19 @@ function bytes(s) {
 
 function fields(text) {
   return Object.fromEntries(text.split('\n').map((line) => line.split(/\s+/)));
+}
+
+function checkProbeMemoryEvents(swap, events) {
+  if (bytes(events.oom_kill) > 0) throw new ProbeEngineFault('engine OOM killed');
+  if (bytes(events.oom) > 0) throw new ProbeEngineFault('engine OOM');
+  if (swap > 0) throw new ProbeEngineFault('engine used swap');
+}
+
+export function checkProbeEngineMemory(dir, includePeak = false) {
+  const swap = bytes(read(dir + '/memory.swap.current'));
+  const peakPath = dir + '/memory.swap.peak';
+  const peak = includePeak && existsSync(peakPath) ? bytes(read(peakPath)) : 0;
+  checkProbeMemoryEvents(Math.max(swap, peak), fields(read(dir + '/memory.events')));
 }
 
 // A PID namespace can hide the daemon's PIDs (including cgroup.procs = 0).
@@ -104,10 +179,11 @@ export async function resident({ dir, id }, proc = '/proc', top = dockerTop) {
   return { rss, rssSource: 'docker-top' };
 }
 
-export function memoryPoint({ dir }) {
+export function memoryPoint({ dir, probeEngine }) {
   const at = now(),
     cpu = process.cpuUsage();
   const memory = bytes(read(dir + '/memory.current'));
+  if (probeEngine) checkProbeEngineMemory(dir);
   const cost = process.cpuUsage(cpu);
   return {
     at,
@@ -117,7 +193,7 @@ export function memoryPoint({ dir }) {
   };
 }
 
-export function counters({ dir, id }) {
+export function counters({ dir, id, probeEngine }) {
   const file = (name) => read(dir + '/' + name);
   const at = now();
   const cpu = fields(file('cpu.stat'));
@@ -138,6 +214,7 @@ export function counters({ dir, id }) {
   const psi = bytes(file('memory.pressure').match(/^full .*total=(\d+)/m)?.[1]);
   const swap = bytes(file('memory.swap.current'));
   const oom = bytes(events.oom) + bytes(events.oom_kill);
+  if (probeEngine) checkProbeMemoryEvents(swap, events);
   check(swap === 0 && oom === 0, 'swap or OOM');
   return {
     id,

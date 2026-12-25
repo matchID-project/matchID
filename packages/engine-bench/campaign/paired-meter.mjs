@@ -7,7 +7,11 @@ import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { check } from './reframe.mjs';
-import { capture, memoryPoint, resolveRole } from './linux-counters.mjs';
+import {
+  capture, engineFaultReasons, inspectProbeEngineFault, memoryPoint,
+  probeEngineBaseline, probeEngineFaultReason, resolveRole,
+} from './linux-counters.mjs';
+import { probeDeadlines } from './probe-deadlines.mjs';
 import { csvPhases } from './csv-probe.mjs';
 import { csvUnits, contrast, csvTable } from './csv-report.mjs';
 import {
@@ -71,7 +75,14 @@ export async function supervise(child, expected, take, memory, timeoutMs) {
         const name = line.slice(7);
         check(!active && expected[Object.keys(windows).length] === name);
         active = name;
-        const samples = [await take(true)];
+        let initial;
+        try {
+          initial = await take(true);
+        } catch (error) {
+          throw failed ?? error;
+        }
+        if (failed) throw failed;
+        const samples = [initial];
         const engineMemory = [];
         windows[name] = { samples, engineMemory };
         fast = setInterval(() => {
@@ -111,8 +122,8 @@ export async function supervise(child, expected, take, memory, timeoutMs) {
       child.stdin.write('ok\n');
     }
     const [code] = await exit;
-    if (code === 124) throw new DOMException('probe deadline', 'TimeoutError');
     if (failed) throw failed;
+    if (code === 124) throw new DOMException('probe deadline', 'TimeoutError');
     check(
       code === 0 && !failed && !active && receipt,
       'incomplete measured command',
@@ -147,14 +158,18 @@ export async function optionalLegs(expected, measure) {
     legs: {},
     failures: {},
     differences: {},
-    cacheHits: { query: 0, request: 0 },
+    cacheHits: { query: null, request: null },
   };
+  const engineFaults = new Set();
+  const unavailable = new Set();
   for (const phase of expected) {
     let result;
     try {
       result = await measure(phase);
     } catch (error) {
       receipt.failures[phase] = error.name === 'TimeoutError' ? 'timed out' : 'failed';
+      const reason = probeEngineFaultReason(error);
+      if (reason) engineFaults.add(reason);
       continue;
     }
     const data = result.receipt;
@@ -168,30 +183,39 @@ export async function optionalLegs(expected, measure) {
     Object.assign(receipt.differences, data.differences);
     for (const key of ['query', 'request']) {
       const hits = data.cacheHits[key];
-      receipt.cacheHits[key] = hits === null || receipt.cacheHits[key] === null
-        ? null
-        : receipt.cacheHits[key] + hits;
+      if (hits === null) unavailable.add(key);
+      else receipt.cacheHits[key] = (receipt.cacheHits[key] ?? 0) + hits;
     }
   }
-  if (Object.keys(receipt.failures).length)
-    receipt.cacheHits = { query: null, request: null };
+  if (!Object.keys(receipt.failures).length)
+    for (const key of unavailable) receipt.cacheHits[key] = null;
+  if (engineFaults.size) receipt.engineFaults = [...engineFaults];
   return { windows, receipt };
 }
 
-async function run(dir, tag, side, mode, arg) {
+async function run(dir, tag, side, mode, arg, baseline) {
   check(/^bench-[a-f0-9-]{36}$/.test(tag) && ['es', 'surch'].includes(side));
   const optional = mode === 'wide' || mode === 'csv';
+  if (mode === 'probe-start') {
+    console.log(probeEngineBaseline(tag));
+    return;
+  }
+  if (mode === 'probe-end') {
+    const reason = inspectProbeEngineFault(tag, arg);
+    save(dir, side + '-probe-health', reason ? [reason] : []);
+    return;
+  }
   const runConfig = load(dir, 'run');
   if (optional)
     check(
       runConfig[mode + 'Probe'] === true &&
         runConfig.profile === 'sample' &&
-        arg === '--u100',
+        arg === '--u100' && baseline,
     );
   const expected = phases(mode, arg);
   const measured = async (leg) => {
     const groups = Object.fromEntries(
-      roles(mode).map((k) => [k, resolveRole(tag, k)]),
+      roles(mode).map((k) => [k, resolveRole(tag, k, k === 'engine' ? baseline : undefined)]),
     );
     const program =
       mode === 'ingest'
@@ -213,7 +237,7 @@ async function run(dir, tag, side, mode, arg) {
       leg ? [leg] : expected,
       (first) => capture(groups, first),
       () => memoryPoint(groups.engine),
-      leg ? (mode === 'wide' ? 45000 : 60000) : undefined,
+      leg ? probeDeadlines(mode).host : undefined,
     );
     for (const group of Object.values(groups)) group.verify();
     return result;
@@ -429,7 +453,8 @@ export function report(dir, speed, verify = false) {
   const extra = [],
     probes = {},
     wideResults = [],
-    wideProbes = {};
+    wideProbes = {},
+    engineFaults = [];
   const identity = load(dir, 'surch-identity');
   check(
     /^sha256:[a-f0-9]{64}$/.test(identity.digest) &&
@@ -477,6 +502,20 @@ export function report(dir, speed, verify = false) {
     const previous = { driver };
     if (csvProbe) probes[side] = read('csv-probe');
     if (wideProbe) wideProbes[side] = read('wide-probe');
+    if (csvProbe || wideProbe) {
+      let health = [];
+      try {
+        health = read('probe-health');
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+      const reasons = [
+        health, probes[side]?.engineFaults ?? [], wideProbes[side]?.engineFaults ?? [],
+      ];
+      check(reasons.every((list) =>
+        Array.isArray(list) && list.every((reason) => engineFaultReasons.includes(reason))));
+      for (const reason of new Set(reasons.flat())) engineFaults.push({ engine: side, reason });
+    }
     for (const mode of [
       'ingest',
       'indexed',
@@ -583,7 +622,16 @@ export function report(dir, speed, verify = false) {
     '\n' +
     overhead([...results, ...extra, ...wideResults]) +
     (probe ? csvTable(probe) + probeStatusTable(probe) : '') +
-    (wide ? wideTable(wide) + probeStatusTable(wide) : '');
+    (wide ? wideTable(wide) + probeStatusTable(wide) : '') +
+    (engineFaults.length ? [
+      '',
+      '## Engine faults during optional probes',
+      '',
+      '| Engine | Reason |',
+      '|---|---|',
+      ...engineFaults.map(({ engine, reason }) => '| ' + engine + ' | ' + reason + ' |'),
+      '',
+    ].join('\n') : '');
   const summary = {
     schema: 2,
     surchIdentity: identity,
@@ -594,6 +642,7 @@ export function report(dir, speed, verify = false) {
     results,
     ...(probe && { csvProbe: probe }),
     ...(wide && { wideProbe: wide }),
+    ...(engineFaults.length && { engineFaults }),
   };
   if (verify) {
     check(
@@ -642,11 +691,11 @@ if (
       'resource summary mismatch',
       'resource table mismatch',
     ];
-    const reason = safe.includes(error.message)
+    const reason = probeEngineFaultReason(error) ?? (safe.includes(error.message)
       ? error.message
       : ['ENOENT', 'EACCES', 'EPERM', 'EEXIST'].includes(error.code)
         ? error.code
-        : 'invalid evidence';
+        : 'invalid evidence');
     const mode = ['ingest', 'indexed', 'serve', 'wide'].includes(args[1])
       ? args[1]
       : 'report';

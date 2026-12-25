@@ -3,6 +3,7 @@
 import { check, digest } from './reframe.mjs';
 import { classify, encode, offlineMatch, summarize } from './csv-shapes.mjs';
 import { measurePhase } from './phase-client.mjs';
+import { csvBatchMs } from './probe-deadlines.mjs';
 
 export const csvPhases = ['csvAll', 'csvZero', 'csvOther', 'csvOne'];
 
@@ -133,7 +134,7 @@ export async function probe(engine, side, wire, phase, all = null) {
           'content-type': 'application/x-ndjson',
           'accept-encoding': 'identity',
         },
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(csvBatchMs),
       });
       check(r.ok, 'HTTP ' + r.status);
       out.push(Buffer.from(await r.arrayBuffer()));

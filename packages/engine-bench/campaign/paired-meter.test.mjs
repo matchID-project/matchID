@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough, Writable } from 'node:stream';
 import {
   appendFileSync,
   mkdirSync,
@@ -15,11 +17,15 @@ import { consumption, rates } from './phase-resources.mjs';
 import {
   capture,
   cgroupPath,
+  checkProbeEngineMemory,
   counters,
   memoryPoint,
+  probeEngineFaultReason,
+  probeEngineState,
   resident,
 } from './linux-counters.mjs';
 import { optionalLegs, report, supervise, phaseResult } from './paired-meter.mjs';
+import { probeDeadlines } from './probe-deadlines.mjs';
 import { widePhases } from './wide-probe.mjs';
 import { controls } from './f16-projection.mjs';
 import { terminalReader, timeIndex } from './index-clock.mjs';
@@ -112,6 +118,40 @@ test('v2 layouts, kernel units, swap refusal and namespace-hidden PID fallback',
     assert.ok(rss.rss > 0 && rss.rssSource === 'proc');
     writeFileSync(join(dir, 'memory.swap.current'), '1');
     assert.throws(() => counters(group), /swap/);
+    const engine = { ...group, probeEngine: true };
+    assert.throws(() => memoryPoint(engine), (err) =>
+      probeEngineFaultReason(err) === 'engine used swap');
+    writeFileSync(join(dir, 'memory.swap.current'), '0');
+    writeFileSync(join(dir, 'memory.swap.peak'), '1');
+    assert.throws(() => checkProbeEngineMemory(dir, true), (err) =>
+      probeEngineFaultReason(err) === 'engine used swap');
+    writeFileSync(join(dir, 'memory.events'), 'oom 1\noom_kill 1');
+    assert.throws(() => counters(engine), (err) =>
+      probeEngineFaultReason(err) === 'engine OOM killed');
+  }
+});
+
+test('probe engine state distinguishes stopped, OOM killed, and restarted', () => {
+  const tag = 'bench-fixture';
+  const started = '2026-01-01T00:00:00Z';
+  const inspect = (status, time = started, container = id) =>
+    probeEngineState(container + ' ' + tag + ' ' + status + ' ' + time, tag, id + ' ' + started);
+  assert.equal(inspect('0 true false').reason, null);
+  assert.equal(inspect('0 false false').reason, 'engine stopped');
+  assert.equal(inspect('0 false true').reason, 'engine OOM killed');
+  assert.equal(inspect('1 true false').reason, 'engine restarted');
+  assert.equal(inspect('0 true false', '2026-01-01T00:01:00Z').reason, 'engine restarted');
+  assert.equal(inspect('0 true false', started, 'b'.repeat(64)).reason, 'engine restarted');
+});
+
+test('probe deadlines cover all sequential calls and phase acknowledgments', () => {
+  for (const [mode, seconds] of [
+    ['wide', 10 + 10 + 6 + 10 + 30 + 24 + 30 + 6],
+    ['csv', 10 + 10 + 6 + 3 + 30 + 22 * 30 + 30 + 3 + 6],
+  ]) {
+    const { driver, host } = probeDeadlines(mode);
+    assert.ok(driver > seconds * 1000);
+    assert.ok(host > driver);
   }
 });
 
@@ -289,14 +329,56 @@ test('an optional child deadline and failure preserve completed legs on both sid
   const { windows, receipt } = await optionalLegs(expected, async (phase) => {
     const end = phase === 'wideCount' ? 'process.exit(124)' :
       phase === 'wideReference' ? 'throw Error("private response")' : 'return 7';
-    const data = { legs: { [phase]: { requests: 7 } }, cacheHits: { query: 0, request: 0 } };
+    const data = {
+      legs: { [phase]: { requests: 7 } },
+      cacheHits: { query: null, request: phase === 'narrowCity' ? null : 5 },
+    };
     const code = `await measurePhase('${phase}', async () => { ${end} }); console.log('${JSON.stringify(data)}'); process.exit(0)`;
     return supervise(client(code), [phase], () => sample(1));
   });
   assert.deepEqual(Object.keys(windows), ['wideCity', 'narrowCity']);
   assert.deepEqual(Object.keys(receipt.legs), ['wideCity', 'narrowCity']);
   assert.deepEqual(receipt.failures, { wideCount: 'timed out', wideReference: 'failed' });
+  assert.deepEqual(receipt.cacheHits, { query: null, request: 5 });
   assert.doesNotMatch(JSON.stringify(receipt), /private response/);
+});
+
+test('a watchdog during the initial capture sends no acknowledgment and retains the timeout', async () => {
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.exitCode = null;
+  const writes = [];
+  let release;
+  const capture = new Promise((resolve) => { release = resolve; });
+  child.stdin = new Writable({
+    write(chunk, encoding, callback) {
+      writes.push(chunk.toString());
+      child.exitCode = 1;
+      child.stdout.end();
+      child.emit('close', 1);
+      release(sample(1));
+      callback();
+    },
+  });
+  child.stdout.write('@start wideCity\n');
+  await assert.rejects(
+    supervise(child, ['wideCity'], () => capture, undefined, 50),
+    { name: 'TimeoutError' },
+  );
+  assert.deepEqual(writes, ['abort\n']);
+});
+
+test('a probe driver logs its allowlisted code without echoing an invalid leg', () => {
+  const result = spawnSync(process.execPath,
+    ['live-rehearsal.mjs', 'wide', 'es', '--u100', 'private-fixture'],
+    {
+      cwd,
+      encoding: 'utf8',
+      env: { ...process.env, BACKEND_TOKEN_KEY: 'ab', INPUT_ROOT: id },
+    });
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr, 'optional probe failed wide validation\n');
+  assert.equal(result.stdout, '');
 });
 
 test('a host deadline stops an optional child that never starts a phase', async () => {
@@ -522,7 +604,7 @@ test('CSV and wide windows coexist and verify separately from the twelve benchma
   assert.throws(() => report(dir, '--u100', true));
 });
 
-test('two engines, all six phases, partial probes, F16 and local archive round trip', (t) => {
+test('two engines, all six phases, probe engine faults, F16 and local archive round trip', (t) => {
   const dir = paired(t);
   const path = addProbes(dir);
   for (const [side, mode, phase, status] of [
@@ -538,8 +620,16 @@ test('two engines, all six phases, partial probes, F16 and local archive round t
     delete data.legs[phase];
     if (mode === 'csv')
       for (const leg of Object.values(data.legs)) leg.changed = null;
-    write(receipt, { ...data, failures: { [phase]: status } });
+    write(receipt, {
+      ...data, failures: { [phase]: status },
+      ...(mode === 'csv' && {
+        cacheHits: { query: 0, request: 5 },
+        engineFaults: ['engine used swap'],
+      }),
+      ...(mode === 'wide' && { cacheHits: { query: 0, request: 7 } }),
+    });
   }
+  write(path('es-probe-health'), ['engine OOM killed']);
   const table = report(dir, '--u100');
   const file = join(dir, 'resources.json');
   write(file, Object.fromEntries(Object.entries(read(file)).reverse()));
@@ -559,6 +649,10 @@ test('two engines, all six phases, partial probes, F16 and local archive round t
   assert.equal(wideProbe.differences.openCity.changed, 3);
   assert.match(table, /\| surch \| csvAll \| failed \| probe leg failed \|/);
   assert.match(table, /\| es \| wideCity \| timed out \| probe deadline exceeded \|/);
+  assert.match(table, /surch 0 \/ 5/);
+  assert.match(table, /es 0 \/ 7/);
+  assert.match(table, /\| surch \| engine used swap \|/);
+  assert.match(table, /\| es \| engine OOM killed \|/);
   for (const side of ['surch', 'es']) {
     const rows = results.filter((r) => r.engine === side);
     assert.deepEqual(
@@ -632,6 +726,24 @@ test('two engines, all six phases, partial probes, F16 and local archive round t
       jq -e '.F16=="MATCH" and (.multivalued|length==5 and all(.[]; .=="MATCH"))' >/dev/null
     jq -e '.profile=="sample" and .speed=="--u100" and (.results|length)==12' "$root/collected/rehearsal/$RUN_ID/resources.json" >/dev/null
     jq -e '[.csvProbe, .wideProbe] | all(.status == "incomplete" and (.failures|length)==1)' "$root/collected/rehearsal/$RUN_ID/resources.json" >/dev/null
+    jq -e '.engineFaults == [{"engine":"surch","reason":"engine used swap"},{"engine":"es","reason":"engine OOM killed"}]' "$root/collected/rehearsal/$RUN_ID/resources.json" >/dev/null
+    # Exercise the runner's status selection on collected evidence.
+    OUT=$root slot=rehearsal tag=$RUN_ID
+    log() { :; }
+    status_checks=$(sed -n '/^if jq -e .*engineFaults/,$p' live-rehearsal.sh)
+    [[ -n $status_checks ]]
+    status=0
+    (eval "$status_checks") || status=$?
+    [[ $status == 11 ]]
+    summary="$root/collected/rehearsal/$RUN_ID/resources.json"
+    jq 'del(.engineFaults)' "$summary" > "$summary.fixture"
+    mv "$summary.fixture" "$summary"
+    status=0
+    (eval "$status_checks") || status=$?
+    [[ $status == 10 ]]
+    jq '.csvProbe.status="complete" | .wideProbe.status="complete"' "$summary" > "$summary.fixture"
+    mv "$summary.fixture" "$summary"
+    (eval "$status_checks")
   `,
     ],
     {

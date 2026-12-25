@@ -3,6 +3,7 @@
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
 import { check } from './reframe.mjs';
+import { phaseAckMs } from './probe-deadlines.mjs';
 
 let channel;
 async function signal(line) {
@@ -17,7 +18,7 @@ async function signal(line) {
     });
   }
   const response = once(channel, 'line', {
-    signal: AbortSignal.timeout(30000),
+    signal: AbortSignal.timeout(phaseAckMs),
   });
   process.stdout.write('@' + line + '\n');
   check((await response.catch(() => []))[0] === 'ok', 'meter missing');

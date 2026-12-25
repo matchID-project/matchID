@@ -2,6 +2,19 @@
 
 **Baseline run passed. F16 differed.** The conductor ran the instrumented sample on kiri at `e81aba04`. The next [workstation replay](#reproduce-on-the-workstation) accepts a published surch digest and full revision. The updated code has passed offline checks only. [VM-ORDER.md](VM-ORDER.md) remains on hold for a live replay of the new pin and separate owner release. No machine was ordered.
 
+## Optional probe hardening for the candidate replay
+
+Stopped, OOM-killed, restarted, and swapping engines have fixed reasons in `resources.md`. The fixture archive retained all 12 main phases and F16. Partial probes retain observed cache hits from completed legs, and the driver logs only the fixed leg label and allowlisted failure code. The wide driver and host deadlines are 130 s and 135 s per leg. The CSV deadlines are 762 s and 767 s per leg, covering all 22 sequential batch budgets. The existing truncation check still applies. The live baseline had 5,694 keys at size 10,000.
+
+| Exit | Meaning |
+|---:|---|
+| 0 | Rehearsal and enabled probes completed. |
+| 10 | An optional probe was incomplete. Collection and teardown were verified. |
+| 11 | An engine fault was recorded during an optional probe. Collection and teardown were verified. |
+| 1 | Rehearsal or evidence verification failed, including an independent F16 failure. |
+
+All 36 focused tests and 274 paired-rehearsal unit tests passed with `LC_ALL=C.UTF-8` and serial test execution. The pair configuration checks and Bash syntax checks passed. The tests used invented values. Candidate behavior and live Docker fault handling remain unverified.
+
 ## CSV cost investigation at `950df397`
 
 **184 of 1,100 searches** had a nonempty `should` with an explicit `minimum_should_match` of zero and neither `must` nor `filter` in that group. These were exactly the 184 rows with one name component. Each had one such group and one clause in it. All had the enclosing minimum-one disjunction and an empty required peer. The pinned builder took the non-fuzzy branch in those cases. The shape exists. The CPU explanation remains untested.

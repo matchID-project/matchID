@@ -1,6 +1,6 @@
 // Run only inside the private rehearsal network. Stdout is the receipt.
 // No server-provided string, raw exception, identity or request is logged.
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
@@ -27,6 +27,9 @@ import { createSinkServer } from '../smtp-sink.mjs';
 import { check, digest, sha } from './reframe.mjs';
 import { measurePhase } from './phase-client.mjs';
 import {
+  probeAliasMs, probeDeadlines, probeLookupMs, wideFilterMs, wideSearchMs,
+} from './probe-deadlines.mjs';
+import {
   scan,
   observe as observeF16,
   compare as compareF16,
@@ -34,7 +37,7 @@ import {
 const [mode, side, speed, leg] = process.argv.slice(2);
 const optional = mode === 'wide' || mode === 'csv';
 // Stop the driver itself even if the host timeout severs docker exec first.
-if (optional) setTimeout(() => process.exit(124), mode === 'wide' ? 42000 : 57000).unref();
+if (optional) setTimeout(() => failProbe('deadline', 124), probeDeadlines(mode).driver).unref();
 const reference = side === (process.env.PAIR_FIRST || 'es');
 let engine = 'http://engine:9200';
 let api = 'http://backend:8080/deces/api/v1';
@@ -55,6 +58,7 @@ function failure(e) {
     'EAI_AGAIN',
     'ENOTFOUND',
     'EPIPE',
+    'ENOENT',
     'UND_ERR_SOCKET',
     'UND_ERR_CONNECT_TIMEOUT',
     'ETIMEDOUT',
@@ -62,9 +66,14 @@ function failure(e) {
     ? code
     : 'other';
 }
+function failProbe(code, status) {
+  const phase = (mode === 'wide' ? widePhases : csvPhases).includes(leg) ? leg : mode;
+  writeSync(2, 'optional probe failed ' + phase + ' ' + code + '\n');
+  process.exit(status);
+}
 const send = (url, init) =>
   fetch(url, {
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(probeAliasMs),
     redirect: 'error',
     ...init,
     // Each independent API call and cursor close has its own socket.
@@ -717,8 +726,18 @@ function readOptional(file) {
 
 async function probeEngine() {
   check(!full && speed === '--u100');
-  engine =
-    'http://' + (await lookup('engine', { family: 4 })).address + ':9200';
+  const timer = new AbortController();
+  try {
+    const { address } = await Promise.race([
+      lookup('engine', { family: 4 }),
+      sleep(probeLookupMs, undefined, { signal: timer.signal }).then(() => {
+        throw new DOMException('probe deadline', 'TimeoutError');
+      }),
+    ]);
+    engine = 'http://' + address + ':9200';
+  } finally {
+    timer.abort();
+  }
   const index = 'deces-rehearsal';
   check(Object.keys(await json(engine + '/_alias/deces')).join() === index);
   return index;
@@ -744,16 +763,25 @@ async function wide() {
   let filters = leg === 'openCity' ? {} : readOptional('wide-filters');
   if (!filters && reference) {
     filters = await chooseFilters(
-      wideSearch(engine, performance.now() + 10000, fetch, 1024),
+      wideSearch(engine, performance.now() + wideFilterMs, fetch, 1024),
     );
     save('wide-filters', filters);
   }
   check(filters);
   // Each leg gets fresh time and its own range of raw-body cache keys.
+  let deadline = performance.now() + wideSearchMs;
   const search = wideSearch(
-    engine, performance.now() + 24000, fetch, 128 * widePhases.indexOf(leg),
+    engine, () => deadline, fetch, 128 * widePhases.indexOf(leg),
   );
-  const { legs, comparison } = await runWideProbe(search, filters, measurePhase, [leg]);
+  const measure = (name, work) => {
+    const waitingSince = performance.now();
+    return measurePhase(name, () => {
+      // The host's start acknowledgment has its own budget.
+      deadline += performance.now() - waitingSince;
+      return work();
+    });
+  };
+  const { legs, comparison } = await runWideProbe(search, filters, measure, [leg]);
   const receipt = { legs, cacheHits: await probeCache(index, before) };
   if (reference) save('wide-' + leg, comparison);
   else {
@@ -934,7 +962,7 @@ try {
     );
   process.exit(0);
 } catch (err) {
-  if (optional) process.exit(err.name === 'TimeoutError' ? 124 : 1);
+  if (optional) failProbe(failure(err), err.name === 'TimeoutError' ? 124 : 1);
   console.error(
     'failed',
     phase,

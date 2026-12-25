@@ -31,7 +31,9 @@ export function wideSearch(engine, deadline, send = fetch, serial = 0) {
       .toString(2)
       .replaceAll('0', ' ')
       .replaceAll('1', '\t');
-    const remaining = Math.ceil(deadline - performance.now());
+    const remaining = Math.ceil(
+      (typeof deadline === 'function' ? deadline() : deadline) - performance.now(),
+    );
     if (remaining <= 0) throw new DOMException('probe deadline', 'TimeoutError');
     const response = await send(engine + '/deces/_search?request_cache=false', {
       method: 'POST',
@@ -268,7 +270,9 @@ export function wideSummary(first, probes, results, partial = false) {
       .flatMap((phase) => legs[phase] ? [legs[phase].matchingDocuments] : []);
     check(new Set(totals).size <= 1);
     for (const key of ['query', 'request'])
-      check(hits[key] === 0 || ((partial || side === 'surch') && hits[key] === null));
+      check(partial
+        ? hits[key] === null || count(hits[key])
+        : hits[key] === 0 || (side === 'surch' && hits[key] === null));
     cacheHits[side] = { query: hits.query, request: hits.request };
   }
   for (const phase of widePhases) {

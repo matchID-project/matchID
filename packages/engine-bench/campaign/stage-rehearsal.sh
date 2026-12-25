@@ -12,7 +12,7 @@ jq -e '. == {}' "$BENCH_REFS_DIR/userDB.json" >/dev/null ||
   { echo 'expected an empty rehearsal user database' >&2; exit 1; }
 payload=(packages/engine-bench/{formes,profil,smtp-sink}.mjs
   packages/engine-bench/campaign/{csv-probe,csv-report,csv-shapes,sample-pool,wide-probe}.mjs
-  packages/engine-bench/campaign/{paired-meter,phase-client,index-clock,linux-counters,phase-resources,f16-projection}.mjs
+  packages/engine-bench/campaign/{paired-meter,phase-client,probe-deadlines,index-clock,linux-counters,phase-resources,f16-projection}.mjs
   packages/engine-bench/campaign/{live-rehearsal,rehearsal-observer,reframe,attempts,link-client,contracts,u100-plan,comparison,serving,native-restore,monthly,phase-0,phase-gate,timed-search,evidence,clock-probe,es-audit,observer-worker}.mjs
   packages/engine-bench/campaign/{live-rehearsal,pair-config,rehearsal-ram,bootstrap,pack,collect}.sh
   packages/engine-bench/campaign/{criteres.json,rehearsal-refs.sha256}

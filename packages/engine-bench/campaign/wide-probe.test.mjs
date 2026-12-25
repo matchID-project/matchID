@@ -168,3 +168,11 @@ test('an expired search budget leaves a separate leg budget usable', async () =>
   const next = wideSearch('http://unused', performance.now() + 1000, send);
   assert.equal((await next({})).toString(), 'invented');
 });
+
+test('wide search uses the remaining budget after the host acknowledgment', async () => {
+  let deadline = performance.now() - 1;
+  const search = wideSearch('http://unused', () => deadline, async () => new Response('invented'));
+  await assert.rejects(search({}), { name: 'TimeoutError' });
+  deadline = performance.now() + 1000;
+  assert.equal((await search({})).toString(), 'invented');
+});
