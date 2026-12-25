@@ -23,7 +23,6 @@ export function createSinkServer({ port = PORT, log = () => {} } = {}) {
   const server = createServer((socket) => {
     let buffer = '';
     let inData = false;
-    let message = { from: null, recipients: 0 };
 
     const write = (line) => socket.write(`${line}\r\n`);
     write('220 engine-bench smtp sink');
@@ -41,7 +40,6 @@ export function createSinkServer({ port = PORT, log = () => {} } = {}) {
             inData = false;
             messages += 1;
             log({ event: 'message', messages });
-            message = { from: null, recipients: 0 };
             if (messages > MAX_MESSAGES) {
               write('451 too many messages for the bench sink');
               socket.end();
@@ -57,11 +55,8 @@ export function createSinkServer({ port = PORT, log = () => {} } = {}) {
           socket.write('250-engine-bench\r\n');
           write('250 8BITMIME');
         } else if (command === 'MAIL') {
-          const match = /FROM:\s*<([^>]*)>/i.exec(line);
-          message.from = match ? match[1] : null;
           write('250 2.1.0 OK');
         } else if (command === 'RCPT') {
-          message.recipients += 1;
           write('250 2.1.5 OK');
         } else if (command === 'DATA') {
           inData = true;

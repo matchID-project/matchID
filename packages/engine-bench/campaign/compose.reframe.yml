@@ -20,6 +20,8 @@ services:
       - ${REFRAME_CRYPT:?}/backend:/data
       - ${BENCH_REFS_DIR:?}:/refs:ro
     tmpfs: ["/tmp"]
+    networks:
+      - hote
   redis:
     read_only: true
     tmpfs: ["/tmp"]
@@ -50,3 +52,9 @@ services:
 networks:
   interne:
     internal: true
+  # Publishes the backend on the host loopback, which an internal network alone
+  # does not allow. No other service joins it and no packet is translated out.
+  hote:
+    name: engine-bench-ext-${EXT_SIDE:?}-hote
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"

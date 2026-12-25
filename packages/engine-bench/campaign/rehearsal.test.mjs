@@ -446,8 +446,9 @@ test('pressure generator reaches every UID and bounded composite', () => {
 test('stack caps and isolation', () => {
   const s = {
     upstreams: ['test'],
-    targets: ['concrete'],
-    index: 'concrete',
+    targets: ['deces-concrete'],
+    index: 'deces-concrete',
+    smtp: { logging: 'none' },
     alias: 'elasticsearch',
     online: true,
     mail: 'discard',

@@ -40,6 +40,7 @@ export function stack(s) {
       s.alias === 'elasticsearch' &&
       s.targets.length === 1 &&
       s.targets[0] === s.index &&
+      /^deces-[a-z0-9-]+$/.test(s.index) &&
       s.online === true,
   );
   check(
@@ -55,6 +56,7 @@ export function stack(s) {
   );
   check(
     s.mail === 'discard' &&
+      s.smtp?.logging === 'none' &&
       s.address === '127.0.0.1' &&
       s.mtls === true &&
       ['redis', 'backend'].every((k) => s[k].device === 'crypt'),
