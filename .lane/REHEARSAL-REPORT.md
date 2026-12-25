@@ -2,6 +2,75 @@
 
 **Baseline run passed. F16 differed.** The conductor ran the instrumented sample on kiri at `e81aba04`. The next [workstation replay](#reproduce-on-the-workstation) accepts a published surch digest and full revision. The updated code has passed offline checks only. [VM-ORDER.md](VM-ORDER.md) remains on hold for a live replay of the new pin and separate owner release. No machine was ordered.
 
+## CSV cost investigation at `950df397`
+
+**184 of 1,100 searches** had a nonempty `should` with an explicit `minimum_should_match` of zero and neither `must` nor `filter` in that group. These were exactly the 184 rows with one name component. Each had one such group and one clause in it. All had the enclosing minimum-one disjunction and an empty required peer. The pinned builder took the non-fuzzy branch in those cases. The shape exists. The CPU explanation remains untested.
+
+### Real offline measurements
+
+| Category per CSV job | Count |
+|---|---:|
+| Engine calls | 23 |
+| Alias lookups | 1 |
+| Serial `_msearch` calls | 22 |
+| Searches per batch, minimum and maximum | 50 / 50 |
+| Search items per input row, minimum and maximum | 1 / 1 |
+| Metadata and body pairs | 1,100 |
+| Nonempty NDJSON lines | 2,200 |
+| Serialized NDJSON bytes | 1,080,642 |
+| Zero-threshold searches / other searches | 184 / 916 |
+| Batches with 9 / 8 zero-threshold searches | 8 / 14 |
+| Zero-threshold searches with a fuzzy group | 0 |
+| Other searches with fuzziness | 916 |
+| Searches with a filter | 0 |
+| Aggregations / non-score sorts / either | 0 / 0 / 0 |
+| Score sort, first page of 20, filtered source | 1,100 |
+| Explicit doc-value fields | 0 |
+
+The batch counts repeat 9, 8, 8 seven times, then 9. The other counts are the complement to 50. In the surch investigation's numbering, cause 1 has a real input population. Cause 5 has no extra row fan-out in the builder. The 23-call total also agrees with each archived B receipt. There is no evidence here about internal engine fan-out or purge costs. Cause 6's aggregation and field-sort branches are absent. Filtered source retrieval still occurs.
+
+The original B gap was 43.214188 − 3.982857 = **39.231331 CPU seconds**. Explaining it entirely with the 184 searches would require about 213 ms of extra CPU per affected item. The per-group cost has yet to be measured.
+
+### Proof and limits of reconstruction
+
+Run the lightweight check from this worktree with the private stage still present.
+
+```bash
+bash packages/engine-bench/campaign/csv-offline.sh tmp/pair.zAa5rZcV/stage
+```
+
+- [Offline setup](../packages/engine-bench/campaign/csv-offline.sh) checked both archive SHA-256 pins, the two input files and the staged recipe, schemas, materializer, uploader and plan dependencies. It extracted only the compiled backend, its dependencies and the city-code reference. A pinned local npm cache entry supplied BLAKE3. Temporary files were removed. No Docker daemon, engine, Redis, VM or external service was needed.
+- The historical driver kept its pool in tmpfs. [Sample reconstruction](../packages/engine-bench/campaign/csv-sample.mjs) projected the frozen recipe's input fields locally, including UID derivation, opposition exclusion, name formatting and reference joins. It recovered 27,005 sources and matched the independent F16 controls of 3,899 multiple, 504 repeated and 5,694 / 5,104 / 5,178 all / last / first keys. The [pool selector](../packages/engine-bench/campaign/sample-pool.mjs) is the staged filter and projection extracted into a shared function. The first 2,000 UID-sorted hits supply 1,104 eligible pool entries. Both archived plan hashes agreed with seed 7. The existing seal, materialization and upload code produced all 1,100 rows.
+- [The check](../packages/engine-bench/campaign/csv-offline.mjs) executed the archived Node application's actual alias resolver, CSV parser, `ProcessStream`, registered chunk worker, `processChunk`, `buildBulkSearchRequest`, `RequestInput`, `buildRequest`, `runBulkRequest` and Elasticsearch client serializer. An in-memory queue performed the JSON round trip. The final connection counted the serialized pairs and supplied empty responses. No scoring, mail or result quality was tested. All ordinals were checked in order. Repeated offline runs agreed on one digest over the full ordered set. No individual fingerprints, requests or results appear here.
+- The archive contains counts, with no historical request bytes to compare. The next run checks the live B and M sets against each other, both engines against each other and the full ordered set against the offline digest. This directly tests the reconstruction on the frozen workload.
+
+### Pending paired probe
+
+Once the conductor releases the workstation, launch the baseline at `7feb241` from the worktree root. Allow roughly **10–14 minutes** with warm images including an estimated 1–2 extra minutes. Cold pulls and guard waits can lengthen this. The bootstrap limit remains 25 minutes.
+
+```bash
+env -u DOCKER_HOST DOCKER_CONTEXT=kiri PAIR_FIRST=es PAIR_MODE=--u100 PAIR_CSV_PROBE=1 bash packages/engine-bench/campaign/rehearse-pair.test.sh
+```
+
+The option is off by default and accepted only for the `--u100` sample. Append the digest and revision as described [below](#reproduce-on-the-workstation) for a candidate image. The existing 12 measurements and F16 check remain enabled. During B and M the observer keeps references to the parsed batches in driver memory. This adds retention and possible GC cost. Transfer, classification, serialization and extra searches all start after M, the ordinary cache reads and the API panels. The additional searches run against the same restored index before the next engine starts. No payload leaves the private driver and engine network.
+
+The [probe](../packages/engine-bench/campaign/csv-probe.mjs) runs four extra windows per engine in the same order. Each sends 22 sequential `_msearch` calls, preserves batch membership and item order, and reads full responses. It excludes queueing, CSV parsing, backend scoring, request preparation and result comparison. Only the fourth changes any search.
+
+| Phase | Items | Purpose |
+|---|---:|---|
+| `csvAll` | 1,100 | Direct replay of original B envelopes to compare against the job |
+| `csvZero` | 184 | Qualifying items only, 8–9 per batch |
+| `csvOther` | 916 | Remaining items, 41–42 per batch |
+| `csvOne` | 184 | Same items as `csvZero` with the single local minimum changed from zero to one |
+
+Read the CSV section of `resources.md` and `resources.json.csvProbe` under the collected run. Raw samples stay in each `*-serve-samples.json`. Each `*-search.json` contains its shape, response and path counts.
+
+1. Require `offlineMatch=1`, equal B and M sets, equal engine inputs and `splitChanged=0`. Check cache hit deltas. Missing surch counters stay unknown. Changed counts compare totals, ordered IDs, scores and sort values against the same engine's `csvAll`. Cross counts compare engines.
+2. Compare the surch-minus-ES CPU seconds for B and `csvAll`. Check `splitResidualSeconds`, the split excess minus the direct excess. The split doubles the number of calls across the two groups. A large residual or a large change from B limits attribution. `dominantGroup` only identifies the larger measured contribution when inputs, split results and available cache checks support comparison.
+3. If `csvZero` carries most of the gap and `csvOne` removes it, `zeroMinusOneSeconds` will be large and positive. A shift away from the general search path would strengthen the mechanism. If `csvOther` dominates, investigate those searches first. A changed threshold may change results. Check the controls on both engines before considering any fix. A general path or a zero fallback counter cannot prove how many documents were read.
+
+**Checks at this pin.** 85 focused Node tests passed serially, including synthetic partitions, control isolation, path deltas, CPU comparisons, optional window verification, observer, plan and upload tests. Shell guards, syntax, the 31-module staging dependency check and the historical pool projection comparison passed. No live probe or paired run at this pin. The [VM order](VM-ORDER.md) remains on hold and clears the optional switch.
+
 ## Live run at e81aba04 · small sample on a shared workstation
 
 On 25 December the conductor completed the staged ES-first `--u100` pair on kiri. DONE was sealed at 18:39:29 UTC with `evidence_complete=true`. The launcher had first refused a load of 6.69 in the French numeric locale. That attempt has no benchmark credit. Both engines in the completed pair had 1.5 CPUs and 4 GiB with matching swap caps. Each indexed 27,005 documents in 55 subchunks and completed native snapshot, restore, U, B and M. Each interactive leg ran 466 requests including 213 searches and 21 identifiers, closing 151 cursors. Each CSV leg processed 1,100 rows in 22 batches. Mixed overlap counts were 8 for ES and 78 for surch.
@@ -336,7 +405,7 @@ This tests a continuous warm application sequence. It does not establish cold la
 
 ## Reproduce on the workstation
 
-Start in this worktree at `83d22fa1` or its documentation-only successor. Wait for the shared host to be free. Supply `DIGEST` including `sha256:` and 64 lowercase hexadecimal digits, and `REVISION` as the full 40 lowercase hexadecimal digits of the corresponding OCI revision. Use the published runtime image digest. From the worktree root, run one command.
+Start in this worktree at `950df397` or its documentation-only successor. Wait for the shared host to be free. Supply `DIGEST` including `sha256:` and 64 lowercase hexadecimal digits, and `REVISION` as the full 40 lowercase hexadecimal digits of the corresponding OCI revision. Use the published runtime image digest. From the worktree root, run one command.
 
 ```bash
 env -u DOCKER_HOST DOCKER_CONTEXT=kiri PAIR_FIRST=es PAIR_MODE=--u100 bash packages/engine-bench/campaign/rehearse-pair.test.sh "$DIGEST" "$REVISION"

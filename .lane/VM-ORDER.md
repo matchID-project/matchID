@@ -4,7 +4,7 @@ No rental is authorized. The conductor collected all 12 phases on kiri at `e81ab
 
 ## Scope after release
 
-Use code `83d22fa18b4c76f61da06c56d3d8236c086067de` on `feat/bench-rehearsal`. The infrastructure operator owns creation, supervision and deletion. Before spending, confirm stock and the total cost including storage and IP within €0.15 before VAT. Assign a fresh suffix, record every resource ID and arrange an independent deletion job scoped by those IDs at creation plus **45 minutes**. Its Unix deadline in seconds is `DELETE_AT`. Keep at least 31 minutes for launch, including the 25-minute foreground limit, 30-second kill grace, five minutes to collect and delete, and 30 seconds of slack. Never extend the deadline or retry on the same disks.
+Use code `950df397452dfad17c7d093a84996b44cbd269e0` on `feat/bench-rehearsal`. The infrastructure operator owns creation, supervision and deletion. Before spending, confirm stock and the total cost including storage and IP within €0.15 before VAT. Assign a fresh suffix, record every resource ID and arrange an independent deletion job scoped by those IDs at creation plus **45 minutes**. Its Unix deadline in seconds is `DELETE_AT`. Keep at least 31 minutes for launch, including the 25-minute foreground limit, 30-second kill grace, five minutes to collect and delete, and 30 seconds of slack. Never extend the deadline or retry on the same disks.
 
 - Use fr-par-2, **BASIC3-X4C-16G**, amd64, four vCPUs and nominal 16 GB RAM. Use stock Ubuntu Server 24.04 with its deb822 Ubuntu sources, a fresh system disk and a **new 35 GB encrypted SBS 5k** volume. No preinstalled Docker or containerd.
 - Restrict SSH to the operator. Permit Ubuntu mirrors and public registry egress. Use a temporary IP only if needed. No S3 credentials, application ports, old user-data or competing launcher.
@@ -168,7 +168,7 @@ ssh_args=(-T -F "${SSH_CONFIG:?}" -o BatchMode=yes -o StrictHostKeyChecking=yes 
 [[ ${UUID:?} =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]]
 main=/home/antoinefa/src/matchID/matchID
 cd packages/engine-bench/campaign
-git diff --quiet 83d22fa18b4c76f61da06c56d3d8236c086067de -- ../../engine-bench ../../deces-dataprep/projects/deces-dataprep ||
+git diff --quiet 950df397452dfad17c7d093a84996b44cbd269e0 -- ../../engine-bench ../../deces-dataprep/projects/deces-dataprep ||
   { echo 'staging tree differs from the pinned packages' >&2; exit 1; }
 export BUNDLE_SRC="$main/tmp/worktrees/run-m-fleet-ingest/tmp/run-mm3-prep/bundle-mm3"
 export SAMPLE="$BUNDLE_SRC/../../dataprep-sample"
@@ -185,7 +185,7 @@ Set `DELETE_AT` from the independent job's deadline, together with `UUID`. Super
 set -euo pipefail
 umask 077
 unset PAIR_FIRST PAIR_MODE DOCKER_CONTEXT DOCKER_HOST VM_SLOT VM_ROLE VM_DISK_GB BENCH_ROOT BENCH_PROFILE
-unset PAIR_SURCH_DIGEST PAIR_SURCH_REVISION
+unset PAIR_SURCH_DIGEST PAIR_SURCH_REVISION PAIR_CSV_PROBE
 test "$(id -u)" = 0
 test "$(cat /run/cloud-init/cloud-id)" = scaleway
 /usr/local/sbin/check-bench-host "${UUID:?}"
