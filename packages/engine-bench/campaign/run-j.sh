@@ -184,6 +184,24 @@ for arg in "$@"; do
   esac
 done
 
+builder_names() {
+  local instance
+  # Never attach an earlier builder's volume, or remove its stopped container.
+  # Allocate before installing the EXIT trap, including for preflight failures.
+  read -r instance < /proc/sys/kernel/random/uuid
+  NET=bench-$instance
+  ES_NAME=$NET-es
+  SURCH_NAME=$NET-surch
+  RESTORED_NAME=$NET-restored
+  ES_VOLUME=$ES_NAME-data
+  SURCH_VOLUME=$SURCH_NAME-data
+  RESTORED_VOLUME=$RESTORED_NAME-data
+  export CONTAINER_RE="^$NET-"
+}
+if [[ $RUN_J_VARIANT == m && $M_ROLE_MODE == build && $DRY != 1 && $CHECK_EXPECTED != 1 ]]; then
+  builder_names
+fi
+
 for setting in T_INGEST J_PARITY_BUDGET_S J_REQUEST_TIMEOUT_MS J_PACK_RESERVE_S; do
   [[ "${!setting}" =~ ^[1-9][0-9]{0,8}$ ]] || die "$setting must be a positive integer"
 done
@@ -2124,7 +2142,7 @@ m_dataprep_sync_input() {
 
 m_dataprep_run() {
   local label=$1 target_host=$2 target_url=$3 out_json=$4
-  local be_name="bench-dataprep-$label"
+  local be_name="$NET-dataprep-$label"
   local be_log_dir="$RUN/dataprep-logs-$label"
   local staged_projects_dir="$RUN/dataprep-projects-$label"
   local staged_upload_dir="" upload_mount_dir=""
@@ -2226,10 +2244,9 @@ YAML
     fi
   } > "$env_file"
 
-  docker rm -f "$be_name" >/dev/null 2>&1 || true
   log "dataprep($label): starting $M_EFF_DP_IMAGE -> ES_HOST=$target_host:9200 connector=$M_EFF_DP_CONNECTOR input_prefix=$M_EFF_DP_INPUT_PREFIX CHUNK_SIZE=$M_EFF_DP_CHUNK_SIZE ES_THREADS=$M_EFF_DP_ES_THREADS RECIPE_THREADS=$M_EFF_DP_RECIPE_THREADS RECIPE_QUEUE=$M_EFF_DP_RECIPE_QUEUE ES_CHUNK=$M_EFF_DP_ES_CHUNK"
   docker run -d --name "$be_name" --network "$NET" \
-    --log-driver=json-file --log-opt max-size=20m --log-opt max-file=2 \
+    --log-driver=none \
     --env-file "$env_file" \
     -v "$staged_projects_dir:/matchID/projects:ro" \
     -v "$be_log_dir:/matchID/log" \
@@ -2245,7 +2262,6 @@ YAML
     sleep 1
   done
   if [ "$ready" -ne 1 ]; then
-    docker logs --tail=100 "$be_name" >&2 2>&1 || true
     docker rm -f "$be_name" >/dev/null 2>&1 || true
     rm -f -- "$env_file"
     rm -rf -- "$staged_projects_dir" "$staged_upload_dir"
@@ -2268,7 +2284,6 @@ YAML
     -XPUT "http://localhost:$M_DATAPREP_PORT/matchID/api/v0/recipes/$M_EFF_DP_RECIPE/run" || echo curl_err)
   if [[ ! "$trigger_code" =~ ^2[0-9][0-9]$ ]]; then
     log "ERROR dataprep($label) trigger HTTP $trigger_code"
-    docker logs --tail=100 "$be_name" >&2 2>&1 || true
     docker rm -f "$be_name" >/dev/null 2>&1 || true
     rm -f -- "$env_file" "$cpu_buckets_file"
     rm -rf -- "$staged_projects_dir" "$staged_upload_dir"
@@ -2711,8 +2726,8 @@ m_build_one_engine() {
     dp_stop_wall_s=$(jq -c '.stop_wall_s // null' "$dp_file" 2>/dev/null || echo null)
     dp_stop_method=$(jq -r '.stop_method // empty' "$dp_file" 2>/dev/null || true)
     # Defense in depth: never refresh, count, or snapshot while dataprep backend is still running.
-    if docker inspect -f '{{.State.Running}}' "bench-dataprep-$label" 2>/dev/null | grep -qx true; then
-      die "build-$label: dataprep container bench-dataprep-$label is still running after m_dataprep_run; refusing to refresh or snapshot"
+    if docker inspect -f '{{.State.Running}}' "$NET-dataprep-$label" 2>/dev/null | grep -qx true; then
+      die "build-$label: dataprep container $NET-dataprep-$label is still running after m_dataprep_run; refusing to refresh or snapshot"
     fi
     local be_peak_rss be_peak_ok be_peak_err be_docker_peak
     be_peak_rss=$(jq -c '.backend_memory_peak_bytes // null' "$dp_file" 2>/dev/null || echo null)

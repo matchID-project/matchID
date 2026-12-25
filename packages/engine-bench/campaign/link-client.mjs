@@ -89,13 +89,19 @@ export function upload(rows) {
   body.append('candidateNumber', '3');
   return body;
 }
-export async function link({
+export async function link(options) {
+  const { result, wall } = await download(options);
+  check(business(options.expected, options.score(result)));
+  return { wall, valid: options.rows.length };
+}
+
+// Keep the raw download in the driver. A first real engine supplies observations
+// for the paired rehearsal, never its own business oracle.
+export async function download({
   base,
   token,
   index,
   rows,
-  expected,
-  score,
   wire,
   send = fetch,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
@@ -130,9 +136,9 @@ export async function link({
     const result = await call('json/' + id);
     if (Array.isArray(result)) {
       const wall = now() - start;
-      check(wall <= 150000 && business(expected, score(result)));
+      check(wall <= 150000);
       batches(await wire(), index);
-      return { wall, valid: rows.length };
+      return { wall, result, id };
     }
     check(result.id === id && ['active', 'wait'].includes(result.status));
   }

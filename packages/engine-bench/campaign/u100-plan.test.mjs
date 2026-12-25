@@ -16,6 +16,8 @@ test('every continuation starts after its opener deadline', () => {
   for (let seed = 0; seed < 200; seed++) {
     const { calls } = m.plan(seed, p.root);
     assert.equal(calls.filter((c) => c.open).length, 151);
+    assert.ok(calls.some((c) => c.form === 'F18'));
+    assert.ok(!calls.some((c) => c.form === 'F18' && c.open));
     for (let chain = 0; chain < 10; chain++) {
       const [open, next, ...rest] = calls.filter((c) => c.chain === chain);
       assert.equal(rest.length, 0);

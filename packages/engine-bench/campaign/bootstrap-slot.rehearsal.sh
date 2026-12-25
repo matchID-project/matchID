@@ -95,7 +95,7 @@ preparer() { # preparer <cas>
   CAS=$1 C=$W/$1
   printf '\n== cas %s\n' "$CAS"
   rm -rf $VM /etc/bench /run/cloud-init "$C"
-  mkdir -p "$C/log" /run/cloud-init
+  mkdir -p "$C/log" /run/cloud-init "$VM"
   printf 'scaleway\n' > /run/cloud-init/cloud-id   # preuve de VM louée, DANS le conteneur
   export FAKELOG=$C/log
   poser_factices

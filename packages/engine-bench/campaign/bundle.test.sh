@@ -1159,6 +1159,13 @@ if (
   ! (RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mm3 M_CAND_DIGEST="sha256:$(printf 'a%.0s' {1..64})" M_CAND_COMMIT="short" BUNDLE="$W2/mm3-bad" \
         timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/mm3-bad.log" 2>&1)
   grep -q 'M_CAND_COMMIT must be a 40-hex OCI revision commit' "$W2/mm3-bad.log"
+  # Prefix allocation runs before candidate validation and never contacts S3.
+  fresh=$(sed -n 's/.*fresh S3_PREFIX=//p' "$W2/mm3-bad.log")
+  [[ $fresh =~ ^campaign-v1-mm3-[0-9]{8}t[0-9]{6}z-[0-9a-f-]{36}$ ]] || exit 1
+  RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mm3 M_CAND_DIGEST="sha256:$(printf 'a%.0s' {1..64})" M_CAND_COMMIT=short BUNDLE="$W2/mm3-again" \
+    timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/mm3-again.log" 2>&1 || true
+  second=$(sed -n 's/.*fresh S3_PREFIX=//p' "$W2/mm3-again.log")
+  [[ -n $second && $second != "$fresh" ]] || exit 1
 ) > "$W2/mm3-slots.log" 2>&1; then
   ok "PREP-M3: m-build-w1/w8/w30 slots, writer configs, per-slot timeout budget, no-baseline check, and campaign-v1-mm3 prefix"
 else

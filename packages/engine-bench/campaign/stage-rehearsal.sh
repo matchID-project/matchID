@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Stream only the files used by the paired runner. Never stream a whole checkout,
+# cache, Docker context, /etc/bench or backend data directory.
+set -euo pipefail
+[[ ! -t 1 && $# == 1 && ($1 == sample || $1 == monthly) ]] || exit 2
+B=$(cd -- "$(dirname -- "$0")" && pwd)
+: "${BENCH_REFS_DIR:?}" "${BUNDLE_SRC:?}"
+(cd "$BENCH_REFS_DIR" && sha256sum -c --strict --status "$B/rehearsal-refs.sha256")
+jq -e '. == {}' "$BENCH_REFS_DIR/userDB.json" >/dev/null
+payload=(packages/engine-bench/{formes,profil,smtp-sink}.mjs
+  packages/engine-bench/campaign/{live-rehearsal,reframe,attempts,link-client,contracts,u100-plan,comparison,serving,native-restore,monthly,phase-0,phase-gate,timed-search,evidence,clock-probe,es-audit,observer-worker}.mjs
+  packages/engine-bench/campaign/{live-rehearsal,rehearsal-ram,bootstrap,pack,collect}.sh
+  packages/engine-bench/campaign/{criteres.json,rehearsal-refs.sha256}
+  packages/deces-dataprep/projects/deces-dataprep/{datasets/{deces_csv,deces_index,deces_src,oppositions_rgpd},recipes/deces_dataprep,s3connector}.yml)
+if [[ $1 == sample ]]; then
+  (cd "$SAMPLE" && sha256sum -c --strict --status "$B/rehearsal-input.sha256")
+  payload+=(packages/engine-bench/campaign/rehearsal-input.sha256)
+  inputs=(-C "$SAMPLE" deces-1970.txt.gz fichier-opposition-deces-261209.csv.gz)
+else
+  # The full monthly objects are staged separately by the owner in stage/input.
+  payload+=(packages/engine-bench/campaign/monthly-input.sha256)
+  inputs=()
+fi
+tar --create --file=- --owner=0 --group=0 --numeric-owner --no-recursion \
+  --transform='s,^\(communes.json\|wikidata.json\|userDB.json\|disposable-mail.txt\)$,refs/\1,' \
+  --transform='s,^\([^/]*\.gz\)$,input/\1,' \
+  -C "$B/../../.." "${payload[@]}" \
+  -C "$BUNDLE_SRC" inputs/images/{matchid_matchid-backend_0.4.0-300ef7,matchid_deces-backend_engine-bench-ref10k,redis_7.2-alpine}.tar \
+  -C "$BENCH_REFS_DIR" communes.json wikidata.json userDB.json disposable-mail.txt "${inputs[@]}"

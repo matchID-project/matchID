@@ -1,0 +1,631 @@
+// Run only inside the private rehearsal network. Stdout is the receipt.
+// No server-provided string, raw exception, identity or request is logged.
+import { readFileSync, writeFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { createRequire } from 'node:module';
+import { performance } from 'node:perf_hooks';
+import { restoreBody } from './native-restore.mjs';
+import { readback } from './serving.mjs';
+import { plan, seal, materialize } from './u100-plan.mjs';
+import { api as requestShape } from './contracts.mjs';
+import { issue, download } from './link-client.mjs';
+import { proxy, observe, redisReader, joinQueues } from './attempts.mjs';
+import { receive } from './observer-worker.mjs';
+import { createSinkServer } from '../smtp-sink.mjs';
+import { check, digest, sha } from './reframe.mjs';
+const [mode, side, speed] = process.argv.slice(2);
+const engine = 'http://engine:9200';
+const api = 'http://backend:8080/deces/api/v1';
+const dp = 'http://dataprep:8081/matchID/api/v0';
+const full = process.env.REHEARSAL_PROFILE === 'monthly';
+const expected = full ? 29357141 : 27005;
+const seed = plan(7, process.env.INPUT_ROOT);
+const key = Buffer.from(process.env.BACKEND_TOKEN_KEY, 'hex');
+const send = (url, init) =>
+  fetch(url, {
+    signal: AbortSignal.timeout(10000),
+    redirect: 'error',
+    ...init,
+  });
+const json = async (url, body, method = body ? 'POST' : 'GET') => {
+  const res = await send(url, {
+    method,
+    ...(full &&
+      url.startsWith(engine) &&
+      mode === 'indexed' && {
+        signal: AbortSignal.timeout(
+          url.includes('/_snapshot/') ? 900000 : 120000,
+        ),
+      }),
+    ...(body && {
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  });
+  check(res.ok, 'HTTP ' + res.status);
+  return res.json();
+};
+const save = (file, data) =>
+  writeFileSync('/ram/' + file, JSON.stringify(data), { mode: 0o600 });
+const read = (file) => JSON.parse(readFileSync('/ram/' + file));
+let phase = 'connect';
+async function ready(url) {
+  for (let i = 0; i < 80; i++) {
+    try {
+      return await json(url);
+    } catch {
+      await sleep(750);
+    }
+  }
+  throw Error('unready');
+}
+async function trigger() {
+  const c = await ready(dp + '/connectors/');
+  phase = 'connector';
+  check(
+    +c.upload.chunk === 75000 &&
+      +c.elasticsearch.thread_count === 30 &&
+      +c.elasticsearch.chunk === 500,
+  );
+  phase = 'trigger';
+  save('time', Number(process.hrtime.bigint() / 1000000n));
+  const res = await send(dp + '/recipes/deces_dataprep/run', { method: 'PUT' });
+  check(res.ok);
+  await res.arrayBuffer();
+}
+async function indexed() {
+  const wallMs = Number(process.hrtime.bigint() / 1000000n) - read('time');
+  phase = 'refresh';
+  await json(engine + '/deces/_refresh', null, 'POST');
+  phase = 'count';
+  const count = async () => (await json(engine + '/deces/_count')).count;
+  const docs = await count();
+  check(docs === expected);
+  const stable = async () => {
+    for (let i = 0; i < (full ? 6 : 1); i++) {
+      await sleep(full ? 5000 : 2000);
+      check((await count()) === expected);
+    }
+  };
+  await stable();
+  phase = 'pool';
+  if (side === 'es') {
+    const rows = (
+      await json(engine + '/deces/_search?request_cache=false', {
+        size: 2000,
+        sort: ['UID'],
+        query: { match_all: {} },
+      })
+    ).hits.hits
+      .map((h) => h._source)
+      .filter(
+        (x) =>
+          [
+            x.NOM,
+            x.PRENOM,
+            x.COMMUNE_NAISSANCE,
+            x.DEPARTEMENT_NAISSANCE,
+            x.SEXE,
+            x.UID,
+          ].every((v) => typeof v === 'string' && v.trim()) &&
+          [x.DATE_NAISSANCE, x.DATE_DECES].every(
+            (v) =>
+              /^\d{4}(0[1-9]|1[012])(0[1-9]|[12]\d|3[01])$/.test(v) &&
+              !isNaN(Date.parse(v.replace(/^(....)(..)(..)$/, '$1-$2-$3'))) &&
+              new Date(v.replace(/^(....)(..)(..)$/, '$1-$2-$3'))
+                .toISOString()
+                .slice(0, 10)
+                .replaceAll('-', '') === v,
+          ),
+      )
+      .slice(0, 1104)
+      .map((x, i) => ({
+        root: seed.root,
+        stratum: i % 6,
+        firstName: x.PRENOM,
+        lastName: x.NOM,
+        birthDate: x.DATE_NAISSANCE,
+        deathDate: x.DATE_DECES,
+        uid: x.UID,
+        birthDepartment: x.DEPARTEMENT_NAISSANCE,
+        birthCity: x.COMMUNE_NAISSANCE,
+        sex: x.SEXE,
+      }));
+    check(rows.length === 1104);
+    writeFileSync('/ram/pool', seal(seed, rows, key), { mode: 0o600 });
+  }
+  phase = 'register';
+  await json(
+    engine + '/_snapshot/bench',
+    { type: 'fs', settings: { location: '/snap' } },
+    'PUT',
+  );
+  phase = 'snapshot';
+  const snap = await json(
+    engine + '/_snapshot/bench/build?wait_for_completion=true',
+    { indices: 'deces', include_global_state: false },
+    'PUT',
+  );
+  check(snap.snapshot?.state === 'SUCCESS');
+  phase = 'restore';
+  const dst = 'deces-rehearsal';
+  const body = restoreBody(dst);
+  if (side === 'surch') delete body.index_settings;
+  const r = await json(
+    engine + '/_snapshot/bench/build/_restore?wait_for_completion=true',
+    body,
+  );
+  check(!r.snapshot?.shards?.failed);
+  phase = 'restored count';
+  check((await json(engine + '/' + dst + '/_count')).count === expected);
+  if (side === 'es')
+    readback(
+      await json(engine + '/' + dst + '/_settings?flat_settings=true'),
+      dst,
+    );
+  phase = 'alias';
+  await json(engine + '/deces', null, 'DELETE');
+  await json(engine + '/_aliases', {
+    actions: [{ add: { index: dst, alias: 'deces' } }],
+  });
+  check((await count()) === expected);
+  await stable();
+  return {
+    side,
+    docs,
+    wallMs,
+    threads: 30,
+    chunk: 500,
+    subchunks: Number(process.argv[4]),
+    snapshot: true,
+    restore: true,
+  };
+}
+function wire(index) {
+  const open = new Map(),
+    records = [];
+  let fault = false;
+  const server = proxy(
+    new URL(engine),
+    (e) => {
+      try {
+        const event = receive(e);
+        if (e.kind === 'start')
+          open.set(e.sequence, { op: e.operation, start: e.time });
+        const r = open.get(e.sequence);
+        if (e.kind === 'response') r.status = e.status;
+        if (e.kind === 'end') {
+          r.end = e.time;
+          if (r.status !== 200 || event.failed)
+            console.error('wire status', r.op, r.status);
+          check(r.status === 200 && !event.failed);
+          if (r.op !== 'control') {
+            const count = r.op === '_msearch' ? 50 : 1;
+            check(
+              event.results?.length === count &&
+                event.results.every(
+                  (x) =>
+                    !x.failed &&
+                    x.shards > 0 &&
+                    (x.status ?? 200) === 200 &&
+                    x.hits.every((h) => h._index === index),
+                ),
+            );
+            if (r.op === '_msearch') r.items = count;
+            if (r.op === '_search') {
+              const { query, aggs } = event.request;
+              const id = query?.bool?.must?.[0]?.bool?.must?.[0]?.match?.UID;
+              r.interactive = Boolean(query && !aggs && id === undefined);
+            }
+            if (r.op === 'scroll') r.interactive = true;
+          }
+        }
+        if (e.kind === 'closed') {
+          check(r.end);
+          records.push(r);
+          open.delete(e.sequence);
+        }
+        check(!['cancelled', 'error'].includes(e.kind));
+        return true;
+      } catch {
+        fault = true;
+        return false;
+      }
+    },
+    index,
+  );
+  server.listen(9200);
+  return {
+    records,
+    drain() {
+      check(!fault && !open.size);
+      return records.splice(0);
+    },
+  };
+}
+async function interactive(data, origin) {
+  const cursors = new Map(),
+    results = [],
+    latencies = [],
+    lag = [],
+    search = [],
+    post = [];
+  let closed = 0,
+    active = 0,
+    failed = false;
+  const tasks = [];
+  for (const row of seed.calls) {
+    const due = origin + row.offset * (speed === '--fast' ? 0.12 : 1);
+    if (due > performance.now()) await sleep(due - performance.now());
+    if (failed) break;
+    const start = performance.now();
+    lag.push(start - due);
+    check(++active <= 32);
+    tasks.push(
+      (async () => {
+        const { route, form, chain, ordinal, open } = row;
+        const body = { ...data.calls[ordinal] };
+        if (form === 'scroll') {
+          check(cursors.has(chain));
+          body.scrollId = cursors.get(chain);
+          delete body.chain;
+          cursors.delete(chain);
+        }
+        let response, elapsed;
+        if (route === 'version') {
+          const v = await json(api + '/version');
+          check(v.uniqRecordsCount === expected && !v.error);
+          results[ordinal] = v.uniqRecordsCount;
+        } else {
+          if (route === 'GET') {
+            if (body.sort) body.sort = JSON.stringify(body.sort);
+            response = await json(api + '/search?' + new URLSearchParams(body));
+          } else if (route === 'id')
+            response = await json(api + '/id/' + encodeURIComponent(body.id));
+          else
+            response = await json(
+              api + (route === 'agg' ? '/agg' : '/search'),
+              body,
+            );
+          elapsed = performance.now() - start;
+          const x = response.response;
+          check(!response.error && Number.isInteger(x.total));
+          if (route === 'agg') {
+            check(Array.isArray(x.aggregations));
+            const buckets = x.aggregations.map(({ key, doc_count }) => {
+              check(
+                key != null &&
+                  Number.isSafeInteger(doc_count) &&
+                  doc_count >= 0,
+              );
+              return [digest(key), doc_count];
+            });
+            results[ordinal] = {
+              total: x.total,
+              order: digest(buckets),
+              set: digest(buckets.slice().sort()),
+              keys: digest(buckets.map((r) => r[0]).sort()),
+              raw: digest(x.aggregations),
+            };
+          } else {
+            check(Array.isArray(x.persons));
+            if (route === 'id')
+              check(x.persons.length === 1 && x.persons[0].id === body.id);
+            const ids = x.persons.map((x) => x.id);
+            results[ordinal] = {
+              total: x.total,
+              order: digest(ids),
+              set: digest(ids.sort()),
+            };
+          }
+          if (open || form === 'scroll') {
+            check(typeof x.scrollId === 'string' && x.scrollId.length);
+            if (open && chain !== undefined) cursors.set(chain, x.scrollId);
+            else {
+              const clear = await json(
+                engine + '/_search/scroll',
+                { scroll_id: [x.scrollId] },
+                'DELETE',
+              );
+              check(clear.succeeded === true);
+              closed++;
+            }
+          }
+        }
+        elapsed ??= performance.now() - start;
+        latencies.push(elapsed);
+        if (route === 'POST' || route === 'GET') search.push(elapsed);
+        if (route === 'POST') post.push(elapsed);
+      })()
+        .catch((e) => {
+          failed = true;
+          console.error(
+            'request failed',
+            row.route,
+            row.form,
+            row.ordinal,
+            /^HTTP \d+$/.test(e.message) ? e.message : '',
+            e.stack?.match(/live-rehearsal\.mjs:\d+:\d+/g)?.slice(-1)[0],
+          );
+          return false;
+        })
+        .finally(() => active--),
+    );
+  }
+  check(!(await Promise.all(tasks)).includes(false));
+  check(
+    cursors.size === 0 &&
+      closed === 151 &&
+      latencies.length === 466 &&
+      Math.max(...latencies) <= 10000,
+  );
+  check(
+    search.length === 213 &&
+      post.length === 165 &&
+      performance.now() - origin <= 110000,
+  );
+  const p95 = (xs) =>
+    Math.round(xs.sort((a, b) => a - b)[Math.ceil(0.95 * xs.length) - 1]);
+  return {
+    results,
+    requests: latencies.length,
+    cursorsClosed: closed,
+    searchP95Ms: p95(search),
+    postP95Ms: p95(post),
+    maxLagMs: Math.round(Math.max(...lag)),
+  };
+}
+async function arm() {
+  const Redis = createRequire('/ram/root/app/package.json')('ioredis');
+  const controller = new AbortController();
+  const readers = ['jobs', 'chunks'].map((queue) => {
+    const client = new Redis({ host: 'redis', maxRetriesPerRequest: 1 });
+    let ready;
+    const started = new Promise((resolve) => {
+      ready = resolve;
+    });
+    const done = observe(redisReader(client), queue, ready, controller.signal)
+      .catch(() => {
+        ready();
+        return null;
+      })
+      .finally(() => client.disconnect());
+    return { started, done };
+  });
+  await Promise.all(readers.map((r) => r.started));
+  return async () => {
+    controller.abort();
+    return Promise.all(readers.map((r) => r.done));
+  };
+}
+async function bulk(data, index, observer, stop) {
+  const loopback = 'http://127.0.0.1:8080/deces/api/v1';
+  const { result, wall, id } = await download({
+    base: loopback,
+    token: issue(key.toString('hex')),
+    index,
+    rows: data.csv,
+    send: (url, init) => send(api + url.slice(loopback.length), init),
+    wire: () =>
+      observer.records
+        .filter((x) => x.op === '_msearch')
+        .map((r, batch) => ({ ...r, batch, index, failed: 0, attempt: 1 })),
+  });
+  const [jobs, chunks] = await stop();
+  const parent = sha(id);
+  joinQueues(
+    jobs,
+    chunks,
+    parent,
+    Array.from({ length: 22 }, (_, i) => ({ chunk: parent + '-' + i })),
+  );
+  check(result[0]?.metadata?.header?.includes('ordinal'));
+  const rows = Array.from({ length: 1100 }, () => []);
+  for (const item of result.slice(1)) {
+    const n = item.metadata.sourceLineNumber;
+    check(
+      Number.isInteger(n) &&
+        n >= 1 &&
+        n <= 1100 &&
+        +item.metadata.source.ordinal === n,
+    );
+    if (item.id != null)
+      check(
+        typeof item.id === 'string' &&
+          item.id.length &&
+          Number.isFinite(item.score),
+      );
+    rows[n - 1].push(item.id == null ? null : [item.id, item.score]);
+  }
+  check(
+    rows.every(
+      (r) =>
+        r.length >= 1 && r.length <= 3 && (r.length === 1 || r.every(Boolean)),
+    ),
+  );
+  const matched = rows.filter((r) => r[0]).length;
+  check(matched > 0 && matched < 1100);
+  return {
+    rows: rows.length,
+    matched,
+    wallMs: Math.round(wall),
+    batches: chunks.length / 2,
+    results: rows.map((row) => ({
+      order: digest(row.map((x) => x?.[0])),
+      scores: digest(row),
+    })),
+  };
+}
+// Repeat all six terms fields outside the timed legs. Persist only counts and
+// the schema field. The temporary per-bucket identities stay on the driver.
+async function termsPanel(observer) {
+  const panel = {};
+  for (let ordinal = 0; ordinal < 6; ordinal++) {
+    const body = requestShape('F16', ordinal);
+    const field = body.aggs[0];
+    const response = await json(api + '/agg', body);
+    check(!response.error && Array.isArray(response.response?.aggregations));
+    const buckets = response.response.aggregations;
+    const attempts = observer.drain();
+    check(attempts.filter((x) => x.op === '_search').length === 1);
+    const keys = new Map();
+    let ordered = true;
+    for (const [i, b] of buckets.entries()) {
+      const { key, doc_count: count } = b;
+      const id = digest(key);
+      check(
+        key != null &&
+          !keys.has(id) &&
+          Number.isSafeInteger(count) &&
+          count > 0,
+      );
+      keys.set(id, count);
+      const prior = buckets[i - 1];
+      if (
+        i &&
+        !(
+          prior.doc_count > count ||
+          (prior.doc_count === count && prior.key < key)
+        )
+      )
+        ordered = false;
+    }
+    const rows = [...keys],
+      file = 'terms-' + field;
+    panel[field] = { buckets: rows.length, ordered };
+    if (side === 'es') save(file, rows);
+    else {
+      const ref = new Map(read(file));
+      const missing = [...ref].filter(([k]) => !keys.has(k));
+      const extra = rows.filter(([k]) => !ref.has(k));
+      const changed = rows.filter(([k, v]) => ref.has(k) && ref.get(k) !== v);
+      panel[field] = {
+        ...panel[field],
+        missing: missing.length,
+        extra: extra.length,
+        changed: changed.length,
+        boundaryTie:
+          !!missing.length &&
+          missing.length === extra.length &&
+          !changed.length &&
+          [...missing, ...extra].every(
+            ([, v]) => v === rows.at(-1)?.[1] && v === [...ref].at(-1)?.[1],
+          ),
+        sameOrder: digest([...ref]) === digest(rows),
+      };
+    }
+  }
+  return panel;
+}
+async function serve() {
+  phase = 'alias';
+  const index = 'deces-rehearsal';
+  check(Object.keys(await json(engine + '/_alias/deces')).join() === index);
+  const observer = wire(index);
+  createSinkServer().listen();
+  phase = 'backend';
+  const v = await ready(api + '/version');
+  check(v.uniqRecordsCount === expected && !v.error);
+  observer.drain();
+  phase = 'pool';
+  const data = materialize(seed, readFileSync('/ram/pool'), key);
+  const report = { side, speed, plan: digest(seed) };
+  for (const leg of ['U', 'B', 'M']) {
+    phase = leg;
+    console.error(side, leg, 'start');
+    const stop = leg === 'U' ? null : await arm();
+    const origin = performance.now();
+    const streams = await Promise.allSettled([
+      leg !== 'B' && interactive(data, origin),
+      leg !== 'U' && bulk(data, index, observer, stop),
+    ]);
+    for (const s of streams) if (s.status === 'rejected') throw s.reason;
+    const [u, b] = streams.map((s) => s.value);
+    const attempts = observer.drain();
+    const ms = attempts.filter((x) => x.op === '_msearch');
+    const searches = attempts.filter((x) => x.interactive);
+    const overlap = searches.filter((x) =>
+      ms.some((m) => m.start < x.end && x.start < m.end),
+    ).length;
+    console.error('wire', searches.length, ms.length, overlap);
+    check(ms.length === (b ? 22 : 0) && searches.length === (u ? 213 : 0));
+    const quarters = Array.from(
+      { length: 4 },
+      (_, i) =>
+        ms.filter((m) => Math.floor((m.end - origin) / 25000) === i).length,
+    );
+    const metrics = {
+      attempts: attempts.length,
+      overlap,
+      batchesByQuarter: quarters,
+    };
+    if (leg === 'M') check(overlap > 0);
+    for (const [kind, res] of Object.entries({ unitary: u, bulk: b })) {
+      if (!res) continue;
+      const { results, ...stats } = res;
+      const name = leg + '-' + kind;
+      if (side === 'es') save(name, results);
+      else {
+        const baseline = read(name);
+        const discrepancies = {};
+        for (const [i, v] of results.entries()) {
+          const ref = baseline[i];
+          if (digest(v) === digest(ref)) continue;
+          const form = kind === 'bulk' ? 'csv' : seed.calls[i].form;
+          const reason =
+            typeof v !== 'object'
+              ? 'value'
+              : v.total !== ref.total
+                ? 'total'
+                : v.keys !== ref.keys
+                  ? 'keys'
+                  : v.set !== ref.set
+                    ? v.keys
+                      ? 'counts'
+                      : 'members'
+                    : v.order !== ref.order
+                      ? 'order'
+                      : v.scores !== ref.scores
+                        ? 'scores'
+                        : 'representation';
+          const label =
+            (form === 'F16' ? form + '-' + data.calls[i].aggs[0] : form) +
+            '-' +
+            reason;
+          discrepancies[label] = (discrepancies[label] || 0) + 1;
+        }
+        stats.differences = discrepancies;
+      }
+      metrics[kind] = stats;
+    }
+    report[leg] = metrics;
+    console.error('completed', leg, JSON.stringify(metrics));
+  }
+  phase = 'terms';
+  report.terms = await termsPanel(observer);
+  report.comparison =
+    side === 'es'
+      ? 'reference'
+      : Object.values(report.terms).some((x) => !x.sameOrder || !x.ordered) ||
+          Object.values(report).some((m) =>
+            [m.unitary, m.bulk].some(
+              (x) => x && Object.keys(x.differences).length,
+            ),
+          )
+        ? 'differences'
+        : 'sample-aligned';
+  return report;
+}
+try {
+  const receipt = await { trigger, indexed, serve }[mode]();
+  if (receipt) console.log(JSON.stringify(receipt));
+  process.exit(0);
+} catch (err) {
+  console.error(
+    'failed',
+    phase,
+    err.stack?.match(/live-rehearsal\.mjs:\d+:\d+/)?.[0],
+    /^HTTP \d+$/.test(err.message) ? err.message : '',
+  );
+  process.exit(1);
+}

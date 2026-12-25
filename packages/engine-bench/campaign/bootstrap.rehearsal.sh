@@ -152,7 +152,7 @@ case "${1:-}" in
     printf 'loaded %s\n' "${LAST:-?}" >> "$FAKELOG/docker-loaded.log"
     echo "Loaded image: fake"
     ;;
-  info) echo "overlay2" ;;
+  info) if [[ $* == *DockerRootDir* ]]; then echo /srv/bench/docker; else echo overlay2; fi ;;
   version) echo "27.0.0-fake" ;;
   image)
     # image inspect --format '{{.Id}}' <tag>   |   --format '{{json .RootFS.Layers}}' <tag>
@@ -168,6 +168,23 @@ exit 0
 EOF
 
 if [ -n "$SLOT" ]; then
+  # This networkless fixture has no Block device or mount privilege.
+  mkfake findmnt <<'EOF'
+#!/usr/bin/env bash
+id=12345678-1234-1234-1234-123456789abc
+case "${!#}" in
+  SOURCE) echo UUID=$id ;;
+  UUID) echo "$id" ;;
+  OPTIONS) echo rw ;;
+  MAJ:MIN) if [[ $* == *'/srv/bench'* ]]; then echo 8:2; else echo 8:1; fi ;;
+  /srv/bench) exit 0 ;;
+  *) exit 1 ;;
+esac
+EOF
+  mkfake df <<'EOF'
+#!/usr/bin/env bash
+if [[ $* == '-B1 --output=avail /srv/bench' ]]; then echo 135000000000; else exec /usr/bin/df "$@"; fi
+EOF
   # Mêmes binaires factices, autre fixture : la suite est dans ce fichier.
   . "$B/bootstrap-slot.rehearsal.sh"
   exit "$RC"

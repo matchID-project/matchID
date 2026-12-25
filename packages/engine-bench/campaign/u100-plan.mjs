@@ -31,11 +31,17 @@ export function plan(seed, root, { version = 1, extraction = 1 } = {}) {
   // has returned a cursor or already failed the leg, whatever the engine.
   const openers = new Map(),
     continuations = new Map();
+  // ES rejects a scroll with a non-zero from. F18 exercises page depth,
+  // so reserve a different opener while retaining both population counts.
+  const hits = P.forms.filter((f) => !['F6', 'F16', 'F17'].includes(f));
+  const formAt = (k) => hits[((k + seed) >>> 0) % hits.length];
+  const opener = (chain) => 16 * chain + Number(formAt(16 * chain) === 'F18');
+  const reserved = new Set(Array.from({ length: 10 }, (_, i) => opener(i)));
   for (let chain = 0; chain < 10; chain++) {
-    const first = 16 * chain,
+    const first = opener(chain),
       next = searches.findIndex(
         (i, k) =>
-          k % 16 &&
+          !reserved.has(k) &&
           !continuations.has(k) &&
           lifetime(offset(i) - offset(searches[first])),
       );
@@ -46,7 +52,6 @@ export function plan(seed, root, { version = 1, extraction = 1 } = {}) {
   let s = 0,
     a = 0,
     opens = 0;
-  const hits = P.forms.filter((f) => !['F6', 'F16', 'F17'].includes(f));
   const calls = mix.map((route, i) => {
     const row = {
       ordinal: i,
@@ -58,9 +63,9 @@ export function plan(seed, root, { version = 1, extraction = 1 } = {}) {
       const k = s++;
       if (continuations.has(k))
         return { ...row, form: 'scroll', chain: continuations.get(k) };
-      row.form = hits[((k + seed) >>> 0) % hits.length];
+      row.form = formAt(k);
       if (openers.has(k)) row.chain = openers.get(k);
-      row.open = row.chain !== undefined || opens < 141;
+      row.open = row.chain !== undefined || (row.form !== 'F18' && opens < 141);
       if (row.open && row.chain === undefined) opens++;
     } else row.form = route === 'agg' ? ['F6', 'F16', 'F17'][a++ % 3] : route;
     return row;
@@ -84,7 +89,11 @@ export function plan(seed, root, { version = 1, extraction = 1 } = {}) {
 // Compact public dates. The source writes an unknown month or day as 00.
 function compact(date) {
   if (!/^\d{8}$/.test(date)) return false;
-  const [year, month, day] = [date.slice(0, 4), date.slice(4, 6), date.slice(6)];
+  const [year, month, day] = [
+    date.slice(0, 4),
+    date.slice(4, 6),
+    date.slice(6),
+  ];
   return (
     month <= '12' &&
     day <= '31' &&

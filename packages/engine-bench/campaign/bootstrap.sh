@@ -13,6 +13,9 @@
 #   VM_ROLE=a bash bootstrap.sh --dry-run   affiche les étapes, ne touche à rien
 #   bash bootstrap.sh --emit-helpers=<dir>  écrit stop.sh et le modèle de curlrc
 #   bash bootstrap.sh --check-s3env         teste l'attente de /etc/bench/s3.env
+#   bash user-data-<slot>.sh --check-output list only, before ordering the VM
+#   bash bootstrap.sh --rehearse-pair      dedicated Scaleway sample VM
+#   bash bootstrap.sh --rehearse-monthly   paired, full frozen monthly inputs
 #   BENCH_ROOT=<dir> bash bootstrap.sh --image-check
 #                                           contrôle l'identité des images du
 #                                           manifeste (mode de recette, sans
@@ -47,6 +50,8 @@
 #     livré APRÈS le boot (`install -m 600`), pas par `write_files`, et dans les
 #     300 s : sans aucune poussée S3 à cette borne, la sentinelle éteint la VM ;
 #   - le bucket, la clé et le minuteur de destruction (B13).
+# Slots M require an fstab UUID for /srv/bench and Docker data on that disk.
+# Prepare these before starting the payload. Never guess or format a device.
 #
 # Ordre des étapes (revue R11) : arborescence, minuteur, paquets, secret S3,
 # outillage, entrées, images, exécution. `stop.sh` est écrit et le minuteur de
@@ -156,6 +161,8 @@ for arg in "$@"; do
     --dry-run) DRY=1 ;;
     --force) FORCE=1 ;;
     --check-s3env) MODE=check-s3env ;;
+    --check-output) MODE=check-output ;;
+    --rehearse-pair|--rehearse-monthly) MODE=${arg#--} ;;
     --emit-helpers=*) MODE=emit-helpers; EMIT_DIR=${arg#*=} ;;
     --image-check) MODE=image-check ;;
     --image-select=*) MODE=image-select; SELECT_MANIFEST=${arg#*=} ;;
@@ -437,6 +444,13 @@ if [ "${1:-}" = --silent-start ]; then
   exit 0
 fi
 
+# A failed admission must never publish a terminal marker under another
+# attempt's prefix, even from the detached timer.
+if [ -n "${VM_SLOT:-}" ] && [ ! -e "$RUN/steps/s3env.done" ]; then
+  guarded_poweroff "slot has no verified output destination"
+  exit 0
+fi
+
 # 0. un seul stop.sh à la fois (revue W1-10) : le minuteur et le trap ERR de
 #    bootstrap.sh pouvaient emballer, pousser et éteindre en parallèle.
 if command -v flock >/dev/null 2>&1; then
@@ -653,7 +667,7 @@ stale_bucket_preflight() {
   # Chaque passe porte maintenant son identifiant (`RUN_ID`, écrit par l'étape
   # `layout`) dans ses clés ; ici on refuse de démarrer si la place est déjà
   # occupée.
-  local role=${VM_ROLE:-} slot=${VM_SLOT:-} res_sub snap_sub body keys
+  local role=${VM_ROLE:-} slot=${VM_SLOT:-} res_sub snap_sub body
   local -a subs=()
   case "$role" in
     a|b|c|d|e|g|h|i|j) ;;
@@ -663,8 +677,9 @@ stale_bucket_preflight() {
     [[ "$slot" =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "VM_SLOT invalide ('${slot}') : les clés S3 en dépendent"
     res_sub=$slot
     subs=("results/$res_sub")
-    if [ -n "${M_SNAP_SUBDIR:-}" ]; then
+    if [[ ${M_ROLE_MODE:-build} == build && -n ${M_SNAP_SUBDIR:-} ]]; then
       snap_sub=$M_SNAP_SUBDIR
+      [[ $snap_sub =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "invalid snapshot directory"
       subs+=("snap/$snap_sub")
     fi
   else
@@ -685,16 +700,33 @@ stale_bucket_preflight() {
     timeout 120 curl -fsS -K "$CURL_CONFIG" -o "$body" \
       "$(s3_url "$query")" \
       || die "listage de $S3_PREFIX/$sub/ impossible (endpoint, clé ou bucket)"
-    grep -q '<ListBucketResult' "$body" || die "réponse de listage inattendue pour $sub"
-    # La sentinelle pousse avant cette étape : les signaux de CETTE passe ne sont
-    # pas un état hérité. Ceux d'une autre passe (autre RUN_ID) le sont.
-    keys=$(grep -o '<Key>[^<]*</Key>' "$body" | sed 's:^<Key>::; s:</Key>$::' \
-      | grep -vF -- "$S3_PREFIX/results/$res_sub/signals/$RUN_ID/") || true
-    if [ -n "$keys" ]; then
+    # Reject malformed/truncated pages and keys that cannot be parsed (e.g.
+    # embedded newlines). The KeyCount field is part of ListObjectsV2.
+    local count key suffix own="$S3_PREFIX/$sub/signals/${RUN_ID:-}/"
+    local -a listed
+    grep -q '<ListBucketResult' "$body" && grep -q '</ListBucketResult>' "$body" &&
+      grep -Eq '<IsTruncated>(true|false)</IsTruncated>' "$body" ||
+      die "réponse de listage inattendue pour $sub"
+    count=$(sed -n 's:.*<KeyCount>\([0-9]*\)</KeyCount>.*:\1:p' "$body")
+    # grep -o returns 1 on an empty page. Under errtrace even a process
+    # substitution can invoke the VM stop handler while its parent succeeds.
+    mapfile -t listed < <(awk '{
+      while (match($0, /<Key>[^<]*<\/Key>/)) {
+        print substr($0, RSTART+5, RLENGTH-11)
+        $0=substr($0, RSTART+RLENGTH)
+      }
+    }' "$body")
+    [[ $count == "${#listed[@]}" ]] || die "incomplete listing for $sub"
+    for key in "${listed[@]}"; do
+      # Only the two exact objects written by this boot's sentinel are allowed.
+      if [[ $sub == "results/$res_sub" && -n ${RUN_ID:-} && $key == "$own"* ]]; then
+        suffix=${key#"$own"}
+        if [[ $suffix == START.json || $suffix =~ ^journal/[0-9]{4}-[0-9]{8}T[0-9]{6}Z\.log$ ]]; then continue; fi
+      fi
       rm -f "$body"
-      log "état hérité : $S3_PREFIX/$sub/ n'est pas vide (ex. ${keys%%$'\n'*})"
+      log "état hérité : $S3_PREFIX/$sub/ n'est pas vide"
       fail_stop "stale-bucket-state: $S3_PREFIX/$sub/ n'est pas vide (passe antérieure ; RUN_ID=$RUN_ID)"
-    fi
+    done
     if ! grep -q '<IsTruncated>true</IsTruncated>' "$body"; then break; fi
     token=$(sed -n 's:.*<NextContinuationToken>\([^<]*\)</NextContinuationToken>.*:\1:p' "$body")
     [[ -n $token && -z ${listed_tokens[$token]:-} ]] || die "pagination invalide"
@@ -1460,6 +1492,19 @@ if [ "$MODE" = "check-s3env" ]; then
   fail_stop "s3env-missing"
 fi
 
+if [ "$MODE" = check-output ]; then
+  # No sentinel, upload, systemd or Docker. Reuse the exact paginated VM
+  # check, without allowing even our own signal before the VM exists.
+  NO_STOP=1
+  RUN_ID=
+  RUN=$(mktemp -d "${TMPDIR:-$PWD}/bench-output.XXXXXXXX")
+  CURL_CONFIG=$RUN/curlrc
+  trap 'rm -f -- "$CURL_CONFIG" "$RUN/.ls-stale.xml" "$RUN/stop-reason"; rmdir "$RUN"' EXIT
+  write_curl_config
+  stale_bucket_preflight
+  exit 0
+fi
+
 if [ "$MODE" = "image-check" ]; then
   # Contrôle d'identité seul, sans docker load ni root : c'est ce que
   # `bootstrap.test.sh` exerce sur une vraie archive `docker save`.
@@ -1486,9 +1531,91 @@ if [ "$MODE" = "image-select" ]; then
   exit 0
 fi
 
-[ "$(id -u)" = "0" ] || die "bootstrap.sh doit tourner en root (apt, docker, systemd-run)"
+# A lock inside /srv/bench disappears from view when a volume is mounted
+# over it. Take one host lock before even looking at the step journal.
+slot_lock() {
+  exec 8>>/run/bench-bootstrap.lock || return 1
+  flock -n 8
+}
+
+slot_claim() {
+  # Keep a reference to the mount. mkdir is also a persistent claim after a
+  # reboot, when the /run lock and all of its descriptors have disappeared.
+  cd "$ROOT" || return 1
+  [[ ! -e in && ! -L in && ! -e out && ! -L out ]] || return 1
+  mkdir -m 700 run
+}
+
+slot_storage() {
+  local stage=$1 spec device root_device free minimum docker_root
+  [[ $ROOT == /srv/bench && ! -L $ROOT ]] || return 1
+  spec=$(findmnt -rn --fstab -M "$ROOT" -o SOURCE) || return 1
+  [[ $spec =~ ^UUID=[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$ ]] || return 1
+  if [[ $stage == boot ]] && ! findmnt -rn -M "$ROOT" >/dev/null; then
+    # Use only the provider-prepared, persistent fstab entry. Never mkfs,
+    # guess a /dev name, or hide data left on the root filesystem.
+    [[ -d $ROOT && -z $(ls -A "$ROOT") ]] || return 1
+    timeout 45 mount --target "$ROOT" || return 1
+  fi
+  device=$(findmnt -rn -M "$ROOT" -o MAJ:MIN) || return 1
+  root_device=$(findmnt -rn -M / -o MAJ:MIN) || return 1
+  [[ $device =~ ^[0-9]+:[0-9]+$ && $device != "$root_device" &&
+     $device == "${SLOT_DEVICE:-$device}" &&
+     $(findmnt -rn -M "$ROOT" -o UUID) == "${spec#UUID=}" &&
+     ,$(findmnt -rn -M "$ROOT" -o OPTIONS), == *,rw,* ]] || return 1
+  SLOT_DEVICE=$device
+  # Allow filesystem overhead and staging. Check free space, not device size.
+  case "$VM_SLOT" in
+    paired-sample) minimum=18000000000 ;;
+    paired-monthly) minimum=120000000000 ;;
+    m-build-*) minimum=120000000000 ;;
+    *) minimum=80000000000 ;;
+  esac
+  if [[ -n ${VM_DISK_GB:-} ]]; then
+    [[ $VM_DISK_GB =~ ^[1-9][0-9]{1,3}$ ]] || return 1
+    if (( VM_DISK_GB * 800000000 > minimum )); then minimum=$((VM_DISK_GB * 800000000)); fi
+  fi
+  free=$(df -B1 --output=avail "$ROOT" | tail -1) || return 1
+  [[ $free =~ ^[[:space:]]*[0-9]+$ ]] && (( free >= minimum )) || return 1
+  case "$stage" in
+    toolchain|inputs|images|run)
+      docker_root=$(docker info --format '{{.DockerRootDir}}') || return 1
+      [[ $docker_root = /* && $(findmnt -rn -T "$docker_root" -o MAJ:MIN) == "$device" ]] || return 1
+      ;;
+  esac
+  log "slot storage checked ($stage, free bytes $free)"
+}
+
+[ "$(id -u)" = "0" ] || { log "root required"; exit 1; }
+if [[ $MODE == rehearse-pair || $MODE == rehearse-monthly ]]; then
+  # No S3 keys and no power commands. The external owner schedules deletion
+  # before creation. The same admission code guards both VM paths.
+  [[ $# == 1 && ! -e /.dockerenv && $(cat /run/cloud-init/cloud-id) == scaleway &&
+     -z ${DOCKER_HOST:-} && -z $VM_SLOT && $ROOT == /srv/bench ]] || exit 2
+  export DOCKER_CONTEXT=default
+  [[ $(docker context inspect default --format '{{.Endpoints.docker.Host}}') == unix:///var/run/docker.sock ]] || exit 2
+  VM_SLOT=paired-sample
+  if [[ $MODE == rehearse-monthly ]]; then VM_SLOT=paired-monthly; fi
+  slot_lock || { log "another bootstrap owns this machine"; exit 1; }
+  slot_storage boot && slot_storage run || { log "disk admission failed"; exit 1; }
+  slot_claim || { log "already claimed"; exit 1; }
+  OUT=$RUN/paired
+  BUNDLE_SRC=$ROOT/stage
+  SAMPLE=$ROOT/stage/input
+  BENCH_REFS_DIR=$ROOT/stage/refs
+  # Keep FD 8 and the mount reference until the last removal is verified.
+  . "$ROOT/stage/packages/engine-bench/campaign/live-rehearsal.sh" --u100
+  exit 0
+fi
+if [[ -n $VM_SLOT ]]; then
+  slot_lock || { log "slot bootstrap is already active"; exit 1; }
+  slot_storage boot || { log "slot volume missing, wrong, unpinned or too small"; exit 1; }
+  # A slot is single-use. A second cloud-init invocation cannot reset a
+  # deadline or inherit step markers, signals or a partially built index.
+  slot_claim || { log "slot already claimed, fresh volume required"; exit 1; }
+fi
 mkdir -p "$RUN" "$STATE" "$OUT"
-if is_hi_role; then
+if is_hi_role && [[ -z $VM_SLOT ]]; then
   chmod 700 "$RUN"
   exec 8>"$RUN/bootstrap.lock"
   flock -n 8 || { log "Run ${VM_ROLE^^} bootstrap is already active"; exit 1; }
@@ -1502,5 +1629,10 @@ heartbeat_loop &
 HEARTBEAT_PID=$!
 
 for name in "${STEPS[@]}"; do
+  if [[ -n $VM_SLOT ]] && ! slot_storage "$name"; then
+    # Do not run the pack fallback against an unverified filesystem.
+    log "slot storage check failed before $name"
+    exit 1
+  fi
   run_one "$name"
 done
