@@ -150,7 +150,7 @@ remove_role() {
   local id
   id=$(docker inspect -f '{{.Id}}' "$tag-$1")
   [[ $(docker inspect -f '{{index .Config.Labels "matchid.rehearsal"}}' "$id") == "$tag" ]]
-  [[ $(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}}' "$id") == 'true false' ]]
+  [[ ${2:-} == optional || $(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}}' "$id") == 'true false' ]]
   docker rm -fv "$id" >/dev/null
 }
 BACKEND_TOKEN_KEY=$(openssl rand -hex 32)
@@ -262,11 +262,20 @@ for side in "${order[@]}"; do
       projection=failed
     fi
   fi
+  engine_removal=
+  if [[ $PAIR_CSV_PROBE == 1 || $PAIR_WIDE_PROBE == 1 ]]; then
+    [[ $(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}}' "$tag-engine") == 'true false' ]]
+    engine_removal=optional
+  fi
+  if [[ $PAIR_CSV_PROBE == 1 ]]; then
+    guard
+    measure csv "${1:---u100}"
+  fi
   if [[ $PAIR_WIDE_PROBE == 1 ]]; then
     guard
     measure wide "${1:---u100}"
   fi
-  remove_role engine
+  remove_role engine "$engine_removal"
   remove_volumes
 done
 remove_role driver
@@ -291,4 +300,9 @@ if [[ $projection != off ]]; then
   [[ $projection == done ]] || { log 'F16 incomplete, resource evidence collected'; exit 1; }
   jq -c . "$OUT/collected/$slot/$tag/f16.json"
   node "$B/f16-projection.mjs" "$OUT/collected/$slot/$tag" verify
+fi
+if jq -e '[.csvProbe, .wideProbe] | any(.status == "incomplete")' \
+    "$OUT/collected/$slot/$tag/resources.json" >/dev/null; then
+  log 'optional probe incomplete, resource evidence collected'
+  exit 10
 fi

@@ -19,7 +19,7 @@ import {
   memoryPoint,
   resident,
 } from './linux-counters.mjs';
-import { report, supervise, phaseResult } from './paired-meter.mjs';
+import { optionalLegs, report, supervise, phaseResult } from './paired-meter.mjs';
 import { widePhases } from './wide-probe.mjs';
 import { controls } from './f16-projection.mjs';
 import { terminalReader, timeIndex } from './index-clock.mjs';
@@ -284,6 +284,30 @@ test('real child pipes bracket consecutive short phases, deliver a receipt and f
   );
 });
 
+test('an optional child deadline and failure preserve completed legs on both sides of them', async () => {
+  const expected = ['wideCity', 'wideCount', 'wideReference', 'narrowCity'];
+  const { windows, receipt } = await optionalLegs(expected, async (phase) => {
+    const end = phase === 'wideCount' ? 'process.exit(124)' :
+      phase === 'wideReference' ? 'throw Error("private response")' : 'return 7';
+    const data = { legs: { [phase]: { requests: 7 } }, cacheHits: { query: 0, request: 0 } };
+    const code = `await measurePhase('${phase}', async () => { ${end} }); console.log('${JSON.stringify(data)}'); process.exit(0)`;
+    return supervise(client(code), [phase], () => sample(1));
+  });
+  assert.deepEqual(Object.keys(windows), ['wideCity', 'narrowCity']);
+  assert.deepEqual(Object.keys(receipt.legs), ['wideCity', 'narrowCity']);
+  assert.deepEqual(receipt.failures, { wideCount: 'timed out', wideReference: 'failed' });
+  assert.doesNotMatch(JSON.stringify(receipt), /private response/);
+});
+
+test('a host deadline stops an optional child that never starts a phase', async () => {
+  const child = client('await new Promise(r => setTimeout(r, 30000))');
+  await assert.rejects(
+    supervise(child, ['wideCity'], () => sample(1), undefined, 50),
+    { name: 'TimeoutError' },
+  );
+  assert.equal(child.signalCode, 'SIGKILL');
+});
+
 function paired(t, profile = 'sample') {
   const dir = scratch(t);
   const docs = profile === 'monthly' ? 29357141 : 27005;
@@ -356,8 +380,7 @@ function paired(t, profile = 'sample') {
   return dir;
 }
 
-test('CSV and wide windows coexist and verify separately from the twelve benchmark windows', (t) => {
-  const dir = paired(t);
+function addProbes(dir) {
   const path = (k) => join(dir, k + '.json');
   write(path('run'), { ...read(path('run')), csvProbe: true, wideProbe: true });
   const phases = ['csvAll', 'csvZero', 'csvOther', 'csvOne'];
@@ -375,11 +398,11 @@ test('CSV and wide windows coexist and verify separately from the twelve benchma
     sameMixed: 1,
     legs: {},
   };
-  const roles = ['engine', 'driver', 'backend', 'redis'];
+  const roles = ['engine', 'driver'];
   for (const side of ['surch', 'es']) {
     const p = path(side + '-serve-samples');
-    const windows = read(p);
-    let origin = windows.M.samples.at(-1).engine.at;
+    const windows = {};
+    let origin = read(p).M.samples.at(-1).engine.at;
     for (const [i, phase] of phases.entries()) {
       data.legs[phase] = {
         items: [1100, 184, 916, 184][i],
@@ -398,11 +421,10 @@ test('CSV and wide windows coexist and verify separately from the twelve benchma
         engineMemory: [],
       };
     }
-    write(p, windows);
+    write(path(side + '-csv-samples'), windows);
     if (side === 'es')
       data.differences = Object.fromEntries(phases.map((k) => [k, 0]));
-    const search = path(side + '-search');
-    write(search, { ...read(search), csvProbe: data });
+    write(path(side + '-csv-probe'), data);
     const legs = {};
     const wideWindows = {};
     const differences = {};
@@ -442,9 +464,16 @@ test('CSV and wide windows coexist and verify separately from the twelve benchma
       ...(side === 'es' && { differences }),
     });
   }
+  return path;
+}
+
+test('CSV and wide windows coexist and verify separately from the twelve benchmark windows', (t) => {
+  const dir = paired(t);
+  const path = addProbes(dir);
   const table = report(dir, '--u100');
   assert.match(table, /CSV probe/);
   assert.match(table, /Wide aggregation probe/);
+  assert.match(table, /es 0 \/ 0, surch unknown \/ unknown/);
   assert.match(
     table,
     /wideCount cardinality was 15 on Elasticsearch and 19 on surch/,
@@ -453,8 +482,10 @@ test('CSV and wide windows coexist and verify separately from the twelve benchma
   const r = read(path('resources'));
   assert.equal(r.results.length, 12);
   assert.equal(r.csvProbe.results.length, 8);
+  assert.equal(r.csvProbe.status, 'complete');
   assert.equal(r.csvProbe.results[1].perSecond.requests, 184);
   assert.equal(r.wideProbe.results.length, 10);
+  assert.equal(r.wideProbe.status, 'complete');
   assert.equal(r.wideProbe.results[0].perSecond.requests, 100);
   assert.equal(r.wideProbe.results[0].cpuMsPerRequest, 5);
   assert.deepEqual(r.wideProbe.differences.wideCity, {
@@ -484,15 +515,31 @@ test('CSV and wide windows coexist and verify separately from the twelve benchma
   complete.legs.openCity.requests = 100;
   write(wideReceipt, complete);
   assert.equal(report(dir, '--u100', true), table);
-  const p = path('es-serve-samples');
+  const p = path('es-csv-samples');
   const windows = read(p);
   delete windows.csvOne;
   write(p, windows);
   assert.throws(() => report(dir, '--u100', true));
 });
 
-test('two engines, all six phases, publication and local archive round trip', (t) => {
+test('two engines, all six phases, partial probes, F16 and local archive round trip', (t) => {
   const dir = paired(t);
+  const path = addProbes(dir);
+  for (const [side, mode, phase, status] of [
+    ['surch', 'csv', 'csvAll', 'failed'],
+    ['es', 'wide', 'wideCity', 'timed out'],
+  ]) {
+    const samples = path(side + '-' + mode + '-samples');
+    const windows = read(samples);
+    delete windows[phase];
+    write(samples, windows);
+    const receipt = path(side + '-' + mode + '-probe');
+    const data = read(receipt);
+    delete data.legs[phase];
+    if (mode === 'csv')
+      for (const leg of Object.values(data.legs)) leg.changed = null;
+    write(receipt, { ...data, failures: { [phase]: status } });
+  }
   const table = report(dir, '--u100');
   const file = join(dir, 'resources.json');
   write(file, Object.fromEntries(Object.entries(read(file)).reverse()));
@@ -500,8 +547,18 @@ test('two engines, all six phases, publication and local archive round trip', (t
   assert.match(table, /Sampling overhead/);
   assert.match(table, /Docker top calls/);
   assert.match(table, /Max file MiB/);
-  const { results } = read(join(dir, 'resources.json'));
+  const { results, csvProbe, wideProbe } = read(join(dir, 'resources.json'));
   assert.equal(results.length, 12);
+  assert.equal(csvProbe.status, 'incomplete');
+  assert.equal(wideProbe.status, 'incomplete');
+  assert.equal(csvProbe.results.length, 7);
+  assert.equal(wideProbe.results.length, 9);
+  assert.equal(csvProbe.differences.csvAll, undefined);
+  assert.equal(csvProbe.differences.csvOne, 0);
+  assert.equal(wideProbe.differences.wideCity, undefined);
+  assert.equal(wideProbe.differences.openCity.changed, 3);
+  assert.match(table, /\| surch \| csvAll \| failed \| probe leg failed \|/);
+  assert.match(table, /\| es \| wideCity \| timed out \| probe deadline exceeded \|/);
   for (const side of ['surch', 'es']) {
     const rows = results.filter((r) => r.engine === side);
     assert.deepEqual(
@@ -574,6 +631,7 @@ test('two engines, all six phases, publication and local archive round trip', (t
     node f16-projection.mjs "$root/collected/rehearsal/$RUN_ID" verify |
       jq -e '.F16=="MATCH" and (.multivalued|length==5 and all(.[]; .=="MATCH"))' >/dev/null
     jq -e '.profile=="sample" and .speed=="--u100" and (.results|length)==12' "$root/collected/rehearsal/$RUN_ID/resources.json" >/dev/null
+    jq -e '[.csvProbe, .wideProbe] | all(.status == "incomplete" and (.failures|length)==1)' "$root/collected/rehearsal/$RUN_ID/resources.json" >/dev/null
   `,
     ],
     {

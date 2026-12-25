@@ -43,8 +43,9 @@ bash "$B/stage-rehearsal.sh" sample | tar -xf - -C stage ||
 unset BUNDLE_SRC SAMPLE BENCH_REFS_DIR BENCH_PROFILE VM_SLOT VM_ROLE
 entry=stage/packages/engine-bench/campaign/bootstrap.sh
 lock=$base/bench-bootstrap.lock
-# Every run starts with the exact payload and timeout from the held runbook.
-timeout -k 30s 25m bash stage/packages/engine-bench/campaign/bootstrap.sh --rehearse-pair &
+# Keep the main allowance and add bounded time for enabled diagnostics.
+minutes=$((25 + 12 * PAIR_WIDE_PROBE + 12 * PAIR_CSV_PROBE))
+timeout -k 30s "${minutes}m" bash "$entry" --rehearse-pair &
 child=$!
 trap 'kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true' EXIT
 while ! grep -qs '^es engine\|^surch engine' run/paired/evidence/limits.txt; do
@@ -55,7 +56,9 @@ status=0
 flock -n "$lock" true || status=$?
 [[ $status == 1 ]]
 echo 'ok external lock excluded during engine run'
-wait "$child"
+run_status=0
+wait "$child" || run_status=$?
+(( run_status == 0 || run_status == 10 )) || exit "$run_status"
 trap - EXIT
 flock -n "$lock" true
 status=0
@@ -69,11 +72,11 @@ jq -e --arg digest "$PAIR_SURCH_DIGEST" --arg rev "$PAIR_SURCH_REVISION" \
   pair_error 'collected surch identity disagrees with launch arguments'
 test -s "$collected/$run/resources.md"
 node "$B/paired-meter.mjs" "$collected/$run" verify "${PAIR_MODE:---u100}" >/dev/null
-if [[ $PAIR_CSV_PROBE == 1 ]]; then
+if [[ $PAIR_CSV_PROBE == 1 && $run_status == 0 ]]; then
   jq -e '.csvProbe.results|length==8' "$collected/$run/resources.json" >/dev/null ||
     pair_error 'missing measured CSV probe'
 fi
-if [[ $PAIR_WIDE_PROBE == 1 ]]; then
+if [[ $PAIR_WIDE_PROBE == 1 && $run_status == 0 ]]; then
   jq -e '.wideProbe.results|length==10' "$collected/$run/resources.json" >/dev/null ||
     pair_error 'missing measured wide probe'
 fi
@@ -104,4 +107,8 @@ for side in es surch; do
       .B.bulk and .M.bulk' "run/paired/evidence/$side-search.json" >/dev/null
   fi
 done
+if (( run_status == 10 )); then
+  jq -e '[.csvProbe, .wideProbe] | any(.status == "incomplete")' "$collected/$run/resources.json" >/dev/null
+  exit 10
+fi
 echo 'PASS staged pair'

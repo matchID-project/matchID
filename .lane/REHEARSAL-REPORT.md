@@ -46,7 +46,7 @@ bash packages/engine-bench/campaign/csv-offline.sh tmp/pair.zAa5rZcV/stage
 
 ### Pending paired probe
 
-Once the conductor releases the workstation, launch the baseline at `7feb241` from the worktree root. Allow roughly **10–14 minutes** with warm images including an estimated 1–2 extra minutes. Cold pulls and guard waits can lengthen this. The bootstrap limit remains 25 minutes.
+Once the conductor releases the workstation, launch the baseline at `7feb241` from the worktree root. Allow roughly **10–14 minutes** with warm images including an estimated 1–2 extra minutes. Cold pulls and guard waits can lengthen this.
 
 ```bash
 env -u DOCKER_HOST DOCKER_CONTEXT=kiri PAIR_FIRST=es PAIR_MODE=--u100 PAIR_CSV_PROBE=1 bash packages/engine-bench/campaign/rehearse-pair.test.sh
@@ -63,7 +63,7 @@ The [probe](../packages/engine-bench/campaign/csv-probe.mjs) runs four extra win
 | `csvOther` | 916 | Remaining items, 41–42 per batch |
 | `csvOne` | 184 | Same items as `csvZero` with the single local minimum changed from zero to one |
 
-Read the CSV section of `resources.md` and `resources.json.csvProbe` under the collected run. Raw samples stay in each `*-serve-samples.json`. Each `*-search.json` contains its shape, response and path counts.
+Read the CSV section of `resources.md` and `resources.json.csvProbe` under the collected run. Raw CSV samples are in `*-csv-samples.json` and the shape, response and path counts are in `*-csv-probe.json`. CSV replay runs after the per-engine F16 projection with the engine and driver still present.
 
 1. Require `offlineMatch=1`, equal B and M sets, equal engine inputs and `splitChanged=0`. Check cache hit deltas. Missing surch counters stay unknown. Changed counts compare totals, ordered IDs, scores and sort values against the same engine's `csvAll`. Cross counts compare engines.
 2. Compare the surch-minus-ES CPU seconds for B and `csvAll`. Check `splitResidualSeconds`, the split excess minus the direct excess. The split doubles the number of calls across the two groups. A large residual or a large change from B limits attribution. `dominantGroup` only identifies the larger measured contribution when inputs, split results and available cache checks support comparison.
@@ -89,9 +89,15 @@ Omit both image arguments to measure the fixed baseline. The first engine select
 | `narrowCity` | Selected department | 10,000 terms on `COMMUNE_NAISSANCE.raw` |
 | `openCity` | All 27,005 documents | 10,000 terms on `COMMUNE_NAISSANCE.raw` |
 
-Every request uses `size: 0` and `request_cache=false`. The driver also appends a distinct sequence of JSON whitespace to each request body to vary surch's raw-body cache key. Each leg has five untimed warmups, then up to 100 sequential requests. The driver targets about nine measured seconds per leg and applies a 55-second deadline to probe searches. Allow roughly one added minute per engine including sampling and setup, or about two minutes for the pair beyond the CSV probe.
+Every request uses `size: 0` and `request_cache=false`. The driver also appends a distinct sequence of JSON whitespace to each request body to vary surch's raw-body cache key. Each leg has five untimed warmups, then up to 100 sequential requests. The target is about nine measured seconds per leg. Each wide leg gets 24 seconds for warmup and measured searches, within a 45-second host timeout per leg. The CSV host timeout is 60 seconds per leg. The workstation launcher adds 12 minutes per enabled probe to its 25-minute main allowance.
 
 Read the wide probe table in `resources.md` and `resources.json.wideProbe`. Latencies include reading the response body, CPU comes from the engine cgroup, and peak memory is sampled. Missing or extra keys and changed bucket counts are reported relative to Elasticsearch. The table also reports equality of exact matching totals and summed bucket counts. Terms differences are recorded without failing the run. Both cardinalities are recorded because Elasticsearch may estimate. A leg without CPU, memory or throughput invalidates the measurement.
+
+### Optional probe hardening after `57ef9eb1`
+
+Exit `10` means an optional probe is incomplete and evidence collection and teardown succeeded. The archive retains the 12 main phases, verified F16 and completed probe legs. `resources.md` and `resources.json` name failed and timed-out legs with fixed reasons. The wide table includes query and request cache hits, with missing counters shown as `unknown`. Truncated terms answers fail the affected leg. Main-phase failures remain fatal.
+
+Helium 5 LOW items 1, 4, 5 and 8 were applied. Skipped LOW 2 (fatal cross-engine count mismatch), 3 (bucket and cardinality drift checks across requests), 6 (counterbalancing) and 7 (closing connections, which changes the measured transport). The hardening was tested with invented receipts and a local pack and collect round trip. The live candidate replay is pending.
 
 The 27,005-document sample and warm, shared workstation support an initial before-and-after comparison. Keep the engine order and workstation conditions comparable across the two runs. These timings cannot establish production-scale cost or isolate contention.
 

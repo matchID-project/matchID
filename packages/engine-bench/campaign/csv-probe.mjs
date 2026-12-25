@@ -85,6 +85,7 @@ function results(bytes, count) {
   const { responses } = JSON.parse(bytes);
   check(responses.length === count);
   return responses.map((r) => {
+    if (r.timed_out === true) throw new DOMException('probe deadline', 'TimeoutError');
     check(
       !r.error &&
         !r.timed_out &&
@@ -101,7 +102,7 @@ function results(bytes, count) {
   });
 }
 
-export async function probe(engine, side, wire) {
+export async function probe(engine, side, wire, phase, all = null) {
   check(wire.length === 44);
   const batches = wire.slice(0, 22);
   const shape = summarize(batches);
@@ -114,53 +115,52 @@ export async function probe(engine, side, wire) {
     legs: {},
   };
   const parts = batches.map(partition);
-  const fingerprints = {};
-  for (const phase of csvPhases) {
-    const requests = parts.map((p) => encode(p[phase]));
-    check(requests.every((x) => x.length > 1));
-    const before = await metrics(engine, side);
-    // No CSV parsing, Redis, backend scoring, proxy or result comparison in
-    // this client clock. Always consume the entire response before advancing.
-    const replies = await measurePhase(phase, async () => {
-      const out = [];
-      for (const body of requests) {
-        const r = await fetch(engine + '/_msearch', {
-          method: 'POST',
-          body,
-          redirect: 'error',
-          headers: {
-            'content-type': 'application/x-ndjson',
-            'accept-encoding': 'identity',
-          },
-          signal: AbortSignal.timeout(30000),
-        });
-        check(r.ok, 'HTTP ' + r.status);
-        out.push(Buffer.from(await r.arrayBuffer()));
-      }
-      return out;
-    });
-    const paths = pathDelta(before, await metrics(engine, side));
-    let changed = 0;
-    const hashes = (fingerprints[phase] = []);
-    for (const [i, bytes] of replies.entries()) {
-      const p = parts[i];
-      const selected = results(bytes, p[phase].length / 2);
-      if (phase !== 'csvAll') {
-        const expected = fingerprints.csvAll
-          .slice(i * 50, i * 50 + 50)
-          .filter((_, j) => p.indices.includes(j) === (phase !== 'csvOther'));
-        check(expected.length === selected.length);
-        changed += expected.filter((h, k) => h !== selected[k]).length;
-      }
-      hashes.push(...selected);
+  const hashes = [];
+  const fingerprints = { [phase]: hashes };
+  const requests = parts.map((p) => encode(p[phase]));
+  check(requests.every((x) => x.length > 1));
+  const before = await metrics(engine, side);
+  // No CSV parsing, Redis, backend scoring, proxy or result comparison in
+  // this client clock. Always consume the entire response before advancing.
+  const replies = await measurePhase(phase, async () => {
+    const out = [];
+    for (const body of requests) {
+      const r = await fetch(engine + '/_msearch', {
+        method: 'POST',
+        body,
+        redirect: 'error',
+        headers: {
+          'content-type': 'application/x-ndjson',
+          'accept-encoding': 'identity',
+        },
+        signal: AbortSignal.timeout(30000),
+      });
+      check(r.ok, 'HTTP ' + r.status);
+      out.push(Buffer.from(await r.arrayBuffer()));
     }
-    report.legs[phase] = {
-      items: hashes.length,
-      batches: replies.length,
-      changed,
-      paths,
-    };
+    return out;
+  });
+  const paths = pathDelta(before, await metrics(engine, side));
+  let changed = phase === 'csvAll' || all ? 0 : null;
+  for (const [i, bytes] of replies.entries()) {
+    const p = parts[i];
+    const selected = results(bytes, p[phase].length / 2);
+    if (phase !== 'csvAll' && all) {
+      check(all.batchHash === batchHash);
+      const expected = all.fingerprints.csvAll
+        .slice(i * 50, i * 50 + 50)
+        .filter((_, j) => p.indices.includes(j) === (phase !== 'csvOther'));
+      check(expected.length === selected.length);
+      changed += expected.filter((h, k) => h !== selected[k]).length;
+    }
+    hashes.push(...selected);
   }
+  report.legs[phase] = {
+    items: hashes.length,
+    batches: replies.length,
+    changed,
+    paths,
+  };
   // The caller keeps only this comparison material in private driver tmpfs.
   return { report, comparison: { batchHash, fingerprints } };
 }
@@ -168,7 +168,7 @@ export async function probe(engine, side, wire) {
 export function compareProbe(a, b) {
   check(a.batchHash === b.batchHash);
   return Object.fromEntries(
-    csvPhases.map((p) => {
+    csvPhases.filter((p) => a.fingerprints[p] && b.fingerprints[p]).map((p) => {
       const left = a.fingerprints[p],
         right = b.fingerprints[p];
       check(left.length === right.length);

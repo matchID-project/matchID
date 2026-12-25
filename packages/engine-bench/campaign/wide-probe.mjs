@@ -23,8 +23,7 @@ const positive = (n) => Number.isFinite(n) && n > 0;
 const wide = (n) => count(n) && n >= 4096 && n < docs;
 const narrow = (n) => count(n) && n >= 1 && n <= 2048;
 
-export function wideSearch(engine, deadline, send = fetch) {
-  let serial = 0;
+export function wideSearch(engine, deadline, send = fetch, serial = 0) {
   return async (body) => {
     // Both engines parse the same JSON. Surch's raw-body cache key also
     // changes on each request, even if an image ignores request_cache.
@@ -33,7 +32,7 @@ export function wideSearch(engine, deadline, send = fetch) {
       .replaceAll('0', ' ')
       .replaceAll('1', '\t');
     const remaining = Math.ceil(deadline - performance.now());
-    check(remaining > 0, 'wide probe deadline');
+    if (remaining <= 0) throw new DOMException('probe deadline', 'TimeoutError');
     const response = await send(engine + '/deces/_search?request_cache=false', {
       method: 'POST',
       body: JSON.stringify(body) + suffix,
@@ -51,6 +50,7 @@ export function wideSearch(engine, deadline, send = fetch) {
 
 function response(bytes) {
   const r = JSON.parse(bytes);
+  if (r.timed_out === true) throw new DOMException('probe deadline', 'TimeoutError');
   check(
     !r.error &&
       !r.timed_out &&
@@ -63,7 +63,12 @@ function response(bytes) {
 }
 
 function buckets(agg) {
-  check(Array.isArray(agg?.buckets) && agg.buckets.length <= bucketSize);
+  check(
+    Array.isArray(agg?.buckets) &&
+      agg.buckets.length <= bucketSize &&
+      (agg.sum_other_doc_count ?? 0) === 0 &&
+      (agg.doc_count_error_upper_bound ?? 0) === 0,
+  );
   return agg.buckets;
 }
 
@@ -84,7 +89,8 @@ export async function chooseFilters(search) {
       .filter(
         (b) => typeof b.key === 'string' && b.key && eligible(b.doc_count),
       )
-      .sort((a, b) => b.doc_count - a.doc_count || (a.key < b.key ? -1 : 1))[0];
+      .sort((a, b) => b.doc_count - a.doc_count ||
+        Number(a.key > b.key) - Number(a.key < b.key))[0];
     check(selected);
     return selected.key;
   };
@@ -121,13 +127,18 @@ function matches(phase, n) {
   return wide(n);
 }
 
-export async function runWideProbe(search, filters, measure = measurePhase) {
+export async function runWideProbe(
+  search, filters, measure = measurePhase, phases = widePhases,
+) {
   const legs = {};
   const comparison = {};
-  for (const phase of widePhases) {
+  for (const phase of phases) {
     const body = wideBody(phase, filters);
-    for (let i = 0; i < warmups; i++)
-      check(matches(phase, response(await search(body)).matchingDocuments));
+    for (let i = 0; i < warmups; i++) {
+      const warmup = response(await search(body));
+      check(matches(phase, warmup.matchingDocuments));
+      if (phase !== 'wideCount') buckets(warmup.aggs.probe);
+    }
     const times = [];
     const replies = await measure(phase, async () => {
       const replies = [];
@@ -145,8 +156,11 @@ export async function runWideProbe(search, filters, measure = measurePhase) {
     });
     const { matchingDocuments, aggs } = response(replies.pop());
     check(matches(phase, matchingDocuments));
-    for (const bytes of replies)
-      check(response(bytes).matchingDocuments === matchingDocuments);
+    for (const bytes of replies) {
+      const earlier = response(bytes);
+      check(earlier.matchingDocuments === matchingDocuments);
+      if (phase !== 'wideCount') buckets(earlier.aggs.probe);
+    }
 
     times.sort((a, b) => a - b);
     const percentile = (p) => times[Math.ceil(times.length * p) - 1];
@@ -182,7 +196,7 @@ export async function runWideProbe(search, filters, measure = measurePhase) {
 export function compareWide(es, surch) {
   return Object.fromEntries(
     widePhases
-      .filter((p) => p !== 'wideCount')
+      .filter((p) => es[p] && surch[p])
       .map((phase) => {
         const left = new Map(es[phase]);
         const right = new Map(surch[phase]);
@@ -244,24 +258,23 @@ export function wideResult(result, leg) {
   };
 }
 
-export function wideSummary(first, probes, results) {
+export function wideSummary(first, probes, results, partial = false) {
   const second = first === 'es' ? 'surch' : 'es';
   const differences = {};
   const cacheHits = {};
   for (const side of ['es', 'surch']) {
     const { legs, cacheHits: hits } = probes[side];
-    check(
-      legs.wideCity.matchingDocuments === legs.wideCount.matchingDocuments &&
-        legs.wideCity.matchingDocuments ===
-          legs.wideReference.matchingDocuments,
-    );
+    const totals = ['wideCity', 'wideCount', 'wideReference']
+      .flatMap((phase) => legs[phase] ? [legs[phase].matchingDocuments] : []);
+    check(new Set(totals).size <= 1);
     for (const key of ['query', 'request'])
-      check(hits[key] === 0 || (side === 'surch' && hits[key] === null));
+      check(hits[key] === 0 || ((partial || side === 'surch') && hits[key] === null));
     cacheHits[side] = { query: hits.query, request: hits.request };
   }
   for (const phase of widePhases) {
     const es = probes.es.legs[phase];
     const surch = probes.surch.legs[phase];
+    if (!es || !surch) continue;
     const equalMatchingDocuments = Number(
       es.matchingDocuments === surch.matchingDocuments,
     );
@@ -296,12 +309,17 @@ export function wideSummary(first, probes, results) {
   return { results, differences, cacheHits };
 }
 
-export function wideTable({ results, differences }) {
+export function wideTable({ results, differences, cacheHits }) {
   const lines = [
     '',
     '## Wide aggregation probe after F16 checks',
     '',
     'Five warmup requests per leg. Peak is sampled memory.current. Elasticsearch cardinality may be estimated.',
+    'Cache hits during the probe (query / request). ' +
+      ['es', 'surch'].map((side) =>
+        side + ' ' + (cacheHits[side].query ?? 'unknown') + ' / ' +
+        (cacheHits[side].request ?? 'unknown'),
+      ).join(', ') + '.',
     '',
     '| Engine | Leg | Matches | Requests | Wall s | p50 ms | p95 ms | Max ms | CPU s | CPU ms/request | Peak MiB | End MiB | Requests/s | Buckets or cardinality |',
     '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
@@ -321,7 +339,7 @@ export function wideTable({ results, differences }) {
             r.p95Ms,
             r.maxMs,
             u.cpuSeconds,
-          r.cpuMsPerRequest,
+            r.cpuMsPerRequest,
             u.maxMemory / 1048576,
             u.endMemory / 1048576,
             r.perSecond.requests,
@@ -340,6 +358,7 @@ export function wideTable({ results, differences }) {
   );
   for (const phase of widePhases.filter((p) => p !== 'wideCount')) {
     const d = differences[phase];
+    if (!d) continue;
     lines.push(
       '| ' +
         [
@@ -353,11 +372,13 @@ export function wideTable({ results, differences }) {
         ' |',
     );
   }
-  const { es, surch, equalMatchingDocuments } = differences.wideCount;
-  lines.push(
-    '',
-    `wideCount cardinality was ${es} on Elasticsearch and ${surch} on surch. Equal matching totals = ${equalMatchingDocuments}.`,
-    '',
-  );
+  if (differences.wideCount) {
+    const { es, surch, equalMatchingDocuments } = differences.wideCount;
+    lines.push(
+      '',
+      `wideCount cardinality was ${es} on Elasticsearch and ${surch} on surch. Equal matching totals = ${equalMatchingDocuments}.`,
+      '',
+    );
+  }
   return lines.join('\n');
 }

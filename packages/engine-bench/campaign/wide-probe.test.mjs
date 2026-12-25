@@ -143,3 +143,28 @@ test('retains only directional differences and equality of bucket totals', () =>
     equalBucketTotals: 1,
   });
 });
+
+test('rejects truncated terms during filter discovery and in earlier measured replies', async () => {
+  const truncated = { buckets: [bucket('invented', 7500)], sum_other_doc_count: 2 };
+  await assert.rejects(chooseFilters(async () => reply(27005, {
+    sex: truncated,
+    department: { buckets: [bucket('invented-narrow', 7)] },
+  })));
+  let calls = 0;
+  await assert.rejects(runWideProbe(
+    async () => reply(7500, {
+      probe: ++calls === 6 ? truncated : { buckets: truncated.buckets },
+    }),
+    { sex: 'invented' },
+    async (_phase, work) => work(),
+    ['wideCity'],
+  ));
+});
+
+test('an expired search budget leaves a separate leg budget usable', async () => {
+  const send = async () => new Response('invented');
+  const expired = wideSearch('http://unused', performance.now() - 1, send);
+  await assert.rejects(expired({}), { name: 'TimeoutError' });
+  const next = wideSearch('http://unused', performance.now() + 1000, send);
+  assert.equal((await next({})).toString(), 'invented');
+});

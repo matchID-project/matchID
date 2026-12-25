@@ -7,12 +7,13 @@ import { performance } from 'node:perf_hooks';
 import { restoreBody } from './native-restore.mjs';
 import { readback } from './serving.mjs';
 import { selectPool } from './sample-pool.mjs';
-import { probe, compareProbe } from './csv-probe.mjs';
+import { probe, compareProbe, csvPhases } from './csv-probe.mjs';
 import {
   chooseFilters,
   compareWide,
   runWideProbe,
   wideSearch,
+  widePhases,
 } from './wide-probe.mjs';
 import { plan, seal, materialize } from './u100-plan.mjs';
 import { api as requestShape } from './contracts.mjs';
@@ -30,7 +31,10 @@ import {
   observe as observeF16,
   compare as compareF16,
 } from './f16-projection.mjs';
-const [mode, side, speed] = process.argv.slice(2);
+const [mode, side, speed, leg] = process.argv.slice(2);
+const optional = mode === 'wide' || mode === 'csv';
+// Stop the driver itself even if the host timeout severs docker exec first.
+if (optional) setTimeout(() => process.exit(124), mode === 'wide' ? 42000 : 57000).unref();
 const reference = side === (process.env.PAIR_FIRST || 'es');
 let engine = 'http://engine:9200';
 let api = 'http://backend:8080/deces/api/v1';
@@ -41,7 +45,6 @@ const seed = plan(7, process.env.INPUT_ROOT);
 const key = Buffer.from(process.env.BACKEND_TOKEN_KEY, 'hex');
 function failure(e) {
   if (e.message === 'meter missing') return 'meter missing';
-  if (e.message === 'wide probe deadline') return 'deadline';
   if (/^HTTP \d+$/.test(e.message)) return e.message;
   if (e.name === 'TimeoutError') return 'deadline';
   if (e.message === 'invalid evidence') return 'validation';
@@ -703,41 +706,85 @@ async function project() {
   return compareF16(read('projection'), current);
 }
 
-async function wide() {
-  phase = 'wide probe';
+function readOptional(file) {
+  try {
+    return read(file);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  }
+}
+
+async function probeEngine() {
   check(!full && speed === '--u100');
   engine =
     'http://' + (await lookup('engine', { family: 4 })).address + ':9200';
   const index = 'deces-rehearsal';
   check(Object.keys(await json(engine + '/_alias/deces')).join() === index);
-  const before = await cacheSnapshot(engine, index, side);
-  const search = wideSearch(engine, performance.now() + 55000);
-  const filters = reference
-    ? await chooseFilters(search)
-    : read('wide-filters');
-  if (reference) save('wide-filters', filters);
-  const { legs, comparison } = await runWideProbe(search, filters);
+  return index;
+}
+
+async function probeCache(index, before) {
   const cache = cacheEvidence(
     side,
     before,
     await cacheSnapshot(engine, index, side),
   );
-  const receipt = {
-    legs,
-    cacheHits: {
-      query: cache.query_cache_hit_delta,
-      request: cache.request_cache_hit_delta,
-    },
+  return {
+    query: cache.query_cache_hit_delta,
+    request: cache.request_cache_hit_delta,
   };
-  if (reference) save('wide-comparison', comparison);
+}
+
+async function wide() {
+  phase = 'wide probe';
+  check(widePhases.includes(leg));
+  const index = await probeEngine();
+  const before = await cacheSnapshot(engine, index, side);
+  let filters = leg === 'openCity' ? {} : readOptional('wide-filters');
+  if (!filters && reference) {
+    filters = await chooseFilters(
+      wideSearch(engine, performance.now() + 10000, fetch, 1024),
+    );
+    save('wide-filters', filters);
+  }
+  check(filters);
+  // Each leg gets fresh time and its own range of raw-body cache keys.
+  const search = wideSearch(
+    engine, performance.now() + 24000, fetch, 128 * widePhases.indexOf(leg),
+  );
+  const { legs, comparison } = await runWideProbe(search, filters, measurePhase, [leg]);
+  const receipt = { legs, cacheHits: await probeCache(index, before) };
+  if (reference) save('wide-' + leg, comparison);
   else {
-    const prior = read('wide-comparison');
-    receipt.differences =
-      side === 'es'
-        ? compareWide(comparison, prior)
-        : compareWide(prior, comparison);
+    const prior = readOptional('wide-' + leg);
+    if (prior) {
+      receipt.differences =
+        side === 'es'
+          ? compareWide(comparison, prior)
+          : compareWide(prior, comparison);
+    }
   }
   return receipt;
+}
+
+async function csv() {
+  phase = 'CSV probe';
+  check(csvPhases.includes(leg));
+  const index = await probeEngine();
+  const before = await cacheSnapshot(engine, index, side);
+  const all = leg === 'csvAll' ? null : readOptional(side + '-csvAll');
+  const { report, comparison } = await probe(
+    engine, side, read(side + '-csv-wire'), leg, all,
+  );
+  report.cacheHits = await probeCache(index, before);
+  if (reference || leg === 'csvAll') save(side + '-' + leg, comparison);
+  if (!reference) {
+    const prior = readOptional((side === 'es' ? 'surch' : 'es') + '-' + leg);
+    if (prior?.batchHash === comparison.batchHash)
+      report.differences = compareProbe(prior, comparison);
+  }
+  return report;
 }
 
 async function serve() {
@@ -870,37 +917,24 @@ async function serve() {
       ? 'differences'
       : 'sample-aligned';
   if (csvProbe) {
-    phase = 'CSV probe';
-    check(!full && speed === '--u100');
-    const before = await cacheSnapshot(engine, index, side);
-    const result = await probe(engine, side, await observer.csv());
-    report.csvProbe = result.report;
-    const cache = cacheEvidence(
-      side,
-      before,
-      await cacheSnapshot(engine, index, side),
-    );
-    report.csvProbe.cacheHits = {
-      query: cache.query_cache_hit_delta,
-      request: cache.request_cache_hit_delta,
-    };
-    if (reference) save('csv-comparison', result.comparison);
-    else
-      report.csvProbe.differences = compareProbe(
-        read('csv-comparison'),
-        result.comparison,
-      );
+    try {
+      save(side + '-csv-wire', await observer.csv());
+    } catch {
+      // The separate probe records missing input without affecting U/B/M.
+      console.error('CSV probe input unavailable');
+    }
   }
   return report;
 }
 try {
-  const receipt = await { indexed, serve, project, wide }[mode]();
+  const receipt = await { indexed, serve, project, wide, csv }[mode]();
   if (receipt)
     await new Promise((resolve) =>
       process.stdout.write(JSON.stringify(receipt) + '\n', resolve),
     );
   process.exit(0);
 } catch (err) {
+  if (optional) process.exit(err.name === 'TimeoutError' ? 124 : 1);
   console.error(
     'failed',
     phase,

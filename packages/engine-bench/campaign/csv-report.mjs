@@ -27,8 +27,7 @@ export function csvUnits(probe, phase) {
       [0, 1].includes(probe.offlineMatch) &&
       leg.batches === 22 &&
       leg.items === n &&
-      count(leg.changed) &&
-      leg.changed <= n &&
+      (leg.changed === null || (count(leg.changed) && leg.changed <= n)) &&
       (phase !== 'csvAll' || leg.changed === 0),
   );
   for (const key of ['paths', 'general', 'topkExactBool', 'fullScanFallback'])
@@ -36,14 +35,14 @@ export function csvUnits(probe, phase) {
   return { requests: n };
 }
 
-export function contrast(first, probes, results, base) {
+export function contrast(first, probes, results, base, partial = false) {
   const second = first === 'es' ? 'surch' : 'es';
-  const { shape, offlineMatch } = probes[first];
-  check(
+  const { shape, offlineMatch } = probes[first].shape ? probes[first] : probes[second];
+  if (!partial || (probes[first].shape && probes[second].shape)) check(
     isDeepStrictEqual(shape, probes[second].shape) &&
-      offlineMatch === probes[second].offlineMatch,
+      probes[first].offlineMatch === probes[second].offlineMatch,
   );
-  const differences = probes[second].differences;
+  const differences = {};
   const cacheHits = { es: probes.es.cacheHits, surch: probes.surch.cacheHits };
   for (const hits of Object.values(cacheHits))
     for (const key of ['request', 'query'])
@@ -53,11 +52,14 @@ export function contrast(first, probes, results, base) {
     cacheHits.es.request !== 0 ||
     cacheHits.surch.request > 0 ||
     cacheHits.surch.query > 0;
-  for (const phase of csvPhases)
-    check(
-      count(differences[phase]) &&
-        differences[phase] <= probes[first].legs[phase].items,
-    );
+  for (const phase of csvPhases) {
+    if (!probes[first].legs[phase] || !probes[second].legs[phase]) continue;
+    const cross = probes[second].differences[phase];
+    check(count(cross) && cross <= probes[first].legs[phase].items);
+    differences[phase] = cross;
+  }
+  if (partial) return { ...(shape && { shape, offlineMatch }), differences, cacheHits, results };
+  check(Object.values(probes).every((p) => csvPhases.every((phase) => p.legs[phase].changed !== null)));
   const cpu = (engine, phase) =>
     [...base, ...results].find((r) => r.engine === engine && r.phase === phase)
       .groups.engine.cpuSeconds;
@@ -107,14 +109,14 @@ export function csvTable(probe) {
     '',
     '## CSV probe after measured search',
     '',
-    'The zero group has ' +
+    ...(shape ? ['The zero group has ' +
       shape.zero +
       ' searches. The other group has ' +
       shape.other +
       '. Offline set match = ' +
       offlineMatch +
-      '.',
-    'All four windows use 22 sequential _msearch calls. csvOne replays csvZero with only the local threshold set to 1. Changed counts compare ordered IDs, scores, sort values and totals with the same engine in csvAll. Cross counts compare the engines.',
+      '.'] : []),
+    'Each measured window uses 22 sequential _msearch calls. csvOne replays csvZero with only the local threshold set to 1. Changed counts compare ordered IDs, scores, sort values and totals with the same engine in csvAll. Cross counts compare the engines.',
     'Cache hits during the probe (query / request). ' +
       ['es', 'surch']
         .map(
@@ -164,6 +166,8 @@ export function csvTable(probe) {
     '',
     'Peak is sampled memory.current. Missing path or fallback series are unknown. General does not establish how many records were read.',
     '',
+  );
+  if (g) lines.push(
     'Surch minus ES in CPU seconds. B ' +
       f(g.B) +
       ', direct all ' +

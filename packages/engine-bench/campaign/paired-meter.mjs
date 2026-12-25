@@ -26,24 +26,25 @@ import {
 
 export const intervalMs = 2000;
 export const memoryIntervalMs = 100;
-const phases = (mode, arg, probe) =>
+const phases = (mode, arg) =>
   ({
     ingest: ['indexing'],
     indexed: ['snapshot', 'restore'],
     wide: widePhases,
+    csv: csvPhases,
     serve:
       arg === '--terms'
         ? ['diagnostic']
-        : ['U', 'B', 'M', ...(probe ? csvPhases : [])],
+        : ['U', 'B', 'M'],
   })[mode];
 const roles = (mode) =>
   mode === 'serve'
     ? ['engine', 'backend', 'redis', 'driver']
-    : mode === 'wide'
+    : mode === 'wide' || mode === 'csv'
       ? ['engine', 'driver']
       : ['engine', 'dataprep', 'driver'];
 
-export async function supervise(child, expected, take, memory) {
+export async function supervise(child, expected, take, memory, timeoutMs) {
   const events = createInterface({ input: child.stdout });
   const exit = once(child, 'close').catch(() => [null]);
   const windows = {};
@@ -57,10 +58,15 @@ export async function supervise(child, expected, take, memory) {
     killTimer = setTimeout(() => child.kill('SIGKILL'), 1000);
     killTimer.unref();
   };
+  const watchdog = timeoutMs && setTimeout(
+    () => abort(new DOMException('probe deadline', 'TimeoutError')),
+    timeoutMs,
+  );
   child.stdin.on('error', abort);
   try {
     for await (const line of events) {
-      check(!failed && !receipt);
+      if (failed) throw failed;
+      check(!receipt);
       if (line.startsWith('@start ')) {
         const name = line.slice(7);
         check(!active && expected[Object.keys(windows).length] === name);
@@ -105,6 +111,7 @@ export async function supervise(child, expected, take, memory) {
       child.stdin.write('ok\n');
     }
     const [code] = await exit;
+    if (code === 124) throw new DOMException('probe deadline', 'TimeoutError');
     if (failed) throw failed;
     check(
       code === 0 && !failed && !active && receipt,
@@ -112,6 +119,7 @@ export async function supervise(child, expected, take, memory) {
     );
     return { windows, receipt };
   } finally {
+    clearTimeout(watchdog);
     clearInterval(timer);
     clearInterval(fast);
     if (child.exitCode === null && !child.signalCode) abort();
@@ -131,43 +139,103 @@ const output = {
   ingest: 'clock',
   indexed: 'index',
   serve: 'search',
-  wide: 'wide-probe',
 };
+
+export async function optionalLegs(expected, measure) {
+  const windows = {};
+  const receipt = {
+    legs: {},
+    failures: {},
+    differences: {},
+    cacheHits: { query: 0, request: 0 },
+  };
+  for (const phase of expected) {
+    let result;
+    try {
+      result = await measure(phase);
+    } catch (error) {
+      receipt.failures[phase] = error.name === 'TimeoutError' ? 'timed out' : 'failed';
+      continue;
+    }
+    const data = result.receipt;
+    windows[phase] = result.windows[phase];
+    receipt.legs[phase] = data.legs[phase];
+    if (data.shape) {
+      receipt.shape = data.shape;
+      receipt.offlineMatch = data.offlineMatch;
+      receipt.sameMixed = data.sameMixed;
+    }
+    Object.assign(receipt.differences, data.differences);
+    for (const key of ['query', 'request']) {
+      const hits = data.cacheHits[key];
+      receipt.cacheHits[key] = hits === null || receipt.cacheHits[key] === null
+        ? null
+        : receipt.cacheHits[key] + hits;
+    }
+  }
+  if (Object.keys(receipt.failures).length)
+    receipt.cacheHits = { query: null, request: null };
+  return { windows, receipt };
+}
 
 async function run(dir, tag, side, mode, arg) {
   check(/^bench-[a-f0-9-]{36}$/.test(tag) && ['es', 'surch'].includes(side));
-  const groups = Object.fromEntries(
-    roles(mode).map((k) => [k, resolveRole(tag, k)]),
-  );
-  const program =
-    mode === 'ingest'
-      ? [groups.dataprep.id, 'node', '/bench/campaign/index-clock.mjs', arg]
-      : [
-          groups.driver.id,
-          'node',
-          '/bench/campaign/live-rehearsal.mjs',
-          mode,
-          side,
-          arg,
-        ];
+  const optional = mode === 'wide' || mode === 'csv';
   const runConfig = load(dir, 'run');
-  if (mode === 'wide')
+  if (optional)
     check(
-      runConfig.wideProbe === true &&
+      runConfig[mode + 'Probe'] === true &&
         runConfig.profile === 'sample' &&
         arg === '--u100',
     );
-  const expected = phases(mode, arg, runConfig.csvProbe);
-  const child = spawn('docker', ['exec', '-i', ...program], {
-    stdio: ['pipe', 'pipe', 'inherit'],
-  });
-  const { windows, receipt } = await supervise(
-    child,
-    expected,
-    (first) => capture(groups, first),
-    () => memoryPoint(groups.engine),
-  );
-  for (const group of Object.values(groups)) group.verify();
+  const expected = phases(mode, arg);
+  const measured = async (leg) => {
+    const groups = Object.fromEntries(
+      roles(mode).map((k) => [k, resolveRole(tag, k)]),
+    );
+    const program =
+      mode === 'ingest'
+        ? [groups.dataprep.id, 'node', '/bench/campaign/index-clock.mjs', arg]
+        : [
+            groups.driver.id,
+            'node',
+            '/bench/campaign/live-rehearsal.mjs',
+            mode,
+            side,
+            arg,
+            ...(leg ? [leg] : []),
+          ];
+    const child = spawn('docker', ['exec', '-i', ...program], {
+      stdio: ['pipe', 'pipe', 'inherit'],
+    });
+    const result = await supervise(
+      child,
+      leg ? [leg] : expected,
+      (first) => capture(groups, first),
+      () => memoryPoint(groups.engine),
+      leg ? (mode === 'wide' ? 45000 : 60000) : undefined,
+    );
+    for (const group of Object.values(groups)) group.verify();
+    return result;
+  };
+  if (optional) {
+    const { windows, receipt } = await optionalLegs(expected, async (leg) => {
+      const result = await measured(leg);
+      const { windows, receipt } = result;
+      const units = mode === 'wide'
+        ? wideUnits(receipt.legs[leg], leg)
+        : csvUnits(receipt, leg);
+      const row = phaseResult(side, leg, windows[leg], roles(mode), units);
+      if (mode === 'wide') wideResult(row, receipt.legs[leg]);
+      for (const hit of Object.values(receipt.cacheHits))
+        check(hit === null || (Number.isSafeInteger(hit) && hit >= 0));
+      return result;
+    });
+    save(dir, side + '-' + mode + '-samples', windows);
+    save(dir, side + '-' + mode + '-probe', receipt);
+    return;
+  }
+  const { windows, receipt } = await measured();
   if (mode === 'indexed')
     receipt.wallMs = load(dir, side + '-clock').wallUs / 1000;
   save(dir, side + '-' + mode + '-samples', windows);
@@ -300,6 +368,47 @@ function overhead(results) {
   return lines.join('\n') + '\n';
 }
 
+function probeSummary(probes, results, compare) {
+  const failures = [];
+  for (const [engine, probe] of Object.entries(probes)) {
+    for (const [phase, status] of Object.entries(probe.failures ?? {})) {
+      failures.push({
+        engine,
+        phase,
+        status,
+        reason: status === 'timed out' ? 'probe deadline exceeded' : 'probe leg failed',
+      });
+    }
+  }
+  let summary;
+  try {
+    summary = compare(failures.length > 0);
+  } catch {
+    failures.push({ status: 'failed', reason: 'probe comparison failed' });
+    summary = {
+      results,
+      differences: {},
+      cacheHits: { es: probes.es.cacheHits, surch: probes.surch.cacheHits },
+    };
+  }
+  return { ...summary, status: failures.length ? 'incomplete' : 'complete', failures };
+}
+
+function probeStatusTable({ status, failures }) {
+  if (status === 'complete') return '';
+  const rows = failures.map(({ engine, phase, status, reason }) =>
+    '| ' + [engine ?? 'pair', phase ?? 'comparison', status, reason].join(' | ') + ' |');
+  return [
+    '',
+    'Probe incomplete.',
+    '',
+    '| Engine | Leg | Status | Reason |',
+    '|---|---|---|---|',
+    ...rows,
+    '',
+  ].join('\n');
+}
+
 export function report(dir, speed, verify = false) {
   check(['--u100', '--fast', '--terms'].includes(speed));
   const results = [];
@@ -366,22 +475,31 @@ export function report(dir, speed, verify = false) {
         clock.pollMs === 50,
     );
     const previous = { driver };
-    if (csvProbe) probes[side] = search.csvProbe;
+    if (csvProbe) probes[side] = read('csv-probe');
     if (wideProbe) wideProbes[side] = read('wide-probe');
     for (const mode of [
       'ingest',
       'indexed',
       'serve',
+      ...(csvProbe ? ['csv'] : []),
       ...(wideProbe ? ['wide'] : []),
     ]) {
       const raw = read(mode + '-samples');
-      const expected = phases(mode, speed, csvProbe);
-      check(Object.keys(raw).length === expected.length);
+      const optional = mode === 'wide' ? wideProbes[side] : mode === 'csv' ? probes[side] : null;
+      const expected = phases(mode, speed);
+      const missing = optional?.failures ?? {};
+      check(Object.keys(missing).every((p) =>
+        expected.includes(p) && ['failed', 'timed out'].includes(missing[p]) &&
+        !Object.hasOwn(raw, p) && !Object.hasOwn(optional.legs, p)));
+      check(Object.keys(raw).length + Object.keys(missing).length === expected.length);
       for (const phase of expected) {
+        if (missing[phase]) continue;
         const window = raw[phase];
         const units = {};
         if (mode === 'wide') {
           Object.assign(units, wideUnits(wideProbes[side].legs[phase], phase));
+        } else if (mode === 'csv') {
+          Object.assign(units, csvUnits(probes[side], phase));
         } else if (mode !== 'serve') {
           units.docs = index.docs;
           if (phase === 'indexing') {
@@ -391,8 +509,6 @@ export function report(dir, speed, verify = false) {
         } else if (phase === 'diagnostic') {
           check(search.sourceRecords === index.docs);
           units.docs = search.sourceRecords;
-        } else if (csvPhases.includes(phase)) {
-          Object.assign(units, csvUnits(probes[side], phase));
         } else {
           check(search.side === side && search.speed === speed);
           const leg = search[phase];
@@ -444,15 +560,19 @@ export function report(dir, speed, verify = false) {
         }
         if (mode === 'wide') {
           wideResults.push(wideResult(result, wideProbes[side].legs[phase]));
-        } else if (csvPhases.includes(phase)) {
+        } else if (mode === 'csv') {
           const { changed, paths, batches } = probes[side].legs[phase];
           extra.push({ ...result, changed, paths, batches });
         } else results.push(result);
       }
     }
   }
-  const probe = csvProbe ? contrast(first, probes, extra, results) : null;
-  const wide = wideProbe ? wideSummary(first, wideProbes, wideResults) : null;
+  const probe = csvProbe
+    ? probeSummary(probes, extra, (partial) => contrast(first, probes, extra, results, partial))
+    : null;
+  const wide = wideProbe
+    ? probeSummary(wideProbes, wideResults, (partial) => wideSummary(first, wideProbes, wideResults, partial))
+    : null;
   const table =
     'surch ' +
     surch +
@@ -461,9 +581,9 @@ export function report(dir, speed, verify = false) {
     '\n\n' +
     resourceTable(results.map((r) => ({ ...r, usage: r.groups.engine }))) +
     '\n' +
-    overhead([...results, ...extra]) +
-    (probe ? csvTable(probe) : '') +
-    (wide ? wideTable(wide) : '');
+    overhead([...results, ...extra, ...wideResults]) +
+    (probe ? csvTable(probe) + probeStatusTable(probe) : '') +
+    (wide ? wideTable(wide) + probeStatusTable(wide) : '');
   const summary = {
     schema: 2,
     surchIdentity: identity,
