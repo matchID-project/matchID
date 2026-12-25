@@ -57,7 +57,8 @@ export async function cacheSnapshot(
   const origin = url.replace(/\/$/, '');
   const base = `${origin}/${encodeURIComponent(index)}`;
   if (engine === 'surch') {
-    let hits = null;
+    let hits = null,
+      absent = false;
     try {
       const response = await fetch(`${origin}/_prometheus_metrics`, {
         signal: AbortSignal.timeout(3000),
@@ -76,11 +77,11 @@ export async function cacheSnapshot(
             )?.[1],
         );
         hits = hitCount(values.reduce((sum, v) => sum + Number(v), 0));
-      } else if (
-        (profile === 'legacy' || lazyProved === true) &&
-        /^# TYPE /m.test(metrics)
-      )
-        hits = 0;
+      } else if (/^# TYPE /m.test(metrics)) {
+        if (profile === 'legacy' || lazyProved === true) hits = 0;
+        // Only the positive control may start from this. No leg counts it as zero.
+        else absent = true;
+      }
     } catch {
       /* Preserve an unavailable scrape. */
     }
@@ -88,6 +89,7 @@ export async function cacheSnapshot(
       query_cache_enabled: null,
       query_cache_hits: null,
       request_cache_hits: hits,
+      ...(absent ? { request_cache_series: 'absent' } : {}),
       source: 'process-wide surch_search_cache_hit_total (dedicated engine)',
     };
   }
@@ -118,9 +120,11 @@ export async function cacheSnapshot(
   return {
     ...(profile !== 'legacy'
       ? {
-          request_cache_enabled:
-            String(entry?.settings?.['index.requests.cache.enable']) !==
-            'false',
+          // An absent key is the enabled default. An unread index is unknown.
+          request_cache_enabled: entry
+            ? String(entry.settings?.['index.requests.cache.enable']) !==
+              'false'
+            : null,
         }
       : {}),
     query_cache_enabled:
@@ -205,9 +209,14 @@ export function uncachedLeg(engine, before, after) {
 // The positive control enables the cache on purpose. It must move the counter
 // and be refused by the same predicate, otherwise a zero delta proves nothing.
 export function cacheDetected(engine, before, after) {
+  const start =
+    before?.request_cache_series === 'absent'
+      ? 0
+      : hitCount(before?.request_cache_hits);
   return (
+    start !== null &&
     hitCount(after?.request_cache_hits) !== null &&
-    after.request_cache_hits > (before?.request_cache_hits ?? 0) &&
+    after.request_cache_hits > start &&
     !uncachedLeg(engine, before, after).valid
   );
 }

@@ -148,11 +148,16 @@ test('ES policies must be read back on both sides', async (t) => {
   assert.throws(() => uncachedLeg('ES', good, good));
 });
 test('absent surch series needs the positive control', async (t) => {
-  const { snapshot } = await setup(t, { kind: 'surch' });
+  const { e, snapshot } = await setup(t, { kind: 'surch' });
   const unproved = await snapshot({ lazyProved: false });
   assert.equal(unproved.request_cache_hits, null);
+  assert.equal(unproved.request_cache_series, 'absent');
   assert.equal(uncachedLeg('surch', unproved, unproved).valid, false);
   assert.equal((await snapshot()).request_cache_hits, 0);
+  e.state.scrape = false;
+  const unread = await snapshot({ lazyProved: false });
+  assert.equal(unread.request_cache_hits, null);
+  assert.equal(unread.request_cache_series, undefined);
 });
 
 import { receive } from './observer-worker.mjs';
@@ -236,4 +241,232 @@ test('stream joins require every chunk and wire attempt', () => {
   const chunks = wire.flatMap((x) => events(x.chunk));
   m.joinQueues(events('a'), chunks, 'a', wire);
   assert.throws(() => m.joinQueues(events('a'), chunks.slice(1), 'a', wire));
+});
+test('unreadable ES settings are unknown, a missing key is the enabled default', async (t) => {
+  const { e, snapshot } = await setup(t, {});
+  const index = e.index;
+  for (const [settings, want] of [
+    [{}, null],
+    [{ other: { settings: {} } }, null],
+    [{ [index]: { settings: {} } }, true],
+    [{ [index]: { settings: { 'index.requests.cache.enable': 'true' } } }, true],
+    [
+      { [index]: { settings: { 'index.requests.cache.enable': 'false' } } },
+      false,
+    ],
+  ]) {
+    const mock = t.mock.method(globalThis, 'fetch', async (url) =>
+      Response.json(String(url).includes('_settings') ? settings : {}),
+    );
+    assert.equal((await snapshot()).request_cache_enabled, want);
+    mock.mock.restore();
+  }
+  const mock = t.mock.method(globalThis, 'fetch', async () => {
+    throw Error('unreachable');
+  });
+  assert.equal((await snapshot()).request_cache_enabled, null);
+  mock.mock.restore();
+});
+test('a control without its first scrape detects nothing', () => {
+  const after = { request_cache_hits: 1 };
+  assert.equal(cacheDetected('surch', undefined, after), false);
+  assert.equal(cacheDetected('surch', { request_cache_hits: null }, after), false);
+  assert.equal(cacheDetected('surch', { request_cache_hits: 0 }, after), true);
+  // A healthy scrape without the lazy series is the one legitimate start.
+  const absent = { request_cache_hits: null, request_cache_series: 'absent' };
+  assert.equal(cacheDetected('surch', absent, after), true);
+  assert.equal(uncachedLeg('surch', absent, { request_cache_hits: 0 }).valid, false);
+});
+test('late chunks of a cancelled call are dropped, unknown ones fault', () => {
+  const data = Buffer.from('x');
+  receive({ kind: 'start', sequence: 300, operation: '_search' });
+  receive({ kind: 'cancelled', sequence: 300 });
+  for (const kind of ['response', 'output', 'input', 'end', 'error'])
+    assert.equal(receive({ kind, sequence: 300, data }), undefined, kind);
+  assert.throws(() => receive({ kind: 'output', sequence: 301, data }));
+  receive({ kind: 'start', sequence: 302, operation: '_search' });
+  receive({ kind: 'error', sequence: 302 });
+  assert.throws(() => receive({ kind: 'output', sequence: 302, data }));
+});
+import http from 'node:http';
+test('a client abort ends its event sequence', async (t) => {
+  const events = [];
+  let cut;
+  const upstream = await serve(
+    http.createServer(async (req, res) => {
+      res.writeHead(200);
+      // Chunks keep coming after the client has gone.
+      while (!res.destroyed) {
+        res.write('x'.repeat(65536));
+        await new Promise((r) => setImmediate(r));
+      }
+    }),
+  );
+  const server = m.proxy(new URL(upstream.url), (e) => {
+    events.push(e.kind);
+    if (e.kind === 'output' && cut) {
+      const end = cut;
+      cut = null;
+      end();
+    }
+    return true;
+  });
+  const p = await serve(server);
+  t.after(async () => {
+    await p.close();
+    await upstream.close();
+  });
+  // Close the response inside the first chunk, as a socket error would.
+  server.prependListener('request', (req, res) => {
+    cut = () => res.emit('close');
+  });
+  await assert.rejects(async () => (await fetch(p.url + '/i/_search')).text());
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(events.filter((k) => k === 'cancelled').length, 1);
+  assert.equal(events.at(-1), 'cancelled');
+});
+test('queue events are read as pairs and never by position alone', async () => {
+  const read = async (fields) =>
+    (
+      await m
+        .redisReader({ xread: () => [['k', [['1-0', fields]]]] })
+        .xread('k', '0', 1)
+    )[0];
+  assert.deepEqual(await read(['jobId', 'event', 'event', 'active']), {
+    id: '1-0',
+    event: 'active',
+    jobId: 'event',
+  });
+  assert.equal((await read(['event', 'drained'])).jobId, undefined);
+  await assert.rejects(read(['jobId', '7']));
+  await assert.rejects(read([]));
+  await assert.rejects(read(['event']));
+  // A transition without a job cannot be joined to a chunk.
+  await assert.rejects(
+    m.observe(
+      {
+        info: () => ({ id: '0', added: 0 }),
+        xread: () => [{ id: '1-0', event: 'active' }],
+      },
+      'jobs',
+      () => {},
+      { aborted: false },
+    ),
+  );
+});
+test('an abort reads what the stream already holds, and only that', async () => {
+  const events = [1, 2, 3].map((i) => ({
+    id: i + '-0',
+    event: 'active',
+    jobId: String(i),
+  }));
+  const redis = (pending) => {
+    let added = 0;
+    return {
+      info: () => {
+        const x = { id: added ? added + '-0' : '0', added };
+        added = 3;
+        return x;
+      },
+      xread: () => pending.splice(0, 1),
+    };
+  };
+  const seen = await m.observe(redis([...events]), 'jobs', () => {}, {
+    aborted: true,
+  });
+  assert.deepEqual(
+    seen.map((e) => e.job),
+    ['1', '2', '3'],
+  );
+  await assert.rejects(
+    m.observe(redis(events.slice(0, 2)), 'jobs', () => {}, { aborted: true }),
+  );
+});
+test('no data route passes before the observer is admitted', async (t) => {
+  const e = await engine({});
+  let admitted = false,
+    n = 0;
+  const upstream = await serve(
+    http.createServer((req, res) => {
+      n++;
+      res.end('{}');
+    }),
+  );
+  const p = await serve(
+    m.proxy(new URL(upstream.url), () => true, e.index, () => admitted),
+  );
+  t.after(async () => {
+    await p.close();
+    await upstream.close();
+    await e.close();
+  });
+  const call = async (method, path) =>
+    (await fetch(p.url + path, { method })).status;
+  const data = [
+    ['GET', '/i/_doc/1'],
+    ['HEAD', '/i/_doc/1'],
+    ['POST', '/i/_search'],
+    ['POST', '/i/_count'],
+    ['DELETE', '/_search/scroll'],
+    ['POST', '/i/_doc'],
+    ['POST', '/_mget'],
+    ['PUT', '/i/_settings'],
+    ['DELETE', '/i'],
+    ['GET', '/i/_settings'],
+    ['POST', '/'],
+  ];
+  for (const [method, path] of data)
+    assert.equal(await call(method, path), 503, method + path);
+  assert.equal(n, 0);
+  for (const [method, path] of [
+    ['HEAD', '/'],
+    ['GET', '/'],
+    ['GET', '/_alias/deces'],
+    ['GET', '/_cluster/health?wait_for_status=yellow'],
+  ])
+    assert.equal(await call(method, path), 200, method + path);
+  admitted = true;
+  for (const [method, path] of data)
+    assert.equal(await call(method, path), 200, method + path);
+});
+test('repeated slashes never reach the cache rule', () => {
+  for (const p of ['/i/_search//', '/i//_search', '/i/_msearch//', '/i/_search///?a=1'])
+    assert.throws(() => m.uncached(p), p);
+  assert.equal(m.uncached('/i/_doc/1?x=a//b'), '/i/_doc/1?x=a//b');
+});
+test('an answer before the end of the upload ends its event sequence', async (t) => {
+  const events = [];
+  const upstream = await serve(
+    http.createServer((req, res) => {
+      req.resume();
+      res.end('{}');
+    }),
+  );
+  const p = await serve(
+    m.proxy(new URL(upstream.url), (e) => {
+      events.push(e.kind);
+      return true;
+    }),
+  );
+  t.after(async () => {
+    await p.close();
+    await upstream.close();
+  });
+  await new Promise((resolve, reject) => {
+    const req = http.request(p.url + '/i/_search', { method: 'POST' }, (res) => {
+      res.resume();
+      res.on('end', () => {
+        // The answer is complete. The rest of the body follows.
+        req.write('late');
+        setTimeout(() => {
+          req.end();
+          resolve();
+        }, 50);
+      });
+    });
+    req.on('error', reject);
+    req.write('early');
+  });
+  assert.ok(events.includes('end'));
+  assert.ok(!events.slice(events.indexOf('end')).includes('input'), events.join());
 });

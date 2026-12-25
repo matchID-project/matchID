@@ -11,6 +11,8 @@ export function uncached(path) {
   check(
     !/[%\\]/.test(path.split('?')[0]) &&
       !/\/_(?:m?search)\/$/i.test(url.pathname) &&
+      // An empty segment hides the endpoint from every rule below.
+      !path.split('?')[0].includes('//') &&
       !(
         /\/_m?search$/i.test(url.pathname) && !/\/_m?search$/.test(url.pathname)
       ),
@@ -72,11 +74,14 @@ export function redisReader(client) {
     },
     async xread(key, id, ms) {
       const data = await client.xread('BLOCK', ms, 'STREAMS', key, id);
-      return (data?.[0][1] ?? []).map(([id, fields]) => ({
-        id,
-        event: fields[fields.indexOf('event') + 1],
-        jobId: fields[fields.indexOf('jobId') + 1],
-      }));
+      return (data?.[0][1] ?? []).map(([id, fields]) => {
+        const row = new Map();
+        for (let i = 0; i < fields.length; i += 2)
+          row.set(fields[i], fields[i + 1]);
+        // Some queue events name no job. Every event names itself.
+        check(typeof row.get('event') === 'string');
+        return { id, event: row.get('event'), jobId: row.get('jobId') };
+      });
     },
   };
 }
@@ -161,7 +166,8 @@ export async function observe(redis, queue, arm, signal) {
   const key = 'bull:' + queue + ':events';
   const first = await redis.info(key);
   let id = first.id,
-    count = 0;
+    count = 0,
+    late = 0;
   const transitions = [];
   arm();
   while (true) {
@@ -173,21 +179,33 @@ export async function observe(redis, queue, arm, signal) {
         ['active', 'completed', 'failed', 'stalled', 'delayed'].includes(
           e.event,
         )
-      )
+      ) {
+        check(typeof e.jobId === 'string' && e.jobId);
         transitions.push({
           event: e.event,
           job: e.jobId,
           time: e.id.split('-')[0],
         });
+      }
     }
     if (signal.aborted) {
       const last = await redis.info(key);
-      check(last.added - first.added === count && last.id === id);
-      return transitions;
+      if (last.id === id) {
+        check(last.added - first.added === count);
+        return transitions;
+      }
+      // The stream holds more. Read it, but wait for no new activity.
+      check(events.length && ++late < 100);
     }
     check(count < 10000);
   }
 }
+// What the backend and its container need to start. Nothing here reads a row.
+const startup = (method, path) =>
+  ['GET', 'HEAD'].includes(method) &&
+  /^\/(?:_cluster\/health(?:\/[\w-]+)?|(?:[\w-]+\/)?_alias(?:\/[\w-]+)?)?$/.test(
+    path,
+  );
 // The observer owns a single mTLS stream. Backpressure invalidates the leg.
 export function proxy(
   upstream,
@@ -211,7 +229,7 @@ export function proxy(
       res.writeHead(400);
       return res.end();
     }
-    if (/\/(?:_m?search|scroll)$/.test(path.split('?')[0]) && !admitted()) {
+    if (!startup(req.method, path.split('?')[0]) && !admitted()) {
       res.writeHead(503);
       return res.end();
     }
@@ -274,7 +292,7 @@ export function proxy(
     }
     function tap(stream, kind) {
       stream.on('data', (chunk) => {
-        if (!failed) send(kind, { data: chunk });
+        if (!failed && !finished) send(kind, { data: chunk });
       });
       stream.on('error', () => {
         finish('error');
@@ -293,6 +311,7 @@ export function proxy(
         },
       },
       (r) => {
+        if (finished) return r.destroy();
         res.writeHead(r.statusCode, clean(r.headers));
         send('response', {
           status: r.statusCode,

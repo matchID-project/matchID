@@ -7,6 +7,8 @@ import { decode } from './attempts.mjs';
 const streams = new Map();
 const limit = 16 * 1024 ** 2;
 let retained = 0;
+// Cancelled calls whose last events may still be in flight. Oldest leaves first.
+const cancelled = new Set();
 function project(r) {
   return {
     status: r.status,
@@ -44,10 +46,15 @@ export function receive(event) {
       streams.delete(sequence);
       retained -= stream.bytes;
     }
+    if (kind === 'cancelled') {
+      cancelled.add(sequence);
+      if (cancelled.size > 128) cancelled.delete(cancelled.values().next().value);
+    }
     return event;
   }
-  if (kind === 'response') stream.status = event.status;
+  if (!stream && cancelled.has(sequence)) return;
   check(stream);
+  if (kind === 'response') stream.status = event.status;
   if (kind === 'request' || kind === 'response') stream[kind] = event.encoding;
   if (kind === 'input' || kind === 'output') {
     const b = Buffer.from(event.data);
