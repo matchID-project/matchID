@@ -1,7 +1,9 @@
 import { artifact } from './evidence.mjs';
 import { join } from 'node:path';
 import { P, digest, hash, check, sha } from './reframe.mjs';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { linkSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { isDeepStrictEqual as equal } from 'node:util';
 import { pathToFileURL } from 'node:url';
 export function monthly(files, deps) {
   check(
@@ -83,20 +85,35 @@ export function lower(t) {
     return Math.max(0, t.log - t.error);
   return null;
 }
-export function audit(trace, pins) {
+const exported = [
+  'archive',
+  'manifest',
+  'logs',
+  'settings',
+  'counts',
+  'inventory',
+];
+// The ledger holds the only proof that this claim was granted once.
+function granted(prior, claim, ledger) {
+  try {
+    return equal(
+      JSON.parse(readFileSync(join(ledger, prior.id + '.claim'))),
+      claim,
+    );
+  } catch {
+    return false;
+  }
+}
+function inspect(trace, pins, ledger) {
   const replacement = pins.run === 'E-new';
   const t = trace ?? {},
     checks = {};
-  for (const k of [
-    'archive',
-    'manifest',
-    'logs',
-    'settings',
-    'counts',
-    'inventory',
-  ])
+  for (const k of exported)
     checks[k] =
-      hash(pins.artifacts?.[k]) && pins.artifacts[k] === t.artifacts?.[k];
+      hash(pins.artifacts?.[k]) &&
+      pins.artifacts[k] === t.artifacts?.[k] &&
+      // One file cannot stand for two of the six exports.
+      exported.every((x) => x === k || pins.artifacts[x] !== pins.artifacts[k]);
   checks.reviewer = hash(pins.reviewer);
   try {
     checks.monthly = monthly(pins.files, pins.deps) === pins.root;
@@ -109,7 +126,8 @@ export function audit(trace, pins) {
         closedFailure(pins.prior) &&
         pins.prior.root === pins.root &&
         pins.claim?.id === t.claim &&
-        digest(reservation(pins.prior)) === t.claim
+        digest(reservation(pins.prior)) === t.claim &&
+        granted(pins.prior, pins.claim, ledger)
       : t.run === 'E21') &&
     hash(pins.root) &&
     pins.root === t.root &&
@@ -126,6 +144,7 @@ export function audit(trace, pins) {
     (replacement ? t.wall > 0 && t.wall <= 840 : t.wall === 690.758) &&
     Number.isFinite(t.log) &&
     t.log > 0 &&
+    t.log <= t.wall &&
     t.terminal === 'success';
   checks.recipe =
     conforms(t.settings) &&
@@ -162,6 +181,34 @@ export function audit(trace, pins) {
     Array.isArray(t.engines) &&
     t.engines.length === 1 &&
     t.engines.join() === 'ES';
+  return checks;
+}
+// Each reason names what the trace itself must show. Bad pins show nothing.
+const shown = {
+  lost: (t, checks) => exported.some((k) => !hash(t?.artifacts?.[k])),
+  corrupt: (t, checks) =>
+    Boolean(t) &&
+    (!checks.clock ||
+      exported.some((k) => hash(t.artifacts?.[k]) && !checks[k])),
+  incompatible: (t, checks) =>
+    exported.every((k) => checks[k]) &&
+    !['identity', 'recipe', 'count', 'isolation'].every((k) => checks[k]),
+};
+// What a reviewer signs off: this trace, this root and these failed checks.
+export function failureEvidence(trace, pins, reason) {
+  const checks = inspect(trace, pins);
+  return digest({
+    run: 'E21',
+    reason,
+    root: pins.root,
+    trace: digest(trace ?? null),
+    failed: Object.keys(checks).filter((k) => !checks[k]),
+  });
+}
+export function audit(trace, pins, ledger = process.env.REFRAME_LEDGER) {
+  const replacement = pins.run === 'E-new';
+  const t = trace ?? {},
+    checks = inspect(trace, pins, ledger);
   const pass =
     Object.values(checks).every(Boolean) &&
     hash(pins.handoff) &&
@@ -171,11 +218,14 @@ export function audit(trace, pins) {
       !replacement &&
       !pass &&
       checks.reviewer &&
+      checks.monthly &&
       hash(pins.root) &&
       f?.run === 'E21' &&
       f.reconciled === true &&
       hash(f.proof) &&
-      ['corrupt', 'incompatible', 'lost'].includes(f.reason);
+      Object.hasOwn(shown, f.reason) &&
+      shown[f.reason](trace, checks) &&
+      f.evidence === failureEvidence(trace, pins, f.reason);
   const receipt = {
     run: replacement ? 'E-new' : 'E21',
     ...(replacement ? { claim: hash(t.claim) ? t.claim : null } : {}),
@@ -193,11 +243,20 @@ export function audit(trace, pins) {
     checks,
     status: pass ? 'PASS' : closed ? 'FAIL' : 'OPEN',
     failure: closed
-      ? { run: f.run, proof: f.proof, reconciled: true, reason: f.reason }
+      ? {
+          run: f.run,
+          proof: f.proof,
+          reconciled: true,
+          reason: f.reason,
+          evidence: f.evidence,
+        }
       : null,
     wall: pass ? t.wall : null,
     L: pass ? lower(t) : null,
     root: hash(pins.root) ? pins.root : null,
+    engine: pass
+      ? { platform: t.engine.platform, config: t.engine.config }
+      : null,
     handoff: hash(pins.handoff) ? pins.handoff : null,
   };
   return { ...receipt, id: digest(receipt) };
@@ -219,13 +278,10 @@ export function verifiedReference(ref) {
         ref.wall <= 840) &&
     hash(ref.root) &&
     hash(ref.handoff) &&
+    hash(ref.engine?.platform) &&
+    hash(ref.engine.config) &&
     [
-      'archive',
-      'manifest',
-      'settings',
-      'logs',
-      'counts',
-      'inventory',
+      ...exported,
       'identity',
       'clock',
       'recipe',
@@ -240,6 +296,8 @@ export function generation(g, ref) {
     verifiedReference(ref) &&
     g.run === ref.run &&
     g.root === ref.root &&
+    g.engine?.platform === ref.engine.platform &&
+    g.engine.config === ref.engine.config &&
     hash(g.generation) &&
     hash(g.inventory) &&
     g.count === P.docs &&
@@ -260,6 +318,7 @@ export function closedFailure(ref) {
     f?.run === 'E21' &&
     f.reconciled === true &&
     hash(f.proof) &&
+    hash(f.evidence) &&
     ['corrupt', 'lost', 'incompatible'].includes(f.reason)
   );
 }
@@ -275,58 +334,59 @@ export function claim(ref, file, ledger = process.env.REFRAME_LEDGER) {
   check(closedFailure(ref));
   const body = reservation(ref),
     result = { ...body, id: digest(body) };
-  // One canonical slot in the operator's ledger regardless of output filename.
-  writeFileSync(join(ledger, ref.id + '.claim'), JSON.stringify(result), {
-    flag: 'wx',
-    mode: 0o600,
-    flush: true,
-  });
-  writeFileSync(file, JSON.stringify(result), { flag: 'wx', mode: 0o600 });
+  const line = JSON.stringify(result),
+    options = { flag: 'wx', mode: 0o600, flush: true };
+  // The link into the ledger comes last and is atomic. A failure before it
+  // leaves the only claim available. A failure on it withdraws the output.
+  writeFileSync(file, line, options);
+  const draft = join(ledger, '.' + randomUUID());
+  try {
+    writeFileSync(draft, line, options);
+    // One canonical slot regardless of the output filename.
+    linkSync(draft, join(ledger, ref.id + '.claim'));
+  } catch (e) {
+    rmSync(file);
+    throw e;
+  } finally {
+    rmSync(draft, { force: true });
+  }
   return result;
 }
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
-  const [, , file, pinFile, out] = process.argv;
-  const read = (f) => JSON.parse(readFileSync(f));
-  let t;
   try {
-    t = read(file);
-  } catch (e) {
-    t = undefined;
-  }
-  let pins;
-  try {
-    pins = read(pinFile) ?? {};
-  } catch {
-    pins = {};
-  }
-  if (t) {
-    const observed = {};
-    for (const name of [
-      'archive',
-      'manifest',
-      'settings',
-      'logs',
-      'counts',
-      'inventory',
-    ]) {
+    const [, , file, pinFile, out] = process.argv;
+    // Missing or malformed evidence is OPEN. Any other fault is the operator's.
+    const read = (f) => {
       try {
-        if (pins.paths?.[name])
-          observed[name] = sha(readFileSync(pins.paths[name]));
+        return JSON.parse(readFileSync(f)) ?? undefined;
       } catch (e) {
-        if (!['ENOENT', 'EACCES'].includes(e.code)) throw e;
+        if (e.code !== 'ENOENT' && !(e instanceof SyntaxError)) throw e;
       }
+    };
+    let t = read(file);
+    const pins = read(pinFile) ?? {};
+    if (t) {
+      const observed = {};
+      for (const name of exported)
+        try {
+          if (pins.paths?.[name])
+            observed[name] = sha(readFileSync(pins.paths[name]));
+        } catch (e) {
+          if (!['ENOENT', 'EACCES'].includes(e.code)) throw e;
+        }
+      // The files decide. A trace that disagrees no longer has its handoff.
+      if (!exported.every((k) => t.artifacts?.[k] === observed[k]))
+        t = { ...t, artifacts: observed };
     }
-    if (
-      Object.keys(observed).some((k) => t.artifacts?.[k] !== observed[k]) ||
-      Object.keys(observed).length !== 6
-    )
-      t = undefined;
+    writeFileSync(out, artifact('es-audit.json', audit(t, pins)), {
+      flag: 'wx',
+      mode: 0o600,
+    });
+  } catch {
+    console.error('Audit unreadable');
+    process.exitCode = 2;
   }
-  writeFileSync(out, artifact('es-audit.json', audit(t, pins)), {
-    flag: 'wx',
-    mode: 0o600,
-  });
 }

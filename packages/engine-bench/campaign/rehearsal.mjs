@@ -11,7 +11,7 @@ import { block } from './load-window.mjs';
 import { plan } from './u100-plan.mjs';
 import { io } from './phase-adapter.fixture.mjs';
 import { pathToFileURL } from 'node:url';
-import { audit, monthlySettings } from './es-audit.mjs';
+import { audit, failureEvidence, monthlySettings } from './es-audit.mjs';
 import { files as members, pack, verify as verifyPart } from './handoff.mjs';
 
 // A synthetic handoff is local to this test. It never confers launch authority.
@@ -57,17 +57,16 @@ export function reference(branch) {
     reviewer: digest('fixture'),
     handoff: digest(trace),
   };
+  const observed = branch === 'FAIL' ? { ...trace, continuous: false } : trace;
   if (branch === 'FAIL')
     pins.failure = {
       run: 'E21',
       reason: 'corrupt',
       proof: root,
       reconciled: true,
+      evidence: failureEvidence(observed, pins, 'corrupt'),
     };
-  const ref = audit(
-    branch === 'FAIL' ? { ...trace, continuous: false } : trace,
-    pins,
-  );
+  const ref = audit(observed, pins);
   check(ref.status === branch);
   return {
     audit: ref,
@@ -79,6 +78,7 @@ export function reference(branch) {
       count: P.docs,
       shards: 1,
       immutable: true,
+      engine: image,
     },
   };
 }
