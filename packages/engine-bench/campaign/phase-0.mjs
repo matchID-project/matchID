@@ -1,5 +1,5 @@
 import { P, check, hash, digest } from './reframe.mjs';
-import { controls, fixture } from './contracts.mjs';
+import { controls, fixture, pages } from './contracts.mjs';
 import { coverage } from './comparison.mjs';
 import { cacheDetected, repeatUncached } from './timed-search.mjs';
 import { isDeepStrictEqual as equal } from 'node:util';
@@ -7,6 +7,11 @@ export const classes = [...P.forms, 'id', 'scroll', 'csv', 'HEAD'];
 export const regressions = ['F2', 'F7', 'F12', 'F9', 'F10', 'F11', 'F13'];
 export const sizes = ['oracle', 'pressure'];
 export const repeated = ['F6', 'F16', 'F17', 'csv'];
+export const variants = (form) => (form === 'F16' ? 7 : form === 'F17' ? 5 : 2);
+function contract(x) {
+  const r = x.request ?? x;
+  return Boolean(r.expected && equal(r.expected, r.observed));
+}
 export function sortProof(rows) {
   check(rows.length === 4);
   return controls.map(({ field, direction }, i) => {
@@ -47,10 +52,7 @@ export function classify(form, cases) {
         ? 'UNSUPPORTED'
         : !cases.length ||
             compared.length !== cases.length ||
-            cases.some(
-              (x) =>
-                !x.fixture || !equal(x.expected, x.observed) || !x.expected,
-            )
+            cases.some((x) => !x.fixture || !contract(x))
           ? 'OPEN'
           : 'SUPPORTED',
   };
@@ -78,7 +80,8 @@ const percentile = (list, p) =>
 export async function run(io, pins, exclusions = []) {
   const receipt = {
     pins,
-    exclusions,
+    exclusions: [],
+    matrix: [],
     rows: [],
     sorts: [],
     cache: [],
@@ -87,6 +90,21 @@ export async function run(io, pins, exclusions = []) {
     full: 'deferred',
   };
   try {
+    for (const x of exclusions)
+      check(
+        classes.includes(x.form) &&
+          [x.feature, x.reason].every(
+            (v) => typeof v === 'string' && /^[a-z0-9_-]{1,32}$/i.test(v),
+          ) &&
+          hash(x.owner) &&
+          x.release === pins.release &&
+          Object.keys(x).length === 5,
+      );
+    receipt.exclusions = exclusions;
+    let reset = async (engine, size) => {
+      const r = await io.restart(engine, size);
+      check(r.clean === true && equal(r.limits, P.limits));
+    };
     check(io.context === 'kiri' && hash(pins.release));
     for (const size of [...sizes, ...(io.full ? ['full'] : [])]) {
       let source;
@@ -110,24 +128,66 @@ export async function run(io, pins, exclusions = []) {
         for (const form of classes) {
           const cases = [];
           for (const positive of [true, false])
-            for (
-              let variant = 0;
-              variant < (form === 'F16' ? 6 : 2);
-              variant++
-            ) {
+            for (let variant = 0; variant < variants(form); variant++) {
               try {
-                cases.push(
-                  await io.probe({ size, engine, form, positive, variant }),
-                );
+                const mode =
+                  form === 'F17'
+                    ? [
+                        'empty',
+                        'json-single',
+                        'csv-single',
+                        'json-multi',
+                        'csv-multi',
+                      ][variant]
+                    : form === 'F16' && variant === 6
+                      ? 'size10000'
+                      : 'standard';
+                const x = await io.probe({
+                  size,
+                  engine,
+                  form,
+                  positive,
+                  variant,
+                  mode,
+                });
+                if (form === 'F17') {
+                  const { ledger, n, format } = x.pagination;
+                  check(
+                    format === (mode.startsWith('csv') ? 'csv' : 'json') &&
+                      (mode === 'empty'
+                        ? n === 0
+                        : mode.endsWith('single')
+                          ? n === 1
+                          : n > 1000),
+                  );
+                  pages(ledger, n, format);
+                }
+                cases.push(x);
+                receipt.matrix.push({
+                  size,
+                  engine,
+                  form,
+                  positive,
+                  variant,
+                  mode,
+                  matched: contract(x),
+                });
               } catch {
                 cases.push({ http: 0 });
-                await io.restart(engine, size);
+                await reset(engine, size);
               }
             }
           receipt.rows.push({ size, engine, ...classify(form, cases) });
         }
         // The control enables the cache on this disposable fixture, then the
         // adapter restores the policy that every snapshot below reads back.
+        for (const control of [
+          'missing-key',
+          'nonadvancing-key',
+          'missing-terminal',
+          'unmapped-department',
+        ])
+          check((await io.negative(engine, size, control)) === true);
         const name = engine.toLowerCase(),
           control = await io.cacheControl(engine, size);
         check(cacheDetected(name, control.before, control.after));
@@ -165,9 +225,10 @@ export async function run(io, pins, exclusions = []) {
         r.limit === limit * 1048576 &&
           r.cgroup === 10737418240 &&
           r.rejections === (kind === 'fault' ? 1 : 0) &&
-          r.correct === true &&
+          (kind === 'fault' ? r.http === 429 : r.correct === true) &&
           r.retries === 0,
       );
+      if (kind === 'fault') await reset('surch', 'pressure');
     }
     receipt.pressure = true;
     const samples = Object.fromEntries(regressions.map((f) => [f, [[], []]]));
@@ -193,6 +254,7 @@ export async function run(io, pins, exclusions = []) {
         ),
       );
       check(e.every((v, i) => v.case === s[i].case && v.case !== undefined));
+      check(new Set(e.map((v) => v.case)).size >= 2);
       receipt.latency.push({
         form,
         p,
@@ -205,6 +267,11 @@ export async function run(io, pins, exclusions = []) {
     if (receipt.latency.every((x) => x.surch / x.es <= 1.05))
       receipt.decision = 'GO';
   } catch {
+    receipt.fault = receipt.pressure
+      ? 'latency'
+      : receipt.authorized
+        ? 'pressure'
+        : 'contract';
     receipt.decision = 'NO-GO';
   } finally {
     await io.stop();

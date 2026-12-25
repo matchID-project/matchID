@@ -14,22 +14,31 @@ const snapshot = (engine, enabled = false) => ({
       }
     : { query_cache_enabled: null, query_cache_hits: null }),
 });
+export function pagination(mode){
+ const n=mode==='empty'?0:mode?.endsWith('single')?1:1517,format=mode?.startsWith('csv')?'csv':'json'
+ let after;const ledger=[]
+ for(let i=0;i<n;i+=1000){const after_key={lastName:'K'+i,firstName:'X'};ledger.push({after,after_key,siblings:i===0,size:Math.min(1000,n-i)});after=after_key}
+ if(n!==1||format==='csv')ledger.push({after,siblings:!n,size:0})
+ return {ledger,n,format}
+}
 export const io = {
   context: 'kiri',
   restore: (engine, size) => ({
-    docs: size === 'oracle' ? 3200 : 2000000,
+    docs: size === 'oracle' ? 3200 : size==='full'?P.docs:2000000,
     source: h,
     snapshot: h,
     clean: true,
     limits: P.limits,
   }),
-  controls: () => controls.map((x) => ({ ...x, eligible: true, delta: 1 })),
-  probe: ({ form, variant, positive }) => {
+  restart:()=>({clean:true,limits:P.limits}),
+ negative:(_e,_s,control)=>['missing-key','nonadvancing-key','missing-terminal','unmapped-department'].includes(control),
+ controls: () => controls.map((x) => ({ ...x, eligible: true, delta: 1 })),
+  probe: ({ form, variant, positive,mode }) => {
     const body = P.forms.includes(form)
       ? expected(form, variant, positive)
       : { form };
     return {
-      http: 200,
+      pagination:pagination(mode),http: 200,
       errors: 0,
       result: 'PASS',
       fixture: true,
@@ -49,7 +58,7 @@ export const io = {
     limit: n * 1048576,
     cgroup: 10737418240,
     rejections: +(kind === 'fault'),
-    correct: true,
+    http:kind==='fault'?429:200,correct:kind!=='fault',
     retries: 0,
   }),
   warm: (engine, f, i) => ({ case: i, ms: 2, errors: 0, retries: 0 }),

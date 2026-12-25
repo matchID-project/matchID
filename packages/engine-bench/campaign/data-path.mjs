@@ -8,7 +8,7 @@ import { expected } from './backend-contract.mjs';
 import { headers, outcome, proxy } from './attempts.mjs';
 import { cacheSnapshot } from './timed-search.mjs';
 import { engine as double, serve } from './engine.fixture.mjs';
-import { io as synthetic } from './phase-adapter.fixture.mjs';
+import { io as synthetic, pagination } from './phase-adapter.fixture.mjs';
 const restored = new Map();
 // Serializes, counts and hashes every generated record.
 function restore(size, rows) {
@@ -55,7 +55,7 @@ export async function adapter({ tamper, engines = {} } = {}) {
         JSON.stringify({ size: 3, query: { term: { UID: id + i } } }) +
         '\n',
     ).join('');
-  async function probe({ engine, form, positive, variant }) {
+  async function probe({ engine, form, positive, variant, mode }) {
     const { e, p } = sides[engine],
       path = '/' + e.index;
     let want, sent, operation;
@@ -103,6 +103,7 @@ export async function adapter({ tamper, engines = {} } = {}) {
       ? url === operation + '?request_cache=false'
       : url === operation;
     return {
+      pagination: pagination(mode),
       http,
       errors,
       result: policy && equal(want, observed) ? 'PASS' : 'FAIL',
@@ -126,7 +127,7 @@ export async function adapter({ tamper, engines = {} } = {}) {
       return { ...synthetic.restore(engine, size), docs, source };
     },
     probe,
-    restart() {},
+    restart: synthetic.restart,
     async cacheControl(name) {
       const side = sides[name],
         { settings } = side.e.state,

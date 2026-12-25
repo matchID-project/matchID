@@ -1,6 +1,7 @@
 import { digest, hash, check } from './reframe.mjs';
 import {
   sizes,
+  variants,
   classes,
   regressions,
   repeated,
@@ -71,7 +72,7 @@ export function verify(receipt, release, work = []) {
         check(rows.length === 1);
         const x = rows[0];
         check(
-          x.planned === (form === 'F16' ? 12 : 4) &&
+          x.planned === variants(form) * 2 &&
             x.attempted === x.planned &&
             ['SUPPORTED', 'WRONG', 'UNSUPPORTED'].includes(x.status),
         );

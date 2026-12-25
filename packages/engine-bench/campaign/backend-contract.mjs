@@ -87,5 +87,7 @@ export function expected(form, variant, positive = true) {
         birthDate: '18790101',
         deathDate: '18790101',
       };
+  if (form === 'F16' && variant === 6)
+    return backend({ aggs: ['lastName'], aggsSize: 10000 });
   return request(form, variant, person, backend);
 }
