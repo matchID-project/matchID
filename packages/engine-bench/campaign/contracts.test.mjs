@@ -37,3 +37,47 @@ for (const format of ['csv', 'json'])
       list.at(-1).after_key = null;
       assert.throws(() => m.pages(list, n, format));
     });
+
+import { backend } from './backend-contract.mjs';
+test('real builder modes, types and sort restrictions', () => {
+  assert.throws(() => m.request('F8', 0, {}, backend, 'block'));
+  for (const mode of ['interactive', 'blocked', 'direct'])
+    for (const f of ['F1', 'F2', 'F3', 'F4', 'F5'])
+      assert.ok(m.request(f, 0, {}, backend, mode).query);
+  assert.equal(m.controls.length, 4);
+  assert.throws(() => m.mapped({ x: { type: 'text' } }, 'x', 'date'));
+  for (const extra of [{ normalizer: 'x' }, { ignore_above: 1 }])
+    assert.equal(
+      m.eligible('x', { type: 'date', certified: true, ...extra }),
+      false,
+    );
+});
+test('cursor is structural and format is explicit', () => {
+  assert.throws(() => m.pages([{ size: 0, siblings: true }], 0, 'jsonl'));
+  const first = {
+    size: 1,
+    siblings: true,
+    after_key: { firstName: 'A', lastName: 'B' },
+  };
+  m.pages(
+    [
+      first,
+      { size: 0, siblings: false, after: { lastName: 'B', firstName: 'A' } },
+    ],
+    1,
+    'csv',
+  );
+  assert.throws(() => m.pages([{ ...first, after_key: undefined }], 1, 'json'));
+});
+test('diverse fixture and frozen composite oracle', () => {
+  const rows = [...m.fixture('oracle')];
+  for (const k of ['COMMUNE_NAISSANCE', 'DATE_DECES', 'AGE_DECES'])
+    assert.ok(new Set(rows.map((r) => r[k])).size > 5);
+  const pages = m.oracle('75');
+  assert.ok(Object.isFrozen(pages));
+  assert.deepEqual(
+    pages.map((p) => p.length),
+    [1000, 517, 0],
+  );
+  assert.deepEqual(m.oracle('none'), [[]]);
+});

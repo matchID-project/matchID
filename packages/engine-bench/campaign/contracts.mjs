@@ -1,3 +1,4 @@
+import { isDeepStrictEqual as equal } from 'node:util';
 import { P, check } from './reframe.mjs';
 import { CHAMPS_RECHERCHE } from '../formes.mjs';
 export const block = {
@@ -61,6 +62,7 @@ export function request(
   mode = 'interactive',
   afterKey,
 ) {
+  check(['interactive', 'blocked', 'direct'].includes(mode));
   const input = api(form, i, person);
   check(
     Object.keys(input).every(
@@ -129,6 +131,7 @@ export const controls = ['SEXE', 'DATE_NAISSANCE_NORM'].flatMap((field) =>
   ['asc', 'desc'].map((direction) => ({ field, direction })),
 );
 export function pages(ledger, n, format) {
+  check(['csv', 'json'].includes(format));
   check(Number.isInteger(n) && n >= 0 && n <= 2000);
   const singleton = format === 'json' && n === 1;
   check(ledger.length === (singleton ? 1 : Math.ceil(n / 1000) + 1));
@@ -137,7 +140,7 @@ export function pages(ledger, n, format) {
     check(
       p.size === Math.max(0, Math.min(1000, n - i * 1000)) &&
         p.siblings === (i === 0) &&
-        JSON.stringify(p.after) === JSON.stringify(previous),
+        equal(p.after, previous),
     );
     if (p.size) {
       const key = p.after_key;
@@ -164,6 +167,12 @@ export function* fixture(size) {
           ? '19800101'
           : String(1900 + (i % 100)) + '0201'
         : undefined;
+    const death =
+      i % 31
+        ? i % 4
+          ? '20200101'
+          : String(2000 + (i % 23)) + '0201'
+        : undefined;
     yield {
       UID: String(i),
       NOM: i % 2 ? 'Rare' + i : 'Common',
@@ -171,12 +180,34 @@ export function* fixture(size) {
       PRENOMS: 'First' + (i % 17),
       DATE_NAISSANCE: birth,
       DATE_NAISSANCE_NORM: birth,
-      DATE_DECES: '20200101',
-      DATE_DECES_NORM: '20200101',
-      COMMUNE_NAISSANCE: 'Town',
-      DEPARTEMENT_NAISSANCE: i < 3000 ? '75' : '69',
+      DATE_DECES: death,
+      DATE_DECES_NORM: death,
+      COMMUNE_NAISSANCE: i % 3 ? 'Town' : 'Town' + (i % 103),
+      DEPARTEMENT_NAISSANCE:
+        i < 3000 ? '75' : i % 3 ? '69' : String(10 + (i % 60)),
       SEXE: i % 2 ? 'F' : 'M',
-      AGE_DECES: 40,
+      AGE_DECES:
+        birth && death ? +death.slice(0, 4) - birth.slice(0, 4) : undefined,
     };
   }
+}
+
+export function oracle(department) {
+  const counts = new Map();
+  for (const row of fixture('oracle'))
+    if (row.DEPARTEMENT_NAISSANCE === department) {
+      const id = row.NOM + ' ' + row.PRENOM;
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+  const buckets = [...counts.keys()].sort().map((id) => {
+    const [lastName, firstName] = id.split(' ');
+    return Object.freeze({
+      key: Object.freeze({ lastName, firstName }),
+      doc_count: counts.get(id),
+    });
+  });
+  const pages = [];
+  for (let i = 0; i < buckets.length; i += 1000)
+    pages.push(Object.freeze(buckets.slice(i, i + 1000)));
+  return Object.freeze([...pages, Object.freeze([])]);
 }
