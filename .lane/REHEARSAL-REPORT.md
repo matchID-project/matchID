@@ -458,6 +458,25 @@ Omit both arguments for the fixed `7feb241` baseline. No registry tag or abbrevi
 
 Use `PAIR_MODE=--terms` for the older separate control diagnosis or `PAIR_FIRST=surch` to invert the order. The normal replay above already includes the projection checks. The paired VM workload never needs S3 access. The legacy fleet's separate `--check-output` needs Perl XML::Parser (Ubuntu package `libxml-parser-perl`, installed in the packages step). Use generated user-data from this revision, preconfigure both daemons and read the generated prefix from the manifest. The external historical `bundle-gen4.sh` assertion expecting a bare mm3 prefix remains incompatible.
 
+### Unpublished surch image on kiri
+
+For a local build, set `IMAGE_ID` to the full Docker image config ID, including
+`sha256:`, and `REVISION` to the full 40-hex OCI revision label. Use the
+workstation sample profile and enable both optional probes with this command.
+
+```bash
+env -u DOCKER_HOST -u PAIR_SURCH_DIGEST DOCKER_CONTEXT=kiri PAIR_FIRST=es PAIR_MODE=--u100 \
+  PAIR_CSV_PROBE=1 PAIR_WIDE_PROBE=1 bash packages/engine-bench/campaign/rehearse-pair.test.sh \
+  --local-image "$IMAGE_ID" "$REVISION"
+```
+
+For an already staged sample, pass `PAIR_SURCH_IMAGE_ID="$IMAGE_ID"` and
+`PAIR_SURCH_REVISION="$REVISION"` to the paired bootstrap. Local mode requires
+the kiri Unix socket and refuses VM and monthly runs. The pinned Node and
+Elasticsearch images and the surch ID must already be on kiri because local
+mode skips all pulls. The identity receipt records a local image ID and OCI
+revision. The resource and parity outputs identify it as local and unpublished.
+
 ## Open gates
 
 - No provider VM was ordered. Only a released infrastructure rehearsal can establish stock, price, provider identity and cloud-init behavior, the actual image and visible memory, SBS identity, encryption, performance and persistence across a provider reboot, network throughput, deadline enforcement, deletion and empty inventory by ID.

@@ -751,6 +751,7 @@ test('two engines, all six phases, probe engine faults, F16 and local archive ro
       stdio: 'pipe',
       env: {
         PATH: process.env.PATH,
+        LC_ALL: process.env.LC_ALL,
         root,
         TMPDIR: root,
         HOME: root,
@@ -761,6 +762,32 @@ test('two engines, all six phases, probe engine faults, F16 and local archive ro
       },
     },
   );
+
+  const runPath = join(dir, 'run.json');
+  const identityPath = join(dir, 'surch-identity.json');
+  const { digest, ...identity } = read(identityPath);
+  const run = { ...read(runPath), surch: identity.imageId };
+  const local = { ...identity, source: 'local', reference: identity.imageId };
+  write(runPath, run);
+  write(identityPath, { ...local, digest });
+  assert.throws(() => report(dir, '--u100'), /surch image mismatch/);
+  write(identityPath, local);
+  write(runPath, { ...run, profile: 'monthly', csvProbe: false, wideProbe: false });
+  assert.throws(() => report(dir, '--u100'), /surch image mismatch/);
+  write(runPath, run);
+  for (const file of ['resources.json', 'resources.md', 'parity.json'])
+    rmSync(join(dir, file));
+  const localTable = report(dir, '--u100');
+  assert.ok(localTable.startsWith('surch local and unpublished image ID ' + identity.imageId));
+  assert.equal(report(dir, '--u100', true), localTable);
+  execFileSync(process.execPath, ['f16-projection.mjs', dir, 'report'], { cwd });
+  const parity = JSON.parse(execFileSync(process.execPath, ['f16-projection.mjs', dir, 'verify'], { cwd }));
+  assert.deepEqual(parity.surchImage, {
+    source: 'local',
+    publication: 'unpublished',
+    imageId: identity.imageId,
+    ociRevision: identity.ociRevision,
+  });
 });
 
 test('accelerated and terms-only runs report only their own work', (t) => {

@@ -1731,6 +1731,10 @@ if [[ $MODE == rehearse-pair || $MODE == rehearse-monthly ]]; then
   umask 077
   [[ $# == 1 && -z ${DOCKER_HOST:-} && -z $VM_SLOT && -z $VM_ROLE ]] ||
     { log 'paired bootstrap requires one mode and no DOCKER_HOST, VM_SLOT or VM_ROLE'; exit 2; }
+  if [[ -v PAIR_SURCH_IMAGE_ID && ( $MODE != rehearse-pair || $ROOT == /srv/bench ) ]]; then
+    log 'local surch requires the workstation sample profile'
+    exit 2
+  fi
   VM_SLOT=paired-sample
   if [[ $MODE == rehearse-monthly ]]; then VM_SLOT=paired-monthly; fi
   pair_host || { log "unrecognized rehearsal host"; exit 2; }

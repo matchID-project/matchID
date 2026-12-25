@@ -64,14 +64,22 @@ cleanup() {
 }
 trap 'cleanup || exit 1' EXIT
 trap 'exit 1' INT TERM
-for ref in "$node_img" "$es" "$surch"; do
-  guard
-  if ! docker image inspect "$ref" --format '{{.Id}}' >/dev/null 2>&1; then
-    if [[ $ref == "$es" ]]; then guard pull; else guard small-pull; fi
-  fi
-  timeout 300 docker pull --platform linux/amd64 --quiet "$ref" >/dev/null
-done
-pair_check_image
+if [[ -v PAIR_SURCH_IMAGE_ID ]]; then
+  pair_check_image
+  for ref in "$node_img" "$es"; do
+    docker image inspect "$ref" --format '{{.Id}}' >/dev/null ||
+      pair_error "local mode requires the existing image $ref"
+  done
+else
+  for ref in "$node_img" "$es" "$surch"; do
+    guard
+    if ! docker image inspect "$ref" --format '{{.Id}}' >/dev/null 2>&1; then
+      if [[ $ref == "$es" ]]; then guard pull; else guard small-pull; fi
+    fi
+    timeout 300 docker pull --platform linux/amd64 --quiet "$ref" >/dev/null
+  done
+  pair_check_image
+fi
 dp=matchid_matchid-backend_0.4.0-300ef7.tar
 api=matchid_deces-backend_engine-bench-ref10k.tar
 cache=redis_7.2-alpine.tar

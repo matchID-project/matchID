@@ -1,19 +1,28 @@
 #!/usr/bin/env bash
 # Usage: rehearse-pair.test.sh [sha256:<digest> <full-revision>]
+#        rehearse-pair.test.sh --local-image sha256:<id> <full-revision>
 # Only the host bindings differ from the VM command.
 set -Eeuo pipefail
 umask 077
 B=$(cd -- "$(dirname -- "$0")" && pwd -P)
 . "$B/pair-config.sh"
-case $# in
-  0) unset PAIR_SURCH_DIGEST PAIR_SURCH_REVISION ;;
-  2) PAIR_SURCH_DIGEST=$1 PAIR_SURCH_REVISION=$2 ;;
-  *) pair_error 'usage: rehearse-pair.test.sh [sha256:<digest> <full-revision>]' ;;
+case "$#:${1:-}" in
+  0:) unset PAIR_SURCH_DIGEST PAIR_SURCH_IMAGE_ID PAIR_SURCH_REVISION ;;
+  2:*) unset PAIR_SURCH_IMAGE_ID; PAIR_SURCH_DIGEST=$1 PAIR_SURCH_REVISION=$2 ;;
+  3:--local-image) PAIR_SURCH_IMAGE_ID=$2 PAIR_SURCH_REVISION=$3 ;;
+  *) pair_error 'usage: rehearse-pair.test.sh [sha256:<digest> <full-revision>] or --local-image sha256:<id> <full-revision>' ;;
 esac
 pair_select_image
 pair_check_probe sample "${PAIR_MODE:---u100}"
 [[ ${DOCKER_CONTEXT:-} == kiri && $EUID != 0 && -z ${DOCKER_HOST:-} ]] ||
   pair_error 'require a non-root user, DOCKER_CONTEXT=kiri and DOCKER_HOST unset'
+if [[ -v PAIR_SURCH_IMAGE_ID ]]; then
+  [[ -z ${VM_SLOT:-} && -z ${VM_ROLE:-} && ${BENCH_PROFILE:-sample} == sample ]] ||
+    pair_error 'local surch requires the workstation sample profile'
+  [[ $(docker context inspect kiri --format '{{.Endpoints.docker.Host}}') == unix:///run/kiri/docker.sock ]] ||
+    pair_error 'local surch requires the kiri Unix socket'
+  pair_check_image
+fi
 [[ ${PAIR_MODE:---u100} =~ ^--(u100|fast|terms)$ && ${PAIR_FIRST:-es} =~ ^(es|surch)$ ]] ||
   pair_error 'invalid PAIR_MODE or PAIR_FIRST'
 node -e 'process.exit(Number(parseInt(process.versions.node, 10) < 18))' ||
@@ -31,7 +40,11 @@ mkdir -p "$B/../../../tmp"
 base=$(cd "$B/../../../tmp" && pwd -P)
 [[ $base == /home/*/tmp ]] || pair_error 'scratch must be the worktree tmp directory below /home'
 pair_workstation_guard 52000000000
-printf 'surch %s revision %s\n' "$PAIR_SURCH_DIGEST" "$PAIR_SURCH_REVISION"
+if [[ -v PAIR_SURCH_IMAGE_ID ]]; then
+  printf 'surch local and unpublished image ID %s revision %s\n' "$PAIR_SURCH_IMAGE_ID" "$PAIR_SURCH_REVISION"
+else
+  printf 'surch %s revision %s\n' "$PAIR_SURCH_DIGEST" "$PAIR_SURCH_REVISION"
+fi
 BENCH_ROOT=$(mktemp -d "$base/pair.XXXXXXXX")
 export BENCH_ROOT
 cd "$BENCH_ROOT"
@@ -67,8 +80,10 @@ bash "$entry" --rehearse-pair >scratch/replay 2>&1 || status=$?
 echo 'ok lock released, persistent claim refused replay'
 collected=run/paired/collected/rehearsal
 run=$(jq -er .runId "$collected/DONE.json")
-jq -e --arg digest "$PAIR_SURCH_DIGEST" --arg rev "$PAIR_SURCH_REVISION" \
-  '.digest==$digest and .ociRevision==$rev' "$collected/$run/surch-identity.json" >/dev/null ||
+jq -e --arg digest "${PAIR_SURCH_DIGEST:-}" --arg image "${PAIR_SURCH_IMAGE_ID:-}" --arg rev "$PAIR_SURCH_REVISION" \
+  '.ociRevision==$rev and
+   (if $image=="" then .digest==$digest else .source=="local" and .imageId==$image and (has("digest")|not) end)' \
+  "$collected/$run/surch-identity.json" >/dev/null ||
   pair_error 'collected surch identity disagrees with launch arguments'
 test -s "$collected/$run/resources.md"
 node "$B/paired-meter.mjs" "$collected/$run" verify "${PAIR_MODE:---u100}" >/dev/null

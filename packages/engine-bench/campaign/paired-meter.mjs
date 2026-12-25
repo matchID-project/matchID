@@ -456,12 +456,15 @@ export function report(dir, speed, verify = false) {
     wideProbes = {},
     engineFaults = [];
   const identity = load(dir, 'surch-identity');
+  const local = identity.source === 'local';
   check(
-    /^sha256:[a-f0-9]{64}$/.test(identity.digest) &&
-      /^sha256:[a-f0-9]{64}$/.test(identity.imageId) &&
+    /^sha256:[a-f0-9]{64}$/.test(identity.imageId) &&
       /^[0-9a-f]{64}$/.test(identity.containerId) &&
       identity.platform === 'linux/amd64' &&
-      surch === 'ghcr.io/rhanka/surch@' + identity.digest &&
+      (local
+        ? profile === 'sample' && surch === identity.imageId && !Object.hasOwn(identity, 'digest')
+        : /^sha256:[a-f0-9]{64}$/.test(identity.digest) &&
+          surch === 'ghcr.io/rhanka/surch@' + identity.digest) &&
       identity.reference === surch &&
       /^[a-f0-9]{40}$/.test(surchRevision) &&
       identity.ociRevision === surchRevision,
@@ -613,7 +616,7 @@ export function report(dir, speed, verify = false) {
     ? probeSummary(wideProbes, wideResults, (partial) => wideSummary(first, wideProbes, wideResults, partial))
     : null;
   const table =
-    'surch ' +
+    (local ? 'surch local and unpublished image ID ' : 'surch ') +
     surch +
     ' revision ' +
     surchRevision +

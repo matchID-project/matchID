@@ -33,7 +33,7 @@ docker() { return 1; }
 export -f docker
 reject bash "$B/rehearse-pair.test.sh" bad
 reject bash "$B/rehearse-pair.test.sh" bad bad
-unset PAIR_SURCH_DIGEST PAIR_SURCH_REVISION
+unset PAIR_SURCH_DIGEST PAIR_SURCH_IMAGE_ID PAIR_SURCH_REVISION
 pair_select_image
 [[ $PAIR_SURCH_REVISION == 7feb241d9b359a7cbfb92b4c52743d6a0a42c301 && $surch == ghcr.io/rhanka/surch@sha256:04f6882d8d5a6727207a9c8d054e5eaae2daec4c178e879d7a8f91111c1f1dad ]]
 unset PAIR_SURCH_DIGEST
@@ -71,4 +71,51 @@ image=${image/$surch/wrong} reject pair_check_image
 runtime=${runtime/$config/wrong} reject pair_record_container
 runtime=${runtime/$PAIR_SURCH_REVISION/wrong} reject pair_record_container
 runtime=${runtime/$tag/wrong} reject pair_record_container
-echo 'PASS locale, capacity, baseline, candidate and identity checks'
+
+PAIR_SURCH_IMAGE_ID=$config reject pair_select_image
+unset PAIR_SURCH_DIGEST
+PAIR_SURCH_IMAGE_ID=${config%?} reject pair_select_image
+PAIR_SURCH_IMAGE_ID=$config PAIR_SURCH_REVISION=bad reject pair_select_image
+PAIR_SURCH_IMAGE_ID=$config
+pair_select_image
+[[ $surch == "$config" ]]
+image="$config linux/amd64 \"$PAIR_SURCH_REVISION\""
+runtime="$id $config $config $PAIR_SURCH_REVISION $tag true"
+docker() {
+  case "$1 $2" in
+    "context inspect") echo "${endpoint:-unix:///run/kiri/docker.sock}" ;;
+    "image inspect")
+      [[ $4 != *RepoDigests* && $5 == "$PAIR_SURCH_IMAGE_ID" && -n $image ]] && echo "$image" ;;
+    "container inspect") [[ $5 == "$tag-engine" ]] && echo "$runtime" ;;
+    *) return 1 ;;
+  esac
+}
+pair_check_image
+pair_record_container | jq -e --arg rev "$PAIR_SURCH_REVISION" --arg config "$config" --arg id "$id" \
+  '.source=="local" and .ociRevision==$rev and (has("digest")|not) and .imageId==$config and .reference==$config and .containerId==$id' >/dev/null
+image='' reject pair_check_image
+image=${image/$config/sha256:$id} reject pair_check_image
+image=${image/amd64/arm64} reject pair_check_image
+image=${image/$PAIR_SURCH_REVISION/wrong} reject pair_check_image
+runtime=${runtime/$config/sha256:$id} reject pair_record_container
+runtime=${runtime/$PAIR_SURCH_REVISION/wrong} reject pair_record_container
+runtime=${runtime/$tag/wrong} reject pair_record_container
+
+reject bash "$B/rehearse-pair.test.sh" --local-image bad "$PAIR_SURCH_REVISION"
+if [[ $EUID != 0 ]]; then
+  unset DOCKER_HOST VM_SLOT VM_ROLE BENCH_PROFILE
+  export DOCKER_CONTEXT=kiri
+  export endpoint=tcp://fixture.invalid:2375 image=''
+  launch=(bash "$B/rehearse-pair.test.sh" --local-image "$config" "$PAIR_SURCH_REVISION")
+  [[ $("${launch[@]}" 2>&1 || :) == *'requires the kiri Unix socket'* ]]
+  endpoint=unix:///run/kiri/docker.sock
+  [[ $("${launch[@]}" 2>&1 || :) == *'local surch image ID is unavailable'* ]]
+  [[ $(VM_SLOT=fixture "${launch[@]}" 2>&1 || :) == *'requires the workstation sample profile'* ]]
+fi
+for target in '/srv/bench --rehearse-pair' '/tmp/fixture --rehearse-monthly'; do
+  read -r root mode <<<"$target"
+  reason=$(env -u DOCKER_HOST -u VM_SLOT -u VM_ROLE -u BENCH_PROFILE BENCH_ROOT="$root" \
+    bash "$B/bootstrap.sh" "$mode" 2>&1) && exit 1
+  [[ $reason == *'local surch requires the workstation sample profile'* ]]
+done
+echo 'PASS locale, capacity, registry and local image identity checks'

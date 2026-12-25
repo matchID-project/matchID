@@ -396,13 +396,21 @@ if (
   const read = (name) =>
     JSON.parse(readFileSync(dir + '/' + name + '.json', 'utf8'));
   try {
-    const { first } = read('run');
+    const { first, surch, surchRevision } = read('run');
     check(['es', 'surch'].includes(first));
     const result = parity(
       read('f16'),
       read(first + '-search'),
       read((first === 'es' ? 'surch' : 'es') + '-search'),
     );
+    if (/^sha256:[0-9a-f]{64}$/.test(surch)) {
+      result.surchImage = {
+        source: 'local',
+        publication: 'unpublished',
+        imageId: surch,
+        ociRevision: surchRevision,
+      };
+    }
     if (mode === 'verify') {
       check(isDeepStrictEqual(result, read('parity')));
       console.log(JSON.stringify(result));
