@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as m from './native-restore.mjs';
-import { P, digest } from './reframe.mjs';
+import { P, digest, sha } from './reframe.mjs';
 const h = digest(1),
   g = {
     slot: 'S-A',
@@ -47,7 +47,13 @@ import { sortProof, run as phase0 } from './phase-0.mjs';
 import { io } from './phase-adapter.fixture.mjs';
 import { engine as double } from './engine.fixture.mjs';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const walks = (delta = 1) =>
@@ -284,6 +290,7 @@ async function reopenable(t) {
   let time = 0,
     running = false;
   const commands = [],
+    extra = [],
     pin = host('ES').pin;
   const system = {
     now: () => time,
@@ -296,7 +303,10 @@ async function reopenable(t) {
       if (args[2] === '{{.Image}}') return 'sha256:' + h;
       if (args[0] === 'inspect') return 'v\n\n';
       return (
+        extra.map((x) => x + '\n').join('') +
         'engine-bench-ext-surch-proxy\tnode\n' +
+        'engine-bench-ext-es-backend\tmatchid/deces-backend:ref10k\n' +
+        'engine-bench-ext-es-redis\tredis:7.2-alpine\n' +
         (running ? 'bench-es\tdocker.elastic.co/elasticsearch@sha256:0\n' : '')
       );
     },
@@ -305,7 +315,6 @@ async function reopenable(t) {
     url: e.url,
     container: 'bench-es',
     generation: host('ES').generation(),
-    host: { isolated: true, disk: { block: 'b', volume: 'v' } },
     previous: {
       disk: { block: 'b', volume: 'v' },
       index: 'deces-test',
@@ -314,11 +323,17 @@ async function reopenable(t) {
       segments: digest([['0', [[['_0', P.docs, 1]]]]]),
     },
   };
-  return { e, system, request, pin, commands };
+  // What the pinned adapter reads from the provider and the supervisor.
+  const evidence = {
+    isolated: true,
+    disk: { block: 'b', volume: 'v' },
+    previous: digest(request.previous),
+  };
+  return { e, system, request, evidence, pin, commands, extra };
 }
 test('live reopen rereads both cache settings from the engine', async (t) => {
-  const { e, system, request, pin, commands } = await reopenable(t);
-  const x = await m.reopen(request, pin, system);
+  const { e, system, request, evidence, pin, commands } = await reopenable(t);
+  const x = await m.reopen(request, evidence, pin, system);
   assert.equal(x.wall, 60);
   assert.equal(x.baseline.request_cache_enabled, false);
   assert.equal(x.baseline.query_cache_enabled, false);
@@ -341,22 +356,97 @@ for (const [name, change] of Object.entries({
   'missing document': ({ e }) => e.state.docs--,
   'never green': ({ e }) => (e.state.status = 'red'),
   'unreadable counters': ({ e }) => (e.state.scrape = false),
-  'other volume': ({ request }) => (request.host.disk.volume = 'w'),
-  'volume absent from the container': ({ request }) =>
-    (request.host.disk.volume = request.previous.disk.volume = 'w'),
-  'missing isolation': ({ request }) => delete request.host.isolated,
-  'remote endpoint': ({ request }) => (request.url = 'http://example.invalid'),
-  'idle surch': ({ system }) => {
-    const { docker } = system;
-    system.docker = (a) =>
-      docker(a) + (a[0] === 'ps' ? 'bench-surch\tx\n' : '');
+  'other volume': ({ evidence }) => (evidence.disk.volume = 'w'),
+  'other Block': ({ evidence }) => (evidence.disk.block = 'c'),
+  'volume absent from the container': ({ request, evidence }) => {
+    evidence.disk.volume = request.previous.disk.volume = 'w';
+    evidence.previous = digest(request.previous);
   },
+  'missing isolation': ({ evidence }) => delete evidence.isolated,
+  'host facts from the caller': ({ request, evidence }) =>
+    (request.host = structuredClone(evidence)),
+  'an earlier restore the host never saw': ({ request }) =>
+    (request.previous.wall = 1),
+  'absent host evidence': (x) => (x.evidence = undefined),
+  'remote endpoint': ({ request }) => (request.url = 'http://example.invalid'),
+  ...Object.fromEntries(
+    [
+      'bench-surch\tx',
+      'other\tghcr.io/rhanka/surch@sha256:0',
+      // The stack prefix is no pass. Only its declared members are.
+      'engine-bench-ext-surch\tx',
+      'engine-bench-ext-es\tx',
+      'engine-bench-ext-es\tdocker.elastic.co/elasticsearch:8.6.1',
+      'engine-bench-ext-surch-proxy2\tnode',
+      'engine-bench-ext-surch-proxy\tghcr.io/rhanka/surch:1',
+      'engine-bench-ext-es-backend\tdocker.elastic.co/elasticsearch:8.6.1',
+    ].map((line) => [
+      'idle ' + line.replace('\t', ' on '),
+      ({ extra }) => extra.push(line),
+    ]),
+  ),
 }))
   test('live reopen refuses ' + name, async (t) => {
     const x = await reopenable(t);
     change(x);
-    await assert.rejects(m.reopen(x.request, x.pin, x.system));
+    await assert.rejects(m.reopen(x.request, x.evidence, x.pin, x.system));
+    if (name.startsWith('idle')) assert.deepEqual(x.commands, ['ps']);
   });
+test('live reopen counts writes on the concrete index and sorts shards', async (t) => {
+  const x = await reopenable(t),
+    seen = [];
+  const shards = { 1: [{ segments: {} }], 0: [{ segments: {} }] };
+  const request = async (url, options) => {
+    const path = new URL(url).pathname;
+    seen.push(path);
+    if (path.endsWith('/_segments'))
+      return Response.json({ indices: { 'deces-test': { shards } } });
+    return fetch(url, options);
+  };
+  const live = m.proof(
+    { ...x.request, host: x.evidence },
+    { ...x.system, request },
+  );
+  await live.counts('deces');
+  const stats = seen.filter((p) => p.includes('_stats'));
+  assert.ok(stats.length > 1);
+  for (const p of stats) assert.equal(p, '/deces-test/_stats/indexing');
+  const list = Object.entries;
+  try {
+    const { segments } = await live.inspect();
+    // Another listing order of the same shards is the same index.
+    Object.entries = (o) => (o === shards || o?.[1]?.[0]?.segments ? list(o).reverse() : list(o));
+    assert.equal((await live.inspect()).segments, segments);
+  } finally {
+    Object.entries = list;
+  }
+});
+test('failed ES sort controls stop the restore', async () => {
+  const ok = { ok: true };
+  await run(host('ES', { controls: () => [ok, ok, ok, ok] }));
+  for (const controls of [
+    false,
+    null,
+    undefined,
+    [],
+    [ok, ok, ok],
+    [ok, ok, ok, { ok: false }],
+    [ok, ok, ok, ok, ok],
+  ]) {
+    const x = host('ES', { controls: () => controls });
+    await assert.rejects(run(x), JSON.stringify(controls));
+    assert.ok(!x.calls.includes('baseline'));
+  }
+  await assert.rejects(
+    run(
+      host('ES', {
+        controls: () => {
+          throw Error('shard failure');
+        },
+      }),
+    ),
+  );
+});
 test('run-b dispatches the reopen and denies it without a release', (t) => {
   const dir = mkdtempSync(
     fileURLToPath(new URL('./.rehearsal-', import.meta.url)),
@@ -396,7 +486,7 @@ test('run-b dispatches the reopen and denies it without a release', (t) => {
   assert.equal(denied.stderr, 'Restore gated\n');
 });
 test('a verified release reaches restore() and its live inventory', async (t) => {
-  const { request, pin } = await reopenable(t);
+  const { request, evidence, pin } = await reopenable(t);
   const dir = mkdtempSync(
     fileURLToPath(new URL('./.rehearsal-', import.meta.url)),
   );
@@ -412,12 +502,19 @@ test('a verified release reaches restore() and its live inventory', async (t) =>
     ]),
   );
   const receipt = await phase0(io, pins);
+  const code =
+    'export const open = (role, release, file) => ({ host: () => (role === "reopen" && file.endsWith("request.json") ? ' +
+    JSON.stringify(evidence) +
+    ' : null) });';
+  const adapter = join(dir, 'adapter.mjs');
+  writeFileSync(adapter, code);
   const release = {
     pins,
     exclusions: [],
     receipt: receipt.id,
     restore: pin,
     work: receipt.authorized,
+    adapters: { reopen: sha(code) },
   };
   const docker = join(dir, 'docker'),
     log = join(dir, 'log');
@@ -427,28 +524,38 @@ test('a verified release reaches restore() and its live inventory', async (t) =>
     '#!/bin/bash\necho "$1" >> ' + log + '\nprintf "bench-surch\\tx\\n"\n',
     { mode: 0o700 },
   );
-  const x = spawnSync(
-    '/bin/bash',
-    [
-      fileURLToPath(new URL('run-b.sh', import.meta.url)),
-      '--reopen',
-      save('request.json', request),
-    ],
-    {
-      env: {
-        BENCH_PROFILE: 'reframe',
-        PATH: '',
-        REFRAME_NODE: process.execPath,
-        REFRAME_DOCKER: docker,
-        REFRAME_RELEASE: save('release.json', release),
-        REFRAME_RELEASE_SHA: digest(release),
-        REFRAME_RECEIPT: save('receipt.json', receipt),
+  const call = (body = request) =>
+    spawnSync(
+      '/bin/bash',
+      [
+        fileURLToPath(new URL('run-b.sh', import.meta.url)),
+        '--reopen',
+        save('request.json', body),
+      ],
+      {
+        env: {
+          BENCH_PROFILE: 'reframe',
+          PATH: '',
+          REFRAME_NODE: process.execPath,
+          REFRAME_DOCKER: docker,
+          REFRAME_RELEASE: save('release.json', release),
+          REFRAME_RELEASE_SHA: digest(release),
+          REFRAME_RECEIPT: save('receipt.json', receipt),
+          REFRAME_ADAPTER: adapter,
+        },
+        timeout: 5000,
       },
-      timeout: 5000,
-    },
-  );
-  assert.equal(x.status, 2);
+    );
+  assert.equal(call().status, 2);
   assert.equal(readFileSync(log, 'utf8'), 'ps\n');
+  // Host facts in the request, or bytes the release did not approve, stop
+  // before the first container command.
+  rmSync(log);
+  assert.equal(call({ ...request, host: evidence }).status, 2);
+  assert.ok(!existsSync(log));
+  writeFileSync(adapter, code + ' ');
+  assert.equal(call().status, 2);
+  assert.ok(!existsSync(log));
 });
 
 for (const engine of ['surch', 'ES'])
@@ -487,12 +594,25 @@ test('nested settings readback through both shell runners', () => {
         },
       },
     });
+    const file = fileURLToPath(new URL('./' + script, import.meta.url));
     const invoke = (input) =>
-      spawnSync('/bin/bash', ['./' + script, '--readback', 'deces-test'], {
+      spawnSync('/bin/bash', [file, '--readback', 'deces-test'], {
         input,
-        env: { BENCH_PROFILE: 'reframe', REFRAME_NODE: process.execPath },
+        env: {
+          BENCH_PROFILE: 'reframe',
+          PATH: '',
+          REFRAME_NODE: process.execPath,
+        },
       });
     assert.equal(invoke(input).status, 0);
-    assert.equal(invoke(input.replace('false', 'true')).status, 2);
+    for (const [from, to] of [
+      ['"enable":false', '"enable":true'],
+      ['"enabled":false', '"enabled":true'],
+      ['"number_of_replicas":0', '"number_of_replicas":1'],
+      ['deces-test', 'deces-other'],
+    ]) {
+      assert.ok(input.includes(from));
+      assert.equal(invoke(input.replace(from, to)).status, 2, from);
+    }
   }
 });

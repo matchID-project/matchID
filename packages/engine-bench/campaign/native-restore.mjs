@@ -116,15 +116,20 @@ export async function restore(io, pin, previous) {
     baseline,
   };
 }
+// The image decides first. Only the declared non-engine members of the bench
+// stack may carry an engine word in their name.
 function engineOf(line, container) {
   const [name, image = ''] = line.split('\t');
-  if (/^engine-bench-ext-/.test(name)) return [];
   if (name === container || /elasticsearch/.test(image)) return ['ES'];
-  return /surch/.test(name + ' ' + image) ? ['surch'] : [];
+  if (/surch/.test(image)) return ['surch'];
+  if (/^engine-bench-ext-(es|surch)-(proxy|backend|redis|smtp)$/.test(name))
+    return [];
+  if (/^engine-bench-ext-es/.test(name)) return ['ES'];
+  return /surch|^engine-bench-ext-/.test(name) ? ['surch'] : [];
 }
 // The adapter used by `run-b.sh --reopen` for the untimed ES proof. It starts
 // the closed container and reads everything it can from the live engine. The
-// provider Block and isolation come from the supervisor's host evidence.
+// provider Block and isolation come from the pinned host adapter.
 export function proof(
   { url, container, generation, previous, host },
   {
@@ -147,8 +152,9 @@ export function proof(
     return r.json();
   }
   const writes = async () =>
-    Object.values((await call('/deces/_stats/indexing')).indices)[0].total
-      .indexing.index_total;
+    (await call('/' + previous.index + '/_stats/indexing')).indices[
+      previous.index
+    ].total.indexing.index_total;
   return {
     now,
     generation: () => generation,
@@ -191,14 +197,16 @@ export function proof(
       const shards = (await call('/' + index + '/_segments')).indices[index]
         .shards;
       const segments = digest(
-        Object.entries(shards).map(([shard, copies]) => [
-          shard,
-          copies.map((copy) =>
-            Object.entries(copy.segments)
-              .map(([k, v]) => [k, v.num_docs, v.size_in_bytes])
-              .sort(),
-          ),
-        ]),
+        Object.entries(shards)
+          .map(([shard, copies]) => [
+            shard,
+            copies.map((copy) =>
+              Object.entries(copy.segments)
+                .map(([k, v]) => [k, v.num_docs, v.size_in_bytes])
+                .sort(),
+            ),
+          ])
+          .sort(([a], [b]) => a - b),
       );
       const same =
         s['index.uuid'] === previous.uuid && segments === previous.segments;
@@ -262,9 +270,25 @@ export function proof(
     },
   };
 }
-export async function reopen(request, pin, system) {
-  check(pin?.engine === 'ES' && request.previous?.index === pin.index);
-  return restore(proof(request, system), pin, request.previous);
+// The caller names what to reopen. It never states host facts: isolation, the
+// Block and the digest of the earlier restore come from `host`, read by the
+// adapter whose bytes the release approved.
+export async function reopen(request, host, pin, system) {
+  check(
+    pin?.engine === 'ES' &&
+      request.previous?.index === pin.index &&
+      !('host' in request),
+  );
+  check(
+    host?.isolated === true &&
+      typeof host.disk?.block === 'string' &&
+      host.disk.block &&
+      typeof host.disk.volume === 'string' &&
+      host.disk.volume &&
+      host.previous === digest(request.previous),
+    'host evidence',
+  );
+  return restore(proof({ ...request, host }, system), pin, request.previous);
 }
 if (
   process.argv[1] &&
@@ -283,10 +307,11 @@ if (
     } else {
       check(mode === '--reopen');
       preflight();
-      // The pin comes from the verified release, never from the request.
-      const { restore: pin } = JSON.parse(
-        readFileSync(process.env.REFRAME_RELEASE),
-      );
+      // The pin and the host adapter come from the verified release, never from
+      // the request.
+      const { io, release } = await (
+        await import('./release-adapter.mjs')
+      ).context('reopen', arg);
       const request = JSON.parse(readFileSync(arg));
       const docker = (args) =>
         execFileSync(process.env.REFRAME_DOCKER || '/usr/bin/docker', args, {
@@ -294,7 +319,11 @@ if (
           timeout: 60000,
           stdio: ['ignore', 'pipe', 'ignore'],
         });
-      console.log(JSON.stringify(await reopen(request, pin, { docker })));
+      console.log(
+        JSON.stringify(
+          await reopen(request, await io.host(), release.restore, { docker }),
+        ),
+      );
     }
   } catch {
     console.error('Restore gated');
