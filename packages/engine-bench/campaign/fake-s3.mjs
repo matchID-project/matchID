@@ -243,7 +243,11 @@ const server = createServer((req, res) => {
   if (req.method === 'GET' && query.get('list-type') === '2') {
     const prefix = query.get('prefix') || '';
     const all = listKeys(prefix).sort((a,b)=>a.key.localeCompare(b.key));
-    const start = Number(query.get('continuation-token') ?? 0);
+    // Include XML and URL metacharacters. A lost + or double encoding must fail.
+    const next = (n) => 'page+/=&%' + n;
+    const continuation = query.get('continuation-token');
+    const start = continuation === null ? 0 :
+      Number(continuation.match(/^page\+\/=&%(\d+)$/)?.[1] ?? NaN);
     const size = Math.min(1000, Number(query.get('max-keys') ?? 1000));
     if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(size) || size < 1) {
       res.writeHead(400); res.end(); return;
@@ -254,7 +258,7 @@ const server = createServer((req, res) => {
       '<?xml version="1.0" encoding="UTF-8"?>\n' +
       '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
       `<Name>${xmlEscape(bucket)}</Name><Prefix>${xmlEscape(prefix)}</Prefix>` +
-      `<KeyCount>${keys.length}</KeyCount><MaxKeys>${size}</MaxKeys><IsTruncated>${more}</IsTruncated>${more ? "<NextContinuationToken>" + (start + size) + "</NextContinuationToken>" : ""}` +
+      `<KeyCount>${keys.length}</KeyCount><MaxKeys>${size}</MaxKeys><IsTruncated>${more}</IsTruncated>${more ? "<NextContinuationToken>" + xmlEscape(next(start + size)) + "</NextContinuationToken>" : ""}` +
       keys
         .map(
           (k) =>

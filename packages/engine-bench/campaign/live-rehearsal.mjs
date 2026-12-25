@@ -9,23 +9,48 @@ import { readback } from './serving.mjs';
 import { plan, seal, materialize } from './u100-plan.mjs';
 import { api as requestShape } from './contracts.mjs';
 import { issue, download } from './link-client.mjs';
-import { proxy, observe, redisReader, joinQueues } from './attempts.mjs';
-import { receive } from './observer-worker.mjs';
+import { observe, redisReader, joinQueues } from './attempts.mjs';
+import { Worker, MessageChannel } from 'node:worker_threads';
+import { once } from 'node:events';
+import { lookup } from 'node:dns/promises';
+import { cacheSnapshot } from './timed-search.mjs';
 import { createSinkServer } from '../smtp-sink.mjs';
 import { check, digest, sha } from './reframe.mjs';
 const [mode, side, speed] = process.argv.slice(2);
-const engine = 'http://engine:9200';
-const api = 'http://backend:8080/deces/api/v1';
+const reference = side === (process.env.PAIR_FIRST || 'es');
+let engine = 'http://engine:9200';
+let api = 'http://backend:8080/deces/api/v1';
 const dp = 'http://dataprep:8081/matchID/api/v0';
 const full = process.env.REHEARSAL_PROFILE === 'monthly';
 const expected = full ? 29357141 : 27005;
 const seed = plan(7, process.env.INPUT_ROOT);
 const key = Buffer.from(process.env.BACKEND_TOKEN_KEY, 'hex');
+function failure(e) {
+  if (/^HTTP \d+$/.test(e.message)) return e.message;
+  if (e.name === 'TimeoutError') return 'deadline';
+  if (e.message === 'invalid evidence') return 'validation';
+  const code = e.cause?.code || e.code;
+  return [
+    'ECONNRESET',
+    'ECONNREFUSED',
+    'EAI_AGAIN',
+    'ENOTFOUND',
+    'EPIPE',
+    'UND_ERR_SOCKET',
+    'UND_ERR_CONNECT_TIMEOUT',
+    'ETIMEDOUT',
+  ].includes(code)
+    ? code
+    : 'other';
+}
 const send = (url, init) =>
   fetch(url, {
     signal: AbortSignal.timeout(10000),
     redirect: 'error',
     ...init,
+    // Each independent API call and cursor close has its own socket.
+    // No retries, including on a reset at an idle keepalive boundary.
+    headers: { ...init?.headers, connection: 'close' },
   });
 const json = async (url, body, method = body ? 'POST' : 'GET') => {
   const res = await send(url, {
@@ -89,7 +114,7 @@ async function indexed() {
   };
   await stable();
   phase = 'pool';
-  if (side === 'es') {
+  {
     const rows = (
       await json(engine + '/deces/_search?request_cache=false', {
         size: 2000,
@@ -132,7 +157,8 @@ async function indexed() {
         sex: x.SEXE,
       }));
     check(rows.length === 1104);
-    writeFileSync('/ram/pool', seal(seed, rows, key), { mode: 0o600 });
+    if (reference)
+      writeFileSync('/ram/pool', seal(seed, rows, key), { mode: 0o600 });
   }
   phase = 'register';
   await json(
@@ -181,66 +207,33 @@ async function indexed() {
     restore: true,
   };
 }
-function wire(index) {
-  const open = new Map(),
-    records = [];
-  let fault = false;
-  const server = proxy(
-    new URL(engine),
-    (e) => {
-      try {
-        const event = receive(e);
-        if (e.kind === 'start')
-          open.set(e.sequence, { op: e.operation, start: e.time });
-        const r = open.get(e.sequence);
-        if (e.kind === 'response') r.status = e.status;
-        if (e.kind === 'end') {
-          r.end = e.time;
-          if (r.status !== 200 || event.failed)
-            console.error('wire status', r.op, r.status);
-          check(r.status === 200 && !event.failed);
-          if (r.op !== 'control') {
-            const count = r.op === '_msearch' ? 50 : 1;
-            check(
-              event.results?.length === count &&
-                event.results.every(
-                  (x) =>
-                    !x.failed &&
-                    x.shards > 0 &&
-                    (x.status ?? 200) === 200 &&
-                    x.hits.every((h) => h._index === index),
-                ),
-            );
-            if (r.op === '_msearch') r.items = count;
-            if (r.op === '_search') {
-              const { query, aggs } = event.request;
-              const id = query?.bool?.must?.[0]?.bool?.must?.[0]?.match?.UID;
-              r.interactive = Boolean(query && !aggs && id === undefined);
-            }
-            if (r.op === 'scroll') r.interactive = true;
-          }
-        }
-        if (e.kind === 'closed') {
-          check(r.end);
-          records.push(r);
-          open.delete(e.sequence);
-        }
-        check(!['cancelled', 'error'].includes(e.kind));
-        return true;
-      } catch {
-        fault = true;
-        return false;
-      }
+async function wire(index) {
+  const { port1: port, port2 } = new MessageChannel();
+  const worker = new Worker(
+    new URL('./rehearsal-observer.mjs', import.meta.url),
+    {
+      workerData: { port: port2, index, engine },
+      transferList: [port2],
     },
-    index,
   );
-  server.listen(9200);
+  const fail = () => {
+    console.error('observer failed');
+    process.exit(1);
+  };
+  worker.on('error', fail).on('exit', fail);
+  // A single outstanding request at each barrier, including the CSV join.
+  const ask = async (op) => {
+    const signal = AbortSignal.timeout(10000);
+    const reply = once(port, 'message', { signal });
+    if (op) port.postMessage(op);
+    const [r] = await reply;
+    check(!r.fault);
+    return r;
+  };
+  check((await ask()).ready);
   return {
-    records,
-    drain() {
-      check(!fault && !open.size);
-      return records.splice(0);
-    },
+    drain: async () => (await ask('drain')).rows,
+    batches: async () => (await ask('batches')).rows,
   };
 }
 async function interactive(data, origin) {
@@ -303,7 +296,11 @@ async function interactive(data, origin) {
             results[ordinal] = {
               total: x.total,
               order: digest(buckets),
-              set: digest(buckets.slice().sort()),
+              set: digest(
+                buckets
+                  .slice()
+                  .sort(([a, x], [b, y]) => (a < b ? -1 : a > b ? 1 : x - y)),
+              ),
               keys: digest(buckets.map((r) => r[0]).sort()),
               raw: digest(x.aggregations),
             };
@@ -344,8 +341,9 @@ async function interactive(data, origin) {
             row.route,
             row.form,
             row.ordinal,
-            /^HTTP \d+$/.test(e.message) ? e.message : '',
-            e.stack?.match(/live-rehearsal\.mjs:\d+:\d+/g)?.slice(-1)[0],
+            failure(e),
+            Math.round(performance.now() - start),
+            e.stack?.match(/live-rehearsal\.mjs:\d+:\d+/g)?.slice(0, 3),
           );
           return false;
         })
@@ -406,10 +404,14 @@ async function bulk(data, index, observer, stop) {
     index,
     rows: data.csv,
     send: (url, init) => send(api + url.slice(loopback.length), init),
-    wire: () =>
-      observer.records
-        .filter((x) => x.op === '_msearch')
-        .map((r, batch) => ({ ...r, batch, index, failed: 0, attempt: 1 })),
+    wire: async () =>
+      (await observer.batches()).map((r, batch) => ({
+        ...r,
+        batch,
+        index,
+        failed: 0,
+        attempt: 1,
+      })),
   });
   const [jobs, chunks] = await stop();
   const parent = sha(id);
@@ -466,7 +468,7 @@ async function termsPanel(observer) {
     const response = await json(api + '/agg', body);
     check(!response.error && Array.isArray(response.response?.aggregations));
     const buckets = response.response.aggregations;
-    const attempts = observer.drain();
+    const attempts = await observer.drain();
     check(attempts.filter((x) => x.op === '_search').length === 1);
     const keys = new Map();
     let ordered = true;
@@ -493,7 +495,7 @@ async function termsPanel(observer) {
     const rows = [...keys],
       file = 'terms-' + field;
     panel[field] = { buckets: rows.length, ordered };
-    if (side === 'es') save(file, rows);
+    if (reference) save(file, rows);
     else {
       const ref = new Map(read(file));
       const missing = [...ref].filter(([k]) => !keys.has(k));
@@ -522,7 +524,7 @@ async function termsPanel(observer) {
 async function diagnoseTerms(observer) {
   const request = requestShape('F16', 5);
   const viaApi = (await json(api + '/agg', request)).response.aggregations;
-  const events = observer.drain();
+  const events = await observer.drain();
   check(events.filter((x) => x.op === '_search').length === 1);
   const raw = async (name, field, size) => {
     const result = await json(
@@ -555,7 +557,7 @@ async function diagnoseTerms(observer) {
   for (const [name, fn] of Object.entries(variants)) {
     // Investigate equivalence without leaking a city name or its digest.
     const ids = direct.map((x) => digest([fn(x.key), x.doc_count])).sort();
-    if (side === 'es') save(name, ids);
+    if (reference) save(name, ids);
     else {
       const remaining = read(name);
       for (const id of ids) {
@@ -574,7 +576,7 @@ async function diagnoseTerms(observer) {
   report.narrowOutsideWide = narrow.filter(
     ([k, v]) => wide.get(k) !== v,
   ).length;
-  if (side === 'es') {
+  if (reference) {
     save('wide', [...wide]);
     save('narrow', narrow);
   } else {
@@ -629,7 +631,7 @@ async function diagnoseTerms(observer) {
   }
   report.sourceRecords = source.size;
   check(source.size === expected);
-  if (side === 'es') save('source', [...source]);
+  if (reference) save('source', [...source]);
   else {
     const reference = new Map(read('source'));
     report.sourceUidMissing = [...reference.keys()].filter(
@@ -669,7 +671,9 @@ async function diagnoseTerms(observer) {
         properties: {
           probe: {
             type: 'text',
-            fields: { raw: { type: 'keyword', normalizer: 'norm' } },
+            fields: {
+              raw: { type: 'keyword', normalizer: 'norm', ignore_above: 256 },
+            },
           },
         },
       },
@@ -686,37 +690,94 @@ async function diagnoseTerms(observer) {
     leading: ' QCZG',
     ligature: 'QŒZH',
     space: 'QD ZI',
+    collision: 'qx za',
+    repeated: 'QX-ZA',
+    greek: 'ΩΛΞ',
+    atLimit: 'T'.repeat(256),
+    tooLong: 'Z'.repeat(257),
   };
   for (const [id, probe] of Object.entries(cases))
     await json(engine + '/' + index + '/_doc/' + id, { probe }, 'PUT');
   await json(engine + '/' + index + '/_refresh', null, 'POST');
-  const buckets = await raw(index, 'probe.raw', 20);
-  const got = new Set(buckets.map((x) => x.key));
-  report.syntheticFailures = [];
-  for (const [name, v] of Object.entries(cases)) {
+  const expectedCounts = new Map();
+  for (const v of Object.values(cases)) {
+    if (v.length > 256) continue;
     const target = variants.folded(variants.spaces(v)).replace('œ', 'oe');
-    if (!got.has(target)) report.syntheticFailures.push(name);
+    expectedCounts.set(target, (expectedCounts.get(target) || 0) + 1);
   }
+  const compare = async (name) => {
+    const buckets = await raw(name, 'probe.raw', 32);
+    const got = new Map(buckets.map((x) => [x.key, x.doc_count]));
+    const failures = [];
+    for (const [id, v] of Object.entries(cases)) {
+      const target = variants.folded(variants.spaces(v)).replace('œ', 'oe');
+      if (got.get(target) !== expectedCounts.get(target)) failures.push(id);
+    }
+    return {
+      buckets: buckets.length,
+      unexpected: buckets.filter((x) => !expectedCounts.has(x.key)).length,
+      failures,
+    };
+  };
+  report.controls = {
+    docs: Object.keys(cases).length,
+    expectedBuckets: expectedCounts.size,
+    before: await compare(index),
+  };
+  const snap = await json(
+    engine + '/_snapshot/bench/controls?wait_for_completion=true',
+    { indices: index, include_global_state: false },
+    'PUT',
+  );
+  check(snap.snapshot?.state === 'SUCCESS');
+  const dst = index + '-restored';
+  const restored = await json(
+    engine + '/_snapshot/bench/controls/_restore?wait_for_completion=true',
+    {
+      indices: index,
+      rename_pattern: index,
+      rename_replacement: dst,
+      include_global_state: false,
+    },
+  );
+  check(!restored.snapshot?.shards?.failed);
+  check(
+    (await json(engine + '/' + dst + '/_count')).count ===
+      Object.keys(cases).length,
+  );
+  report.controls.after = await compare(dst);
   return report;
 }
 
 async function serve() {
+  // Docker's network aliases are stable for this engine lifetime. Resolve
+  // once outside all legs, again after each engine and backend replacement.
+  phase = 'resolve';
+  const address = async (name) => (await lookup(name, { family: 4 })).address;
+  engine = 'http://' + (await address('engine')) + ':9200';
+  api = 'http://' + (await address('backend')) + ':8080/deces/api/v1';
   phase = 'alias';
   const index = 'deces-rehearsal';
   check(Object.keys(await json(engine + '/_alias/deces')).join() === index);
-  const observer = wire(index);
+  const observer = await wire(index);
   createSinkServer().listen();
   phase = 'backend';
   const v = await ready(api + '/version');
   check(v.uniqRecordsCount === expected && !v.error);
-  observer.drain();
+  await observer.drain();
   if (speed === '--terms') {
     phase = 'diagnostic';
     return diagnoseTerms(observer);
   }
   phase = 'pool';
   const data = materialize(seed, readFileSync('/ram/pool'), key);
-  const report = { side, speed, plan: digest(seed) };
+  // Functional sequence. Take one identical untimed request before U.
+  phase = 'warmup';
+  const warm = seed.calls.find((r) => r.route === 'POST' && !r.open);
+  check(!(await json(api + '/search', data.calls[warm.ordinal])).error);
+  check((await observer.drain()).filter((x) => x.interactive).length === 1);
+  const report = { side, speed, plan: digest(seed), warmup: 1 };
+  report.before = await cacheSnapshot(engine, index, side);
   for (const leg of ['U', 'B', 'M']) {
     phase = leg;
     console.error(side, leg, 'start');
@@ -728,9 +789,11 @@ async function serve() {
     ]);
     for (const s of streams) if (s.status === 'rejected') throw s.reason;
     const [u, b] = streams.map((s) => s.value);
-    const attempts = observer.drain();
+    const attempts = await observer.drain();
     const ms = attempts.filter((x) => x.op === '_msearch');
     const searches = attempts.filter((x) => x.interactive);
+    const identifiers = attempts.filter((x) => x.id).length;
+    check(identifiers === (u ? 21 : 0));
     const overlap = searches.filter((x) =>
       ms.some((m) => m.start < x.end && x.start < m.end),
     ).length;
@@ -743,6 +806,8 @@ async function serve() {
     );
     const metrics = {
       attempts: attempts.length,
+      searches: searches.length,
+      identifiers,
       overlap,
       batchesByQuarter: quarters,
     };
@@ -751,7 +816,7 @@ async function serve() {
       if (!res) continue;
       const { results, ...stats } = res;
       const name = leg + '-' + kind;
-      if (side === 'es') save(name, results);
+      if (reference) save(name, results);
       else {
         const baseline = read(name);
         const discrepancies = {};
@@ -788,19 +853,28 @@ async function serve() {
     report[leg] = metrics;
     console.error('completed', leg, JSON.stringify(metrics));
   }
+  report.after = await cacheSnapshot(engine, index, side);
+  for (const key of ['request_cache_hits', 'query_cache_hits']) {
+    if (side === 'es')
+      check(report.before[key] === 0 && report.after[key] === 0);
+    else {
+      // An unregistered counter is unknown, never evidence of zero hits.
+      for (const reading of [report.before[key], report.after[key]])
+        if (reading !== null) check(reading === 0);
+    }
+  }
   phase = 'terms';
   report.terms = await termsPanel(observer);
-  report.comparison =
-    side === 'es'
-      ? 'reference'
-      : Object.values(report.terms).some((x) => !x.sameOrder || !x.ordered) ||
-          Object.values(report).some((m) =>
-            [m.unitary, m.bulk].some(
-              (x) => x && Object.keys(x.differences).length,
-            ),
-          )
-        ? 'differences'
-        : 'sample-aligned';
+  report.comparison = reference
+    ? 'reference'
+    : Object.values(report.terms).some((x) => !x.sameOrder || !x.ordered) ||
+        Object.values(report).some((m) =>
+          [m.unitary, m.bulk].some(
+            (x) => x && Object.keys(x.differences).length,
+          ),
+        )
+      ? 'differences'
+      : 'sample-aligned';
   return report;
 }
 try {
@@ -812,7 +886,7 @@ try {
     'failed',
     phase,
     err.stack?.match(/live-rehearsal\.mjs:\d+:\d+/)?.[0],
-    /^HTTP \d+$/.test(err.message) ? err.message : '',
+    failure(err),
   );
   process.exit(1);
 }

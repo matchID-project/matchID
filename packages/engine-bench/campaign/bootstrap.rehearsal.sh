@@ -99,8 +99,10 @@ EOF
 mkfake systemctl <<'EOF'
 #!/usr/bin/env bash
 printf 'systemctl %s\n' "$*" >> "$FAKELOG/systemctl.log"
-case "${1:-}" in
-  show) printf '2026-12-05 10:00:00 UTC\n' ;;
+case "$*" in
+  *RequiresMountsFor*) echo /srv/bench ;;
+  *MainPID*) echo "$FAKE_CT_PID" ;;
+  show*) printf '2026-12-05 10:00:00 UTC\n' ;;
 esac
 exit 0
 EOF
@@ -173,17 +175,21 @@ if [ -n "$SLOT" ]; then
 #!/usr/bin/env bash
 id=12345678-1234-1234-1234-123456789abc
 case "${!#}" in
-  SOURCE) echo UUID=$id ;;
+  SOURCE) echo UUID=${id^^} ;;
   UUID) echo "$id" ;;
   OPTIONS) echo rw ;;
-  MAJ:MIN) if [[ $* == *'/srv/bench'* ]]; then echo 8:2; else echo 8:1; fi ;;
+  MAJ:MIN)
+    if [[ ${FAKE_ROOT_AFTER_ADMISSION:-} == 1 && -s /run/bench-slot-admitted && $* == *' -T /srv/bench/containerd/'* ]]; then
+      echo 8:1
+    elif [[ $* == *'/srv/bench'* ]]; then echo 8:2
+    else echo 8:1; fi ;;
   /srv/bench) exit 0 ;;
   *) exit 1 ;;
 esac
 EOF
   mkfake df <<'EOF'
 #!/usr/bin/env bash
-if [[ $* == '-B1 --output=avail /srv/bench' ]]; then echo 135000000000; else exec /usr/bin/df "$@"; fi
+if [[ $* == '-B1 --output=avail /srv/bench' ]]; then printf 'Available\n135000000000\n'; else exec /usr/bin/df "$@"; fi
 EOF
   # Mêmes binaires factices, autre fixture : la suite est dans ce fichier.
   . "$B/bootstrap-slot.rehearsal.sh"

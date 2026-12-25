@@ -1,11 +1,11 @@
 #!/bin/sh
-# Kiri, limited disk space. Use only the three pinned Docker archives, on an
+# Both rehearsal hosts. Use only the three pinned Docker archives, on an
 # isolated Docker network, with a read-only outer root and a private tmpfs.
 # No host chroot, Docker socket, mount capabilities or published ports.
 set -eu
 test -f /.dockerenv && test "$(stat -f -c %T /ram)" = tmpfs || exit 2
 cd /ram
-mkdir root
+mkdir -p root
 tar -xf /image.tar
 for layer in $(node -p 'require("./manifest.json")[0].Layers.join(" ")'); do
   tar -xzf "$layer" -C root
@@ -17,14 +17,14 @@ export TMPDIR=/run/scratch
 case "$1" in
   driver) touch /ram/ready; exec sleep 12600 ;;
   dataprep)
-    mkdir -p matchID/log matchID/upload matchID/projects
+    mkdir -p matchID/log matchID/projects
     cp -r /project matchID/projects/deces-dataprep
-    cp /sample/* matchID/upload/
+    test -d run/bench-input
     cat > matchID/projects/deces-dataprep/upload_chunk.yml <<'YAML'
 connectors:
   upload:
     type: filesystem
-    directory: upload/
+    directory: /run/bench-input/
     chunk: !ENV ${CHUNK_SIZE}
 YAML
     export LANG=C.UTF-8 BACKEND_DEBUG=False BACKEND_RELOAD=False APP=matchID

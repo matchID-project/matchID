@@ -14,7 +14,7 @@
 #   bash bootstrap.sh --emit-helpers=<dir>  écrit stop.sh et le modèle de curlrc
 #   bash bootstrap.sh --check-s3env         teste l'attente de /etc/bench/s3.env
 #   bash user-data-<slot>.sh --check-output list only, before ordering the VM
-#   bash bootstrap.sh --rehearse-pair      dedicated Scaleway sample VM
+#   bash bootstrap.sh --rehearse-pair      staged sample on Scaleway or kiri
 #   bash bootstrap.sh --rehearse-monthly   paired, full frozen monthly inputs
 #   BENCH_ROOT=<dir> bash bootstrap.sh --image-check
 #                                           contrôle l'identité des images du
@@ -50,7 +50,8 @@
 #     livré APRÈS le boot (`install -m 600`), pas par `write_files`, et dans les
 #     300 s : sans aucune poussée S3 à cette borne, la sentinelle éteint la VM ;
 #   - le bucket, la clé et le minuteur de destruction (B13).
-# Slots M require an fstab UUID for /srv/bench and Docker data on that disk.
+# Slots M require an fstab UUID, live Docker and containerd on that volume,
+# and RequiresMountsFor=/srv/bench in both systemd units before admission.
 # Prepare these before starting the payload. Never guess or format a device.
 #
 # Ordre des étapes (revue R11) : arborescence, minuteur, paquets, secret S3,
@@ -361,6 +362,7 @@ step_timer() {
     -p "EnvironmentFile=$RUN/bench.env" --collect /bin/bash "$STOP_SCRIPT" \
     >/dev/null 2>&1 \
     || die "systemd-run indisponible : la couche 3 d'arrêt ne peut pas être armée"
+  TIMER_ARMED=1
   log "minuteur armé : $(systemctl show -p ActiveEnterTimestamp --value bench-stop.timer 2>/dev/null || echo armé)"
 }
 
@@ -409,7 +411,6 @@ S3_PREFIX=${S3_PREFIX:-campaign-v1}
 S3_ENV_FILE=${S3_ENV_FILE:-/etc/bench/s3.env}
 REASON=${REASON:-$(cat "$RUN/stop-reason" 2>/dev/null || echo "stop.sh timer")}
 export HOME=${HOME:-/root}
-mkdir -p "$RUN" "$OUT/run" 2>/dev/null || true
 export TMPDIR=$RUN
 # `util-linux` (flock) et l'outillage du bundle : une unité systemd n'a que
 # /usr/bin dans son PATH, et s5cmd n'y est pas.
@@ -446,10 +447,19 @@ fi
 
 # A failed admission must never publish a terminal marker under another
 # attempt's prefix, even from the detached timer.
-if [ -n "${VM_SLOT:-}" ] && [ ! -e "$RUN/steps/s3env.done" ]; then
-  guarded_poweroff "slot has no verified output destination"
-  exit 0
+if [ -n "${VM_SLOT:-}" ]; then
+  # The positive admission is outside the data disk. Lost on reboot or
+  # revoked at a failed storage check, even after a successful S3 probe.
+  if [[ ! -e $RUN/steps/s3env.done || -z $RUN_ID ]] ||
+     ! read -r admitted device < /run/bench-slot-admitted ||
+     [[ $admitted != "$RUN_ID" || ! $device =~ ^[0-9]+:[0-9]+$ ||
+        $(findmnt -rn -M "$ROOT" -o MAJ:MIN) != "$device" ]]; then
+    log "slot has no verified output destination"
+    guarded_poweroff "slot has no verified output destination"
+    exit 0
+  fi
 fi
+mkdir -p "$RUN" "$OUT/run" 2>/dev/null || true
 
 # 0. un seul stop.sh à la fois (revue W1-10) : le minuteur et le trap ERR de
 #    bootstrap.sh pouvaient emballer, pousser et éteindre en parallèle.
@@ -609,7 +619,7 @@ step_packages() {
   # or run-b.sh l'exige au préflight et `stack.sh ext-up` monte les piles
   # backend par compose. La première VM B est morte avant ce contrôle.
   timeout 900 apt-get -o DPkg::Lock::Timeout=600 install -y -qq --no-install-recommends \
-    docker.io docker-compose-v2 jq zstd curl ca-certificates \
+    docker.io docker-compose-v2 jq zstd curl ca-certificates libxml-parser-perl \
     || die "apt-get install a échoué (verrou dpkg ou miroir)"
   # Aucune mise à jour ne doit redémarrer docker pendant une mesure : les
   # unités d'arrière-plan restent arrêtées et masquées, et docker/containerd
@@ -695,29 +705,58 @@ stale_bucket_preflight() {
     body=$RUN/.ls-stale.xml
     query="?list-type=2&prefix=$S3_PREFIX/$sub/&max-keys=1000"
     if [[ -n $token ]]; then
-      query+="&continuation-token=$(jq -rn --arg t "$token" '$t|@uri')"
+      query+="&continuation-token=$token"
     fi
     timeout 120 curl -fsS -K "$CURL_CONFIG" -o "$body" \
       "$(s3_url "$query")" \
       || die "listage de $S3_PREFIX/$sub/ impossible (endpoint, clé ou bucket)"
-    # Reject malformed/truncated pages and keys that cannot be parsed (e.g.
-    # embedded newlines). The KeyCount field is part of ListObjectsV2.
-    local count key suffix own="$S3_PREFIX/$sub/signals/${RUN_ID:-}/"
+    # Parse a complete page, including XML entities in opaque tokens. Any
+    # invalid shape or count fails closed. Never log XML, object keys or tokens.
+    local page key suffix own="$S3_PREFIX/$sub/signals/${RUN_ID:-}/"
     local -a listed
-    grep -q '<ListBucketResult' "$body" && grep -q '</ListBucketResult>' "$body" &&
-      grep -Eq '<IsTruncated>(true|false)</IsTruncated>' "$body" ||
-      die "réponse de listage inattendue pour $sub"
-    count=$(sed -n 's:.*<KeyCount>\([0-9]*\)</KeyCount>.*:\1:p' "$body")
-    # grep -o returns 1 on an empty page. Under errtrace even a process
-    # substitution can invoke the VM stop handler while its parent succeeds.
-    mapfile -t listed < <(awk '{
-      while (match($0, /<Key>[^<]*<\/Key>/)) {
-        print substr($0, RSTART+5, RLENGTH-11)
-        $0=substr($0, RSTART+RLENGTH)
-      }
-    }' "$body")
-    [[ $count == "${#listed[@]}" ]] || die "incomplete listing for $sub"
-    for key in "${listed[@]}"; do
+    page=$(perl -MXML::Parser - "$body" 2>/dev/null <<'PAGE'
+    use strict;
+    use warnings;
+    my (@stack, @keys, %meta, $root, $text, $key);
+    die if -s $ARGV[0] > 8388608;
+    XML::Parser->new(Handlers => {
+      Doctype => sub { die }, ExternEnt => sub { die },
+      Start => sub {
+        my ($p, $tag) = @_;
+        if (!@stack) { die unless $tag eq 'ListBucketResult'; $root = 1 }
+        elsif ($tag =~ /^(KeyCount|IsTruncated|NextContinuationToken|Contents)$/) {
+          die unless @stack == 1;
+          undef $key if $tag eq 'Contents';
+        } elsif ($tag eq 'Key') {
+          die unless @stack == 2 && $stack[-1] eq 'Contents' && !defined $key;
+        }
+        die if @stack && $stack[-1] =~ /^(Key|IsTruncated|KeyCount|NextContinuationToken)$/;
+        push @stack, $tag; $text = '';
+      },
+      Char => sub { $text .= $_[1] },
+      End => sub {
+        my $tag = pop @stack;
+        if ($tag eq 'Key') { $key = $text }
+        if ($tag eq 'Contents') {
+          die unless defined $key && length $key && $key !~ /[\x00-\x1f]/;
+          push @keys, $key;
+        }
+        if ($tag =~ /^(KeyCount|IsTruncated|NextContinuationToken)$/) {
+          die if exists $meta{$tag};
+          $meta{$tag} = $text;
+        }
+      },
+    })->parsefile($ARGV[0]);
+    die unless $root && defined $meta{KeyCount} && $meta{KeyCount} eq scalar @keys && @keys <= 1000;
+    my $more = $meta{IsTruncated} // '';
+    my $next = $meta{NextContinuationToken} // '';
+    die unless ($more eq 'false' && !length $next) || ($more eq 'true' && $next =~ /\A[!-~]+\z/);
+    print join("\n", "token=$next", @keys);
+PAGE
+    ) || die "incomplete or malformed listing for $sub (requires libxml-parser-perl)"
+    mapfile -t listed <<< "$page"
+    token=${listed[0]#token=}
+    for key in "${listed[@]:1}"; do
       # Only the two exact objects written by this boot's sentinel are allowed.
       if [[ $sub == "results/$res_sub" && -n ${RUN_ID:-} && $key == "$own"* ]]; then
         suffix=${key#"$own"}
@@ -727,9 +766,10 @@ stale_bucket_preflight() {
       log "état hérité : $S3_PREFIX/$sub/ n'est pas vide"
       fail_stop "stale-bucket-state: $S3_PREFIX/$sub/ n'est pas vide (passe antérieure ; RUN_ID=$RUN_ID)"
     done
-    if ! grep -q '<IsTruncated>true</IsTruncated>' "$body"; then break; fi
-    token=$(sed -n 's:.*<NextContinuationToken>\([^<]*\)</NextContinuationToken>.*:\1:p' "$body")
-    [[ -n $token && -z ${listed_tokens[$token]:-} ]] || die "pagination invalide"
+    [[ -n $token ]] || break
+    # Use the encoded form in both the signed URL and the associative array.
+    token=$(jq -rn --arg t "$token" '$t|@uri')
+    [[ -z ${listed_tokens[$token]:-} ]] || die "pagination invalide"
     listed_tokens[$token]=1
     done
     rm -f "$body"
@@ -1158,6 +1198,7 @@ sentinel_arm() {
   rm -f "$RUN/push-ok" "$RUN/silent-start"
   write_stop_sh "$RUN/signals"
   sentinel_loop &
+  SENTINEL_PID=$!
 }
 
 image_matches_filter() {
@@ -1534,8 +1575,12 @@ fi
 # A lock inside /srv/bench disappears from view when a volume is mounted
 # over it. Take one host lock before even looking at the step journal.
 slot_lock() {
-  exec 8>>/run/bench-bootstrap.lock || return 1
+  exec 8>>"${1:-/run/bench-bootstrap.lock}" || return 1
   flock -n 8
+}
+
+slot_locked() {
+  [[ /proc/$BASHPID/fd/8 -ef $1 ]] && flock -n 8
 }
 
 slot_claim() {
@@ -1546,8 +1591,28 @@ slot_claim() {
   mkdir -m 700 run
 }
 
+slot_services() {
+  local device=$1 unit paths pid db fd docker_root
+  for unit in docker containerd; do
+    paths=$(systemctl show --property=RequiresMountsFor --value "$unit.service") || return 1
+    [[ " $paths " == *" $ROOT "* ]] || return 1
+  done
+  docker_root=$(docker info --format '{{.DockerRootDir}}') || return 1
+  [[ $docker_root = /* && $(findmnt -rn -T "$docker_root" -o MAJ:MIN) == "$device" ]] || return 1
+  # Verify the running daemon's open metadata DB, not a config file that
+  # may not have been applied. Both packaged containerd 1.x and 2.x use Bolt.
+  pid=$(systemctl show --property=MainPID --value containerd.service) || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  db=$ROOT/containerd/io.containerd.metadata.v1.bolt/meta.db
+  [[ -f $db && $(findmnt -rn -T "$db" -o MAJ:MIN) == "$device" ]] || return 1
+  for fd in /proc/"$pid"/fd/*; do
+    if [[ $fd -ef $db ]]; then return 0; fi
+  done
+  return 1
+}
+
 slot_storage() {
-  local stage=$1 spec device root_device free minimum docker_root
+  local stage=$1 spec device root_device free minimum uuid
   [[ $ROOT == /srv/bench && ! -L $ROOT ]] || return 1
   spec=$(findmnt -rn --fstab -M "$ROOT" -o SOURCE) || return 1
   [[ $spec =~ ^UUID=[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$ ]] || return 1
@@ -1559,9 +1624,10 @@ slot_storage() {
   fi
   device=$(findmnt -rn -M "$ROOT" -o MAJ:MIN) || return 1
   root_device=$(findmnt -rn -M / -o MAJ:MIN) || return 1
+  uuid=$(findmnt -rn -M "$ROOT" -o UUID) || return 1
   [[ $device =~ ^[0-9]+:[0-9]+$ && $device != "$root_device" &&
      $device == "${SLOT_DEVICE:-$device}" &&
-     $(findmnt -rn -M "$ROOT" -o UUID) == "${spec#UUID=}" &&
+     "uuid=${uuid,,}" == "${spec,,}" &&
      ,$(findmnt -rn -M "$ROOT" -o OPTIONS), == *,rw,* ]] || return 1
   SLOT_DEVICE=$device
   # Allow filesystem overhead and staging. Check free space, not device size.
@@ -1577,36 +1643,95 @@ slot_storage() {
   fi
   free=$(df -B1 --output=avail "$ROOT" | tail -1) || return 1
   [[ $free =~ ^[[:space:]]*[0-9]+$ ]] && (( free >= minimum )) || return 1
-  case "$stage" in
-    toolchain|inputs|images|run)
-      docker_root=$(docker info --format '{{.DockerRootDir}}') || return 1
-      [[ $docker_root = /* && $(findmnt -rn -T "$docker_root" -o MAJ:MIN) == "$device" ]] || return 1
-      ;;
-  esac
+  slot_services "$device" || return 1
   log "slot storage checked ($stage, free bytes $free)"
 }
 
-[ "$(id -u)" = "0" ] || { log "root required"; exit 1; }
+slot_refuse() {
+  trap - ERR EXIT
+  # Do not write to RUN, invoke fail_stop or leave another publisher armed.
+  rm -f /run/bench-slot-admitted
+  log "slot storage check failed before $1"
+  local pid
+  for pid in "${SENTINEL_PID:-}" "${HEARTBEAT_PID:-}"; do
+    [[ -n $pid ]] || continue
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  if [[ ${TIMER_ARMED:-} == 1 ]]; then
+    systemctl stop bench-stop.timer bench-stop.service >/dev/null 2>&1 || true
+  fi
+  exit 1
+}
+
+# Only these host bindings differ. Kiri cannot admit monthly, run a cloud
+# bootstrap, mount a disk or reach a power command through this dispatch.
+kiri_storage() {
+  # Decimal GB, as in df -B1. Keep the 50 GB floor plus the active
+  # working set, and reserve both compressed and unpacked cold layers.
+  local free load i minimum=51000000000
+  case $1 in
+    pull) minimum=54500000000 ;;
+    small-pull) minimum=51500000000 ;;
+  esac
+  for ((i=0; i<120; i++)); do
+    read -r load _ < /proc/loadavg
+    free=$(df -B1 --output=avail / | tail -1) || return 1
+    if (( free >= minimum )) && awk -v n="$load" 'BEGIN{exit n>=18}'; then
+      log "kiri guard $1 free=$free load=$load"
+      return 0
+    fi
+    if (( i % 20 == 0 )); then log "waiting: $1 free=$free load=$load"; fi
+    sleep 3
+  done
+  return 1
+}
+
+scaleway_host() {
+  [[ $EUID == 0 && ! -e /.dockerenv && $(cat /run/cloud-init/cloud-id) == scaleway ]]
+}
+
+pair_host() {
+  if [[ $ROOT == /srv/bench ]]; then
+    scaleway_host || return 1
+    export DOCKER_CONTEXT=default
+    endpoint=unix:///var/run/docker.sock
+    lock=/run/bench-bootstrap.lock
+    storage_probe=slot_storage
+  else
+    [[ $EUID != 0 && ${DOCKER_CONTEXT:-} == kiri && $VM_SLOT == paired-sample &&
+       $ROOT =~ ^/home/[^,[:space:]]+/tmp/pair\.[a-zA-Z0-9]{8}$ &&
+       $ROOT == "$(pwd -P)" && -O $ROOT && $(stat -c %a "$ROOT") == 700 ]] || return 1
+    endpoint=unix:///run/kiri/docker.sock
+    lock=${ROOT%/*}/bench-bootstrap.lock
+    storage_probe=kiri_storage
+  fi
+  [[ $(docker context inspect "$DOCKER_CONTEXT" --format '{{.Endpoints.docker.Host}}') == "$endpoint" ]]
+}
+
 if [[ $MODE == rehearse-pair || $MODE == rehearse-monthly ]]; then
   # No S3 keys and no power commands. The external owner schedules deletion
   # before creation. The same admission code guards both VM paths.
-  [[ $# == 1 && ! -e /.dockerenv && $(cat /run/cloud-init/cloud-id) == scaleway &&
-     -z ${DOCKER_HOST:-} && -z $VM_SLOT && $ROOT == /srv/bench ]] || exit 2
-  export DOCKER_CONTEXT=default
-  [[ $(docker context inspect default --format '{{.Endpoints.docker.Host}}') == unix:///var/run/docker.sock ]] || exit 2
+  umask 077
+  [[ $# == 1 && -z ${DOCKER_HOST:-} && -z $VM_SLOT && -z $VM_ROLE ]] || exit 2
   VM_SLOT=paired-sample
   if [[ $MODE == rehearse-monthly ]]; then VM_SLOT=paired-monthly; fi
-  slot_lock || { log "another bootstrap owns this machine"; exit 1; }
-  slot_storage boot && slot_storage run || { log "disk admission failed"; exit 1; }
-  slot_claim || { log "already claimed"; exit 1; }
+  pair_host || { log "unrecognized rehearsal host"; exit 2; }
+  slot_lock "$lock" || { log "another bootstrap owns this machine"; exit 1; }
+  "$storage_probe" boot && "$storage_probe" run || { log "disk admission failed"; exit 1; }
+  [[ ! -e $RUN && ! -L $RUN ]] || { log "already claimed"; exit 1; }
+  [[ ! -L $ROOT/scratch ]]
+  install -d -m 0700 "$ROOT/scratch"
+  export TMPDIR=$ROOT/scratch
   OUT=$RUN/paired
   BUNDLE_SRC=$ROOT/stage
   SAMPLE=$ROOT/stage/input
   BENCH_REFS_DIR=$ROOT/stage/refs
   # Keep FD 8 and the mount reference until the last removal is verified.
-  . "$ROOT/stage/packages/engine-bench/campaign/live-rehearsal.sh" --u100
+  . "$ROOT/stage/packages/engine-bench/campaign/live-rehearsal.sh" "${PAIR_MODE:---u100}"
   exit 0
 fi
+[ "$(id -u)" = "0" ] || { log "root required"; exit 1; }
 if [[ -n $VM_SLOT ]]; then
   slot_lock || { log "slot bootstrap is already active"; exit 1; }
   slot_storage boot || { log "slot volume missing, wrong, unpinned or too small"; exit 1; }
@@ -1630,9 +1755,11 @@ HEARTBEAT_PID=$!
 
 for name in "${STEPS[@]}"; do
   if [[ -n $VM_SLOT ]] && ! slot_storage "$name"; then
-    # Do not run the pack fallback against an unverified filesystem.
-    log "slot storage check failed before $name"
-    exit 1
+    slot_refuse "$name"
   fi
   run_one "$name"
+  if [[ -n $VM_SLOT && $name == s3env ]]; then
+    slot_storage admitted || slot_refuse admitted
+    printf '%s %s\n' "$RUN_ID" "$SLOT_DEVICE" > /run/bench-slot-admitted
+  fi
 done

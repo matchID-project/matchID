@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Real, opt-in integration test. Supply the same three source directories as
+# stage-rehearsal.sh. Only the host bindings differ from the VM command.
+set -Eeuo pipefail
+umask 077
+B=$(cd -- "$(dirname -- "$0")" && pwd -P)
+[[ ${DOCKER_CONTEXT:-} == kiri && $EUID != 0 && -z ${DOCKER_HOST:-} ]]
+base=$(cd "$B/../../../tmp" && pwd -P)
+[[ $base == /home/*/tmp ]]
+(( $(df -B1 --output=avail / | tail -1) >= 52000000000 ))
+awk '{exit $1 >= 18}' /proc/loadavg
+BENCH_ROOT=$(mktemp -d "$base/pair.XXXXXXXX")
+export BENCH_ROOT
+cd "$BENCH_ROOT"
+echo "private receipts: $BENCH_ROOT/run/paired"
+install -d -m 0700 scratch stage
+export TMPDIR=$BENCH_ROOT/scratch TMP=$BENCH_ROOT/scratch TEMP=$BENCH_ROOT/scratch
+bash "$B/stage-rehearsal.sh" sample | tar -xf - -C stage
+unset BUNDLE_SRC SAMPLE BENCH_REFS_DIR BENCH_PROFILE VM_SLOT VM_ROLE
+entry=stage/packages/engine-bench/campaign/bootstrap.sh
+lock=$base/bench-bootstrap.lock
+# Every run starts with the exact payload and timeout from the held runbook.
+timeout -k 30s 25m bash stage/packages/engine-bench/campaign/bootstrap.sh --rehearse-pair &
+child=$!
+trap 'kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true' EXIT
+while ! grep -qs '^es engine\|^surch engine' run/paired/evidence/limits.txt; do
+  if ! kill -0 "$child" 2>/dev/null; then wait "$child"; exit 1; fi
+  sleep 1
+done
+status=0
+flock -n "$lock" true || status=$?
+[[ $status == 1 ]]
+echo 'ok external lock excluded during engine run'
+wait "$child"
+trap - EXIT
+flock -n "$lock" true
+status=0
+bash "$entry" --rehearse-pair >scratch/replay 2>&1 || status=$?
+[[ $status == 1 && $(cat scratch/replay) == *"already claimed"* ]]
+echo 'ok lock released, persistent claim refused replay'
+for side in es surch; do
+  jq -e '.docs==27005 and .subchunks==55 and .restore and .snapshot' "run/paired/evidence/$side-index.json" >/dev/null
+  if [[ ${PAIR_MODE:---u100} == --terms ]]; then
+    jq -e '.controls.docs==14 and .controls.after.buckets>0' "run/paired/evidence/$side-search.json" >/dev/null
+  else
+    jq -e '.speed=="--u100" and .U.searches==213 and .M.searches==213 and
+      .U.identifiers==21 and .M.identifiers==21 and .M.overlap>0 and
+      .B.bulk and .M.bulk' "run/paired/evidence/$side-search.json" >/dev/null
+  fi
+done
+echo 'PASS staged pair'

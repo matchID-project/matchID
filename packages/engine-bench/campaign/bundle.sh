@@ -511,14 +511,15 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
             [[ "$M_BASE_LABEL" =~ ^[A-Za-z0-9._\ +-]{1,40}$ ]] \
               || die "M_BASE_LABEL must match ^[A-Za-z0-9._ +-]{1,40}$ (got '$M_BASE_LABEL')"
           fi
-          # A bare mm3 is a family, not a reusable results/snapshot namespace.
+          # Bare indexing families get a fresh result namespace. An explicit
+          # suffix pins a prepared handoff and still requires --check-output.
           # Allocate once per bundle, before generating the manifest, slots,
           # upload list and collector. Keep the frozen inputs at their old key.
-          if [[ $mi_prefix == campaign-v1-mm3 ]]; then
+          if [[ $mi_prefix =~ ^campaign-v1-m(i|lb|lc|m3)$ ]]; then
             mi_prefix+="-$(date -u +%Y%m%dt%H%M%Sz)-$(cat /proc/sys/kernel/random/uuid)"
-            M_DATAPREP_INPUT_PREFIX=${M_DATAPREP_INPUT_PREFIX:-campaign-v1-m/dataprep-input}
             log "Run M: fresh S3_PREFIX=$mi_prefix"
           fi
+          M_DATAPREP_INPUT_PREFIX=${M_DATAPREP_INPUT_PREFIX:-campaign-v1-m/dataprep-input}
           S3_PREFIX=$mi_prefix
           M_BUILDERS_ONLY=1
           # One-variable candidate switch: pass M_CAND_DIGEST + M_CAND_COMMIT (OCI revision)

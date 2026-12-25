@@ -5,24 +5,21 @@ umask 077
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 [[ $# -le 1 && ${1:---u100} =~ ^--(u100|fast|terms)$ ]] || exit 2
 unset BENCH_PROFILE
-profile=sample
-storage=${REHEARSAL_STORAGE:-ram}
-if [[ ${DOCKER_CONTEXT:-} == kiri ]]; then
-  [[ $(docker context inspect kiri --format '{{.Endpoints.docker.Host}}') == unix:///run/kiri/docker.sock && $storage =~ ^(ram|volume)$ ]]
-else
-  # VM execution can only enter through bootstrap.sh, under its host lock.
-  [[ $DOCKER_CONTEXT == default && ${VM_SLOT:-} =~ ^paired-(sample|monthly)$ &&
-     -e /proc/$/fd/8 && $(cat /run/cloud-init/cloud-id) == scaleway ]]
-  slot_storage run
-  profile=${VM_SLOT#paired-}
-  storage=volume
-fi
-[[ $OUT = /* && $OUT != /tmp/* && $SAMPLE = /* && $BENCH_REFS_DIR = /* && $BUNDLE_SRC = /* ]]
-mkdir -m 700 "$OUT"
-export TMPDIR=$OUT
-since=$(date -u +%FT%TZ)
-mkdir "$OUT/evidence" "$OUT/run"
-printf 'Disposable Docker rehearsal\n' > "$OUT/evidence/runner.log"
+[[ ${VM_SLOT:-} =~ ^paired-(sample|monthly)$ && $OUT == "$ROOT/run/paired" ]]
+slot_locked "$lock" || { log "missing bootstrap lock"; exit 1; }
+profile=${VM_SLOT#paired-}
+storage=volume
+PAIR_FIRST=${PAIR_FIRST:-es}
+case "$PAIR_FIRST" in
+  es) order=(es surch) ;;
+  surch) order=(surch es) ;;
+  *) exit 2 ;;
+esac
+export PAIR_FIRST
+for cmd in docker jq sha256sum zstd openssl tar timeout flock cmp hostname; do command -v "$cmd" >/dev/null; done
+read -r ncpu mem < <(docker info --format '{{.NCPU}} {{.MemTotal}}')
+(( ncpu >= 4 && mem >= 14 * 1024**3 ))
+awk '/^MemAvailable:/ {ok=$2>=11*1024*1024} END {exit !ok}' /proc/meminfo
 node_img=node@sha256:8094c002d08262dba12645a3b4a15cd6cd627d30bc782f53229a2ec13ee22a00
 es=docker.elastic.co/elasticsearch/elasticsearch@sha256:159534b0af912835c708face6c4620029adbbd0d27c8cccd34968d2dba8d74b8
 surch=ghcr.io/rhanka/surch@sha256:04f6882d8d5a6727207a9c8d054e5eaae2daec4c178e879d7a8f91111c1f1dad
@@ -30,13 +27,7 @@ tag=bench-$(cat /proc/sys/kernel/random/uuid)
 label="matchid.rehearsal=$tag"
 net=
 guard() {
-  local bytes load
-  if [[ $DOCKER_CONTEXT == default ]]; then slot_storage run; return; fi
-  bytes=$(df -B1 --output=avail / | tail -1)
-  read -r load _ < /proc/loadavg
-  printf 'guard free_bytes=%s load=%s\n' "$bytes" "$load" >&2
-  if [[ $storage == volume ]]; then (( bytes > 51000000000 )); fi
-  (( bytes > 50250000000 )) && awk -v l="$load" 'BEGIN{exit l>=18}'
+  slot_locked "$lock" && "$storage_probe" "${1:-run}"
 }
 remove_volumes() {
   local volumes vol
@@ -63,9 +54,8 @@ trap 'cleanup || exit 1' EXIT
 trap 'exit 1' INT TERM
 for ref in "$node_img" "$es" "$surch"; do
   guard
-  if [[ $DOCKER_CONTEXT == kiri ]] && ! docker image inspect "$ref" --format '{{.Id}}' >/dev/null 2>&1; then
-    # Reserve space for compressed plus unpacked layers before a cold pull.
-    (( $(df -B1 --output=avail / | tail -1) >= 54500000000 )) || exit 1
+  if ! docker image inspect "$ref" --format '{{.Id}}' >/dev/null 2>&1; then
+    if [[ $ref == "$es" ]]; then guard pull; else guard small-pull; fi
   fi
   timeout 300 docker pull --platform linux/amd64 --quiet "$ref" >/dev/null
 done
@@ -81,36 +71,44 @@ archive "$api" 5868f9f271966f4270fa476e6f3ebba2e143b5b34f93f0fe024f62bd160ac051
 archive "$cache" c5a6c7a3c593cbdd0f6a9614cbf5b21d8728d5a8bfcbef85878ebce3d243468a
 (cd "$BENCH_REFS_DIR" && sha256sum --strict -c --status "$B/rehearsal-refs.sha256")
 filter='deces-1970\.txt\.gz'
-input_mounts=()
-engine_cpu=2 engine_mem=4g heap=1g dp_cpu=2 dp_mem=4g deadline=180
+workers=2 engine_cpu=1.5 engine_mem=4g heap=1g dp_cpu=1.5 dp_mem=4g deadline=180
 if [[ $profile == monthly ]]; then
   # Only reachable via --rehearse-monthly on the spending owner's VM.
   [[ $(awk '/MemTotal/ {print $2}' /proc/meminfo) -ge 126000000 && $(nproc) -ge 14 ]]
-  engine_cpu=14 engine_mem=74g heap=62000m dp_cpu=14 dp_mem=42g deadline=2700
+  workers=14 engine_cpu=14 engine_mem=74g heap=62000m dp_cpu=14 dp_mem=42g deadline=2700
   filter='deces-((19[7-9][0-9]|20(0[0-9]|1[0-9]|2[0-4]))|202[56]-m(0[1-9]|1[0-2]))\.txt\.gz'
   manifest=$B/monthly-input.sha256
   [[ $(wc -l < "$manifest") == 224 && $(find "$SAMPLE" -mindepth 1 -maxdepth 1 | wc -l) == 224 ]]
   [[ -z $(find "$SAMPLE" -mindepth 1 ! -type f -print -quit) ]]
   [[ $(find "$SAMPLE" -type f -printf '%s\n' | awk '{n+=$1} END{printf "%.0f",n}') == 1222304503 ]]
   (cd "$SAMPLE" && sha256sum --strict -c --status "$manifest")
-  input_mounts=(-v "$SAMPLE:/sample:ro")
 else
   manifest=$B/rehearsal-input.sha256
+  [[ $(find "$SAMPLE" -mindepth 1 | wc -l) == 2 ]]
   (cd "$SAMPLE" && sha256sum --strict -c --status "$manifest")
-  while read -r _ name; do input_mounts+=(-v "$SAMPLE/$name:/sample/$name:ro"); done < "$manifest"
 fi
+[[ -z $(find "$SAMPLE" -mindepth 1 ! -type f -print -quit) ]]
+guard
+slot_claim || { log "already claimed"; exit 1; }
+mkdir -m 700 "$OUT"
+since=$(date -u +%FT%TZ)
+mkdir "$OUT/evidence" "$OUT/run"
+printf 'Disposable Docker rehearsal\n' > "$OUT/evidence/runner.log"
 INPUT_ROOT=$(sha256sum "$manifest" | cut -d' ' -f1)
 export INPUT_ROOT
-jq -n --arg profile "$profile" --arg storage "$storage" --arg root "$INPUT_ROOT" \
+jq -n --arg first "$PAIR_FIRST" --arg profile "$profile" --arg storage "$storage" --arg root "$INPUT_ROOT" \
   --arg es "$es" --arg surch "$surch" --arg node "$node_img" \
-  '{profile:$profile,storage:$storage,inputs:$root,es:$es,surch:$surch,node:$node}' > "$OUT/evidence/run.json"
+  '{first:$first,profile:$profile,storage:$storage,inputs:$root,es:$es,surch:$surch,node:$node}' > "$OUT/evidence/run.json"
 net=$(docker network create --internal --label "$label" "$tag")
 start() {
-  local role=$1 cpu=$2 mem=$3
+  local role=$1 cpu=$2 mem=$3 caps
   shift 3
   guard
   docker run -d --pull=never --network "$net" --network-alias "$role" --name "$tag-$role" \
     --label "$label" --log-driver none --cpus "$cpu" --memory "$mem" --memory-swap "$mem" "$@" >/dev/null
+  caps=$(docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' "$tag-$role")
+  awk -v c="$cpu" -v m="$mem" 'BEGIN{bytes=m*(m~/g$/?1073741824:1048576)} {exit !($1==c*1e9 && $2==bytes && $3==bytes)}' <<<"$caps"
+  printf '%s %s %s\n' "$side" "$role" "$caps" >> "$OUT/evidence/limits.txt"
 }
 ram() {
   local role=$1 image=$2 cpu=$3 mem=$4
@@ -134,31 +132,29 @@ remove_role() {
   local id
   id=$(docker inspect -f '{{.Id}}' "$tag-$1")
   [[ $(docker inspect -f '{{index .Config.Labels "matchid.rehearsal"}}' "$id") == "$tag" ]]
+  [[ $(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}}' "$id") == 'true false' ]]
   docker rm -fv "$id" >/dev/null
 }
 BACKEND_TOKEN_KEY=$(openssl rand -hex 32)
 export BACKEND_TOKEN_KEY
-ram driver "$api" 1 1g --network-alias elasticsearch --network-alias smtp-sink \
-  -v "$B/..:/bench:ro" -e BACKEND_TOKEN_KEY -e INPUT_ROOT -e "REHEARSAL_PROFILE=$profile"
+side=both
+ram driver "$api" 0.75 1g --network-alias elasticsearch --network-alias smtp-sink \
+  -v "$B/..:/bench:ro" -e BACKEND_TOKEN_KEY -e PAIR_FIRST -e INPUT_ROOT -e "REHEARSAL_PROFILE=$profile"
 wait_for driver 90 test -e /ram/ready
 driver() { docker exec "$tag-driver" node /bench/campaign/live-rehearsal.mjs "$@"; }
 engine_storage() {
   local uid=$1 data=$2 vol
   guard
-  if [[ $storage == ram ]]; then
-    mounts=(--tmpfs "/snap:uid=$uid,size=512m" --tmpfs "$data:uid=$uid,size=1g")
-    return
-  fi
   for vol in "$tag-data" "$tag-snap"; do
     docker volume create --label "$label" "$vol" >/dev/null
     [[ $(docker volume inspect -f '{{index .Labels "matchid.rehearsal"}}' "$vol") == "$tag" ]]
   done
-  docker run --rm --label "$label" --log-driver none --pull=never --network none --user 0:0 \
+  docker run --rm --cpus 0.1 --memory 64m --memory-swap 64m --label "$label" --log-driver none --pull=never --network none --user 0:0 \
     --read-only --cap-drop ALL --cap-add CHOWN -v "$tag-data:/data" -v "$tag-snap:/snap" \
     "$node_img" chown "$uid" /data /snap
   mounts=(-v "$tag-data:$data" -v "$tag-snap:/snap")
 }
-for side in es surch; do
+for side in "${order[@]}"; do
   echo "starting $side" >&2
   if [[ $side == es ]]; then
     engine_storage 1000 /usr/share/elasticsearch/data
@@ -167,11 +163,12 @@ for side in es surch; do
       -e ES_TMPDIR=/scratch -e discovery.type=single-node -e xpack.security.enabled=false \
       -e xpack.ml.enabled=false -e ingest.geoip.downloader.enabled=false \
       -e cluster.routing.allocation.disk.threshold_enabled=false \
-      -e "ES_JAVA_OPTS=-Xms$heap -Xmx$heap -XX:ActiveProcessorCount=$engine_cpu" "$es"
+      -e "ES_JAVA_OPTS=-Xms$heap -Xmx$heap -XX:ActiveProcessorCount=$workers" "$es"
   else
     engine_storage 65532 /data
     start engine "$engine_cpu" "$engine_mem" "${mounts[@]}" -e SURCH_PORT=9200 -e SURCH_HOST=0.0.0.0 \
       -e SURCH_DATA_DIR=/data -e SURCH_ELASTIC_PRODUCT_COMPAT=1 -e SURCH_POSTINGS_DISK=1 \
+      -e SURCH_SEARCH_THREADS="$workers" -e SURCH_BULK_THREADS="$workers" -e RAYON_NUM_THREADS="$workers" \
       -e SURCH_SEARCH_QUEUE_CAPACITY=1000 -e SURCH_SEARCH_QUEUE_BYTES=104857600 \
       -e SURCH_SOURCE_COMPRESS=1 -e SURCH_IDMAP_DISK=1 -e SURCH_PREFIX_DISK=1 \
       -e SURCH_FLUSH_BUDGET_BYTES=268435456 -e SURCH_MERGE_FANIN=8 \
@@ -179,7 +176,7 @@ for side in es surch; do
   fi
   wait_for driver 240 node -e 'fetch("http://engine:9200/",{signal:AbortSignal.timeout(1000)}).then(x=>process.exit(+!x.ok),()=>process.exit(1))'
   ram dataprep "$dp" "$dp_cpu" "$dp_mem" -v "$B/../../deces-dataprep/projects/deces-dataprep:/project:ro" \
-    "${input_mounts[@]}" -e BACKEND_PORT=8081 -e NO_AUTH=True -e ES_HOST=engine \
+    -v "$SAMPLE:/ram/root/run/bench-input:ro" -e BACKEND_PORT=8081 -e NO_AUTH=True -e ES_HOST=engine \
     -e ES_THREADS=30 -e ES_CHUNK=500 -e ES_MAX_TRIES=3 -e ES_PRELOAD=[] \
     -e CHUNK_SIZE=75000 -e RECIPE_THREADS=32 -e RECIPE_QUEUE=34 -e DATAGOUV_CONNECTOR=upload \
     -e "FILES_TO_PROCESS=$filter" -e DATAPREP_PROJECT_NAME=deces-dataprep \
@@ -202,9 +199,9 @@ for side in es surch; do
   guard
   driver indexed "$side" "$inserted" | tee "$OUT/evidence/$side-index.json"
   remove_role dataprep
-  ram redis "$cache" 0.5 640m
+  ram redis "$cache" 0.25 640m
   wait_for redis 45 chroot /ram/root redis-cli ping
-  ram backend "$api" 1.5 2g \
+  ram backend "$api" 1.25 2g \
     -v "$BENCH_REFS_DIR/communes.json:/refs/communes.json:ro" \
     -v "$BENCH_REFS_DIR/disposable-mail.txt:/refs/disposable-mail.txt:ro" \
     -v "$BENCH_REFS_DIR/userDB.json:/refs/userDB.json:ro" \
@@ -225,6 +222,7 @@ for side in es surch; do
   remove_role engine
   remove_volumes
 done
+remove_role driver
 unset BACKEND_TOKEN_KEY
 slot=rehearsal
 mkdir -p "$OUT/results/$slot"
@@ -233,7 +231,7 @@ cp "$OUT/evidence/pack/"{DONE.json,"$tag".tar.zst,"$tag".tar.zst.sha256} "$OUT/r
 bash "$B/collect.sh" j --slot "$slot" --source "local:$OUT" --once --since "$since" \
   --expect-host "$(hostname -s)" --out "$OUT/collected"
 jq -e '.marker=="DONE" and .evidence_complete==true' "$OUT/collected/$slot/DONE.json" >/dev/null
-for file in "$OUT"/evidence/*.json; do cmp "$file" "$OUT/collected/$slot/$tag/$(basename "$file")"; done
+for file in "$OUT"/evidence/{*.json,limits.txt}; do cmp "$file" "$OUT/collected/$slot/$tag/$(basename "$file")"; done
 cleanup
 trap - EXIT
 echo 'teardown verified'

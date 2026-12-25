@@ -95,7 +95,10 @@ preparer() { # preparer <cas>
   CAS=$1 C=$W/$1
   printf '\n== cas %s\n' "$CAS"
   rm -rf $VM /etc/bench /run/cloud-init "$C"
+  rm -f /run/bench-slot-admitted
   mkdir -p "$C/log" /run/cloud-init "$VM"
+  mkdir -p "$VM/containerd/io.containerd.metadata.v1.bolt"
+  exec 7>"$VM/containerd/io.containerd.metadata.v1.bolt/meta.db"
   printf 'scaleway\n' > /run/cloud-init/cloud-id   # preuve de VM louée, DANS le conteneur
   export FAKELOG=$C/log
   poser_factices
@@ -113,7 +116,7 @@ demarrer_vm() { # demarrer_vm [VAR=valeur...]
   T0=$(date +%s.%3N)
   # Comme cloud-init : pas de HOME, environnement vide.
   setsid env -i PATH="$FAKEBIN:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-    FAKELOG="$FAKELOG" FAKE_MANIFEST=$VM/in/manifest.json "$@" bash "$ud" > "$C/log/boot.out" 2>&1 &
+    FAKELOG="$FAKELOG" FAKE_CT_PID="$$" FAKE_MANIFEST=$VM/in/manifest.json "$@" bash "$ud" > "$C/log/boot.out" 2>&1 &
   BOOT_PID=$!
 }
 
@@ -223,6 +226,17 @@ cas_muet_refus() {
   verifie "aucune extinction" non eteint
   verifie "la sentinelle survit à la fin du bootstrap" grep -q SILENCE $VM/out/bootstrap.log
   note "bootstrap : $(cat $VM/run/stop-reason 2>/dev/null || echo 'encore en cours')"
+}
+
+cas_storage_lost() {
+  demarrer_s3; ecrire_secret; demarrer_vm FAKE_ROOT_AFTER_ADMISSION=1
+  verifie "bootstrap terminates on the next check" attendre 60 non vivant
+  verifie "successful S3 admission before the fault" test -e "$VM/run/steps/s3env.done"
+  verifie "containerd drift stops the toolchain" grep -q 'slot storage check failed before toolchain' "$C/log/boot.out" "$VM/out/bootstrap.log"
+  verifie "timer armed and subsequently cancelled" test "$(grep -cx 'systemctl stop bench-stop.timer bench-stop.service' "$C/log/systemctl.log")" = 2
+  verifie "admission revoked" test ! -e /run/bench-slot-admitted
+  verifie "no PARTIAL under the admitted prefix" non a_pousse "$PREFIX/results/$SLOT/PARTIAL.json"
+  verifie "no toolchain step" test ! -e "$VM/run/steps/toolchain.done"
 }
 
 cas_sans_secret() {

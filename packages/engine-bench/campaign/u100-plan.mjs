@@ -199,7 +199,6 @@ export function materialize(p, bytes, key, versions) {
           sex: stratum === 0 ? x.sex : '',
           deathDate: stratum === 5 ? displayDate(x.deathDate) : '',
           prune: stratum === 3,
-          multiple: stratum === 1,
           firstName: stratum === 1 ? '' : firstName,
           birthDate: stratum === 2 ? '' : displayDate(birthDate),
           fuzzy: stratum === 3,

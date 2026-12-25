@@ -630,6 +630,7 @@ if (
     SEEN="$SEEN $url"
     local n
     n=$(grep -o '<Key>' <<< "${LISTED:-}" | wc -l) || n=0
+    if [[ -n ${RAW_PAGE:-} ]]; then printf '%s' "$RAW_PAGE" > "$out"; return; fi
     printf '<ListBucketResult><KeyCount>%s</KeyCount><IsTruncated>false</IsTruncated>%s</ListBucketResult>\n' "$n" "${LISTED:-}" > "$out"
   }
   eval "$(awk '/^stale_bucket_preflight\(\) \{/,/^\}/' "$SCRIPT")"
@@ -643,11 +644,21 @@ if (
   # Signaux de la sentinelle : ceux de cette passe (r1) sont admis, ceux d'une
   # autre, ou tout autre objet, restent un état hérité.
   M_SNAP_SUBDIR= S=campaign-v1-m/results/m-build-es
-  LISTED="<Key>$S/signals/r1/START.json</Key><Key>$S/signals/r1/journal/0000-20261225T144429Z.log</Key>"
+  LISTED="<Contents><Key>$S/signals/r1/START.json</Key></Contents><Contents><Key>$S/signals/r1/journal/0000-20261225T144429Z.log</Key></Contents>"
   stale_bucket_preflight
   for autre in signals/r0/START.json signals/r1/fake signals/r1/journal/x.log BOOT.json zzz; do
-    ! (LISTED="$LISTED<Key>$S/$autre</Key>"; stale_bucket_preflight) 2> "$W/stale-autre.txt"
-    grep -q "^stop: stale-bucket-state" "$W/stale-autre.txt"
+    if (LISTED="$LISTED<Contents><Key>$S/$autre</Key></Contents>"; stale_bucket_preflight) 2> "$W/stale-autre.txt"; then exit 1; fi
+    grep -q "^stop: stale-bucket-state" "$W/stale-autre.txt" || exit 1
+  done
+  for bad in '' '<KeyCount>1</KeyCount>' '<KeyCount>0</KeyCount><Contents/>' \
+      '<KeyCount>0</KeyCount><KeyCount>0</KeyCount>' '<KeyCount>0</KeyCount><bad>' \
+      '<KeyCount>0</KeyCount><IsTruncated>true</IsTruncated>'; do
+    if (RAW_PAGE="<ListBucketResult>$bad<IsTruncated>false</IsTruncated></ListBucketResult>"; stale_bucket_preflight) 2>"$W/bad"; then exit 1; fi
+    grep -q 'malformed listing' "$W/bad" || exit 1
+  done
+  for more in '' '<NextContinuationToken>repeat</NextContinuationToken>'; do
+    if (RAW_PAGE="<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>true</IsTruncated>$more</ListBucketResult>"; stale_bucket_preflight) 2>"$W/bad"; then exit 1; fi
+    grep -Eq 'malformed listing|pagination invalide' "$W/bad" || exit 1
   done
 ) > "$W/stale.log" 2>&1; then
   ok "stale_bucket_preflight uses results/<slot>/ and checks snap/<subdir>/ only for builders"
