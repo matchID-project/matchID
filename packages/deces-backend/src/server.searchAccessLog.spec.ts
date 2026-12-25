@@ -522,6 +522,34 @@ describe('search fields in the JSON access log', () => {
     expect(JSON.stringify({logs: allLogs(), response: result.body})).not.toContain(marker);
   });
 
+  it('serves /search from surch and keeps other routes on Elasticsearch', async () => {
+    vi.stubEnv('SURCH_BASE_URL', 'http://surch.example.test');
+    vi.stubEnv('SURCH_TRAFFIC_PERCENT', '100');
+    const surch = vi.fn().mockImplementation(() => Promise.resolve(Response.json({ ...engineResult, _scroll_id: 'raw' })));
+    vi.stubGlobal('fetch', surch);
+    try {
+      const result = await api.post(`${base}/search`).send({ firstName: 'Ari', scroll: '1m' }).expect(200);
+      expect(result.body.response).toMatchObject({ total: 42, scrollId: 'surch:1:raw' });
+      expect(accessRecord()).toMatchObject({ engine: 'surch', hits: 42, 'correlation-id': expect.any(String) });
+      expect(search).not.toHaveBeenCalled();
+
+      await api.get(`${base}/id/abcdefghijkl`).expect(200);
+      await api.post(`${base}/search`).set('Accept', 'text/csv').send({ firstName: 'Ari' }).expect(200);
+      expect(search).toHaveBeenCalledTimes(2);
+      expect(surch).toHaveBeenCalledOnce();
+
+      const stats = await api.get(`${base}/search-split`).expect(200);
+      expect(authenticate).toHaveBeenLastCalledWith(expect.anything(), 'jwt', ['admin'], expect.anything());
+      expect(stats.body).toMatchObject({ served: { es: 0, surch: 1 }, surchShare: 1 });
+      // Searches from the previous tests are counted too.
+      expect(stats.body.byShape).toEqual({
+        dateNaissance: expect.any(Number), dateDeces: expect.any(Number), noDate: expect.any(Number),
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('omits search fields on a non-search request', async () => {
     await api.get(`${base}/healthcheck`).expect(200);
     expect(loggedFields()).toEqual({});

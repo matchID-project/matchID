@@ -1,0 +1,30 @@
+# surch next to Elasticsearch, for the search split of deces-backend (SURCH_BASE_URL=http://surch:9200).
+# It must not take the `elasticsearch` alias: Elasticsearch keeps serving the other requests.
+networks:
+  default:
+    external:
+      name: ${DC_NETWORK}
+
+services:
+  surch:
+    image: ${SURCH_IMAGE:?set SURCH_IMAGE to a surch image pinned by digest}
+    container_name: deces-surch
+    networks:
+      default:
+        aliases:
+          - surch
+    environment:
+      - SURCH_HOST=0.0.0.0
+      - SURCH_PORT=9200
+      - SURCH_DATA_DIR=/data
+      - RUST_LOG=warn
+    # Hard limit: surch is killed and restarted before it can starve Elasticsearch on the same host.
+    # Measured on the full index: 2.1 GiB cold and stable, up to 11.6 GiB after date searches, for
+    # about 2.6 GiB free on the node. Without memswap_limit, Docker would allow as much swap again.
+    # In a Kubernetes manifest, write 2560Mi: there, the "m" suffix means thousandths of a byte.
+    mem_limit: 2560m
+    memswap_limit: 2560m
+    volumes:
+      # Must be writable by the user of the image (65532).
+      - ${SURCH_DATA:?set SURCH_DATA to the surch data directory}:/data
+    restart: always

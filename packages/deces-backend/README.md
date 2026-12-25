@@ -34,6 +34,118 @@ make up
 Before starting a database has to be charged in elasticsearch. Please refer to
 [dataprep repository](https://github.com/matchID-project/deces-dataprep).
 
+## Search split between Elasticsearch and surch
+
+`GET /search` and `POST /search` can send a share of queries to surch. The split
+is off by default. Aggregations, bulk matching, CSV exports, lookups by id,
+corrections and `/version` always use Elasticsearch.
+
+| Environment variable | Default | Behavior |
+| --- | --- | --- |
+| `SURCH_BASE_URL` | Unset | HTTP(S) URL of surch, without credentials. Unset disables the split and the comparison. |
+| `SURCH_TRAFFIC_PERCENT` | `0` | Integer from 0 to 100. Share of distinct queries served by surch. |
+| `SURCH_SHADOW` | `0` | `1` also sends each query to the other backend and logs the comparison. |
+| `SURCH_TIMEOUT_MS` | `2000` | Time allowed for surch before Elasticsearch answers instead. |
+| `SURCH_SHADOW_TIMEOUT_MS` | `2000` | Time allowed for a comparison request. |
+| `SURCH_SHADOW_LOG_IDS` | `0` | `1` adds person ids to the comparison logs. Short diagnostic series only, see below. |
+| `SURCH_BREAKER` | `1` | `0` disables the circuit breaker. |
+| `SURCH_BREAKER_THRESHOLD` | `10` | surch errors within the window that open the circuit, from 1 to 1000. |
+| `SURCH_BREAKER_WINDOW_MS` | `60000` | Sliding window for counting errors, up to 600000. |
+| `SURCH_BREAKER_OPEN_MS` | `30000` | Time without calls to surch once the circuit is open, up to 600000. |
+
+An invalid value disables the whole split and logs one
+`SURCH_SPLIT_CONFIG_INVALID` warning. A process reads its environment at startup,
+so changing a value requires a backend restart, without a new image. Set
+`SURCH_TRAFFIC_PERCENT=0` and `SURCH_SHADOW=0` to return to Elasticsearch alone.
+
+The backend is chosen from a hash of the normalized query, so a query keeps its
+backend across pages, page sizes and sorts, except date sorts (see below). Raising the percentage only moves
+queries from Elasticsearch to surch. The percentage applies to distinct queries:
+check `surchShare` for the actual share of requests.
+
+Which searches can use surch:
+
+- Filtering on a birth or death date: yes.
+- Sorting by a birth or death date: no, it takes seconds on surch.
+- Aggregations (`aggs`) and `post_filter`: no, aggregations take seconds on surch.
+- Anything the backend does not recognize: no. A new clause type or body key has
+  to be added to the lists in `src/searchSplit.ts` before surch can serve it.
+
+Dates are the `DATE_NAISSANCE` and `DATE_DECES` fields and their `_NORM` and
+`.raw` variants. Listing them in `_source` has no effect. A refused search is
+served by Elasticsearch and never sent to surch, even for a comparison: with
+comparisons on, it counts as `shadow.skipped`.
+
+**Required surch version.** Date filters on surch (backend commit `7c49816d` and
+later) require surch image 2 (surch commit `7bcca77`), which actually stops
+cancelled searches and limits each one to 512 MiB. The backend does not check the
+surch version. Deploy in this order, before setting `SURCH_TRAFFIC_PERCENT` above
+`0` or `SURCH_SHADOW` to `1`:
+
+1. surch image 2;
+2. the backend.
+
+With an older surch, date filters are slow and use a lot of memory, as measured in
+benchmark cycle 4. The timeout, the circuit breaker and the surch container memory
+limit contain the impact, and no wrong results are served. The circuit breaker does
+not cover comparisons. The previous backend (`40433382`) with surch image 2 is
+safe: it only underuses surch. Earlier split backends have no such rules and also
+send date sorts to surch: keep their split off.
+
+A surch error, timeout or unusable response falls back to Elasticsearch and logs
+`SURCH_FALLBACK`. Scroll ids issued by surch start with `surch:`. If surch cannot
+continue a scroll, the backend reopens it on Elasticsearch and advances to the
+requested page, up to 100 pages. This needs either the search criteria in the
+request or the process that opened the scroll. Without them the scroll fails,
+because surch only continues a scroll whose search is known to be allowed.
+
+After repeated surch errors, a circuit breaker opens: queries assigned to surch go
+straight to Elasticsearch, without waiting for a timeout. Once the open period
+ends, the next such query probes surch while the others stay on Elasticsearch. A
+success closes the circuit; a failure opens it for another period. Only user
+requests count, not comparisons, and neither does a scroll id that surch rejects
+(HTTP 400 or 404). HTTP 429, which surch returns for a search over its memory
+limit, does count: repeated oversized searches open the circuit. The backend logs
+`SURCH_BREAKER_OPEN` and `SURCH_BREAKER_CLOSED`. Each process has its own circuit.
+
+Comparisons start after the user response is ready, with at most 10 in flight.
+Each `SEARCH_SHADOW_COMPARED` record holds the correlation id also present in the
+access log, whether the first 10 results are identical and in the same order
+(`identical`), and the totals, latencies and error codes of both backends. It
+contains neither the query nor any person id. Later scroll pages and queries
+refused by the open circuit are not compared.
+
+`SURCH_SHADOW_LOG_IDS=1` adds the first 10 person ids from both backends, to
+diagnose ranking differences. Use it for a short series only, set it back to `0`,
+and delete the collected logs as soon as the comparison is done. Keeping them any
+longer is an owner decision.
+
+`GET /search-split` returns the counters to a token with the `admin` scope,
+including `breakerState` (`closed`, `open`, `half-open` or `disabled`),
+`breakerOpenings` and `breakerRejections`. `byShape` counts searches by shape, even
+when the split is off: `dateNaissance`, `dateDeces` and `noDate`. A search on both
+dates counts in both. Scroll pages are not counted, and `noDate` includes unknown
+shapes kept on Elasticsearch.
+Counters are per process and restart at zero.
+
+`byShape` describes traffic, not what surch can serve. Searches filtering on a date
+are eligible, but `dateNaissance` and `dateDeces` also include date sorts, which are
+not. To read the counters without counting a search twice:
+
+- Do not add the three counters to get a total. With the split configured, the
+  total is `served.es + served.surch`.
+- The eligible share cannot be calculated from `byShape`: date sorts and unknown
+  shapes, including `aggs`, are refused because of another part of the request and
+  have no counter of their own.
+- At `SURCH_TRAFFIC_PERCENT=100`, `surchShare` is the eligible share, provided
+  `fallbacks` and `breakerRejections` are zero. Below 100, it also depends on the
+  percentage.
+- `/agg` requests do not go through the split and appear in none of
+  these counters.
+
+`../deces-infra/docker-compose-surch.yml` runs surch with a hard memory limit of
+2560 MiB, swap included.
+
 ## Bulk-match replay capture
 
 CSV bulk matching can sample successful `_msearch` envelopes for engine

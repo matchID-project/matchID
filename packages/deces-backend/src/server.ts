@@ -130,6 +130,7 @@ const formatAsJson = (tokens: any, req: ExRequest & {user?: {user?: unknown}}, r
       'job': parseJobHeader(res),
       'query-shape': searchAccessLog?.queryShape,
       'engine': searchAccessLog?.engine,
+      'correlation-id': searchAccessLog?.correlationId,
       'engine-time-ms': engineTimeMs === undefined ? undefined : Math.round(engineTimeMs * 10) / 10,
       'hits': searchAccessLog?.hits ?? undefined,
       'page': searchAccessLog?.page,
