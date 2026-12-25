@@ -1,4 +1,6 @@
-FROM node:24.22.2-alpine3.24 as base
+FROM ghcr.io/rhanka/base/node-dev:26@sha256:fec922260433efeec04cf72abf0674b84387b2ff5b64431ff8516b16a82de5a1 as base
+# node-dev runs as uid 65532; the global npm install below needs root.
+USER 0:0
 ARG proxy
 
 ARG http_proxy
