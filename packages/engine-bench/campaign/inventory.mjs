@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { digest, check } from './reframe.mjs';
 export function inventory(
   dir,
@@ -53,5 +54,8 @@ export function inventory(
     write('containers', { id, image, restarts: +restarts, state });
   }
 }
-if (process.argv[1]?.endsWith('/inventory.mjs'))
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+)
   inventory(...process.argv.slice(2));

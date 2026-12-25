@@ -29,8 +29,13 @@ export function physical(p, seen = new Set()) {
           (c) =>
             c.name === name &&
             c.enabled === false &&
-            c.hits === 0 &&
-            (!c.lazy || c.lazyProved === true),
+            // The pair around the phase. A running engine may start above zero.
+            Number.isSafeInteger(c.before) &&
+            c.before >= 0 &&
+            c.after === c.before &&
+            // surch registers its counter on the first hit. Without the
+            // positive control an unread series looks like a zero.
+            (p.engine !== 'surch' || c.lazyProved === true),
         ),
       ),
   );
@@ -43,6 +48,7 @@ export function physical(p, seen = new Set()) {
   for (const [i, s] of p.samples.entries()) {
     const prev = p.samples[i - 1],
       dt = s.t - prev?.t;
+    check(Number.isFinite(s.t) && s.t >= 0);
     check(!i || (dt > 0 && dt <= 10));
     check(
       hash(s.inventory) &&
@@ -56,6 +62,7 @@ export function physical(p, seen = new Set()) {
     steal.push(s.steal);
     for (const k of groups) {
       const c = s[k];
+      check(!(c?.oom > 0 || c?.restarts > 0), 'hard failure');
       check(
         c &&
           c.id &&
@@ -65,6 +72,10 @@ export function physical(p, seen = new Set()) {
           c.quota ===
             (p.serving && P.limits[k] ? String(P.limits[k][0]) : 'max') &&
           c.quota === p.quotas[k] &&
+          (p.serving && P.limits[k]
+            ? c.limit === P.limits[k][1] * 1048576
+            : (c.limit === 'max' || c.limit > 0) &&
+              c.limit === p.samples[0][k].limit) &&
           [
             'rss',
             'anon',
@@ -117,6 +128,9 @@ export function seal(p, seen) {
   ];
   check(
     keys.every((k) => Object.hasOwn(p, k)) &&
+      ['bootId', 'kernel', 'fsUuid', 'mountOptions', 'phase'].every(
+        (k) => typeof p[k] === 'string' && p[k].trim(),
+      ) &&
       p.zone === P.zone &&
       p.flavor === P.roles[p.serving ? 'serve' : 'builder'][0] &&
       hash(p.phaseHash) &&
@@ -132,4 +146,31 @@ export function seal(p, seen) {
     summary,
   };
   return { ...body, sealed: digest(body) };
+}
+// Every pass of a campaign, sealed again from its raw observations: each build
+// and scale point on its own Block, then one serving leg per engine.
+export function gate(passes, builders) {
+  if (!Array.isArray(passes) || !passes.length) return 'OPEN';
+  const seen = new Set(),
+    faults = passes.map((p) => {
+      try {
+        seal(p, seen);
+        return null;
+      } catch (e) {
+        return e.message;
+      }
+    });
+  if (faults.includes('hard failure')) return 'FAIL';
+  const names = (rows) =>
+    digest(
+      rows.map((x) => x.engine.toLowerCase() + ' ' + x.block).sort(),
+    );
+  const serving = passes.filter((p) => p?.serving),
+    building = passes.filter((p) => !p?.serving);
+  return faults.every((x) => x === null) &&
+    names(building) === names(builders) &&
+    digest(serving.map((p) => p.engine.toLowerCase()).sort()) ===
+      digest(['es', 'surch'])
+    ? 'PASS'
+    : 'OPEN';
 }

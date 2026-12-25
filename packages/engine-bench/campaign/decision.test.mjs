@@ -1,4 +1,5 @@
 import { diagnostics } from './monthly.fixture.mjs';
+import { manifest } from './physical.fixture.mjs';
 import { reference } from './rehearsal.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -181,6 +182,11 @@ async function evidence({
       };
     }),
   );
+  data.physical = [
+    ...[...data.builds, ...data.points].map(({ block }) => manifest({ block })),
+    manifest({ serving: true, engine: 'ES', block: 'serve-es' }),
+    manifest({ serving: true, block: 'serve-surch' }),
+  ];
   for (const phase of ['U', 'M', 'B', 'panel']) {
     const plan =
       phase === 'panel'
@@ -228,7 +234,6 @@ async function evidence({
 const gates = [
   'restoreE',
   'restoreS',
-  'physical',
   'mirror',
   'cleanup',
   'offline',
@@ -260,6 +265,28 @@ for (const k of gates)
       assert.equal(decide((d) => (d[k] = value)).decision, 'OPEN');
     assert.equal(decide((d) => (d[k] = 'FAIL')).decision, 'FAIL');
   });
+test('physical controls are recomputed from the pass manifests', () => {
+  for (const value of ['PASS', 'FAIL', undefined, null, true, []])
+    assert.equal(decide((d) => (d.physical = value)).decision, 'OPEN');
+  assert.equal(decide((d) => d.physical.pop()).decision, 'OPEN');
+  assert.equal(
+    decide((d) => (d.physical.at(-1).samples[0].engine.limit = 1)).decision,
+    'OPEN',
+  );
+  assert.equal(
+    decide((d) => (d.physical[0].cache[0].lazyProved = false)).decision,
+    'OPEN',
+  );
+  // A manifest of another Block says nothing about this build.
+  assert.equal(
+    decide((d) => (d.physical[0] = manifest({ block: 'elsewhere' }))).decision,
+    'OPEN',
+  );
+  assert.equal(
+    decide((d) => (d.physical.at(-1).samples[1].engine.oom = 1)).decision,
+    'FAIL',
+  );
+});
 test('scoped exclusion reduces both denominators and shows no speed', async () => {
   for (const form of ['F5', 'scroll']) {
     const data = await evidence({ exclude: form }),

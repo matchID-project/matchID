@@ -933,7 +933,7 @@ function main() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
  if(process.env.BENCH_PROFILE==='reframe'){
- try{const [src,out]=process.argv.slice(2);const p=JSON.parse(readFileSync(src));writeFileSync(join(out,'pass-manifest.json'),JSON.stringify(await reframePhase(p,new Set(p.priorBlocks))),{flag:'wx',mode:0o600})}
+ try{const {artifact}=await import('./evidence.mjs');const [src,out]=process.argv.slice(2);const p=JSON.parse(readFileSync(src));writeFileSync(join(out,'pass-manifest.json'),artifact('pass-manifest.json',await reframePhase(p,new Set(p.priorBlocks))),{flag:'wx',mode:0o600})}
  catch{console.error('Invalid phase');process.exitCode=2}
  }else main()
 }

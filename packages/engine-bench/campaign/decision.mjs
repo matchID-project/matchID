@@ -8,6 +8,7 @@ import { verify } from './phase-gate.mjs';
 import { producer } from './monthly.mjs';
 import { coverage } from './comparison.mjs';
 import { uncachedLeg } from './timed-search.mjs';
+import { gate as physicalGate } from './physical.mjs';
 const sorted = (xs) => [...xs].sort((a, b) => a - b);
 const median = (xs) => sorted(xs)[1];
 const status = (ok) => (ok ? 'PASS' : 'FAIL');
@@ -307,10 +308,19 @@ export function decision(d) {
         gates.push(out.P2);
       }
     }
+    // Sealed again from the raw manifests. A declared status is no evidence.
+    gates.push(
+      physicalGate(d.physical, [
+        ...[...d.builds, ...d.points].map(({ block }) => ({
+          block,
+          engine: 'surch',
+        })),
+        ...(d.reference ? [{ block: d.reference.block, engine: 'ES' }] : []),
+      ]),
+    );
     for (const k of [
       'restoreE',
       'restoreS',
-      'physical',
       'mirror',
       'cleanup',
       'offline',
