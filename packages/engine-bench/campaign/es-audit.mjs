@@ -1,3 +1,4 @@
+import { artifact } from './evidence.mjs';
 import { join } from 'node:path';
 import { P, digest, hash, check, sha } from './reframe.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -324,7 +325,7 @@ if (
     )
       t = undefined;
   }
-  writeFileSync(out, JSON.stringify(audit(t, pins)), {
+  writeFileSync(out, artifact('es-audit.json', audit(t, pins)), {
     flag: 'wx',
     mode: 0o600,
   });

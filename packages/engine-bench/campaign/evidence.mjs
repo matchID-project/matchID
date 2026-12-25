@@ -21,6 +21,9 @@ const enums = {
   route: Object.keys(P.routes),
   status: [
     'PASS',
+    'N/A',
+    'GO',
+    'NO-GO',
     'FAIL',
     'OPEN',
     'INVALID',
@@ -33,6 +36,17 @@ const enums = {
   ],
   fault: [
     'timeout',
+    'connect',
+    'parse',
+    'encoding',
+    'stall',
+    'disconnect',
+    'oom',
+    'restart',
+    'drift',
+    'swap',
+    'cache',
+    'cursor',
     'cancel',
     'retry',
     'shard',
@@ -59,7 +73,15 @@ export function sanitize(row) {
   );
   const result = {};
   for (const [k, v] of Object.entries(row)) {
-    if (numeric.has(k)) check(Number.isFinite(v) && v >= 0);
+    if (numeric.has(k))
+      check(
+        Number.isFinite(v) &&
+          v >= 0 &&
+          (!'ordinal page batch attempt sequence http docs total count'
+            .split(' ')
+            .includes(k) ||
+            Number.isSafeInteger(v)),
+      );
     else if (
       ['candidate', 'rank', 'lookup', 'expected', 'observed'].includes(k)
     )
@@ -81,7 +103,21 @@ export async function driver(work) {
     joins = new Map();
   let alive = true;
   const token = (domain, value) => {
-    check(alive);
+    check(
+      alive &&
+        typeof domain === 'string' &&
+        /^[a-z][a-z0-9_-]{0,31}$/.test(domain),
+    );
+    JSON.stringify(value, (_, v) => {
+      check(
+        v != null &&
+          (['string', 'boolean'].includes(typeof v) ||
+            Number.isFinite(v) ||
+            Array.isArray(v) ||
+            Object.getPrototypeOf(v) === Object.prototype),
+      );
+      return v;
+    });
     return (
       'h1_' +
       createHmac('sha256', key)
@@ -96,4 +132,23 @@ export async function driver(work) {
     joins.clear();
     alive = false;
   }
+}
+
+export function artifact(name, value) {
+  check(
+    /^(?:es-audit|pass-manifest|phase-0|decision|READY|DONE|PARTIAL)\.json$/.test(
+      name,
+    ),
+  );
+  if (['READY.json', 'DONE.json', 'PARTIAL.json'].includes(name)) {
+    check(name === value.status + '.json');
+    sanitize(value);
+  }
+  const raw = JSON.stringify(value);
+  check(
+    !/https?:|eyJ[\w-]+\.[\w-]+\.|bearer |invalid date|validation error|different_values|not_compared_values|profil\.json|"(?:secret|token|password|authorization|jwt|lastName|firstName|url|message)"\s*:/i.test(
+      raw,
+    ),
+  );
+  return raw;
 }

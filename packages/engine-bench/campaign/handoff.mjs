@@ -1,4 +1,4 @@
-import { encode } from './evidence.mjs';
+import { encode, artifact } from './evidence.mjs';
 import { check, sha, digest, hash } from './reframe.mjs';
 import {
   rmSync,
@@ -75,6 +75,7 @@ export function pack(identity, rows, partial = false, max = limit) {
       max > 0 &&
       max <= limit,
   );
+  if (partial) artifact('PARTIAL.json', rows.terminal?.[0]);
   let total = 0;
   const parts = [];
   const names = partial
