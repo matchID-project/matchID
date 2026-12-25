@@ -160,6 +160,8 @@ engine_storage() {
     "$node_img" chown "$uid" /data /snap
   mounts=(-v "$tag-data:$data" -v "$tag-snap:/snap")
 }
+projection=off
+if [[ $profile == sample && ${1:---u100} != --terms ]]; then projection=pending; fi
 for side in "${order[@]}"; do
   echo "starting $side" >&2
   if [[ $side == es ]]; then
@@ -228,6 +230,23 @@ for side in "${order[@]}"; do
   measure serve "${1:---u100}"
   remove_role backend
   remove_role redis
+  # Post-measurement, on the restored index. Keep the two engines' resource
+  # evidence even if the additional diagnostic fails. Check it after collection.
+  if [[ $projection == pending ]]; then
+    guard
+    if receipt=$(docker exec "$tag-driver" node /bench/campaign/live-rehearsal.mjs project "$side"); then
+      if [[ $side != "$PAIR_FIRST" ]]; then
+        if jq -se 'length==1 and .[0].records==27005 and all(..|scalars; type=="number")' <<<"$receipt" >/dev/null; then
+          printf '%s\n' "$receipt" > "$OUT/evidence/f16.json"
+          projection=done
+        else
+          projection=failed
+        fi
+      fi
+    else
+      projection=failed
+    fi
+  fi
   remove_role engine
   remove_volumes
 done
@@ -246,3 +265,7 @@ node "$B/paired-meter.mjs" "$OUT/collected/$slot/$tag" verify "${1:---u100}" >/d
 cleanup
 trap - EXIT
 echo 'teardown verified'
+if [[ $projection != off ]]; then
+  [[ $projection == done ]] || { log 'F16 incomplete, resource evidence collected'; exit 1; }
+  jq -c . "$OUT/collected/$slot/$tag/f16.json"
+fi

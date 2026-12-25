@@ -45,6 +45,13 @@ test -s "$collected/$run/resources.md"
 node "$B/paired-meter.mjs" "$collected/$run" verify "${PAIR_MODE:---u100}" >/dev/null
 expected='["indexing","snapshot","restore","U","B","M"]'
 if [[ ${PAIR_MODE:---u100} == --terms ]]; then expected='["indexing","snapshot","restore","diagnostic"]'; fi
+if [[ ${PAIR_MODE:---u100} != --terms ]]; then
+  jq -e '.records==27005 and (.keys|has("all") and has("last") and has("es") and has("surch")) and
+    (.supportsLast+.refutesLast<=1) and
+    ([.allVsEs,.allVsSurch,.lastVsEs,.lastVsSurch,.firstVsEs,.firstVsSurch,.lastNonemptyVsSurch,.esVsSurch,.allVsLast] |
+      all(.changed==(.lower+.higher) and .mismatches==(.missing+.extra+.changed))) and
+    all(..|scalars; type=="number")' "$collected/$run/f16.json" >/dev/null
+fi
 for side in es surch; do
   jq -e --arg side "$side" --argjson expected "$expected" '
     [.results[] | select(.engine==$side)] |

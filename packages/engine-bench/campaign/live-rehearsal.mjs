@@ -17,6 +17,11 @@ import { cacheSnapshot } from './timed-search.mjs';
 import { createSinkServer } from '../smtp-sink.mjs';
 import { check, digest, sha } from './reframe.mjs';
 import { measurePhase } from './phase-client.mjs';
+import {
+  scan,
+  observe as observeF16,
+  compare as compareF16,
+} from './f16-projection.mjs';
 const [mode, side, speed] = process.argv.slice(2);
 const reference = side === (process.env.PAIR_FIRST || 'es');
 let engine = 'http://engine:9200';
@@ -586,37 +591,7 @@ async function diagnoseTerms(observer) {
   // Hash every restored UID and its unmodified city field on the small
   // sample. A matching _count alone does not prove identical input records.
   check(!full);
-  const source = new Map();
-  let cursor;
-  try {
-    for (let page = 0; page <= Math.ceil(expected / 1000); page++) {
-      const res = cursor
-        ? await json(engine + '/_search/scroll', {
-            scroll: '60s',
-            scroll_id: cursor,
-          })
-        : await json(engine + '/deces/_search?scroll=60s&request_cache=false', {
-            size: 1000,
-            sort: ['UID'],
-            query: { match_all: {} },
-            _source: ['UID', 'COMMUNE_NAISSANCE'],
-          });
-      check(!res._shards?.failed && !res.timed_out);
-      if (res._scroll_id) cursor = res._scroll_id;
-      if (!res.hits.hits.length) break;
-      for (const { _source: x } of res.hits.hits) {
-        check(typeof x.UID === 'string' && x.UID.length);
-        const k = digest(x.UID);
-        check(!source.has(k));
-        source.set(k, digest([x.COMMUNE_NAISSANCE]));
-      }
-      if (source.size === expected) break;
-      check(cursor);
-    }
-  } finally {
-    if (cursor)
-      await json(engine + '/_search/scroll', { scroll_id: [cursor] }, 'DELETE');
-  }
+  const { source } = await scan(engineRequest, expected);
   report.sourceRecords = source.size;
   check(source.size === expected);
   if (reference) save('source', [...source]);
@@ -735,6 +710,19 @@ async function diagnoseTerms(observer) {
   );
   report.controls.after = await compare(dst);
   return report;
+}
+
+const engineRequest = (path, body, method) => json(engine + path, body, method);
+
+// Separate invocation after the measured driver and backend have exited.
+async function project() {
+  phase = 'F16 projection';
+  check(!full);
+  engine =
+    'http://' + (await lookup('engine', { family: 4 })).address + ':9200';
+  const current = await observeF16(engineRequest, side, expected);
+  if (reference) return save('projection', current);
+  return compareF16(read('projection'), current);
 }
 
 async function serve() {
@@ -869,7 +857,7 @@ async function serve() {
   return report;
 }
 try {
-  const receipt = await { indexed, serve }[mode]();
+  const receipt = await { indexed, serve, project }[mode]();
   if (receipt)
     await new Promise((resolve) =>
       process.stdout.write(JSON.stringify(receipt) + '\n', resolve),
