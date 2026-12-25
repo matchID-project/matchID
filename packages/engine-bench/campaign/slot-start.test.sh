@@ -194,8 +194,26 @@ reject kill -0 "$a"
 reject kill -0 "$b"
 BENCH_ROOT=$work/root RUN_ID=active bash "$work/helpers/stop.sh" > "$work/stopped" 2>&1
 grep -q 'slot has no verified output destination' "$work/stopped"
+if grep -q 'No such file or directory' "$work/stopped"; then exit 1; fi
 [[ ! -e $work/root/out/pack/PARTIAL.json && ! -e $work/root/run/stop.lock ]]
 ok 'post-s3env storage refusal stops publishers and timer, detached stop cannot pack'
+(
+  guarded_poweroff() { echo requested >> "$work/power"; }
+  refuse() {
+    local status=0
+    (slot_refuse toolchain) || status=$?
+    [[ $status == 1 ]]
+  }
+  refuse
+  scaleway_host() { return 0; }
+  NO_STOP=1 refuse
+  DRY=1 refuse
+  VM_SLOT=paired-sample refuse
+  [[ ! -e $work/power ]]
+  refuse
+  [[ $(cat "$work/power") == requested ]]
+)
+ok 'only a live paid m-slot requests guarded shutdown after storage loss'
 (slot_lock; slot_claim)
 (slot_lock; reject slot_claim)
 ok 'a second boot after lock release still cannot inherit the first slot'

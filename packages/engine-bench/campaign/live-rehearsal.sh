@@ -18,8 +18,11 @@ esac
 export PAIR_FIRST
 for cmd in docker jq sha256sum zstd openssl tar timeout flock cmp hostname; do command -v "$cmd" >/dev/null; done
 read -r ncpu mem < <(docker info --format '{{.NCPU}} {{.MemTotal}}')
-(( ncpu >= 4 && mem >= 14 * 1024**3 ))
-awk '/^MemAvailable:/ {ok=$2>=11*1024*1024} END {exit !ok}' /proc/meminfo
+# The sample peaks at 9 GiB in containers. Allow for reserved pages on
+# 16 decimal GB machines and insist on 2 GiB of available headroom.
+(( ncpu >= 4 && mem >= 12 * 1024**3 )) || { log "need 4 CPUs and 12 GiB visible"; exit 1; }
+awk '/^MemAvailable:/ {ok=$2>=11*1024*1024} END {exit !ok}' /proc/meminfo ||
+  { log "need 11 GiB available"; exit 1; }
 node_img=node@sha256:8094c002d08262dba12645a3b4a15cd6cd627d30bc782f53229a2ec13ee22a00
 es=docker.elastic.co/elasticsearch/elasticsearch@sha256:159534b0af912835c708face6c4620029adbbd0d27c8cccd34968d2dba8d74b8
 surch=ghcr.io/rhanka/surch@sha256:04f6882d8d5a6727207a9c8d054e5eaae2daec4c178e879d7a8f91111c1f1dad

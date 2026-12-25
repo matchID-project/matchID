@@ -5,6 +5,7 @@ set -Eeuo pipefail
 umask 077
 B=$(cd -- "$(dirname -- "$0")" && pwd -P)
 [[ ${DOCKER_CONTEXT:-} == kiri && $EUID != 0 && -z ${DOCKER_HOST:-} ]]
+mkdir -p "$B/../../../tmp"
 base=$(cd "$B/../../../tmp" && pwd -P)
 [[ $base == /home/*/tmp ]]
 (( $(df -B1 --output=avail / | tail -1) >= 52000000000 ))
@@ -41,7 +42,8 @@ echo 'ok lock released, persistent claim refused replay'
 for side in es surch; do
   jq -e '.docs==27005 and .subchunks==55 and .restore and .snapshot' "run/paired/evidence/$side-index.json" >/dev/null
   if [[ ${PAIR_MODE:---u100} == --terms ]]; then
-    jq -e '.controls.docs==14 and .controls.after.buckets>0' "run/paired/evidence/$side-search.json" >/dev/null
+    jq -e '.controls | .docs==14 and .expectedBuckets==11 and
+      ([.before,.after] | all(.buckets==11 and .unexpected==0 and .failures==[]))' "run/paired/evidence/$side-search.json" >/dev/null
   else
     jq -e '.speed=="--u100" and .U.searches==213 and .M.searches==213 and
       .U.identifiers==21 and .M.identifiers==21 and .M.overlap>0 and

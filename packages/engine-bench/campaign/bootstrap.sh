@@ -366,6 +366,23 @@ step_timer() {
   log "minuteur armé : $(systemctl show -p ActiveEnterTimestamp --value bench-stop.timer 2>/dev/null || echo armé)"
 }
 
+# Preuve de VM louée exigée pour éteindre (incident du 22/12/2026 : le poste de
+# développement a été éteint par une répétition). cloud-init écrit ce fichier à
+# chaque démarrage, dans un tmpfs, d'après la source de données détectée. Sa
+# simple présence ne suffit pas : le poste a aussi cloud-init (désactivé). Chemin
+# et valeur en dur : aucune variable d'environnement ne les change. Fonction
+# identique dans stop.sh, run-a.sh et run-b.sh (contrôlé par bootstrap.test.sh).
+guarded_poweroff() { # guarded_poweroff <raison journalisée>
+  local cloud=
+  { read -r cloud < /run/cloud-init/cloud-id; } 2>/dev/null || true
+  if [ "$cloud" != scaleway ]; then
+    log "shutdown-refused-no-vm-proof : /run/cloud-init/cloud-id = '${cloud:-absent}' (scaleway attendu), machine laissée allumée"
+    return 0
+  fi
+  log "extinction ($1)"
+  systemctl poweroff >/dev/null 2>&1 || poweroff -f || true
+}
+
 write_stop_sh() {
   # stop.sh : couche 3 d'arrêt (§4). Elle coupe le runner, emballe ce qui
   # existe, pousse, écrit PARTIAL, puis éteint. Elle doit fonctionner même si
@@ -418,23 +435,9 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 if [ "$ROLE" != h ] && [ "$ROLE" != i ] && [ "$ROLE" != j ]; then export PATH="$IN/toolchain/bin:$PATH"; fi
 log() { printf '[stop %s] %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 
-# Preuve de VM louée exigée pour éteindre (incident du 22/12/2026 : le poste de
-# développement a été éteint par une répétition). cloud-init écrit ce fichier à
-# chaque démarrage, dans un tmpfs, d'après la source de données détectée. Sa
-# simple présence ne suffit pas : le poste a aussi cloud-init (désactivé). Chemin
-# et valeur en dur : aucune variable d'environnement ne les change. Fonction
-# identique dans stop.sh, run-a.sh et run-b.sh (contrôlé par bootstrap.test.sh).
-guarded_poweroff() { # guarded_poweroff <raison journalisée>
-  local cloud=
-  { read -r cloud < /run/cloud-init/cloud-id; } 2>/dev/null || true
-  if [ "$cloud" != scaleway ]; then
-    log "shutdown-refused-no-vm-proof : /run/cloud-init/cloud-id = '${cloud:-absent}' (scaleway attendu), machine laissée allumée"
-    return 0
-  fi
-  log "extinction ($1)"
-  systemctl poweroff >/dev/null 2>&1 || poweroff -f || true
-}
-
+STOP
+  declare -f guarded_poweroff >> "$generated"
+  cat >> "$generated" <<'STOP'
 # Appel de la sentinelle anti-silence de bootstrap.sh : rien n'a atteint S3 dans
 # le délai, une poussée d'archive n'aboutirait pas non plus. On éteint donc sans
 # emballer (les sorties restent sur le volume), sous la même preuve de VM louée.
@@ -451,7 +454,7 @@ if [ -n "${VM_SLOT:-}" ]; then
   # The positive admission is outside the data disk. Lost on reboot or
   # revoked at a failed storage check, even after a successful S3 probe.
   if [[ ! -e $RUN/steps/s3env.done || -z $RUN_ID ]] ||
-     ! read -r admitted device < /run/bench-slot-admitted ||
+     ! read -r admitted device 2>/dev/null < /run/bench-slot-admitted ||
      [[ $admitted != "$RUN_ID" || ! $device =~ ^[0-9]+:[0-9]+$ ||
         $(findmnt -rn -M "$ROOT" -o MAJ:MIN) != "$device" ]]; then
     log "slot has no verified output destination"
@@ -717,6 +720,7 @@ stale_bucket_preflight() {
     page=$(perl -MXML::Parser - "$body" 2>/dev/null <<'PAGE'
     use strict;
     use warnings;
+    use Encode qw(encode_utf8);
     my (@stack, @keys, %meta, $root, $text, $key);
     die if -s $ARGV[0] > 8388608;
     XML::Parser->new(Handlers => {
@@ -750,7 +754,10 @@ stale_bucket_preflight() {
     die unless $root && defined $meta{KeyCount} && $meta{KeyCount} eq scalar @keys && @keys <= 1000;
     my $more = $meta{IsTruncated} // '';
     my $next = $meta{NextContinuationToken} // '';
-    die unless ($more eq 'false' && !length $next) || ($more eq 'true' && $next =~ /\A[!-~]+\z/);
+    die unless ($more eq 'false' && !length $next) || ($more eq 'true' && length $next);
+    # Encode the opaque token before crossing the line-oriented shell boundary.
+    $next = encode_utf8($next);
+    $next =~ s/([^A-Za-z0-9_.~-])/sprintf("%%%02X", ord($1))/ge;
     print join("\n", "token=$next", @keys);
 PAGE
     ) || die "incomplete or malformed listing for $sub (requires libxml-parser-perl)"
@@ -768,7 +775,6 @@ PAGE
     done
     [[ -n $token ]] || break
     # Use the encoded form in both the signed URL and the associative array.
-    token=$(jq -rn --arg t "$token" '$t|@uri')
     [[ -z ${listed_tokens[$token]:-} ]] || die "pagination invalide"
     listed_tokens[$token]=1
     done
@@ -1661,6 +1667,11 @@ slot_refuse() {
   if [[ ${TIMER_ARMED:-} == 1 ]]; then
     systemctl stop bench-stop.timer bench-stop.service >/dev/null 2>&1 || true
   fi
+  # Paid slots only. Never source stop.sh or its environment from a lost
+  # mount. Reuse the same in-memory cloud-init proof as the detached timer.
+  if [[ ${VM_SLOT:-} == m-* && ${NO_STOP:-0} == 0 && ${DRY:-0} == 0 ]] && scaleway_host; then
+    guarded_poweroff "slot storage check failed before $1"
+  fi
   exit 1
 }
 
@@ -1720,7 +1731,7 @@ if [[ $MODE == rehearse-pair || $MODE == rehearse-monthly ]]; then
   slot_lock "$lock" || { log "another bootstrap owns this machine"; exit 1; }
   "$storage_probe" boot && "$storage_probe" run || { log "disk admission failed"; exit 1; }
   [[ ! -e $RUN && ! -L $RUN ]] || { log "already claimed"; exit 1; }
-  [[ ! -L $ROOT/scratch ]]
+  [[ ! -L $ROOT/scratch ]] || { log "refusing symlinked scratch directory"; exit 1; }
   install -d -m 0700 "$ROOT/scratch"
   export TMPDIR=$ROOT/scratch
   OUT=$RUN/paired

@@ -244,10 +244,10 @@ const server = createServer((req, res) => {
     const prefix = query.get('prefix') || '';
     const all = listKeys(prefix).sort((a,b)=>a.key.localeCompare(b.key));
     // Include XML and URL metacharacters. A lost + or double encoding must fail.
-    const next = (n) => 'page+/=&%' + n;
+    const next = (n) => 'page é+/=&%' + n;
     const continuation = query.get('continuation-token');
     const start = continuation === null ? 0 :
-      Number(continuation.match(/^page\+\/=&%(\d+)$/)?.[1] ?? NaN);
+      Number(continuation.match(/^page é\+\/=&%(\d+)$/)?.[1] ?? NaN);
     const size = Math.min(1000, Number(query.get('max-keys') ?? 1000));
     if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(size) || size < 1) {
       res.writeHead(400); res.end(); return;

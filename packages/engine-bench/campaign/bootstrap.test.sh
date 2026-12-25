@@ -236,8 +236,8 @@ done
 
 # stop-vm.sh : le même stop.sh, dont le chemin de preuve (en dur) est réécrit
 # vers un cloud-id de recette. Le vrai stop.sh, lui, sert aux cas de refus.
-sed "s#< /run/cloud-init/cloud-id;#< $W/cloud-id;#" "$HELPERS/stop.sh" > "$HELPERS/stop-vm.sh"
-grep -qF "< $W/cloud-id;" "$HELPERS/stop-vm.sh" || fail "chemin de preuve introuvable dans stop.sh"
+sed "s#< /run/cloud-init/cloud-id#< $W/cloud-id#" "$HELPERS/stop.sh" > "$HELPERS/stop-vm.sh"
+grep -qF "< $W/cloud-id" "$HELPERS/stop-vm.sh" || fail "chemin de preuve introuvable dans stop.sh"
 printf 'scaleway\n' > "$W/cloud-id"
 
 # --- 4a. rôle valide sur VM louée : trois objets poussés, puis extinction ---
