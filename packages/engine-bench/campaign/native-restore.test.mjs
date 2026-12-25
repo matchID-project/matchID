@@ -5,6 +5,9 @@ import { P, digest } from './reframe.mjs';
 const h = digest(1),
   g = {
     slot: 'S-A',
+    immutable: true,
+    closedFailure: h,
+    index: 'deces-test',
     engine: 'surch',
     prefix: 'p',
     codec: 'v1',
@@ -80,6 +83,7 @@ function host(engine = 'surch', { wall = 100, ...patch } = {}) {
     },
     inspect: () => ({
       alias: 'deces',
+      image: h,
       index,
       green: true,
       readOnly: true,
@@ -104,9 +108,15 @@ function host(engine = 'surch', { wall = 100, ...patch } = {}) {
     },
     controls: () => {
       calls.push('controls');
-      return walks();
+      return engine === 'ES' ? true : walks();
     },
-    baseline: () => calls.push('baseline') && { hits: 0 },
+    baseline: () =>
+      calls.push('baseline') && {
+        request_cache_hits: 0,
+        query_cache_hits: 0,
+        request_cache_enabled: false,
+        query_cache_enabled: false,
+      },
     ...patch,
   };
   return io;
@@ -128,24 +138,59 @@ test('both engines restore in order with their own generation', async () => {
   const e = host('ES');
   await run(e);
   assert.deepEqual(e.body, m.restoreBody('deces-test'));
-  assert.ok(!e.calls.includes('controls'));
+  assert.ok(e.calls.includes('controls'));
 });
 const live = (engine, change) => ({
   inspect: () => ({ ...host(engine).inspect(), ...change }),
 });
 const count = (row) => ({
-  counts: () => host().counts('x').map((r) => ({ ...r, ...row })),
+  counts: () =>
+    host()
+      .counts('x')
+      .map((r) => ({ ...r, ...row })),
 });
 for (const [name, engine, patch] of [
   ['idle engine', 'surch', { engines: () => ['ES'] }],
   ['idle engine of the same kind', 'ES', { engines: () => ['ES'] }],
   ['unproved isolation', 'surch', { isolated: () => false }],
-  ['reused Block', 'surch', { disk: () => ({ block: 'b', volume: 'v', blank: true, fresh: false }) }],
-  ['occupied volume', 'surch', { disk: () => ({ block: 'b', volume: 'v', blank: false, fresh: true }) }],
-  ['missing Block identity', 'surch', { disk: () => ({ volume: 'v', blank: true, fresh: true }) }],
+  [
+    'reused Block',
+    'surch',
+    { disk: () => ({ block: 'b', volume: 'v', blank: true, fresh: false }) },
+  ],
+  [
+    'occupied volume',
+    'surch',
+    { disk: () => ({ block: 'b', volume: 'v', blank: false, fresh: true }) },
+  ],
+  [
+    'missing Block identity',
+    'surch',
+    { disk: () => ({ volume: 'v', blank: true, fresh: true }) },
+  ],
   ['failed cache drop', 'surch', { drop: () => false }],
-  ['ES request cache on', 'ES', live('ES', { settings: { 'deces-test': { settings: { ...settings, 'index.requests.cache.enable': true } } } })],
-  ['ES query cache on', 'ES', live('ES', { settings: { 'deces-test': { settings: { ...settings, 'index.queries.cache.enabled': true } } } })],
+  [
+    'ES request cache on',
+    'ES',
+    live('ES', {
+      settings: {
+        'deces-test': {
+          settings: { ...settings, 'index.requests.cache.enable': true },
+        },
+      },
+    }),
+  ],
+  [
+    'ES query cache on',
+    'ES',
+    live('ES', {
+      settings: {
+        'deces-test': {
+          settings: { ...settings, 'index.queries.cache.enabled': true },
+        },
+      },
+    }),
+  ],
   ['ES settings absent', 'ES', live('ES', { settings: {} })],
   ['wrong live generation', 'surch', live('surch', { generation: digest(2) })],
   ['wrong concrete index', 'surch', live('surch', { index: 'deces-other' })],
@@ -155,7 +200,16 @@ for (const [name, engine, patch] of [
   ['failed shard', 'surch', count({ shards: 0 })],
   ['concurrent writes', 'surch', count({ writes: 1 })],
   ['invalid first query', 'surch', { firstQuery: () => false }],
-  ['changed sort eligibility', 'surch', { controls: () => walks().map((c) => (c.field === 'SEXE' ? c : { ...c, eligible: false, delta: 0 })) }],
+  [
+    'changed sort eligibility',
+    'surch',
+    {
+      controls: () =>
+        walks().map((c) =>
+          c.field === 'SEXE' ? c : { ...c, eligible: false, delta: 0 },
+        ),
+    },
+  ],
   ['missing SEXE walk', 'surch', { controls: () => walks(0) }],
   ['surch past 360 s', 'surch', { wall: 361 }],
   ['ES past 660 s', 'ES', { wall: 661 }],
@@ -171,7 +225,9 @@ for (const [name, engine, patch] of [
 test('an extra or missing engine after the restore is refused', async () => {
   for (const after of [[], ['ES'], ['surch', 'ES']]) {
     let n = 0;
-    await assert.rejects(run(host('surch', { engines: () => (n++ ? after : []) })));
+    await assert.rejects(
+      run(host('surch', { engines: () => (n++ ? after : []) })),
+    );
   }
 });
 test('restore limits differ by engine', async () => {
@@ -180,10 +236,15 @@ test('restore limits differ by engine', async () => {
 });
 test('serving snapshot is S-A whatever its speed and never ES on S-A', () => {
   for (const slot of ['S-B', 'S-C'])
-    assert.throws(() => m.snapshot({ ...g, slot }, { ...g, slot, reference: slot }));
+    assert.throws(() =>
+      m.snapshot({ ...g, slot }, { ...g, slot, reference: slot }),
+    );
   const es = { ...g, engine: 'ES' };
   for (const slot of ['E21', 'E-new'])
-    m.snapshot({ ...es, slot }, { ...es, slot, reference: slot });
+    m.snapshot(
+      { ...es, slot },
+      { ...es, slot, reference: slot, closedFailure: h },
+    );
   for (const slot of ['S-A', 'other'])
     assert.throws(() =>
       m.snapshot({ ...es, slot }, { ...es, slot, reference: slot }),
@@ -203,7 +264,13 @@ test('proof reopen keeps volume, UUID, segments and cache policy', async () => {
     { disk: () => ({ block: 'b', volume: 'other' }) },
     live('ES', { uuid: 'other' }),
     live('ES', { segments: digest(2) }),
-    live('ES', { settings: { 'deces-test': { settings: { ...settings, 'index.requests.cache.enable': true } } } }),
+    live('ES', {
+      settings: {
+        'deces-test': {
+          settings: { ...settings, 'index.requests.cache.enable': true },
+        },
+      },
+    }),
   ])
     await assert.rejects(run(Object.assign(host('ES'), patch), previous));
   await assert.rejects(run(host('ES', { wall: 121 }), previous));
@@ -226,6 +293,7 @@ async function reopenable(t) {
     docker(args) {
       commands.push(args[0]);
       if (args[0] === 'start') running = true;
+      if (args[2] === '{{.Image}}') return 'sha256:' + h;
       if (args[0] === 'inspect') return 'v\n\n';
       return (
         'engine-bench-ext-surch-proxy\tnode\n' +
@@ -280,7 +348,8 @@ for (const [name, change] of Object.entries({
   'remote endpoint': ({ request }) => (request.url = 'http://example.invalid'),
   'idle surch': ({ system }) => {
     const { docker } = system;
-    system.docker = (a) => docker(a) + (a[0] === 'ps' ? 'bench-surch\tx\n' : '');
+    system.docker = (a) =>
+      docker(a) + (a[0] === 'ps' ? 'bench-surch\tx\n' : '');
   },
 }))
   test('live reopen refuses ' + name, async (t) => {
@@ -343,7 +412,13 @@ test('a verified release reaches restore() and its live inventory', async (t) =>
     ]),
   );
   const receipt = await phase0(io, pins);
-  const release = { pins, exclusions: [], receipt: receipt.id, restore: pin };
+  const release = {
+    pins,
+    exclusions: [],
+    receipt: receipt.id,
+    restore: pin,
+    work: receipt.authorized,
+  };
   const docker = join(dir, 'docker'),
     log = join(dir, 'log');
   // An idle engine stops the reopen before any container is started.
@@ -374,4 +449,50 @@ test('a verified release reaches restore() and its live inventory', async (t) =>
   );
   assert.equal(x.status, 2);
   assert.equal(readFileSync(log, 'utf8'), 'ps\n');
+});
+
+for (const engine of ['surch', 'ES'])
+  test('strict baseline and timed first query ' + engine, async () => {
+    for (const baseline of [
+      null,
+      { request_cache_hits: 0, request_cache_enabled: true },
+      { request_cache_hits: 1 },
+    ])
+      await assert.rejects(run(host(engine, { baseline: () => baseline })));
+    const x = host(engine);
+    let path;
+    const first = x.firstQuery;
+    x.firstQuery = (p) => {
+      path = p;
+      return first(p);
+    };
+    await run(x);
+    assert.equal(path, '/deces/_search?request_cache=false');
+    assert.ok(x.calls.includes('controls'));
+  });
+test('immutable generation and live digest required', async () => {
+  assert.throws(() => m.snapshot({ ...g, immutable: false }, g));
+  await assert.rejects(run(host('surch', live('surch', { image: digest(2) }))));
+});
+test('nested settings readback through both shell runners', () => {
+  for (const script of ['run-b.sh', 'run-j.sh']) {
+    const input = JSON.stringify({
+      'deces-test': {
+        settings: {
+          index: {
+            number_of_replicas: 0,
+            requests: { cache: { enable: false } },
+            queries: { cache: { enabled: false } },
+          },
+        },
+      },
+    });
+    const invoke = (input) =>
+      spawnSync('/bin/bash', ['./' + script, '--readback', 'deces-test'], {
+        input,
+        env: { BENCH_PROFILE: 'reframe', REFRAME_NODE: process.execPath },
+      });
+    assert.equal(invoke(input).status, 0);
+    assert.equal(invoke(input.replace('false', 'true')).status, 2);
+  }
 });

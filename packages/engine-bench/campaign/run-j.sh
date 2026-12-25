@@ -6,7 +6,7 @@
 #
 #   ./run-j.sh --dry-run | --check-expected | --local | --no-poweroff | --no-push
 #   ./run-j.sh --phases=ingest,cpu,parity --expect-count=N --corpus=<f> --scale=<l>
-if [[ ${BENCH_PROFILE:-} == reframe && ${1:-} == --restore-body ]]; then
+if [[ ${BENCH_PROFILE:-} == reframe && ${1:-} =~ ^--(restore-body|restore|readback|reopen)$ ]]; then
   exec "${REFRAME_NODE:-/usr/bin/node}" "${BASH_SOURCE[0]%/*}/native-restore.mjs" "$@"
 fi
 if [[ ${BENCH_PROFILE:-} == reframe ]]; then

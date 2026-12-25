@@ -6,8 +6,16 @@ export const settings = {
 };
 export function readback(data, index) {
   check(Object.keys(data).length === 1 && data[index]);
-  for (const [key, v] of Object.entries(settings))
-    check(String(data[index].settings?.[key]) === String(v), 'cache policy');
+  for (const [key, v] of Object.entries(settings)) {
+    const s = data[index].settings,
+      flat = s?.[key],
+      nested = key.split('.').reduce((o, k) => o?.[k], s);
+    check(
+      String(flat ?? nested) === String(v) &&
+        (nested === undefined || String(nested) === String(v)),
+      'cache policy',
+    );
+  }
 }
 export function stack(s) {
   for (const [name, [cpu, mem]] of Object.entries({

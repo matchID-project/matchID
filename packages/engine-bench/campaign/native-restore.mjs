@@ -23,6 +23,10 @@ export function restoreBody(index) {
 export function snapshot(g, pin) {
   check(
     g &&
+      g.immutable === true &&
+      /^deces-[a-z0-9-]+$/.test(pin.index) &&
+      (g.slot !== 'E-new' ||
+        (hash(pin.closedFailure) && g.closedFailure === pin.closedFailure)) &&
       ['ES', 'surch'].includes(g.engine) &&
       g.engine === pin.engine &&
       g.slot === (g.engine === 'surch' ? 'S-A' : pin.reference) &&
@@ -62,9 +66,10 @@ export async function restore(io, pin, previous) {
   if (previous) await io.reopen(previous);
   else await io.native(g, es ? restoreBody(pin.index) : undefined);
   check(equal(await io.engines(), [g.engine]));
-  const live = await io.inspect();
+  const live = await io.inspect('?flat_settings=true&include_defaults=true');
   check(
-    live.alias === 'deces' &&
+    live.image === pin.image &&
+      live.alias === 'deces' &&
       live.index === pin.index &&
       live.green &&
       live.readOnly &&
@@ -77,11 +82,30 @@ export async function restore(io, pin, previous) {
   if (es) readback(live.settings, pin.index);
   else check(live.dateMetadata === true);
   for (const name of [pin.index, 'deces']) settled(await io.counts(name));
-  check(await io.firstQuery());
+  const path = '/deces/_search?request_cache=false';
+  check((await io.firstQuery(path)) === true);
   const wall = io.now() - start;
-  check(wall >= 30 && wall <= (previous ? 120 : es ? 660 : 360));
-  if (!es) check(equal(sortProof(await io.controls()), pin.sorts));
+  check(
+    Number.isFinite(wall) &&
+      wall >= 29.999 &&
+      wall <= (previous ? 120 : es ? 660 : 360),
+  );
+  const warm = await io.controls(path);
+  if (es)
+    check(
+      warm === true ||
+        (Array.isArray(warm) &&
+          warm.length === 4 &&
+          warm.every((x) => x.ok === true)),
+    );
+  else check(equal(sortProof(warm), pin.sorts));
   const baseline = await io.baseline();
+  check(
+    cacheReady(es ? 'es' : 'surch', baseline) &&
+      baseline.request_cache_hits === 0 &&
+      (!es || baseline.query_cache_hits === 0),
+    'baseline',
+  );
   return {
     disk,
     index: live.index,
@@ -110,9 +134,7 @@ export function proof(
     now = () => performance.now() / 1000,
   },
 ) {
-  check(
-    /^http:\/\/127\.0\.0\.1:\d+$/.test(url) && /^[\w.-]+$/.test(container),
-  );
+  check(/^http:\/\/127\.0\.0\.1:\d+$/.test(url) && /^[\w.-]+$/.test(container));
   async function call(path, body) {
     const r = await request(url + path, {
       method: body ? 'POST' : 'GET',
@@ -182,6 +204,9 @@ export function proof(
         s['index.uuid'] === previous.uuid && segments === previous.segments;
       return {
         alias: 'deces',
+        image: docker(['inspect', '--format', '{{.Image}}', container])
+          .trim()
+          .replace(/^sha256:/, ''),
         index,
         settings,
         segments,
@@ -209,9 +234,18 @@ export function proof(
       } while (rows.at(-1).t - rows[0].t < 30);
       return rows;
     },
-    async firstQuery() {
+    async controls(path) {
+      for (const field of ['SEXE', 'DATE_NAISSANCE_NORM'])
+        for (const direction of ['asc', 'desc'])
+          outcome(
+            await call(path, { size: 1, sort: [{ [field]: direction }] }),
+            previous.index,
+          );
+      return true;
+    },
+    async firstQuery(path) {
       const [r] = outcome(
-        await call('/deces/_search?request_cache=false', {
+        await call(path, {
           size: 1,
           query: { match_all: {} },
         }),
@@ -238,8 +272,15 @@ if (
 ) {
   try {
     const [mode, arg] = process.argv.slice(2);
-    if (mode === '--restore-body') console.log(JSON.stringify(restoreBody(arg)));
-    else {
+    if (mode === '--restore-body')
+      console.log(JSON.stringify(restoreBody(arg)));
+    else if (mode === '--readback') readback(JSON.parse(readFileSync(0)), arg);
+    else if (mode === '--restore') {
+      const { io, release } = await (
+        await import('./release-adapter.mjs')
+      ).context('restore', arg);
+      console.log(JSON.stringify(await restore(io, release.restore)));
+    } else {
       check(mode === '--reopen');
       preflight();
       // The pin comes from the verified release, never from the request.
