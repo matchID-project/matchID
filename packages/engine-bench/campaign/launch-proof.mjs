@@ -15,7 +15,9 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { P, check, digest, sha } from './reframe.mjs';
 import { assemble, validate } from './release-tree.mjs';
-import { fresh, stage } from './boot-check.mjs';
+import { run as phaseZero } from './phase-0.mjs';
+import { io as synthetic } from './phase-adapter.fixture.mjs';
+import { fresh } from './boot-check.mjs';
 import { plan, seal } from './u100-plan.mjs';
 const here = fileURLToPath(new URL('.', import.meta.url)),
   source = join(here, '..');
@@ -45,7 +47,8 @@ export function closure(entry) {
 const userData = (slot) => `#!/bin/bash
 # ${slot}
 export BENCH_PROFILE=reframe REFRAME_NODE='${process.execPath}'
-exec /bin/bash "\${BASH_SOURCE[0]%/*}/campaign/bootstrap.sh" --check-boot "\${BASH_SOURCE[0]%/*}/boot.json"
+dir=\${BASH_SOURCE[0]%/*}
+exec /bin/bash "$dir/files/campaign/bootstrap.sh" --boot "$dir/.."
 `;
 export function release() {
   const root = digest('fixture'),
@@ -187,11 +190,11 @@ export async function store() {
     throw e;
   }
 }
-function execute(file) {
+function execute(file, env) {
   return new Promise((done, fail) => {
     const child = spawn('/bin/bash', [file], {
       cwd: '/',
-      env: { PATH: '' },
+      env: { PATH: '', ...env },
       stdio: ['ignore', 'ignore', 'pipe'],
       timeout: 20000,
     });
@@ -226,25 +229,52 @@ export async function launch(s3, slot, fault = {}) {
     check(sha(received) === pin, 'manifest digest');
     const tree = JSON.parse(received),
       role = assemble(tree, r.pins)[slot];
+    const home = join(guest, slot),
+      staged = join(home, 'files');
     let peakBytes = 0;
     for (const f of role.files) {
       const bytes = await s3.get(input + f.path);
-      mkdirSync(join(guest, dirname(f.path)), { recursive: true });
-      writeFileSync(join(guest, f.path), bytes);
+      mkdirSync(join(staged, dirname(f.path)), { recursive: true });
+      writeFileSync(join(staged, f.path), bytes);
       peakBytes += bytes.length;
     }
-    validate(guest, role);
-    let materialized = false;
-    if (slot === 'driver') {
-      const data = stage(
-        r.work,
-        readFileSync(join(guest, 'driver.seed')),
-        r.key,
-        r.pins.seed,
-        elapsed,
-      );
-      materialized = data.calls.length === 466 && data.csv.length === 1100;
-    }
+    validate(staged, role);
+    writeFileSync(join(home, 'manifest.json'), JSON.stringify(role));
+    writeFileSync(join(guest, 'tree.json'), received);
+    if (slot === 'driver')
+      writeFileSync(join(guest, 'key'), r.key, { mode: 0o600 });
+    const code = readFileSync(join(here, 'boot-adapter.fixture.mjs'));
+    const pins = {
+      ...Object.fromEntries(
+        ['release', 'backend', 'mapping', 'ES', 'surch'].map((k) => [
+          k,
+          digest(k),
+        ]),
+      ),
+      plan: digest(r.work),
+    };
+    const receipt = await phaseZero(synthetic, pins);
+    const rel = {
+      pins,
+      work: receipt.authorized,
+      exclusions: [],
+      receipt: receipt.id,
+      inventory: r.pins,
+      adapters: { boot: sha(code) },
+      run,
+      slot,
+      base: s3.base,
+      plan: r.work,
+    };
+    const env = {
+      REFRAME_RELEASE: join(guest, 'release'),
+      REFRAME_RELEASE_SHA: digest(rel),
+      REFRAME_RECEIPT: join(guest, 'receipt'),
+      REFRAME_ADAPTER: join(guest, 'adapter'),
+    };
+    writeFileSync(env.REFRAME_RELEASE, JSON.stringify(rel));
+    writeFileSync(env.REFRAME_RECEIPT, JSON.stringify(receipt));
+    writeFileSync(env.REFRAME_ADAPTER, code);
     writeFileSync(
       join(guest, 'boot.json'),
       JSON.stringify({
@@ -252,7 +282,6 @@ export async function launch(s3, slot, fault = {}) {
         heartbeat,
         ready: elapsed(),
         peakBytes,
-        materialized,
         // Fixture facts that only a provider and a guest can establish.
         credentials: true,
         supervised: true,
@@ -267,17 +296,22 @@ export async function launch(s3, slot, fault = {}) {
         ...fault.boot,
       }),
     );
-    writeFileSync(join(guest, 'user-data'), tree.slots[slot].userData);
-    const { status, stderr } = await execute(join(guest, 'user-data'));
+    writeFileSync(join(home, 'user-data'), tree.slots[slot].userData);
+    const { status, stderr } = await execute(join(home, 'user-data'), env);
     check(status === 0, 'boot ' + status + ' ' + stderr.trim());
     // The bytes that booted are the bytes of this checkout.
     for (const f of role.files.filter((x) => x.path.startsWith('campaign/')))
       check(
-        sha(readFileSync(join(guest, f.path))) ===
+        sha(readFileSync(join(staged, f.path))) ===
           sha(readFileSync(join(source, f.path))),
         'launch bytes',
       );
-    return { slot, files: role.files.length, status };
+    return {
+      slot,
+      files: role.files.length,
+      status,
+      ready: JSON.parse(readFileSync(join(guest, 'ready.json'))),
+    };
   } finally {
     rmSync(guest, { recursive: true, force: true });
   }
@@ -287,6 +321,17 @@ const without = (path) => (r) =>
 // Each entry: role, fault, expected explanation.
 export const negatives = {
   // The three failed boots of trial 4.
+  'stalled boot': ['serve', { boot: { heartbeat: 181 } }, /boot 2 Boot gated/],
+  'wrong role': ['serve', { boot: { slot: 'unknown' } }, /boot 2 Boot gated/],
+  'oversized seed': [
+    'driver',
+    {
+      release: (r) =>
+        (r.tree.files.find((f) => f.path === 'driver.seed').bytes =
+          16 * 1024 ** 2 + 1),
+    },
+    /invalid evidence/,
+  ],
   'incomplete delta': [
     'S-A',
     { store: (s, { input }) => s.remove(input + 'campaign/criteres.json') },
@@ -344,9 +389,9 @@ export const negatives = {
   'wrong seed key': [
     'driver',
     { release: (r) => (r.key = randomBytes(32)) },
-    /authenticate/,
+    /boot 2 Boot gated/,
   ],
-  'late seed': ['driver', { delay: 296 }, /invalid evidence/],
+  'late seed': ['driver', { delay: 296 }, /boot 2 Boot gated/],
   'late boot': ['serve', { delay: 296 }, /boot 2 Boot gated/],
   'full 20 GB root': [
     'driver',

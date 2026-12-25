@@ -85,7 +85,7 @@ export function reference(branch) {
 export function virtual(engine = 'es') {
   let t = 0,
     uploads = 0,
-    panel = 0,
+    panelRows = [],
     closed = 0,
     resets = 0,
     active = false;
@@ -107,7 +107,7 @@ export function virtual(engine = 'es') {
     arm() {},
     warm() {},
     direct(f, i, path) {
-      panel++;
+      panelRows.push({ ordinal: panelRows.length, form: f });
       t += 2;
       return { ok: true, cold: i === 0, path };
     },
@@ -167,7 +167,20 @@ export function virtual(engine = 'es') {
     cancel() {
       active = false;
     },
-    summary: () => ({ uploads, panel, closed, resets }),
+    panelRows,
+    summary: () => ({ uploads, panel: panelRows.length, closed, resets }),
+  };
+}
+export async function nativePair(io, pin) {
+  const { restore } = await import('./native-restore.mjs');
+  check(pin.engine === 'ES');
+  const first = await restore(io, pin);
+  await io.stop();
+  const reopened = await restore(io, pin, first);
+  return {
+    generation: first.generation,
+    restore: first.wall,
+    reopen: reopened.wall,
   };
 }
 export async function simulate(branch, options = {}) {
@@ -246,12 +259,50 @@ export async function simulate(branch, options = {}) {
   check(wave.handoff[1] - wave.handoff[0] === 60);
   if (branch === 'PASS')
     check(wave.serve.find((w) => w.phase === 'reopen').end === 3000);
-  const engines = [];
+  const engines = [],
+    legs = {};
+  const panelPlan = Array.from({ length: 144 }, (_, ordinal) => ({
+    ordinal,
+    form: P.forms[ordinal % P.forms.length],
+  }));
+  for (const [phase, plan] of Object.entries({
+    U: work.calls,
+    B: work.csv.map((x) => ({ ...x, form: 'csv' })),
+    M: work.calls,
+    panel: panelPlan,
+  })) {
+    legs[phase] = {
+      plan,
+      parity: Object.fromEntries(
+        [...plan, { form: 'csv' }].map((x) => [x.form, []]),
+      ),
+    };
+    if (phase === 'B' || phase === 'M') legs[phase].business = true;
+  }
   for (const { phase } of wave.serve.filter((x) =>
     ['E', 'S'].includes(x.phase),
   )) {
     const clock = virtual(phase === 'E' ? 'es' : 'surch');
-    const { U, B, M } = await block(clock, work, receipt, release);
+    const result = await block(clock, work, receipt, release);
+    const { U, B, M } = result;
+    for (const [key, leg] of Object.entries(legs)) {
+      const { rows = [], job, mix, cache } = result[key];
+      const observed = key === 'panel' ? clock.panelRows : rows ?? [];
+      const walks = observed.filter((x) => x.form === 'F7').length;
+      leg[phase.toLowerCase()] = {
+        rows: observed,
+        cache,
+        telemetry: 'PASS',
+        barrier: 'PASS',
+        errors: 0,
+        retries: 0,
+        sortCases: walks,
+        walkDelta: walks,
+        valid: job?.valid,
+        wall: job?.wall,
+        overlap: mix?.intersections,
+      };
+    }
     const metrics = clock.summary();
     check(
       metrics.uploads === 2 &&
@@ -284,7 +335,23 @@ export async function simulate(branch, options = {}) {
     verifyPart(part, { identity, root: part.root });
     engines.push({ phase, ...metrics });
   }
+  // No engine oracle is available here. Leave parity and builds open.
+  const { decision } = await import('./decision.mjs');
+  const verdict = decision({
+    release,
+    receipt,
+    builds: [],
+    points: [],
+    seed: 7,
+    ...legs,
+  });
+  check(
+    Object.entries(legs).every(
+      ([phase, leg]) => verdict[phase]?.planned === leg.plan.length,
+    ) && verdict.decision === 'OPEN',
+  );
   return {
+    verdict,
     branch,
     engines,
     roles: Object.keys(roles).length,

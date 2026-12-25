@@ -3,6 +3,7 @@
 // come from the synthetic adapter, so this receipt never licenses a launch.
 import { isDeepStrictEqual as equal } from 'node:util';
 import { createHash } from 'node:crypto';
+import { pages } from './contracts.mjs';
 import { P, digest } from './reframe.mjs';
 import { expected } from './backend-contract.mjs';
 import { headers, outcome, proxy } from './attempts.mjs';
@@ -127,6 +128,40 @@ export async function adapter({ tamper, engines = {} } = {}) {
       return { ...synthetic.restore(engine, size), docs, source };
     },
     probe,
+    async negative(name, size, control) {
+      if (control === 'unmapped-department') {
+        const { p, e } = sides[name];
+        const body = {
+          size: 0,
+          aggs: {
+            department: {
+              terms: { field: 'DEPARTEMENT_NAISSANCE.raw', size: 10 },
+            },
+          },
+        };
+        const { http, data } = await send(
+          p.url,
+          '/' + e.index + '/_search',
+          JSON.stringify(body),
+        );
+        if (http !== 200 || data?.error) return false;
+        const [result] = outcome(data, e.index);
+        return equal(result.aggregations?.department?.buckets, []);
+      }
+      const { ledger, n, format } = pagination('json');
+      pages(ledger, n, format);
+      if (control === 'missing-key') delete ledger[0].after_key;
+      else if (control === 'nonadvancing-key')
+        ledger[1].after_key = ledger[0].after_key;
+      else if (control === 'missing-terminal') ledger.pop();
+      else return false;
+      try {
+        pages(ledger, n, format);
+        return false;
+      } catch {
+        return true;
+      }
+    },
     restart: synthetic.restart,
     async cacheControl(name) {
       const side = sides[name],

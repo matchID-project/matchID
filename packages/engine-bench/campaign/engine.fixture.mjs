@@ -21,7 +21,11 @@ export async function engine({
     writes: 0,
     registered: false,
     scrape: true,
-    settings: { ...settings, 'index.uuid': 'uuid-1', 'index.blocks.write': true },
+    settings: {
+      ...settings,
+      'index.uuid': 'uuid-1',
+      'index.blocks.write': true,
+    },
     segments: { _0: { num_docs: docs, size_in_bytes: 1 } },
     alias: [index],
     status: 'green',
@@ -66,9 +70,18 @@ export async function engine({
           kind === 'surch' ||
           String(state.settings['index.requests.cache.enable']) === 'true';
         lookup(body, option === null ? byDefault : option === 'true');
-        return send(respond?.(JSON.parse(body), req.url) ?? item());
+        const query = JSON.parse(body);
+        const result = item();
+        if (
+          query.aggs?.department?.terms?.field === 'DEPARTEMENT_NAISSANCE.raw'
+        )
+          result.aggregations = { department: { buckets: [] } };
+        return send(respond?.(query, req.url) ?? result);
       }
-      const lines = body.trimEnd().split('\n').map((l) => JSON.parse(l));
+      const lines = body
+        .trimEnd()
+        .split('\n')
+        .map((l) => JSON.parse(l));
       const responses = [];
       for (let i = 0; i < lines.length; i += 2) {
         lookup(
@@ -112,7 +125,9 @@ export async function engine({
       });
     if (url.pathname === '/_alias/deces')
       return send(
-        Object.fromEntries(state.alias.map((k) => [k, { aliases: { deces: {} } }])),
+        Object.fromEntries(
+          state.alias.map((k) => [k, { aliases: { deces: {} } }]),
+        ),
       );
     if (url.pathname.startsWith('/_cluster/health'))
       return send({ status: state.status, timed_out: false });

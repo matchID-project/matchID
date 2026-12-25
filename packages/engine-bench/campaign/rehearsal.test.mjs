@@ -171,8 +171,19 @@ test('one multipart job with active poll and no-match download', async (t) => {
       }
       if (req.method === 'POST') {
         submitted++;
-        for await (const chunk of req) {
-        }
+        const data = await new Response(req, {
+          headers: req.headers,
+        }).formData();
+        assert.equal(data.get('chunkSize'), '50');
+        assert.equal(data.get('candidateNumber'), '3');
+        const csv = (await data.get('file').text()).trimEnd().split('\n');
+        assert.equal(csv.length, 1101);
+        assert.match(csv[0], /^ordinal,lastName,firstName,birthDate,/);
+        csv
+          .slice(1)
+          .forEach((line, i) =>
+            assert.equal(line.split(',')[0], '"' + (i + 1) + '"'),
+          );
         return res.end(JSON.stringify({ msg: 'started', id }));
       }
       res.end(JSON.stringify(polls++ ? rows : { id, status: 'active' }));
@@ -251,7 +262,8 @@ test('no order without detached receipt and total cleanup after third builder re
     }),
   };
   const adapter = {
-    create(slot) {
+    async create(slot) {
+      await new Promise((resolve) => setImmediate(resolve));
       orders++;
       if (slot === 'S-C') throw Error('stock');
       const server = {
@@ -332,6 +344,7 @@ function native(seconds = 120) {
     index = 'deces-test';
   const g = {
     slot: 'E21',
+    immutable: true,
     engine: 'ES',
     prefix: 'run/snap/ES/w30/E21/',
     codec: '8.6.1',
@@ -380,7 +393,13 @@ function native(seconds = 120) {
       now = seconds;
       return true;
     },
-    baseline: () => ({ hits: 0 }),
+    controls: () => true,
+    baseline: () => ({
+      request_cache_enabled: false,
+      query_cache_enabled: false,
+      query_cache_hits: 0,
+      request_cache_hits: 0,
+    }),
   };
 }
 test('restore, reopen and isolation negatives', async () => {
@@ -618,4 +637,91 @@ test('rehearsal scripts explain a refusal and exit 2', async () => {
     assert.equal(x.rows.length, 0);
     assert.match(x.stderr, /^Rehearsal failed: /);
   }
+});
+test('slot shorthand, offline decision and native timing proof', async () => {
+  const slot = await script('bootstrap.rehearsal.sh', ['--slot=S-A']);
+  assert.equal(slot.status, 0, slot.stderr);
+  assert.equal(slot.rows[0].slot, 'S-A');
+  const { verdict } = await simulate('PASS');
+  assert.equal(verdict.decision, 'OPEN');
+  assert.equal(verdict.U.planned, 466);
+  assert.equal(verdict.M.planned, 466);
+  assert.equal(verdict.B.planned, 1100);
+  assert.equal(verdict.panel.planned, 144);
+});
+test('full-size native rehearsal requires a verified reopen within 120 s', async () => {
+  const { nativePair } = await import('./rehearsal.mjs');
+  for (const n of [120, 121]) {
+    const first = native(660),
+      io = {
+        ...first,
+        stop() {
+          Object.assign(io, native(n));
+        },
+      };
+    if (n === 120) assert.equal((await nativePair(io, first.pin)).reopen, 120);
+    else await assert.rejects(nativePair(io, first.pin));
+  }
+  for (const patch of [
+    { drop: () => false },
+    { counts: () => [] },
+    { inspect: () => ({ ...native().inspect(), settings: {} }) },
+  ]) {
+    const f = native();
+    await assert.rejects(restore({ ...f, ...patch }, f.pin));
+  }
+});
+test('mirror verifies DONE and rejects interrupted and altered uploads', async () => {
+  const { files } = await import('./handoff.mjs');
+  const root = scratch(),
+    identity = { run: digest(1), host: digest(2), role: 'build', phase: 0 };
+  const part = pack(
+    identity,
+    Object.fromEntries(files.build.map((k) => [k, [{ status: 'OPEN' }]])),
+  );
+  const src = join(root, 'archive'),
+    dst = join(root, 'mirror'),
+    pin = { identity, root: part.root };
+  try {
+    for (const body of [
+      JSON.stringify(part).slice(0, -5),
+      JSON.stringify(part).replace('OPEN', 'FAIL'),
+    ]) {
+      writeFileSync(src, body);
+      assert.throws(() => mirror(src, pin, dst));
+      assert.equal(existsSync(dst), false);
+    }
+    writeFileSync(src, JSON.stringify(part));
+    mirror(src, pin, dst);
+    assert.equal(
+      readFileSync(join(dst, 'SHA256SUMS'), 'utf8'),
+      part.archive.sums,
+    );
+  } finally {
+    if (existsSync(dst)) chmodSync(dst, 0o700);
+    rmSync(root, { recursive: true });
+  }
+});
+test('unmapped department negative fails on an engine error', async (t) => {
+  const a = await adapter({
+    engines: {
+      surch: {
+        respond: (b) =>
+          b.aggs?.department ? { error: 'unmapped' } : undefined,
+      },
+    },
+  });
+  t.after(() => a.close());
+  assert.equal(
+    await a.negative('surch', 'oracle', 'unmapped-department'),
+    false,
+  );
+});
+test('staged boot materializes the driver seed in the guest and checks its slot', async () => {
+  const driver = await proof.launch(s3, 'driver');
+  assert.deepEqual(driver.ready, { slot: 'driver', calls: 466, csv: 1100 });
+  await assert.rejects(
+    proof.launch(s3, 'serve', { boot: { slot: 'S-A' } }),
+    /Boot gated/,
+  );
 });

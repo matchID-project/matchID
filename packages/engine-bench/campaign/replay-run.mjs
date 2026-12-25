@@ -1200,21 +1200,32 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   if (process.env.BENCH_PROFILE === "reframe") {
     const { preflight } = await import("./phase-gate.mjs");
     try {
-      const forms=preflight()
-      if(process.argv[2]==='--verify') console.log(JSON.stringify(forms))
+      const forms = preflight();
+      if (process.argv[2] === '--verify') console.log(JSON.stringify(forms));
       else {
-        if(process.argv[2]!=='--block')throw Error()
-        const {context}=await import('./release-adapter.mjs')
-        const {cacheSnapshot}=await import('./timed-search.mjs')
-        const {redisReader}=await import('./attempts.mjs')
-        const {io,receipt,release}=await context('block',process.argv[3])
-        if(!forms.every(f=>release.work.includes(f))||!/^deces-[a-z0-9-]+$/.test(io.index))throw Error()
-        io.redis=q=>redisReader(io.client(q))
-        io.cache=()=>cacheSnapshot(io.url,io.index,io.engine,{profile:'reframe',lazyProved:receipt.cache.some(r=>r.engine==='surch'&&r.control)})
-        await runReframe(io,io.plan,receipt,release)
-        console.log(JSON.stringify({status:'complete'}))
+        if (process.argv[2] !== '--block') throw Error();
+        const { context } = await import('./release-adapter.mjs');
+        const { cacheSnapshot } = await import('./timed-search.mjs');
+        const { redisReader } = await import('./attempts.mjs');
+        const { io, receipt, release } = await context('block', process.argv[3]);
+        if (
+          !forms.every((f) => release.work.includes(f)) ||
+          io.index !== release.restore.index ||
+          !/^deces-[a-z0-9-]+$/.test(io.index) ||
+          !['es', 'surch'].includes(io.engine) ||
+          release.restore.engine !== (io.engine === 'es' ? 'ES' : 'surch')
+        ) throw Error();
+        io.redis = (queue) => redisReader(io.client(queue));
+        io.cache = () => cacheSnapshot(io.url, io.index, io.engine, {
+          profile: 'reframe',
+          lazyProved: receipt.cache.some((r) => r.engine === 'surch' && r.control),
+        });
+        await runReframe(io, io.plan, receipt, release);
+        console.log(JSON.stringify({ status: 'complete' }));
       }
-    }catch{process.exit(2)}
+    } catch {
+      process.exit(2);
+    }
     process.exit(0);
   }
   try {

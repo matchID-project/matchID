@@ -189,7 +189,12 @@ export async function observe(redis, queue, arm, signal) {
   }
 }
 // The observer owns a single mTLS stream. Backpressure invalidates the leg.
-export function proxy(upstream, emit, index = process.env.EXT_INDEX) {
+export function proxy(
+  upstream,
+  emit,
+  index = process.env.EXT_INDEX,
+  admitted = () => true,
+) {
   let sequence = 0,
     failed = false,
     inflight = 0;
@@ -204,6 +209,10 @@ export function proxy(upstream, emit, index = process.env.EXT_INDEX) {
       path = uncached(req.url);
     } catch {
       res.writeHead(400);
+      return res.end();
+    }
+    if (/\/(?:_m?search|scroll)$/.test(path.split('?')[0]) && !admitted()) {
+      res.writeHead(503);
       return res.end();
     }
     let batch;
@@ -320,8 +329,17 @@ export function proxy(upstream, emit, index = process.env.EXT_INDEX) {
     }
   });
 }
-export function listen(upstream, port) {
-  const load = (name) => readFileSync('/run/tls/' + name + '.pem');
+export function listen(
+  upstream,
+  port,
+  {
+    dir = '/run/tls',
+    port: tlsPort = 9443,
+    run = process.env.REFRAME_RUN,
+    host,
+  } = {},
+) {
+  const load = (name) => readFileSync(dir + '/' + name + '.pem');
   let stream;
   const tls = https
     .createServer(
@@ -337,8 +355,8 @@ export function listen(upstream, port) {
           stream ||
           req.method !== 'GET' ||
           req.url !== '/attempts' ||
-          !process.env.REFRAME_RUN ||
-          req.socket.getPeerCertificate().subject.CN !== process.env.REFRAME_RUN
+          !run ||
+          req.socket.getPeerCertificate().subject.CN !== run
         ) {
           res.writeHead(403);
           return res.end();
@@ -349,7 +367,7 @@ export function listen(upstream, port) {
         res.flushHeaders();
       },
     )
-    .listen(9443);
+    .listen(tlsPort, host);
   let queued = 0,
     broken = false;
   const worker = new Worker(new URL('./observer-worker.mjs', import.meta.url));
@@ -372,19 +390,25 @@ export function listen(upstream, port) {
       return stop();
     stream.write(line);
   });
-  const server = proxy(new URL(upstream), (event) => {
-    if (!stream && !broken) return true;
-    queued += event.data?.length ?? 0;
-    if (!stream || broken || stream.destroyed || queued > limit) {
-      stop();
-      return false;
-    }
-    worker.postMessage(event);
-    return true;
-  }).listen(port, () =>
+  const server = proxy(
+    new URL(upstream),
+    (event) => {
+      if (!stream && !broken) return true;
+      queued += event.data?.length ?? 0;
+      if (!stream || broken || stream.destroyed || queued > limit) {
+        stop();
+        return false;
+      }
+      worker.postMessage(event);
+      return true;
+    },
+    process.env.EXT_INDEX,
+    () => Boolean(stream && !stream.destroyed && !broken),
+  ).listen(port, host, () =>
     console.log(JSON.stringify({ proxy: 'listening', port })),
   );
   function close() {
+    for (const sig of ['SIGTERM', 'SIGINT']) process.off(sig, close);
     stop();
     server.close();
     tls.close();
