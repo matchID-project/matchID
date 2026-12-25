@@ -260,7 +260,7 @@ test('no order without detached receipt and total cleanup after third builder re
       ...{ run, zone, project },
       complete: true,
       pending: 0,
-      at: 1,
+      at: release.t0,
       server: 0,
       ip: 0,
       volume: 0,
@@ -268,6 +268,8 @@ test('no order without detached receipt and total cleanup after third builder re
     }),
   };
   const adapter = {
+    now: () => release.t0,
+    until: async () => {},
     async create(slot) {
       await new Promise((resolve) => setImmediate(resolve));
       orders++;
@@ -283,7 +285,7 @@ test('no order without detached receipt and total cleanup after third builder re
       return [server];
     },
   };
-  const reaper = new Reaper(provider, a, scope, () => 1);
+  const reaper = new Reaper(provider, a, scope, adapter.now);
   await assert.rejects(wave(adapter, release, receipt, { scope }));
   assert.equal(orders, 0);
   await assert.rejects(wave(adapter, { ...release, arm: a }, receipt, reaper));

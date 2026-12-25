@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as m from './wave.mjs';
 import { P, digest } from './reframe.mjs';
+import * as es from './es-audit.mjs';
 const h = digest(1),
   ref = { run: 'E21', root: h, wall: 690.758, status: 'PASS' },
   sign = (x) => ({ ...x, id: digest(x) });
@@ -15,14 +16,35 @@ test('PASS', () => {
   );
   assert.equal(p.serve.find((w) => w.phase === 'reopen').end, 3000);
 });
+const closed = {
+  ...ref,
+  status: 'FAIL',
+  reviewer: h,
+  failure: {
+    run: 'E21',
+    reason: 'corrupt',
+    proof: h,
+    reconciled: true,
+    evidence: h,
+  },
+};
+test('a failure needs its reviewer and its evidence to be closed', () => {
+  for (const change of [
+    { reviewer: null },
+    { reviewer: undefined },
+    { reviewer: 'name' },
+    { failure: null },
+    { failure: { ...closed.failure, evidence: undefined } },
+    { failure: { ...closed.failure, reconciled: 1 } },
+    { failure: { ...closed.failure, reason: 'other' } },
+  ])
+    assert.throws(
+      () => m.schedule(sign({ ...closed, ...change })),
+      JSON.stringify(change),
+    );
+});
 test('closed failure only', () => {
-  const p = m.schedule(
-    sign({
-      ...ref,
-      status: 'FAIL',
-      failure: { run: 'E21', reason: 'corrupt', proof: h, reconciled: true },
-    }),
-  );
+  const p = m.schedule(sign(closed));
   assert.equal(p.expiry, 4620);
   assert.equal(p.builders[1].slot, 'E-new');
   assert.equal(
@@ -47,6 +69,26 @@ const pins = Object.fromEntries(
   ),
   receipt = await run(adapter, pins);
 const T0 = 1790000000;
+// The E-new audit that a closed E21 failure allows, and its sealed snapshot.
+function renewed(prior, change = {}, sealed = {}) {
+  const { id, ...body } = reference('PASS').audit;
+  const audit = sign({
+    ...body,
+    run: 'E-new',
+    claim: es.replacementClaim(prior),
+    wall: 700,
+    ...change,
+  });
+  return {
+    audit,
+    snapshot: {
+      ...reference('PASS').snapshot,
+      run: 'E-new',
+      generation: digest('E-new'),
+      ...sealed,
+    },
+  };
+}
 // One fake provider and one discrete clock in seconds from T0.
 async function campaign(branch, patch = {}) {
   const ref = reference(branch),
@@ -78,8 +120,14 @@ async function campaign(branch, patch = {}) {
     exclusions: [],
     rehearsed: digest(plan),
   };
-  const c = clock(),
-    log = [],
+  // The host clock is a Unix clock. The log keeps seconds from T0.
+  const c = clock(T0),
+    log = {
+      list: [],
+      push([name, slot, t, ...rest]) {
+        return log.list.push([name, slot, t - T0, ...rest]);
+      },
+    },
     claims = [];
   let resources = [];
   const provider = {
@@ -118,8 +166,9 @@ async function campaign(branch, patch = {}) {
       resources.push(...made);
       return made;
     },
-    async ready() {
-      await c.until(290);
+    async ready(slots, from, to) {
+      assert.deepEqual([from, to], [T0 + 180, T0 + 295]);
+      await c.until(T0 + 290);
       return true;
     },
     // Every phase consumes its whole window unless a test overrides it.
@@ -128,19 +177,22 @@ async function campaign(branch, patch = {}) {
       await c.until(w.end);
       return { ok: true, snapshot: digest(slot) };
     },
+    audit: (slot) => log.push(['audit', slot, c.now()]) && renewed(ref.audit),
     handoff: (phase) => log.push(['handoff ' + phase, 'serve', c.now()]) > 0,
     claimOnce: (id) => claims.push(id),
     ...patch,
   };
   const reaper = new Reaper(provider, armed, scope, c.now);
   const of = (kind, slot) =>
-    log.filter(([k, s]) => k.startsWith(kind) && (!slot || s === slot));
+    log.list.filter(([k, s]) => k.startsWith(kind) && (!slot || s === slot));
   return {
     io,
     release,
     reaper,
     scope,
-    log,
+    log: log.list,
+    push: log.push,
+    provider,
     claims,
     of,
     left: () => resources,
@@ -198,6 +250,11 @@ for (const branch of ['PASS', 'FAIL'])
       );
       assert.equal(x.left().length, 0);
       assert.ok(x.of('freeze')[0][2] <= plan.expiry);
+      // The replacement is audited once, before its restore is handed off.
+      assert.deepEqual(
+        x.of('audit'),
+        branch === 'FAIL' ? [['audit', 'E-new', 2670]] : [],
+      );
     },
   );
 test('scale rotations are frozen per host and ES runs no subset', async () => {
@@ -286,7 +343,7 @@ test('late boot stops before any trigger', async () => {
   ]) {
     const x = await stop('PASS', (x) => {
       x.io.ready = async () => {
-        await x.io.until(time);
+        await x.io.until(T0 + time);
         return result;
       };
     });
@@ -298,13 +355,13 @@ const slow = (slot, phase, duration) => (x) => {
   const { run } = x.io;
   x.io.run = async (s, w, signal) => {
     if (s !== slot || w.phase !== phase) return run(s, w, signal);
-    x.log.push(['run ' + phase, s, x.io.now(), w.threads]);
+    x.push(['run ' + phase, s, x.io.now(), w.threads]);
     await x.io.sleep(duration);
     return { ok: true, snapshot: digest(slot) };
   };
 };
 for (const [name, branch, slot, phase, limit, next] of [
-  ['handoff past 60 s', 'FAIL', 'control', 'handoff', 60, null],
+  ['handoff past 60 s', 'FAIL', 'control', 'handoff', 60, 'restoreS'],
   ['ES reopen past 120 s', 'PASS', 'serve', 'reopen', 120, 'proof'],
   ['S-A snapshot past 240 s', 'PASS', 'S-A', 'snapshot', 240, null],
   ['full recipe past 840 s', 'PASS', 'S-B', 'full', 840, null],
@@ -320,7 +377,7 @@ for (const [name, branch, slot, phase, limit, next] of [
 test('a phase cannot start after its window', async () => {
   const x = await stop('PASS', (x) => {
     const { until } = x.io;
-    x.io.until = (t) => until(t === 1740 ? 2101 : t);
+    x.io.until = (t) => until(t === T0 + 1740 ? T0 + 2101 : t);
   });
   assert.ok(!x.of('run', 'serve').some(([k]) => k === 'run restoreS'));
 });
@@ -371,7 +428,7 @@ test('late provisioning registers before final inventory and receives abort', as
     if (slot === 'S-C') throw Error('stock');
     if (slot === 'S-A') {
       signal = s;
-      await x.io.until(10);
+      await x.io.until(T0 + 10);
     }
     return create(slot);
   };
@@ -391,4 +448,81 @@ test('scope mismatch and unverified snapshots stop the wave', async () => {
     return w.phase === 'snapshot' ? { ok: true } : r;
   };
   await assert.rejects(y.start());
+});
+test('a refused handoff on the last second never starts restoreS', async () => {
+  const x = await stop(
+    'FAIL',
+    (x) => {
+      const { run } = x.io;
+      x.io.run = async (slot, w, signal) => {
+        const r = await run(slot, w, signal);
+        return slot === 'control' ? { ok: false } : r;
+      };
+    },
+    'restoreS',
+  );
+  assert.equal(x.of('handoff restoreS').length, 0);
+  assert.equal(x.of('freeze')[0][2], 1530);
+});
+test('phase windows reach the host as Unix seconds', async () => {
+  const x = await campaign('PASS'),
+    { run } = x.io;
+  x.io.run = (slot, w, signal) => {
+    assert.ok(w.start >= T0 && w.end > w.start && w.end <= x.scope.expiry);
+    return run(slot, w, signal);
+  };
+  await x.start();
+});
+test('a release used away from its T0 orders nothing', async () => {
+  for (const late of [6, 86400]) {
+    const x = await campaign('PASS');
+    await x.io.drive(x.io.until(T0 + late));
+    await refused(x);
+  }
+  // Started early, it waits for T0.
+  const x = await campaign('PASS', {});
+  const early = clock(T0 - 100);
+  Object.assign(x.io, early, {
+    create(slot) {
+      assert.equal(early.now(), T0);
+      throw Error('stock');
+    },
+  });
+  await assert.rejects(early.drive(m.wave(x.io, x.release, receipt, x.reaper)));
+});
+test('restoreE waits for the verified audit of this E-new', async () => {
+  const prior = reference('FAIL').audit;
+  const { id, ...body } = renewed(prior).audit;
+  for (const audit of [
+    () => undefined,
+    () => ({}),
+    () => ({ ...renewed(prior), audit: reference('PASS').audit }),
+    () => renewed(prior, { status: 'OPEN' }),
+    () => renewed(prior, { reviewer: null }),
+    () => renewed(prior, { claim: digest('other claim') }),
+    () => renewed(prior, { root: digest('other') }, { root: digest('other') }),
+    () => renewed(prior, {}, { generation: digest('other') }),
+    () => renewed(prior, {}, { count: 1 }),
+    () => ({ ...renewed(prior), audit: { ...body, id: h } }),
+  ]) {
+    const x = await stop('FAIL', { audit }, 'restoreE');
+    assert.equal(x.of('handoff restoreE').length, 0);
+  }
+});
+test('a failed cleanup never hides what stopped the wave', async () => {
+  const x = await campaign('PASS', {
+    create() {
+      throw Error('stock');
+    },
+  });
+  x.provider.inventory = () => ({ complete: false });
+  await assert.rejects(x.start(), (e) => {
+    assert.equal(e.message, 'stock');
+    assert.ok(e.cleanup instanceof Error);
+    return true;
+  });
+  // Without a first fault the cleanup failure is the result.
+  const y = await campaign('PASS');
+  y.provider.independent = () => ({});
+  await assert.rejects(y.start(), /cleanup unverified/);
 });

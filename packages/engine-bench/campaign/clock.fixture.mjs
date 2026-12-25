@@ -1,7 +1,7 @@
 // Discrete-event clock. Concurrent tasks overlap as in real time, but `drive`
 // moves to the next timer only when every other task is waiting.
-export function clock() {
-  let t = 0;
+export function clock(start = 0) {
+  let t = start;
   const timers = [];
   const until = (time) =>
     new Promise((resolve) => timers.push({ time: Math.max(time, t), resolve }));

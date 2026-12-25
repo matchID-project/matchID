@@ -1,6 +1,6 @@
 import { P, check, digest, hash, timeline } from './reframe.mjs';
-import { validateArm } from './reaper.mjs';
-import { generation } from './es-audit.mjs';
+import { epoch, validateArm } from './reaper.mjs';
+import { closedFailure, generation, replacementClaim } from './es-audit.mjs';
 import { preflight, verify } from './phase-gate.mjs';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -9,14 +9,7 @@ export function schedule(audit, snapshot) {
   check(digest(body) === id && audit.run === 'E21' && hash(audit.root));
   const state = audit.status;
   if (state === 'PASS') check(generation(snapshot, audit));
-  else
-    check(
-      state === 'FAIL' &&
-        audit.failure?.reconciled === true &&
-        hash(audit.failure.proof) &&
-        audit.failure.run === 'E21' &&
-        ['lost', 'corrupt', 'incompatible'].includes(audit.failure.reason),
-    );
+  else check(closedFailure(audit));
   const builders = Object.entries(P.builds)
     .filter(([slot]) => slot !== 'E-new' || state === 'FAIL')
     .map(([slot, [trigger, ...rotation]]) => {
@@ -50,6 +43,28 @@ export function schedule(audit, snapshot) {
     cost: P[state].cost,
   };
 }
+// The schedule counts seconds from T0. The release, the reaper, its timer and
+// the host clock all use Unix seconds. This is the only place that converts.
+function from(t0, io) {
+  return {
+    now: () => io.now() - t0,
+    until: (t, signal) => io.until(t0 + t, signal),
+    window: (w) => ({ ...w, start: t0 + w.start, end: t0 + w.end }),
+    ready: (slots, start, end) => io.ready(slots, t0 + start, t0 + end),
+  };
+}
+// The sealed E-new snapshot, only with the complete audit of its own claim.
+function renewed(x, release, sealed) {
+  check(
+    x?.audit?.run === 'E-new' &&
+      x.audit.claim === replacementClaim(release.audit) &&
+      x.audit.root === release.audit.root &&
+      generation(x.snapshot, x.audit) &&
+      x.snapshot.generation === sealed,
+    'E-new audit',
+  );
+  return sealed;
+}
 export async function wave(io, release, receipt, reaper) {
   verify(receipt, release, release.work);
   const plan = schedule(release.audit, release.snapshot);
@@ -57,24 +72,30 @@ export async function wave(io, release, receipt, reaper) {
   check(
     ['run', 'project', 'zone'].every((k) => release[k] === reaper.scope[k]) &&
       release.zone === P.zone &&
+      epoch(release.t0) &&
       reaper.scope.expiry === release.t0 + plan.expiry &&
       release.rehearsed === digest(plan) &&
       !reaper.frozen,
   );
+  const t = from(release.t0, io);
+  // Triggers and expiry are bound to T0. A late start would shift neither.
+  check(t.now() <= 5, 'T0');
+  await t.until(0);
   if (plan.state === 'FAIL') await io.claimOnce(release.audit.id);
   const controller = new AbortController();
   const snapshots = new Map();
   const run = async (slot, w) => {
-    await io.until(w.start, controller.signal);
-    check(!controller.signal.aborted && io.now() <= w.end);
+    await t.until(w.start, controller.signal);
+    check(!controller.signal.aborted && t.now() <= w.end);
     if (slot === 'control') check(snapshots.has('S-A'));
-    const r = await io.run(slot, w, controller.signal);
-    check(r.ok && io.now() <= w.end);
+    const r = await io.run(slot, t.window(w), controller.signal);
+    check(r.ok && t.now() <= w.end);
     if (w.phase === 'snapshot') {
       check(hash(r.snapshot));
       snapshots.set(slot, r.snapshot);
     }
   };
+  let failure;
   try {
     const slots = [...plan.builders.map((b) => b.slot), 'serve', 'driver'];
     const created = await Promise.allSettled(
@@ -91,16 +112,23 @@ export async function wave(io, release, receipt, reaper) {
     );
     const failed = created.find((x) => x.status === 'rejected');
     if (failed) throw failed.reason;
-    check((await io.ready(slots, 180, 295)) && io.now() <= 295);
+    check((await t.ready(slots, 180, 295)) && t.now() <= 295);
+    const control = run('control', {
+      phase: 'handoff',
+      start: P.handoff[0],
+      end: P.handoff[1],
+    });
     await Promise.all([
+      control,
       ...plan.builders.map(async (b) => {
         for (const w of b.windows) {
           if (w.phase === 'full') {
-            await io.until(w.start - 5, controller.signal);
-            check(io.now() >= w.start - 5 && io.now() <= w.start);
-            await run(b.slot, { ...w, start: io.now(), end: io.now() + 840 });
+            await t.until(w.start - 5, controller.signal);
+            const start = t.now();
+            check(start >= w.start - 5 && start <= w.start);
+            await run(b.slot, { ...w, start, end: start + 840 });
           } else {
-            const start = io.now();
+            const start = t.now();
             await run(b.slot, {
               ...w,
               start,
@@ -110,29 +138,41 @@ export async function wave(io, release, receipt, reaper) {
         }
         await reaper.release(b.slot);
       }),
-      run('control', { phase: 'handoff', start: 1470, end: 1530 }),
       (async () => {
         for (const w of plan.serve.filter(
           (x) => !['boot', 'wait', 'reap'].includes(x.phase),
         )) {
-          await io.until(w.start, controller.signal);
+          await t.until(w.start, controller.signal);
           if (w.phase === 'restoreS' || w.phase === 'restoreE') {
-            const generation =
-              w.phase === 'restoreS'
-                ? snapshots.get('S-A')
-                : plan.state === 'FAIL'
-                  ? snapshots.get('E-new')
-                  : release.snapshot.generation;
-            check(hash(generation) && (await io.handoff(w.phase, generation)));
+            let sealed;
+            if (w.phase === 'restoreS') {
+              // The window opens when the handoff ends, not when it should.
+              await control;
+              sealed = snapshots.get('S-A');
+            } else if (plan.state === 'FAIL')
+              sealed = renewed(
+                await io.audit('E-new'),
+                release,
+                snapshots.get('E-new'),
+              );
+            else sealed = release.snapshot.generation;
+            check(hash(sealed) && (await io.handoff(w.phase, sealed)));
           }
           await run('serve', w);
         }
       })(),
     ]);
-  } finally {
-    controller.abort();
-    await reaper.cleanup();
+  } catch (e) {
+    failure = e ?? Error('wave');
   }
+  controller.abort();
+  try {
+    await reaper.cleanup();
+  } catch (e) {
+    if (!failure) throw e;
+    failure.cleanup = e;
+  }
+  if (failure) throw failure;
 }
 if (
   process.argv[1] &&

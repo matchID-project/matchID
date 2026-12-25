@@ -330,6 +330,7 @@ function reservation(ref) {
     snapshot: 'snap/E-new/' + ref.id,
   };
 }
+export const replacementClaim = (ref) => digest(reservation(ref));
 export function claim(ref, file, ledger = process.env.REFRAME_LEDGER) {
   check(closedFailure(ref));
   const body = reservation(ref),
