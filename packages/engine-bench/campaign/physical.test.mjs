@@ -20,7 +20,7 @@ const c = {
   psi: 1,
 };
 const p = {
-  engine: 'S',
+  engine: 'surch',
   block: 'a',
   providerBlock: 'a',
   freshBlock: true,
@@ -35,12 +35,12 @@ const p = {
   residency: 0,
   root: 'a',
   device: 'b',
-  cache: [{ hits: 0 }],
+  cache: [{ name: 'request_cache', enabled: false, hits: 0 }],
   quotas: { engine: 'max', producer: 'max' },
   samples: [0, 2].map((t) => ({
     inventory: digest(t),
     t,
-    engines: ['S'],
+    engines: ['surch'],
     available: 2e9,
     swap: 0,
     steal: 1,
@@ -75,6 +75,15 @@ const serving = {
     ...Object.fromEntries(members.slice(1).map((k) => [k, { ...c, id: k }])),
   })),
 };
+for (const [name, value] of Object.entries({
+  engine: '3.5',
+  backend: '1.5',
+  redis: '0.1',
+  proxy: '0.25',
+})) {
+  serving.quotas[name] = value;
+  for (const s of serving.samples) s[name] = { ...s[name], quota: value };
+}
 for (const [name, target, groups] of [
   ['build', p, ['engine', 'producer']],
   ['serving', serving, members],
@@ -82,7 +91,9 @@ for (const [name, target, groups] of [
   test(name + ' covers each cgroup', () => {
     assert.deepEqual(Object.keys(m.physical(target)), groups);
     for (const k of groups) {
-      assert.throws(() => m.physical(edit(target, 1, () => ({ [k]: undefined }))));
+      assert.throws(() =>
+        m.physical(edit(target, 1, () => ({ [k]: undefined }))),
+      );
       for (const change of [
         { saturated: true },
         { saturated: undefined },
@@ -107,7 +118,7 @@ for (const [name, target, groups] of [
 }
 test('cache hits differ from a missing cache leg', () => {
   const zero = { hits: 0 };
-  m.physical({ ...p, cache: [zero, zero] });
+  assert.throws(() => m.physical({ ...p, cache: [zero, zero] }));
   for (const cache of [
     undefined,
     [],
@@ -146,7 +157,7 @@ test('host memory, swap, inventory and engine identity', () => {
     { inventory: null },
     { engines: [] },
     { engines: ['ES'] },
-    { engines: ['S', 'ES'] },
+    { engines: ['surch', 'ES'] },
   ])
     assert.throws(() => m.physical(edit(p, 1, () => change)));
   assert.throws(() => m.physical({ ...p, samples: p.samples.slice(1) }));
@@ -162,6 +173,53 @@ test('steal uses the nearest-rank p95', () => {
   });
   m.physical(steal(1));
   assert.throws(() => m.physical(steal(2)));
-  m.physical(edit(edit(p, 0, () => ({ steal: 10 })), 1, () => ({ steal: 10 })));
+  m.physical(
+    edit(
+      edit(p, 0, () => ({ steal: 10 })),
+      1,
+      () => ({ steal: 10 }),
+    ),
+  );
   assert.throws(() => m.physical(edit(p, 1, () => ({ steal: 10.1 }))));
+});
+
+test('restricted build and unnamed, enabled or missing cache legs', () => {
+  const x = structuredClone(p);
+  x.quotas.engine = '2';
+  for (const s of x.samples) s.engine.quota = '2';
+  assert.throws(() => m.physical(x));
+  for (const cache of [
+    [{ hits: 0 }],
+    [{ name: 'request_cache', hits: 0, enabled: true }],
+  ])
+    assert.throws(() => m.physical({ ...p, cache }));
+});
+test('pass manifest seals inventory and device evidence', () =>
+  assert.throws(() => m.seal(p), /identity/));
+import { inventory } from './inventory.mjs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+test('sampler inventory captures live ports, RSS, cache, images and restarts', (t) => {
+  const dir = mkdtempSync('./.inventory-');
+  t.after(() => rmSync(dir, { recursive: true }));
+  inventory(
+    dir,
+    0,
+    (cmd, sub) =>
+      cmd === 'ss'
+        ? 'tcp LISTEN 0 1 *:9443'
+        : cmd === 'ps'
+          ? '1 0 32 proc x'
+          : sub === 'ps'
+            ? digest(2)
+            : 'sha256:' + digest(3) + ' 2 running',
+    (p) => (p.endsWith('meminfo') ? 'Cached: 12' : 'disk'),
+  );
+  const rows = (f) =>
+    readFileSync(dir + '/' + f + '.ndjson', 'utf8')
+      .trim()
+      .split('\n')
+      .map(JSON.parse);
+  assert.equal(rows('containers')[0].restarts, 2);
+  assert.deepEqual(rows('processes')[0].ports, [9443]);
+  assert.equal(rows('processes')[1].rssKiB, 32);
 });

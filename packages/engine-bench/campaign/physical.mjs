@@ -1,4 +1,4 @@
-import { check, hash } from './reframe.mjs';
+import { check, hash, P, digest } from './reframe.mjs';
 export function physical(p, seen = new Set()) {
   check(
     p.block &&
@@ -19,7 +19,21 @@ export function physical(p, seen = new Set()) {
       p.root !== p.device &&
       p.device,
   );
-  check(p.cache?.length > 0 && p.cache.every((c) => c.hits === 0));
+  check(['ES', 'es', 'surch'].includes(p.engine));
+  const names =
+    p.engine === 'surch' ? ['request_cache'] : ['request_cache', 'query_cache'];
+  check(
+    p.cache?.length === names.length &&
+      names.every((name) =>
+        p.cache.some(
+          (c) =>
+            c.name === name &&
+            c.enabled === false &&
+            c.hits === 0 &&
+            (!c.lazy || c.lazyProved === true),
+        ),
+      ),
+  );
   check(p.samples.length >= 2);
   const steal = [];
   const groups = p.serving
@@ -48,6 +62,8 @@ export function physical(p, seen = new Set()) {
           c.restarts === 0 &&
           c.oom === 0 &&
           c.saturated === false &&
+          c.quota ===
+            (p.serving && P.limits[k] ? String(P.limits[k][0]) : 'max') &&
           c.quota === p.quotas[k] &&
           [
             'rss',
@@ -81,4 +97,39 @@ export function physical(p, seen = new Set()) {
   check(steal.sort((a, b) => a - b)[Math.ceil(steal.length * 0.95) - 1] <= 10);
   seen.add(p.block);
   return summary;
+}
+
+export function seal(p, seen) {
+  const keys = [
+    'bootId',
+    'zone',
+    'flavor',
+    'kernel',
+    'fsUuid',
+    'mountOptions',
+    'phase',
+    'phaseHash',
+    'inventoryHash',
+    'inodes',
+    'latency',
+    'queueDepth',
+    'dirtyBytes',
+  ];
+  check(
+    keys.every((k) => Object.hasOwn(p, k)) &&
+      p.zone === P.zone &&
+      p.flavor === P.roles[p.serving ? 'serve' : 'builder'][0] &&
+      hash(p.phaseHash) &&
+      hash(p.inventoryHash),
+    'identity',
+  );
+  for (const k of keys.slice(-4)) check(Number.isFinite(p[k]) && p[k] >= 0);
+  const summary = physical(p, seen);
+  const body = {
+    ...Object.fromEntries(keys.map((k) => [k, p[k]])),
+    iops: p.iops,
+    source: digest(p),
+    summary,
+  };
+  return { ...body, sealed: digest(body) };
 }

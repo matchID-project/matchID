@@ -931,9 +931,14 @@ function main() {
   process.exit(avecAnon.length > 0 ? 0 : 1);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+ if(process.env.BENCH_PROFILE==='reframe'){
+ try{const [src,out]=process.argv.slice(2);const p=JSON.parse(readFileSync(src));writeFileSync(join(out,'pass-manifest.json'),JSON.stringify(await reframePhase(p,new Set(p.priorBlocks))),{flag:'wx',mode:0o600})}
+ catch{console.error('Invalid phase');process.exitCode=2}
+ }else main()
+}
 
 export async function reframePhase(manifest, blocks) {
-  const { physical } = await import('./physical.mjs');
-  return physical(manifest, blocks);
+  const { seal } = await import('./physical.mjs');
+  return seal(manifest, blocks);
 }

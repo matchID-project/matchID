@@ -153,8 +153,7 @@ IDS_FILE=$OUT/run/sampler-ids
 resolve_ids_once() {
   if [[ ${BENCH_PROFILE:-} == reframe ]]; then
     local ts; ts=$(iso) || return 1
-    ps -eo pid=,ppid=,comm=,cgroup= | sed "s/^/$ts /" >> "$OUT/processes.tsv" || return 1
-    timeout 5 docker ps --no-trunc --format "{{.ID}} {{.Names}} {{.State}} {{.Ports}}" | sed "s/^/$ts /" >> "$OUT/containers.tsv" || return 1
+    "${REFRAME_NODE:-/usr/bin/node}" "$(dirname "${BASH_SOURCE[0]}")/inventory.mjs" "$OUT" "$ts" || return 1
   fi
   local part="$IDS_FILE.part.$BASHPID" id name reste
   if timeout "$RESOLVE_TIMEOUT_S" docker ps --no-trunc --format '{{.ID}} {{.Names}}' > "$part" 2>/dev/null; then
