@@ -1,6 +1,7 @@
 import { P, check, hash, digest } from './reframe.mjs';
 import { controls, fixture, pages } from './contracts.mjs';
 import { coverage } from './comparison.mjs';
+import { code } from './evidence.mjs';
 import { cacheDetected, repeatUncached } from './timed-search.mjs';
 import { isDeepStrictEqual as equal } from 'node:util';
 export const classes = [...P.forms, 'id', 'scroll', 'csv', 'HEAD'];
@@ -94,7 +95,7 @@ export async function run(io, pins, exclusions = []) {
       check(
         classes.includes(x.form) &&
           [x.feature, x.reason].every(
-            (v) => typeof v === 'string' && /^[a-z0-9_-]{1,32}$/i.test(v),
+            (v) => typeof v === 'string' && code.test(v),
           ) &&
           hash(x.owner) &&
           x.release === pins.release &&

@@ -1,4 +1,4 @@
-import { check, P } from './reframe.mjs';
+import { check, hash, P } from './reframe.mjs';
 import { createHmac, randomBytes } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 const enums = {
@@ -61,7 +61,7 @@ const enums = {
   policy: ['exact', 'disabled', 'default'],
 };
 const numeric = new Set(
-  'run ordinal group page batch attempt sequence start end scheduled sent completed planned attempted compared count total http bytes items retries failures rss cpu peak usage steal time docs wall lag'.split(
+  'ordinal group page batch attempt sequence start end scheduled sent completed planned attempted compared count total http bytes items retries failures rss cpu peak usage steal time docs wall lag'.split(
     ' ',
   ),
 );
@@ -77,11 +77,12 @@ export function sanitize(row) {
       check(
         Number.isFinite(v) &&
           v >= 0 &&
-          (!'ordinal page batch attempt sequence http docs total count'
+          (!'ordinal group page batch attempt sequence http bytes items retries failures docs total count'
             .split(' ')
             .includes(k) ||
             Number.isSafeInteger(v)),
       );
+    else if (k === 'run') check(hash(v));
     else if (
       ['candidate', 'rank', 'lookup', 'expected', 'observed'].includes(k)
     )
@@ -98,6 +99,17 @@ export function encode(rows) {
 export function publish(file, rows) {
   writeFileSync(file, encode(rows), { mode: 0o600, flag: 'wx' });
 }
+// Walk the value itself. JSON.stringify calls toJSON before any replacer sees it.
+function plain(v) {
+  if (['string', 'boolean'].includes(typeof v) || Number.isFinite(v)) return;
+  check(
+    v !== null &&
+      typeof v === 'object' &&
+      typeof v.toJSON !== 'function' &&
+      (Array.isArray(v) || Object.getPrototypeOf(v) === Object.prototype),
+  );
+  Object.values(v).forEach(plain);
+}
 export async function driver(work) {
   const key = randomBytes(32),
     joins = new Map();
@@ -108,16 +120,7 @@ export async function driver(work) {
         typeof domain === 'string' &&
         /^[a-z][a-z0-9_-]{0,31}$/.test(domain),
     );
-    JSON.stringify(value, (_, v) => {
-      check(
-        v != null &&
-          (['string', 'boolean'].includes(typeof v) ||
-            Number.isFinite(v) ||
-            Array.isArray(v) ||
-            Object.getPrototypeOf(v) === Object.prototype),
-      );
-      return v;
-    });
+    plain(value);
     return (
       'h1_' +
       createHmac('sha256', key)
@@ -134,21 +137,258 @@ export async function driver(work) {
   }
 }
 
+// Schemas are functions that return a copy of what they recognise and throw on
+// everything else. A key absent from its schema cannot reach a published file.
+const refuse = () => check(false, 'artifact');
+const accept = (test) => (v) => (test(v) ? v : refuse());
+const one = (...values) => accept((v) => values.includes(v));
+const text = (re) => accept((v) => typeof v === 'string' && re.test(v));
+const flag = accept((v) => typeof v === 'boolean');
+const num = accept((v) => Number.isFinite(v) && v >= 0);
+const int = accept((v) => Number.isSafeInteger(v) && v >= 0);
+const ref = accept(hash);
+const maybe = (schema) => (v) => (v === null ? null : schema(v));
+const list = (schema, max) => (v) =>
+  Array.isArray(v) && v.length <= max ? v.map((x) => schema(x)) : refuse();
+const object =
+  (required, optional = {}) =>
+  (v) => {
+    const known = { ...required, ...optional };
+    check(
+      v !== null &&
+        typeof v === 'object' &&
+        Object.getPrototypeOf(v) === Object.prototype &&
+        Object.keys(v).every((k) => Object.hasOwn(known, k)) &&
+        Object.keys(required).every((k) => Object.hasOwn(v, k)),
+      'artifact',
+    );
+    return Object.fromEntries(Object.keys(v).map((k) => [k, known[k](v[k])]));
+  };
+const all = (keys, schema) => Object.fromEntries(keys.map((k) => [k, schema]));
+const forms = [...P.forms, 'id', 'scroll', 'csv', 'HEAD'];
+const form = one(...forms);
+const verdict = one('PASS', 'FAIL', 'OPEN');
+// An operator writes these two codes. Lower case, bounded, no spaces or dates.
+export const code = /^[a-z][a-z0-9_-]{0,31}$/;
+const exclusion = object({
+  form,
+  feature: text(code),
+  reason: text(code),
+  owner: ref,
+  release: ref,
+});
+const uuid = text(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+const size = one('oracle', 'pressure', 'full');
+const engine = one('ES', 'surch');
+const audited =
+  'archive manifest settings logs counts inventory reviewer monthly identity clock recipe count isolation'.split(
+    ' ',
+  );
+const usage = object({
+  cores: list(num, 1e5),
+  cpuSeconds: num,
+  maxRss: num,
+  maxMemory: num,
+});
+const triple = list(num, 3);
+const side = object({ client: triple, service: triple, n: int });
+const leg = object(
+  { planned: int, omitted: int },
+  {
+    fault: one('es', 'surch', 'shared'),
+    C3: verdict,
+    P1: verdict,
+    P2: verdict,
+    report: object(
+      {},
+      all(
+        ['search', 'POST', 'GET', 'agg', ...forms],
+        object({ e: side, s: side, status: one('PASS', 'FAIL', 'N/A') }),
+      ),
+    ),
+  },
+);
+const schemas = {
+  'es-audit.json': object(
+    {
+      run: one('E21', 'E-new'),
+      reviewer: maybe(ref),
+      details: object(
+        all(
+          audited,
+          object({
+            observed: flag,
+            expected: one(true),
+            reason: one('verified', 'missing-or-mismatch'),
+          }),
+        ),
+      ),
+      checks: object(all(audited, flag)),
+      status: verdict,
+      failure: maybe(
+        object({
+          run: one('E21'),
+          proof: ref,
+          reconciled: one(true),
+          reason: one('corrupt', 'incompatible', 'lost'),
+        }),
+      ),
+      wall: maybe(num),
+      L: maybe(num),
+      root: maybe(ref),
+      handoff: maybe(ref),
+      id: ref,
+    },
+    { claim: maybe(ref) },
+  ),
+  'pass-manifest.json': object({
+    bootId: uuid,
+    zone: one(P.zone),
+    flavor: one(...Object.values(P.roles).map(([flavor]) => flavor)),
+    kernel: text(/^\d+\.\d+[A-Za-z0-9.+~_-]{0,59}$/),
+    fsUuid: uuid,
+    mountOptions: text(
+      /^[a-z_]+(?:=[a-z0-9]{1,16})?(?:,[a-z_]+(?:=[a-z0-9]{1,16})?)*$/,
+    ),
+    phase: one(
+      ...new Set([
+        ...enums.phase,
+        ...Object.keys(P.PASS.serve),
+        ...Object.keys(P.FAIL.serve),
+      ]),
+    ),
+    phaseHash: ref,
+    inventoryHash: ref,
+    inodes: num,
+    latency: num,
+    queueDepth: num,
+    dirtyBytes: num,
+    iops: one(5000),
+    source: ref,
+    summary: object(
+      { engine: usage },
+      all(['producer', 'backend', 'redis', 'proxy', 'smtp'], usage),
+    ),
+    sealed: ref,
+  }),
+  'phase-0.json': object(
+    {
+      pins: object(
+        all(['release', 'backend', 'mapping', 'ES', 'surch', 'plan'], ref),
+      ),
+      exclusions: list(exclusion, forms.length),
+      matrix: list(
+        object({
+          size,
+          engine,
+          form,
+          positive: flag,
+          variant: int,
+          mode: one(
+            'standard',
+            'size10000',
+            'empty',
+            'json-single',
+            'csv-single',
+            'json-multi',
+            'csv-multi',
+          ),
+          matched: flag,
+        }),
+        1e4,
+      ),
+      rows: list(
+        object({
+          size,
+          engine,
+          form,
+          planned: int,
+          attempted: int,
+          completed: int,
+          compared: int,
+          errors: list(int, 100),
+          status: one('SUPPORTED', 'UNSUPPORTED', 'WRONG', 'OPEN'),
+        }),
+        1e3,
+      ),
+      sorts: list(
+        list(
+          object({
+            field: one('SEXE', 'DATE_NAISSANCE_NORM'),
+            direction: one('asc', 'desc'),
+            eligible: flag,
+            walk: flag,
+          }),
+          4,
+        ),
+        3,
+      ),
+      cache: list(
+        object({
+          size,
+          engine,
+          route: form,
+          control: one(true),
+          calls: int,
+          request: int,
+          query: maybe(int),
+        }),
+        100,
+      ),
+      latency: list(
+        object({
+          form,
+          p: one(0.5, 0.95),
+          es: num,
+          surch: num,
+          n: int,
+          distinct: int,
+        }),
+        7,
+      ),
+      decision: one('GO', 'NO-GO'),
+      full: one('verified', 'deferred'),
+      id: ref,
+    },
+    {
+      authorized: list(form, forms.length),
+      pressure: one(true),
+      fault: one('latency', 'pressure', 'contract'),
+    },
+  ),
+  'decision.json': object(
+    { decision: verdict, P3: verdict },
+    {
+      forms: list(form, forms.length),
+      excluded: list(exclusion, forms.length),
+      index: object(
+        { P4: verdict, strict: verdict, dispersion: one('not measured') },
+        {
+          ratio: num,
+          ratios: triple,
+          es: object({ n: int, wall: num, rate: num }),
+          surch: object({
+            n: int,
+            walls: triple,
+            rates: triple,
+            ...all(
+              ['mean', 'median', 'range', 'sd', 'cv', 'spread'],
+              num,
+            ),
+          }),
+        },
+      ),
+      scale: verdict,
+      ...all(['U', 'B', 'M', 'panel'], leg),
+    },
+  ),
+};
 export function artifact(name, value) {
-  check(
-    /^(?:es-audit|pass-manifest|phase-0|decision|READY|DONE|PARTIAL)\.json$/.test(
-      name,
-    ),
-  );
   if (['READY.json', 'DONE.json', 'PARTIAL.json'].includes(name)) {
-    check(name === value.status + '.json');
-    sanitize(value);
+    const marker = sanitize(value);
+    check(name === marker.status + '.json');
+    return JSON.stringify(marker);
   }
-  const raw = JSON.stringify(value);
-  check(
-    !/https?:|eyJ[\w-]+\.[\w-]+\.|bearer |invalid date|validation error|different_values|not_compared_values|profil\.json|"(?:secret|token|password|authorization|jwt|lastName|firstName|url|message)"\s*:/i.test(
-      raw,
-    ),
-  );
-  return raw;
+  check(Object.hasOwn(schemas, name), 'artifact');
+  return JSON.stringify(schemas[name](value));
 }
