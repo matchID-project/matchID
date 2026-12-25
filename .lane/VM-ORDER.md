@@ -4,7 +4,7 @@ No rental is authorized. Wait for the conductor to resume local testing, a succe
 
 ## Scope after release
 
-Use code `6b82dce59189175c803c7ab88a6941182801e562` on `feat/bench-rehearsal`. The infrastructure operator owns creation, supervision and deletion. Before spending, confirm stock and the total cost including storage and IP within €0.15 before VAT. Assign a fresh suffix, record every resource ID and arrange an independent deletion job scoped by those IDs at creation plus **45 minutes**. Its Unix deadline in seconds is `DELETE_AT`. Keep at least 31 minutes for launch, including the 25-minute foreground limit, 30-second kill grace, five minutes to collect and delete, and 30 seconds of slack. Never extend the deadline or retry on the same disks.
+Use code `1cc92e27adff9790a7fb055841594b30fbe78c97` on `feat/bench-rehearsal`. The infrastructure operator owns creation, supervision and deletion. Before spending, confirm stock and the total cost including storage and IP within €0.15 before VAT. Assign a fresh suffix, record every resource ID and arrange an independent deletion job scoped by those IDs at creation plus **45 minutes**. Its Unix deadline in seconds is `DELETE_AT`. Keep at least 31 minutes for launch, including the 25-minute foreground limit, 30-second kill grace, five minutes to collect and delete, and 30 seconds of slack. Never extend the deadline or retry on the same disks.
 
 - Use fr-par-2, **BASIC3-X4C-16G**, amd64, four vCPUs and nominal 16 GB RAM. Use stock Ubuntu Server 24.04 with its deb822 Ubuntu sources, a fresh system disk and a **new 35 GB encrypted SBS 5k** volume. No preinstalled Docker or containerd.
 - Restrict SSH to the operator. Permit Ubuntu mirrors and public registry egress. Use a temporary IP only if needed. No S3 credentials, application ports, old user-data or competing launcher.
@@ -163,7 +163,7 @@ ssh_args=(-T -F "${SSH_CONFIG:?}" -o BatchMode=yes -o StrictHostKeyChecking=yes 
 [[ ${UUID:?} =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]]
 main=/home/antoinefa/src/matchID/matchID
 cd packages/engine-bench/campaign
-git diff --quiet 6b82dce59189175c803c7ab88a6941182801e562 -- ../../engine-bench ../../deces-dataprep/projects/deces-dataprep
+git diff --quiet 1cc92e27adff9790a7fb055841594b30fbe78c97 -- ../../engine-bench ../../deces-dataprep/projects/deces-dataprep
 export BUNDLE_SRC="$main/tmp/worktrees/run-m-fleet-ingest/tmp/run-mm3-prep/bundle-mm3"
 export SAMPLE="$BUNDLE_SRC/../../dataprep-sample"
 export BENCH_REFS_DIR="$main/packages/deces-backend/backend/data"
@@ -222,6 +222,9 @@ tar --no-same-owner -xf "$run.tar.zst" -C verified
 for file in verified/{*.json,limits.txt,resources.md}; do cmp "$file" "$run/${file#*/}"; done
 test "$(wc -l < verified/limits.txt)" = 9
 node "$meter" "$PWD/verified" verify --u100
+jq -e '.records==27005 and (.keys.all>0 and .keys.last>0) and
+  (.supportsLast+.refutesLast<=1) and all(..|scalars; type=="number")' verified/f16.json >/dev/null
+jq -c . verified/f16.json
 jq -e '.profile=="sample" and .speed=="--u100" and (.results|length)==12' verified/resources.json >/dev/null
 for side in es surch; do
   jq -e --arg side "$side" '[.results[] | select(.engine==$side) | .phase] ==

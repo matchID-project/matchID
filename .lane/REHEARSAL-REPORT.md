@@ -2,9 +2,34 @@
 
 **HOLD · The instrumented code awaits the local pair.** [VM-ORDER.md](VM-ORDER.md) also requires a separate owner release. No provider resources were ordered, created or contacted. The earlier PRO2-L was already destroyed. The full rental remains blocked by a reproducible birth-city aggregation mismatch.
 
+## F16 birth-city check · awaiting the next local sample
+
+Run the normal sample at `1cc92e27adff9790a7fb055841594b30fbe78c97`. Use the [workstation command](#reproduce-on-the-workstation) with the default ES-first order and `--u100` speed. One invocation covers both the resource measurements and the F16 check. Budget roughly 9–12 minutes on kiri with warm images, longer on cold pulls. The previous warm run took 520 s before the new instrumentation. The launcher still has a 25-minute timeout. No live run or VM was authorized for this change.
+
+After U/B/M, the terms panel, final counter reads and removal of the backend and Redis, a separate driver process queries the same restored alias before its engine is removed. Neither phase clocks nor counter windows include this work. The first side's hashed maps stay in private driver tmpfs until teardown and contribute to that driver's memory footprint. The full monthly run skips this sample diagnostic. The separate `--terms` mode retains its existing controls and skips U/B/M.
+
+The [comparison](../packages/engine-bench/campaign/f16-projection.mjs) reuses the original source scroll. Both sides must yield 27,005 unique UIDs. It compares the raw field per UID, including order and repeated elements, independently of page order. For the common input, it uses ES source order and the restored keyword field's actual `norm` normalizer via private `_analyze` batches of up to 256 distinct strings. The mapping applies the alphanumeric character filter, ASCII folding and lowercasing. There is no 256-character cutoff on this field. The driver computes the histograms from these normalized source values independently of the two aggregation responses. Nulls and absent values contribute nothing. Each record contributes once per distinct normalized value to the all-values histogram. First and last use the original sequence, including repetitions. Each engine supplies a direct, uncached terms aggregation with a 10,000-bucket limit. A full panel, nonzero reported truncation or error bound, duplicate keys or shard failure invalidates the check.
+
+The launcher prints the numeric receipt after teardown. In the printed private receipt directory, look in `collected/rehearsal/<runId>/f16.json` alongside `resources.json` and `resources.md`. All comparisons run left to right. Missing and extra count one-sided keys. Changed, lower and higher count only shared keys. Mismatches sum missing, extra and changed. No keys, labels, UID values or their digests are exported in this receipt.
+
+| Field | Interpretation |
+|---|---|
+| `multiple`, `repeated`, `noValue`, `empty` | Records with multiple distinct normalized labels, repeated normalized labels, no non-null value, or an explicit normalized empty string |
+| `keys.all`, `keys.last`, `lastVsEs.changed` | Predictions to test are 5,694, 5,104 and 36. These are historical expectations only. |
+| `allVsEs`, `lastVsEs`, `allVsSurch`, `lastVsSurch` | Full key-by-key comparisons of each proposed rule against each engine |
+| `firstVsEs`, `firstVsSurch`, `lastNonemptyVsSurch` | Controls for reversed selection and omission of empty projections |
+| `esVsSurch`, `allVsLast` | Observed and predicted directions of key loss and count changes |
+| `supportsLast=1` | Sources agree, some records have multiple labels, every ES count matches all values and every surch count matches last. First-only and all-values both disagree with surch. |
+| `refutesLast=1` | Sources agree and ES matches all values. Neither last nor last nonempty reproduces surch. |
+| Both flags zero | Inconclusive. Inspect `sourceUidMissing`, `sourceCityChanged`, `allVsEs` and the controls. |
+
+Matching histograms can establish that the rule explains the observed sample discrepancy. They cannot prove which internal code path ran or whether all terms were added to postings. If the extra diagnostic fails, the runner still collects completed resource measurements and exits unsuccessfully. A conclusive refutation is a valid diagnostic outcome.
+
+**Light checks only.** All 15 tests passed in `f16-projection.test.mjs` and `paired-meter.test.mjs`, run serially. In-memory responses covered 28 pages per side with generated inputs, reversed order, the two live jq checks, duplicate and empty values, shared-count changes, ties between rules and invalid panels. The meter tests exercised local packing and collection with synthetic evidence. No engine, Docker command, paired rehearsal or VM ran. Live normalization, actual counts, runtime and measurement overhead remain unverified.
+
 ## Instrumentation update · awaiting execution
 
-The new pin `6b82dce59189175c803c7ab88a6941182801e562` on `feat/bench-rehearsal` applies to both [bootstrap](../packages/engine-bench/campaign/bootstrap.sh) entry points, `--rehearse-pair` and `--rehearse-monthly`. All guest and engine results below this section are historical. The previous timings and caps cannot establish CPU or memory consumption. No Docker commands, engine runs, guest boots, builds or orders during this update. The surch diagnosis has priority on kiri.
+The meter added at `6b82dce59189175c803c7ab88a6941182801e562` on `feat/bench-rehearsal` applies to both [bootstrap](../packages/engine-bench/campaign/bootstrap.sh) entry points, `--rehearse-pair` and `--rehearse-monthly`. All guest and engine results below this section are historical. The previous timings and caps cannot establish CPU or memory consumption. No Docker commands, engine runs, guest boots, builds or orders during this update. The surch diagnosis has priority on kiri.
 
 ### What the pair will collect
 
