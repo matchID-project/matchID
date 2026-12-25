@@ -1,6 +1,10 @@
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import https from 'node:https';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { settings } from './serving.mjs';
+import { listen } from './attempts.mjs';
 
 // A local HTTP double with a real request cache and the counters read by
 // cacheSnapshot. It proves the harness, never an engine.
@@ -10,6 +14,7 @@ export async function engine({
   docs = 1,
   cacheMsearch = false,
   respond,
+  respondItem,
 } = {}) {
   const cached = new Set();
   const state = {
@@ -88,7 +93,18 @@ export async function engine({
           'm' + JSON.stringify(lines[i + 1]),
           cacheMsearch || lines[i].request_cache === true,
         );
-        responses.push(item());
+        const hits = respondItem?.(lines[i + 1]);
+        responses.push(
+          hits
+            ? {
+                ...item(),
+                hits: {
+                  total: { value: hits.length, relation: 'eq' },
+                  hits: hits.map((h) => ({ _index: index, ...h })),
+                },
+              }
+            : item(),
+        );
       }
       return send({ responses });
     }
@@ -156,5 +172,72 @@ export async function serve(server) {
         server.close(done);
         server.closeAllConnections();
       }),
+  };
+}
+// The production listener: a plain port for the backend, mTLS for the driver.
+// Data routes stay closed until attach() has authenticated the stream.
+export async function observed(t, e, run = 'fixture') {
+  const dir = mkdtempSync('./.tls-'),
+    host = '127.0.0.1';
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  execFileSync(
+    '/usr/bin/openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'ec',
+      '-pkeyopt',
+      'ec_paramgen_curve:prime256v1',
+      '-nodes',
+      '-subj',
+      '/CN=' + run,
+      '-addext',
+      'subjectAltName=IP:' + host,
+      '-days',
+      '1',
+      '-keyout',
+      dir + '/key.pem',
+      '-out',
+      dir + '/server.pem',
+    ],
+    { stdio: 'ignore' },
+  );
+  const cert = readFileSync(dir + '/server.pem'),
+    key = readFileSync(dir + '/key.pem');
+  writeFileSync(dir + '/ca.pem', cert);
+  const saved = process.env.EXT_INDEX;
+  process.env.EXT_INDEX = e.index;
+  const { server, tls, close } = listen(e.url, 0, { dir, host, port: 0, run });
+  if (saved === undefined) delete process.env.EXT_INDEX;
+  else process.env.EXT_INDEX = saved;
+  t.after(close);
+  await Promise.all([once(server, 'listening'), once(tls, 'listening')]);
+  const events = [];
+  return {
+    url: 'http://' + host + ':' + server.address().port,
+    events,
+    async attach() {
+      const [stream] = await once(
+        https.get({
+          host,
+          port: tls.address().port,
+          path: '/attempts',
+          cert,
+          key,
+          ca: cert,
+        }),
+        'response',
+      );
+      if (stream.statusCode !== 200) throw Error('observer refused');
+      let rest = '';
+      stream.on('data', (chunk) => {
+        const lines = (rest + chunk).split('\n');
+        rest = lines.pop();
+        events.push(...lines.map((l) => JSON.parse(l)));
+      });
+      // The listener closes the stream at the end of the test.
+      stream.on('error', () => {});
+    },
   };
 }

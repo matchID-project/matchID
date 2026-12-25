@@ -58,28 +58,33 @@ for (const change of [
       ),
     ),
   );
+import { createHmac } from 'node:crypto';
 import { createServer } from 'node:http';
-import { engine, serve } from './engine.fixture.mjs';
+import { engine, observed, serve } from './engine.fixture.mjs';
 import { proxy, headers } from './attempts.mjs';
 import { receive } from './observer-worker.mjs';
 import { cacheSnapshot, repeatUncached } from './timed-search.mjs';
 import { digest, sha } from './reframe.mjs';
 // The backend double follows processStream.ts: one job, serial 50-row chunks
 // and index-only item headers. Requests and counters cross the real proxy.
-async function csvStack(t, options, header = {}) {
-  const e = await engine(options),
-    events = [];
-  const p = await serve(
-    proxy(
-      new URL(e.url),
-      (event) => {
-        const x = receive(event);
-        if (x) events.push(x);
-        return true;
-      },
-      e.index,
-    ),
-  );
+async function csvStack(t, options, header = {}, mtls = false) {
+  const e = await engine(options);
+  t.after(() => e.close());
+  const seen = [];
+  const p = mtls
+    ? await observed(t, e)
+    : await serve(
+        proxy(
+          new URL(e.url),
+          (event) => {
+            const x = receive(event);
+            if (x) seen.push(x);
+            return true;
+          },
+          e.index,
+        ),
+      );
+  const events = p.events ?? seen;
   const jobs = new Map();
   let uploads = 0,
     active = 0,
@@ -127,19 +132,24 @@ async function csvStack(t, options, header = {}) {
           jobs.set(id, []);
           return;
         }
-        await r.json();
+        const { responses } = await r.json();
         active--;
         for (let j = i; j < Math.min(i + size, lines.length); j++)
-          out.push({ ordinal: j + 1, candidates: [] });
+          out.push({
+            ordinal: j + 1,
+            candidates: options.respondItem
+              ? responses[j - i].hits.hits.map((h) => [h._id, h._score])
+              : [],
+          });
       }
       jobs.set(id, out);
     }),
   );
   t.after(async () => {
-    for (const x of [backend, p, e]) await x.close();
+    for (const x of [backend, p]) await x.close?.();
   });
   let batch = [];
-  const job = async () => {
+  const job = async ({ expected = rows, score = (x) => x } = {}) => {
     const from = events.length,
       first = e.state.requests.length;
     const result = await m.link({
@@ -147,11 +157,14 @@ async function csvStack(t, options, header = {}) {
       token: 'token',
       index: e.index,
       rows,
-      expected: rows,
-      score: (x) => x,
+      expected,
+      score,
       sleep: () => new Promise((r) => setTimeout(r, 5)),
-      wire: () => {
+      wire: async () => {
         const of = (kind) => events.slice(from).filter((x) => x.kind === kind);
+        // Over TLS the last events may trail the job result.
+        for (let i = 0; i < 200 && of('end').length < 22; i++)
+          await new Promise((r) => setTimeout(r, 5));
         batch = of('end').map((end, i) => ({
           batch: i,
           index: end.results[0].hits[0]._index,
@@ -175,14 +188,14 @@ async function csvStack(t, options, header = {}) {
       profile: 'reframe',
       lazyProved: true,
     });
-  return { e, job, snapshot, stats: () => ({ uploads, peak, batch }) };
+  return { e, p, job, snapshot, stats: () => ({ uploads, peak, batch }) };
 }
 for (const kind of ['es', 'surch']) {
   test(
     'repeated CSV job keeps chunk bytes and zero hits on ' + kind,
     async (t) => {
       const s = await csvStack(t, { kind });
-      const x = await repeatUncached(kind, s.snapshot, s.job);
+      const x = await repeatUncached(kind, s.snapshot, () => s.job());
       assert.equal(x.valid, true);
       assert.equal(x.request_cache_hit_delta, 0);
       assert.equal(s.stats().uploads, 2);
@@ -198,7 +211,7 @@ for (const kind of ['es', 'surch']) {
     'repeated CSV job served from a cache is refused on ' + kind,
     async (t) => {
       const s = await csvStack(t, { kind, cacheMsearch: true });
-      const x = await repeatUncached(kind, s.snapshot, s.job);
+      const x = await repeatUncached(kind, s.snapshot, () => s.job());
       assert.equal(x.request_cache_hit_delta, 1100);
       assert.equal(x.valid, false);
     },
@@ -206,23 +219,97 @@ for (const kind of ['es', 'surch']) {
 }
 test('cache opt-in in an item header is refused', async (t) => {
   const s = await csvStack(t, {}, { request_cache: true });
-  await assert.rejects(s.job);
+  await assert.rejects(s.job());
   assert.equal(s.e.state.requests.length, 0);
 });
 
-test('missing token fails before any upload', async () => {
+// Rows cycle through no hit, one hit, three ranked hits and one weak hit.
+const answers = (n) =>
+  [
+    [],
+    [{ _id: 'u' + n, _score: 9 }],
+    [
+      { _id: 'a' + n, _score: 9 },
+      { _id: 'b' + n, _score: 7 },
+      { _id: 'c' + n, _score: 7 },
+    ],
+    [{ _id: 'w' + n, _score: 1 }],
+  ][n % 4];
+const matched = Array.from({ length: 1100 }, (_, i) => {
+  const n = i + 1;
+  return {
+    ordinal: n,
+    candidates: [
+      [],
+      ['u' + n],
+      ['a' + n, 'b' + n, 'c' + n],
+      [], // Found, and below the decision threshold.
+    ][n % 4],
+  };
+});
+const score = (result) =>
+  result.map(({ ordinal, candidates }) => ({
+    ordinal,
+    candidates: candidates.filter(([, s]) => s >= 5).map(([id]) => id),
+  }));
+const ranked = {
+  respondItem: ({ query }) => answers(Number(/^"(\d+)"/.exec(query)[1])),
+};
+test('no match, one match and ranked candidates decide the job over mTLS', async (t) => {
+  const s = await csvStack(t, ranked, {}, true);
+  // The listener refuses the CSV forward until the driver holds its stream.
+  await assert.rejects(s.job({ expected: matched, score }));
+  assert.equal(s.e.state.requests.length, 0);
+  await s.p.attach();
+  await s.job({ expected: matched, score });
+  assert.equal(s.stats().batch.length, 22);
+  assert.ok(s.stats().batch.every((b) => b.items === 50 && !b.failed));
+});
+for (const [name, n, change] of [
+  ['a match on a row without one', 4, (c) => c.push('u4')],
+  ['a missing match', 1, (c) => c.pop()],
+  ['another person', 1, (c) => (c[0] = 'u2')],
+  ['candidates in another order', 2, (c) => c.reverse()],
+  ['a missing candidate', 2, (c) => c.pop()],
+  ['a repeated candidate', 2, (c) => c.push(c[0])],
+  ['a weak hit taken for a match', 3, (c) => c.push('w3')],
+])
+  test('business comparison refuses ' + name, async (t) => {
+    const s = await csvStack(t, ranked),
+      expected = structuredClone(matched);
+    change(expected[n - 1].candidates);
+    await assert.rejects(s.job({ expected, score }));
+    // Everything else about the job was valid.
+    assert.equal(s.e.state.requests.length, 22);
+    await s.job({ expected: matched, score });
+  });
+test('a bad token fails before any upload', async () => {
   let sent = false;
-  await assert.rejects(
-    m.link({
-      rows,
-      index: 'deces-test',
-      base: 'http://127.0.0.1:1/deces/api/v1',
-      send: () => {
-        sent = true;
-        throw Error();
-      },
-    }),
-  );
+  for (const token of [
+    undefined,
+    '',
+    ' ',
+    'a b',
+    ' ab',
+    'ab\n',
+    'a\r\nx-role: admin',
+    'a\tb',
+    'é',
+  ])
+    await assert.rejects(
+      m.link({
+        rows,
+        token,
+        index: 'deces-test',
+        base: 'http://127.0.0.1:1/deces/api/v1',
+        send: () => {
+          sent = true;
+          throw Error();
+        },
+      }),
+      /invalid evidence/,
+      JSON.stringify(token),
+    );
   assert.equal(sent, false);
 });
 test('every batch proves the concrete index', () => {
@@ -237,6 +324,16 @@ test('signature scope expiry and multipart fields', async () => {
   assert.ok(m.authorized(jwt, key, 1));
   assert.ok(!m.authorized(jwt, key, 300));
   assert.ok(!m.authorized(jwt, Buffer.alloc(32, 2), 1));
+  for (const user of [undefined, 'admin@example.invalid', '']) {
+    const [header, body] = jwt.split('.');
+    const claims = JSON.parse(Buffer.from(body, 'base64url'));
+    const signed =
+      header +
+      '.' +
+      Buffer.from(JSON.stringify({ ...claims, user })).toString('base64url');
+    const sig = createHmac('sha256', key).update(signed).digest('base64url');
+    assert.ok(!m.authorized(signed + '.' + sig, key, 1), String(user));
+  }
   const form = m.upload(
     rows.map((x) => ({ ...x, lastName: 'A"B', birthCity: 'Town' })),
   );

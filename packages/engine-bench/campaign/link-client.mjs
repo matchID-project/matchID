@@ -2,13 +2,14 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { check } from './reframe.mjs';
 import { business } from './comparison.mjs';
 const base64 = (x) => Buffer.from(JSON.stringify(x)).toString('base64url');
+const user = 'bench@example.invalid';
 export function issue(key, now = Math.floor(Date.now() / 1000)) {
   check(key.length >= 32);
   const body =
     base64({ alg: 'HS256', typ: 'JWT' }) +
     '.' +
     base64({
-      user: 'bench@example.invalid',
+      user,
       scopes: ['user'],
       iat: now,
       exp: now + 300,
@@ -32,6 +33,7 @@ export function authorized(token, key, now = Math.floor(Date.now() / 1000)) {
           .digest(),
         Buffer.from(sig, 'base64url'),
       ) &&
+      p.user === user &&
       p.scopes?.length === 1 &&
       p.scopes[0] === 'user' &&
       Number.isInteger(p.iat) &&
@@ -101,8 +103,9 @@ export async function link({
 }) {
   check(/^https?:\/\/127\.0\.0\.1:\d+\/deces\/api\/v1$/.test(base));
   check(
+    // Visible ASCII only. It becomes one header value.
     typeof token === 'string' &&
-      token.trim().length > 0 &&
+      /^[\x21-\x7e]+$/.test(token) &&
       /^deces-[a-z0-9-]+$/.test(index),
   );
   const start = now(),
