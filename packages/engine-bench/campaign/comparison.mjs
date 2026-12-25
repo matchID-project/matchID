@@ -12,6 +12,8 @@ export function r1(
 ) {
   if (
     !['exact', 'disabled', 'default'].includes(policy) ||
+    !Number.isSafeInteger(from) ||
+    from < 0 ||
     [e, s, repeat].some(
       (x) =>
         !x || x.error || x.timed_out || (x._shards && x._shards.failed !== 0),
@@ -20,6 +22,9 @@ export function r1(
     !Array.isArray(repeat.hits) ||
     e.hits.length !== repeat.hits.length ||
     !eq(e.total ?? null, repeat.total ?? null) ||
+    [e, repeat].some(
+      (x) => new Set(x.hits.map((h) => h?._id)).size !== x.hits.length,
+    ) ||
     !e.hits.every(
       (x, i) =>
         valid(x) &&
@@ -125,6 +130,7 @@ function ordered(x) {
         prior = key;
         n++;
       }
+      if (p.buckets.length && !eq(p.after_key, prior)) throw Error();
       return { ...p, size: p.buckets.length };
     });
     pages(ledger, n, x.format ?? 'csv');
@@ -133,11 +139,61 @@ function ordered(x) {
     return false;
   }
 }
-export function buckets(e, s) {
+const integer = (n, least = 0) => Number.isSafeInteger(n) && n >= least;
+// F6. Months ascend, the first day is spelled yyyyMMdd and gaps may count zero.
+function histogram(x) {
+  return (
+    Array.isArray(x?.buckets) &&
+    x.buckets.every((b, i) => {
+      if (!Number.isSafeInteger(b?.key) || !integer(b.doc_count)) return false;
+      const date = new Date(b.key);
+      return (
+        !Number.isNaN(date.getTime()) &&
+        /^\d{6}01$/.test(b.key_as_string) &&
+        date.toISOString() ===
+          b.key_as_string.replace(/(....)(..)(..)/, '$1-$2-$3') +
+            'T00:00:00.000Z' &&
+        (!i || b.key > x.buckets[i - 1].key)
+      );
+    })
+  );
+}
+// F16. Counts descend, equal counts order by key, one shard has no error.
+function terms(x) {
+  return (
+    Array.isArray(x?.buckets) &&
+    integer(x.sum_other_doc_count) &&
+    x.doc_count_error_upper_bound === 0 &&
+    x.buckets.every((b, i) => {
+      const prior = x.buckets[i - 1];
+      return (
+        (typeof b?.key === 'string' || Number.isSafeInteger(b?.key)) &&
+        integer(b.doc_count, 1) &&
+        (!i ||
+          (typeof b.key === typeof prior.key &&
+            (b.doc_count < prior.doc_count ||
+              (b.doc_count === prior.doc_count && b.key > prior.key))))
+      );
+    }) &&
+    new Set(x.buckets.map((b) => b.key)).size === x.buckets.length
+  );
+}
+export function buckets(e, s, form = 'F17') {
+  if (form === 'F6')
+    return histogram(e) && histogram(s) && eq(e.buckets, s.buckets);
+  if (form === 'F16')
+    return (
+      terms(e) &&
+      terms(s) &&
+      eq(e.buckets, s.buckets) &&
+      e.sum_other_doc_count === s.sum_other_doc_count
+    );
   return !!(
+    form === 'F17' &&
     ordered(e) &&
     ordered(s) &&
-    eq(e.pages, s?.pages) &&
+    e.format === s.format &&
+    eq(e.pages, s.pages) &&
     eq(e.total, s.total) &&
     eq(
       Object.keys(e.cardinality ?? {}).sort(),
