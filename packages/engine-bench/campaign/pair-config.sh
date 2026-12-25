@@ -25,7 +25,7 @@ pair_select_image() {
 pair_check_image() {
   local identity
   identity=$(docker image inspect --format \
-    '{{.Id}} {{.Os}}/{{.Architecture}} {{json (index .Config.Labels "org.opencontainers.image.revision")}} {{join .RepoDigests " "}}' "$surch") ||
+    '{{.Id}} {{.Os}}/{{.Architecture}} {{json (index .Config.Labels "org.opencontainers.image.revision")}}{{range .RepoDigests}} {{.}}{{end}}' "$surch") ||
     { pair_error 'cannot inspect pulled surch image'; return 1; }
   local platform revision digests
   read -r surch_config platform revision digests <<<"$identity"

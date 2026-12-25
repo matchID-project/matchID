@@ -48,7 +48,9 @@ image="$config linux/amd64 \"$PAIR_SURCH_REVISION\" $surch"
 runtime="$id $config $surch $PAIR_SURCH_REVISION $tag true"
 docker() {
   case "$1 $2" in
-    "image inspect") [[ $5 == "$surch" ]] && echo "$image" ;;
+    "image inspect")
+      [[ $4 == *'{{range .RepoDigests}} {{.}}{{end}}' && $4 != *'join .RepoDigests'* ]] || return 1
+      [[ $5 == "$surch" ]] && echo "$image" ;;
     "container inspect") [[ $5 == "$tag-engine" ]] && echo "$runtime" ;;
     *) return 1 ;;
   esac
