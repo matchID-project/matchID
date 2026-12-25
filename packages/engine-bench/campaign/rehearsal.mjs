@@ -240,7 +240,7 @@ export async function simulate(branch, options = {}) {
       iops: 5000,
       peakBytes: 18e9,
       swap: 0,
-      materialized: true,
+      materialized: slot === 'driver',
       ...options.boot,
     });
   check(wave.handoff[1] - wave.handoff[0] === 60);

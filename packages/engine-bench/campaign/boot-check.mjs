@@ -18,8 +18,17 @@ export async function fresh(list, run, slot, startup) {
         check(
           slot &&
             !own &&
-            prefix === 'signals' &&
-            key === run + '/signals/' + slot + '/startup' &&
+            ((prefix === 'signals' &&
+              key === run + '/signals/' + slot + '/startup') ||
+              (prefix === 'results' &&
+                startup?.runId &&
+                key ===
+                  run +
+                    '/results/' +
+                    slot +
+                    '/signals/' +
+                    startup.runId +
+                    '/START.json')) &&
             startup?.run === run &&
             startup.slot === slot,
           'stale destination',
@@ -39,21 +48,27 @@ export function readiness(s) {
   check(slots.includes(s.slot), 'unknown slot');
   check(
     s.credentials === true &&
+      Number.isFinite(s.heartbeat) &&
+      s.heartbeat >= 0 &&
+      Number.isFinite(s.ready) &&
       s.heartbeat <= 180 &&
       s.ready <= 295 &&
       s.ready >= s.heartbeat &&
       s.supervised === true &&
       s.hostControls === false,
   );
-  check(
-    s.disk === 'sbs_5k' &&
-      s.device &&
-      s.device !== s.root &&
-      s.device === s.attached &&
-      s.mount === '/srv/bench' &&
-      s.iops === 5000,
-  );
-  if (s.slot === 'driver')
+  check(s.swap === 0);
+  if (s.slot !== 'driver' || s.disk !== undefined)
+    check(
+      s.disk === 'sbs_5k' &&
+        s.device &&
+        s.device !== s.root &&
+        s.device === s.attached &&
+        s.mount === '/srv/bench' &&
+        s.iops === 5000,
+    );
+  if (s.slot !== 'driver') check(!s.materialized && !s.seed);
+  else
     check(
       s.peakBytes > 0 &&
         s.peakBytes <= 20e9 &&
@@ -64,16 +79,57 @@ export function readiness(s) {
 export function stage(plan, bytes, key, pin, elapsed) {
   check(sha(bytes) === pin);
   const data = materialize(plan, bytes, key);
-  check(elapsed() <= 295);
+  const t = elapsed();
+  check(Number.isFinite(t) && t >= 0 && t <= 295);
   return data;
+}
+export async function boot(io, release) {
+  const startup = await io.sentinel();
+  check(
+    startup?.run &&
+      startup.run === release.run &&
+      slots.includes(startup.slot) &&
+      startup.runId,
+  );
+  check(
+    (await io.timer()) === true &&
+      (await io.guard()) === true &&
+      (await io.credentials()) === true,
+  );
+  const { assemble, validateRelease } = await import('./release-tree.mjs');
+  const roles = assemble(await io.manifest(), release.inventory);
+  validateRelease(io.root, { [startup.slot]: roles[startup.slot] });
+  await fresh(io.list, release.run, startup.slot, startup);
+  let data;
+  if (startup.slot === 'driver') {
+    const { key, plan } = await io.seed();
+    data = stage(
+      plan,
+      readFileSync(io.root + '/driver/files/driver.seed'),
+      key,
+      release.inventory.seed,
+      io.elapsed,
+    );
+  }
+  const facts = await io.inspect();
+  check(facts.slot === startup.slot);
+  readiness({ ...facts, materialized: !!data });
+  return io.ready(data);
 }
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   try {
-    check(process.argv[2] === '--check-boot');
-    readiness(JSON.parse(readFileSync(process.argv[3])));
+    if (process.argv[2] === '--check-boot')
+      readiness(JSON.parse(readFileSync(process.argv[3])));
+    else {
+      check(process.argv[2] === '--boot');
+      const { io, release } = await (
+        await import('./release-adapter.mjs')
+      ).context('boot', process.argv[3]);
+      await boot(io, release);
+    }
   } catch {
     console.error('Boot gated');
     process.exitCode = 2;

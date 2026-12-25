@@ -652,7 +652,7 @@ stale_bucket_preflight() {
   # même `snap/a` déjà peuplé faisait refuser le snapshot nommé `snap`.
   # Chaque passe porte maintenant son identifiant (`RUN_ID`, écrit par l'étape
   # `layout`) dans ses clés ; ici on refuse de démarrer si la place est déjà
-  # occupée. `ALLOW_STALE_BUCKET=1` sert aux répétitions assumées.
+  # occupée.
   local role=${VM_ROLE:-} slot=${VM_SLOT:-} res_sub snap_sub body keys
   local -a subs=()
   case "$role" in
@@ -671,15 +671,19 @@ stale_bucket_preflight() {
     res_sub=$role
     subs=("results/$res_sub" "snap/$role")
   fi
-  if [ "${ALLOW_STALE_BUCKET:-0}" = "1" ]; then
-    log "AVERTISSEMENT état de bucket non vérifié (ALLOW_STALE_BUCKET=1) : ${subs[*]}"
-    return 0
-  fi
+  # All listings are mandatory.
   local sub
   for sub in "${subs[@]}"; do
+    local token='' query
+    local -A listed_tokens=()
+    while :; do
     body=$RUN/.ls-stale.xml
+    query="?list-type=2&prefix=$S3_PREFIX/$sub/&max-keys=1000"
+    if [[ -n $token ]]; then
+      query+="&continuation-token=$(jq -rn --arg t "$token" '$t|@uri')"
+    fi
     timeout 120 curl -fsS -K "$CURL_CONFIG" -o "$body" \
-      "$(s3_url "?list-type=2&prefix=$S3_PREFIX/$sub/&max-keys=1000")" \
+      "$(s3_url "$query")" \
       || die "listage de $S3_PREFIX/$sub/ impossible (endpoint, clé ou bucket)"
     grep -q '<ListBucketResult' "$body" || die "réponse de listage inattendue pour $sub"
     # La sentinelle pousse avant cette étape : les signaux de CETTE passe ne sont
@@ -691,6 +695,11 @@ stale_bucket_preflight() {
       log "état hérité : $S3_PREFIX/$sub/ n'est pas vide (ex. ${keys%%$'\n'*})"
       fail_stop "stale-bucket-state: $S3_PREFIX/$sub/ n'est pas vide (passe antérieure ; RUN_ID=$RUN_ID)"
     fi
+    if ! grep -q '<IsTruncated>true</IsTruncated>' "$body"; then break; fi
+    token=$(sed -n 's:.*<NextContinuationToken>\([^<]*\)</NextContinuationToken>.*:\1:p' "$body")
+    [[ -n $token && -z ${listed_tokens[$token]:-} ]] || die "pagination invalide"
+    listed_tokens[$token]=1
+    done
     rm -f "$body"
     log "bucket propre : $S3_PREFIX/$sub/ vide"
   done

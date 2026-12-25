@@ -61,7 +61,7 @@ test('an absent or unknown slot blocks readiness', () => {
   for (const [k, v] of Object.entries(unseeded))
     assert.throws(() => m.readiness({ ...ready, [k]: v }));
   for (const slot of ['S-A', 'S-B', 'S-C', 'E-new', 'serve'])
-    m.readiness({ ...ready, ...unseeded, slot });
+    m.readiness({ ...ready, ...unseeded, slot, swap: 0 });
 });
 test('boot entry point fails closed without a slot', (t) => {
   const dir = mkdtempSync(
@@ -131,12 +131,7 @@ test('fresh refuses any object it does not own', async () => {
   for (const prefix of ['results', 'snap', 'signals', 'sync', 'parts'])
     for (const pages of [[['old']], [[], [], ['old']]])
       await assert.rejects(
-        m.fresh(
-          store({ ['r/' + prefix + '/']: pages }).list,
-          'r',
-          'S-A',
-          own,
-        ),
+        m.fresh(store({ ['r/' + prefix + '/']: pages }).list, 'r', 'S-A', own),
         /stale destination/,
       );
   for (const [slot, startup, pages] of [
@@ -178,4 +173,43 @@ test('fresh refuses denied, partial or looping listings', async () => {
       own,
     ),
   );
+});
+
+import { driver } from './load.fixture.mjs';
+import { sha } from './reframe.mjs';
+import { plan } from './u100-plan.mjs';
+test('root-only driver, finite clocks and no seed on builders', () => {
+  const { disk, device, attached, mount, iops, ...root } = ready;
+  m.readiness(root);
+  for (const heartbeat of [null, -1, Infinity])
+    assert.throws(() => m.readiness({ ...root, heartbeat }));
+  assert.throws(() => m.readiness({ ...ready, slot: 'S-A' }));
+});
+test('the real START key and stage deadline', async () => {
+  await m.fresh(
+    store({ 'r/results/': [['r/results/S-A/signals/x/START.json']] }).list,
+    'r',
+    'S-A',
+    { ...own, runId: 'x' },
+  );
+  const p = plan(42, sha('x')),
+    { bytes, key } = driver(p);
+  for (const t of [null, -1, 296])
+    assert.throws(() => m.stage(p, bytes, key, sha(bytes), () => t));
+  assert.equal(m.stage(p, bytes, key, sha(bytes), () => 295).csv.length, 1100);
+});
+test('boot enforces sentinel before any listing or publication', async () => {
+  let listed = false;
+  await assert.rejects(
+    m.boot(
+      {
+        sentinel: () => false,
+        list: () => {
+          listed = true;
+        },
+      },
+      {},
+    ),
+  );
+  assert.ok(!listed);
 });
