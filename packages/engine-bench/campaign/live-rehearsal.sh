@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-[[ $# -le 1 && ${1:---u100} =~ ^--(u100|fast)$ ]] || exit 2
+[[ $# -le 1 && ${1:---u100} =~ ^--(u100|fast|terms)$ ]] || exit 2
 unset BENCH_PROFILE
 profile=sample
 storage=${REHEARSAL_STORAGE:-ram}

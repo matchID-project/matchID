@@ -517,6 +517,189 @@ async function termsPanel(observer) {
   }
   return panel;
 }
+// This untimed diagnostic runs independently of U/B/M. It never repairs,
+// canonicalizes or discounts a real business difference in the main pass.
+async function diagnoseTerms(observer) {
+  const request = requestShape('F16', 5);
+  const viaApi = (await json(api + '/agg', request)).response.aggregations;
+  const events = observer.drain();
+  check(events.filter((x) => x.op === '_search').length === 1);
+  const raw = async (name, field, size) => {
+    const result = await json(
+      engine + '/' + name + '/_search?request_cache=false',
+      {
+        size: 0,
+        aggs: { termsTest: { terms: { field, size } } },
+      },
+    );
+    check(!result._shards?.failed && !result.timed_out);
+    return result.aggregations.termsTest.buckets;
+  };
+  const direct = await raw('deces', 'COMMUNE_NAISSANCE.raw', 250);
+  const project = (rows) => rows.map((x) => [x.key, x.doc_count]);
+  check(digest(project(viaApi)) === digest(project(direct)));
+  const variants = {
+    exact: (k) => k,
+    spaces: (k) => k.replace(/[^\p{L}\d]/gu, ' '),
+    trim: (k) => k.trim(),
+    collapse: (k) => k.replace(/\s+/gu, ' ').trim(),
+    strip: (k) => k.replace(/[^\p{L}\d]/gu, ''),
+    folded: (k) => k.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase(),
+    letters: (k) =>
+      k
+        .normalize('NFD')
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, ''),
+  };
+  const report = { side, speed, directMatchesApi: true, keys: direct.length };
+  for (const [name, fn] of Object.entries(variants)) {
+    // Investigate equivalence without leaking a city name or its digest.
+    const ids = direct.map((x) => digest([fn(x.key), x.doc_count])).sort();
+    if (side === 'es') save(name, ids);
+    else {
+      const remaining = read(name);
+      for (const id of ids) {
+        const pos = remaining.indexOf(id);
+        if (pos >= 0) remaining.splice(pos, 1);
+      }
+      report[name] = remaining.length;
+    }
+  }
+  const expanded = await raw('deces', 'COMMUNE_NAISSANCE.raw', 10000);
+  const ids = (rows) => rows.map((x) => [digest(x.key), x.doc_count]);
+  const wide = new Map(ids(expanded));
+  const narrow = ids(direct);
+  report.wideBuckets = wide.size;
+  report.prefixStable = digest(narrow) === digest(ids(expanded.slice(0, 250)));
+  report.narrowOutsideWide = narrow.filter(
+    ([k, v]) => wide.get(k) !== v,
+  ).length;
+  if (side === 'es') {
+    save('wide', [...wide]);
+    save('narrow', narrow);
+  } else {
+    const reference = new Map(read('wide'));
+    report.wideMissing = [...reference.keys()].filter(
+      (k) => !wide.has(k),
+    ).length;
+    report.wideExtra = [...wide.keys()].filter((k) => !reference.has(k)).length;
+    report.wideDifferentCounts = [...wide].filter(
+      ([k, v]) => reference.has(k) && reference.get(k) !== v,
+    ).length;
+    report.referenceTopOutsideWide = read('narrow').filter(
+      ([k, v]) => wide.get(k) !== v,
+    ).length;
+    report.candidateTopOutsideReference = narrow.filter(
+      ([k, v]) => reference.get(k) !== v,
+    ).length;
+  }
+  // Hash every restored UID and its unmodified city field on the small
+  // sample. A matching _count alone does not prove identical input records.
+  check(!full);
+  const source = new Map();
+  let cursor;
+  try {
+    for (let page = 0; page <= Math.ceil(expected / 1000); page++) {
+      const res = cursor
+        ? await json(engine + '/_search/scroll', {
+            scroll: '60s',
+            scroll_id: cursor,
+          })
+        : await json(engine + '/deces/_search?scroll=60s&request_cache=false', {
+            size: 1000,
+            sort: ['UID'],
+            query: { match_all: {} },
+            _source: ['UID', 'COMMUNE_NAISSANCE'],
+          });
+      check(!res._shards?.failed && !res.timed_out);
+      if (res._scroll_id) cursor = res._scroll_id;
+      if (!res.hits.hits.length) break;
+      for (const { _source: x } of res.hits.hits) {
+        check(typeof x.UID === 'string' && x.UID.length);
+        const k = digest(x.UID);
+        check(!source.has(k));
+        source.set(k, digest([x.COMMUNE_NAISSANCE]));
+      }
+      if (source.size === expected) break;
+      check(cursor);
+    }
+  } finally {
+    if (cursor)
+      await json(engine + '/_search/scroll', { scroll_id: [cursor] }, 'DELETE');
+  }
+  report.sourceRecords = source.size;
+  check(source.size === expected);
+  if (side === 'es') save('source', [...source]);
+  else {
+    const reference = new Map(read('source'));
+    report.sourceUidMissing = [...reference.keys()].filter(
+      (k) => !source.has(k),
+    ).length;
+    report.sourceCityChanged = [...source].filter(
+      ([k, v]) => reference.has(k) && reference.get(k) !== v,
+    ).length;
+  }
+  // Known synthetic tokens isolate the monthly char_filter from the backend,
+  // opposition processing, ranking and cutoff ties.
+  const index = 'synthetic-normalizer';
+  await json(
+    engine + '/' + index,
+    {
+      settings: {
+        number_of_shards: 1,
+        number_of_replicas: 0,
+        analysis: {
+          normalizer: {
+            norm: {
+              type: 'custom',
+              char_filter: ['alphanum'],
+              filter: ['asciifolding', 'lowercase'],
+            },
+          },
+          char_filter: {
+            alphanum: {
+              type: 'pattern_replace',
+              pattern: '[^\\p{L}\\d]',
+              replacement: ' ',
+            },
+          },
+        },
+      },
+      mappings: {
+        properties: {
+          probe: {
+            type: 'text',
+            fields: { raw: { type: 'keyword', normalizer: 'norm' } },
+          },
+        },
+      },
+    },
+    'PUT',
+  );
+  const cases = {
+    dash: 'QX-ZA',
+    quote: "QY'ZB",
+    period: 'QZ.ZC',
+    accent: 'ÁQZD',
+    double: 'QA--ZE',
+    trailing: 'QBZF ',
+    leading: ' QCZG',
+    ligature: 'QŒZH',
+    space: 'QD ZI',
+  };
+  for (const [id, probe] of Object.entries(cases))
+    await json(engine + '/' + index + '/_doc/' + id, { probe }, 'PUT');
+  await json(engine + '/' + index + '/_refresh', null, 'POST');
+  const buckets = await raw(index, 'probe.raw', 20);
+  const got = new Set(buckets.map((x) => x.key));
+  report.syntheticFailures = [];
+  for (const [name, v] of Object.entries(cases)) {
+    const target = variants.folded(variants.spaces(v)).replace('œ', 'oe');
+    if (!got.has(target)) report.syntheticFailures.push(name);
+  }
+  return report;
+}
+
 async function serve() {
   phase = 'alias';
   const index = 'deces-rehearsal';
@@ -527,6 +710,10 @@ async function serve() {
   const v = await ready(api + '/version');
   check(v.uniqRecordsCount === expected && !v.error);
   observer.drain();
+  if (speed === '--terms') {
+    phase = 'diagnostic';
+    return diagnoseTerms(observer);
+  }
   phase = 'pool';
   const data = materialize(seed, readFileSync('/ram/pool'), key);
   const report = { side, speed, plan: digest(seed) };
