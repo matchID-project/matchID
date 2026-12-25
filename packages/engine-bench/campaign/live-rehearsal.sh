@@ -113,8 +113,9 @@ INPUT_ROOT=$(sha256sum "$manifest" | cut -d' ' -f1)
 export INPUT_ROOT
 jq -n --arg first "$PAIR_FIRST" --arg profile "$profile" --arg storage "$storage" --arg root "$INPUT_ROOT" \
   --arg es "$es" --arg surch "$surch" --arg revision "$PAIR_SURCH_REVISION" --arg node "$node_img" \
-  --argjson probe "$PAIR_CSV_PROBE" \
-  '{first:$first,profile:$profile,storage:$storage,inputs:$root,es:$es,surch:$surch,surchRevision:$revision,node:$node,csvProbe:($probe==1)}' > "$OUT/evidence/run.json"
+  --argjson probe "$PAIR_CSV_PROBE" --argjson wide "$PAIR_WIDE_PROBE" \
+  '{first:$first,profile:$profile,storage:$storage,inputs:$root,es:$es,surch:$surch,surchRevision:$revision,node:$node,csvProbe:($probe==1)}
+    + if $wide==1 then {wideProbe:true} else {} end' > "$OUT/evidence/run.json"
 net=$(docker network create --internal --label "$label" "$tag")
 start() {
   local role=$1 cpu=$2 mem=$3 caps
@@ -260,6 +261,10 @@ for side in "${order[@]}"; do
     else
       projection=failed
     fi
+  fi
+  if [[ $PAIR_WIDE_PROBE == 1 ]]; then
+    guard
+    measure wide "${1:---u100}"
   fi
   remove_role engine
   remove_volumes

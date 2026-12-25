@@ -8,6 +8,12 @@ import { restoreBody } from './native-restore.mjs';
 import { readback } from './serving.mjs';
 import { selectPool } from './sample-pool.mjs';
 import { probe, compareProbe } from './csv-probe.mjs';
+import {
+  chooseFilters,
+  compareWide,
+  runWideProbe,
+  wideSearch,
+} from './wide-probe.mjs';
 import { plan, seal, materialize } from './u100-plan.mjs';
 import { api as requestShape } from './contracts.mjs';
 import { issue, download } from './link-client.mjs';
@@ -35,6 +41,7 @@ const seed = plan(7, process.env.INPUT_ROOT);
 const key = Buffer.from(process.env.BACKEND_TOKEN_KEY, 'hex');
 function failure(e) {
   if (e.message === 'meter missing') return 'meter missing';
+  if (e.message === 'wide probe deadline') return 'deadline';
   if (/^HTTP \d+$/.test(e.message)) return e.message;
   if (e.name === 'TimeoutError') return 'deadline';
   if (e.message === 'invalid evidence') return 'validation';
@@ -696,6 +703,43 @@ async function project() {
   return compareF16(read('projection'), current);
 }
 
+async function wide() {
+  phase = 'wide probe';
+  check(!full && speed === '--u100');
+  engine =
+    'http://' + (await lookup('engine', { family: 4 })).address + ':9200';
+  const index = 'deces-rehearsal';
+  check(Object.keys(await json(engine + '/_alias/deces')).join() === index);
+  const before = await cacheSnapshot(engine, index, side);
+  const search = wideSearch(engine, performance.now() + 55000);
+  const filters = reference
+    ? await chooseFilters(search)
+    : read('wide-filters');
+  if (reference) save('wide-filters', filters);
+  const { legs, comparison } = await runWideProbe(search, filters);
+  const cache = cacheEvidence(
+    side,
+    before,
+    await cacheSnapshot(engine, index, side),
+  );
+  const receipt = {
+    legs,
+    cacheHits: {
+      query: cache.query_cache_hit_delta,
+      request: cache.request_cache_hit_delta,
+    },
+  };
+  if (reference) save('wide-comparison', comparison);
+  else {
+    const prior = read('wide-comparison');
+    receipt.differences =
+      side === 'es'
+        ? compareWide(comparison, prior)
+        : compareWide(prior, comparison);
+  }
+  return receipt;
+}
+
 async function serve() {
   // Docker's network aliases are stable for this engine lifetime. Resolve
   // once outside all legs, again after each engine and backend replacement.
@@ -850,7 +894,7 @@ async function serve() {
   return report;
 }
 try {
-  const receipt = await { indexed, serve, project }[mode]();
+  const receipt = await { indexed, serve, project, wide }[mode]();
   if (receipt)
     await new Promise((resolve) =>
       process.stdout.write(JSON.stringify(receipt) + '\n', resolve),

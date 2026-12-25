@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { performance } from 'node:perf_hooks';
+import {
+  chooseFilters,
+  compareWide,
+  runWideProbe,
+  widePhases,
+  wideSearch,
+} from './wide-probe.mjs';
+
+const bucket = (key, doc_count) => ({ key, doc_count });
+const reply = (n, aggregations) =>
+  Buffer.from(
+    JSON.stringify({
+      _shards: { successful: 1, failed: 0 },
+      hits: { total: { value: n, relation: 'eq' } },
+      aggregations,
+    }),
+  );
+
+test('selects the largest eligible buckets with stable ties', async () => {
+  const filters = await chooseFilters(async (body) => {
+    assert.equal(body.size, 0);
+    assert.equal(body.aggs.sex.terms.field, 'SEXE');
+    assert.equal(body.aggs.department.terms.field, 'DEPARTEMENT_NAISSANCE');
+    return reply(27005, {
+      sex: { buckets: [bucket('wide-b', 10000), bucket('wide-a', 10000)] },
+      department: {
+        buckets: [bucket('too-wide', 2049), bucket('narrow', 2048)],
+      },
+    });
+  });
+  assert.deepEqual(filters, { sex: 'wide-a', department: 'narrow' });
+  await assert.rejects(
+    chooseFilters(async () =>
+      reply(27005, {
+        sex: { buckets: [bucket('too-small', 2048)] },
+        department: { buckets: [] },
+      }),
+    ),
+  );
+});
+
+test('warms and measures serial alias searches with the same parsed body per leg', async () => {
+  const bodies = [];
+  let phaseIndex = 0;
+  let active = false;
+  const search = wideSearch(
+    'http://unused',
+    performance.now() + 10000,
+    async (url, init) => {
+      assert.equal(url, 'http://unused/deces/_search?request_cache=false');
+      const phase = widePhases[phaseIndex];
+      bodies.push(init.body);
+      const body = JSON.parse(init.body);
+      assert.equal(body.size, 0);
+      assert.equal(body.track_total_hits, true);
+      const filter = body.query?.bool.filter[0].term;
+      assert.deepEqual(
+        filter,
+        phase === 'openCity'
+          ? undefined
+          : phase === 'narrowCity'
+            ? { DEPARTEMENT_NAISSANCE: 'test-narrow' }
+            : { SEXE: 'test-wide' },
+      );
+      const agg = body.aggs.probe;
+      assert.deepEqual(
+        agg,
+        phase === 'wideCount'
+          ? { cardinality: { field: 'COMMUNE_NAISSANCE.raw' } }
+          : {
+              terms: {
+                field:
+                  phase === 'wideReference'
+                    ? 'CODE_INSEE_NAISSANCE'
+                    : 'COMMUNE_NAISSANCE.raw',
+                size: 10000,
+              },
+            },
+      );
+      const docs =
+        phase === 'openCity' ? 27005 : phase === 'narrowCity' ? 1 : 7500;
+      return new Response(
+        reply(docs, {
+          probe:
+            phase === 'wideCount'
+              ? { value: 2 }
+              : { buckets: [bucket('private-key', 1)] },
+        }),
+      );
+    },
+  );
+  const fixtureSearch = async (body) => {
+    assert.equal(active, bodies.length % 105 >= 5);
+    return search(body);
+  };
+  const { legs, comparison } = await runWideProbe(
+    fixtureSearch,
+    { sex: 'test-wide', department: 'test-narrow' },
+    async (phase, work) => {
+      assert.equal(phase, widePhases[phaseIndex]);
+      active = true;
+      const result = await work();
+      active = false;
+      phaseIndex++;
+      return result;
+    },
+  );
+  assert.equal(new Set(bodies).size, 525);
+  for (const phase of widePhases) {
+    const leg = legs[phase];
+    assert.equal(leg.requests, 100);
+    assert.ok(
+      leg.p50Ms > 0 && leg.p50Ms <= leg.p95Ms && leg.p95Ms <= leg.maxMs,
+    );
+    assert.equal(leg.buckets ?? leg.cardinality, phase === 'wideCount' ? 2 : 1);
+  }
+  assert.doesNotMatch(
+    JSON.stringify({ legs, comparison }),
+    /test-wide|test-narrow|private-key/,
+  );
+});
+
+test('retains only directional differences and equality of bucket totals', () => {
+  const terms = widePhases.filter((p) => p !== 'wideCount');
+  const data = (rows) =>
+    Object.fromEntries(terms.map((phase) => [phase, rows]));
+  const es = data([
+    ['missing', 3],
+    ['shared', 1],
+  ]);
+  const surch = data([
+    ['shared', 2],
+    ['new-1', 1],
+    ['new-2', 1],
+  ]);
+  assert.deepEqual(compareWide(es, surch).wideCity, {
+    missing: 1,
+    extra: 2,
+    changed: 1,
+    equalBucketTotals: 1,
+  });
+});

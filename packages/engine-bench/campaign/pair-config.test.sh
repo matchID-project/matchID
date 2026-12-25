@@ -2,8 +2,7 @@
 # Unit tests only. The function below supplies projected inspect fields.
 set -euo pipefail
 B=$(cd -- "$(dirname -- "$0")" && pwd)
-if locale -a | grep -qi '^fr_FR\.utf8$'; then
-  unset LC_ALL
+if [[ -z ${LC_ALL:-} ]] && locale -a | grep -qi '^fr_FR\.utf8$'; then
   export LC_NUMERIC=fr_FR.UTF-8
 fi
 . "$B/pair-config.sh"
@@ -18,6 +17,12 @@ PAIR_CSV_PROBE=1 pair_check_probe sample --u100
 PAIR_CSV_PROBE=1 reject pair_check_probe monthly --u100
 PAIR_CSV_PROBE=1 reject pair_check_probe sample --terms
 PAIR_CSV_PROBE=2 reject pair_check_probe sample --u100
+PAIR_WIDE_PROBE=0 pair_check_probe monthly --u100
+PAIR_WIDE_PROBE=1 PAIR_CSV_PROBE=1 pair_check_probe sample --u100
+PAIR_WIDE_PROBE=1 reject pair_check_probe monthly --u100
+PAIR_WIDE_PROBE=1 reject pair_check_probe sample --terms
+PAIR_WIDE_PROBE=1 reject pair_check_probe sample --fast
+PAIR_WIDE_PROBE=2 reject pair_check_probe sample --u100
 for load in 18.00 20.2 100.01 6,69 ''; do reject pair_check_capacity "$load" 52000000000 52000000000; done
 reject pair_check_capacity 6.69 51999999999 52000000000
 # Actual caps predicate, including fractional CPU and MiB units.
@@ -41,6 +46,7 @@ reject pair_select_image
 printf -v PAIR_SURCH_REVISION '%040d' 2
 pair_select_image
 [[ $surch == "ghcr.io/rhanka/surch@$PAIR_SURCH_DIGEST" ]]
+PAIR_WIDE_PROBE=1 PAIR_CSV_PROBE=1 pair_check_probe sample --u100
 printf -v config 'sha256:%064d' 3
 printf -v id '%064d' 4
 tag=bench-test

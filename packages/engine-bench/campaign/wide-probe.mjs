@@ -1,0 +1,363 @@
+import { performance } from 'node:perf_hooks';
+import { check, digest } from './reframe.mjs';
+import { measurePhase } from './phase-client.mjs';
+
+export const widePhases = [
+  'wideCity',
+  'wideCount',
+  'wideReference',
+  'narrowCity',
+  'openCity',
+];
+const city = 'COMMUNE_NAISSANCE.raw';
+const code = 'CODE_INSEE_NAISSANCE';
+const sex = 'SEXE';
+const department = 'DEPARTEMENT_NAISSANCE';
+const docs = 27005;
+const bucketSize = 10000;
+const warmups = 5;
+const minRequests = 5;
+const maxRequests = 100;
+const count = (n) => Number.isSafeInteger(n) && n >= 0;
+const positive = (n) => Number.isFinite(n) && n > 0;
+const wide = (n) => count(n) && n >= 4096 && n < docs;
+const narrow = (n) => count(n) && n >= 1 && n <= 2048;
+
+export function wideSearch(engine, deadline, send = fetch) {
+  let serial = 0;
+  return async (body) => {
+    // Both engines parse the same JSON. Surch's raw-body cache key also
+    // changes on each request, even if an image ignores request_cache.
+    const suffix = (serial++)
+      .toString(2)
+      .replaceAll('0', ' ')
+      .replaceAll('1', '\t');
+    const remaining = Math.ceil(deadline - performance.now());
+    check(remaining > 0, 'wide probe deadline');
+    const response = await send(engine + '/deces/_search?request_cache=false', {
+      method: 'POST',
+      body: JSON.stringify(body) + suffix,
+      headers: {
+        'content-type': 'application/json',
+        'accept-encoding': 'identity',
+      },
+      redirect: 'error',
+      signal: AbortSignal.timeout(Math.min(10000, remaining)),
+    });
+    check(response.ok, 'HTTP ' + response.status);
+    return Buffer.from(await response.arrayBuffer());
+  };
+}
+
+function response(bytes) {
+  const r = JSON.parse(bytes);
+  check(
+    !r.error &&
+      !r.timed_out &&
+      r._shards?.successful > 0 &&
+      r._shards.failed === 0,
+  );
+  const total = r.hits?.total;
+  check(total?.relation === 'eq' && count(total.value) && total.value <= docs);
+  return { matchingDocuments: total.value, aggs: r.aggregations };
+}
+
+function buckets(agg) {
+  check(Array.isArray(agg?.buckets) && agg.buckets.length <= bucketSize);
+  return agg.buckets;
+}
+
+export async function chooseFilters(search) {
+  const { matchingDocuments, aggs } = response(
+    await search({
+      size: 0,
+      track_total_hits: true,
+      aggs: {
+        sex: { terms: { field: sex, size: 10 } },
+        department: { terms: { field: department, size: 256 } },
+      },
+    }),
+  );
+  check(matchingDocuments === docs);
+  const pick = (agg, eligible) => {
+    const selected = buckets(agg)
+      .filter(
+        (b) => typeof b.key === 'string' && b.key && eligible(b.doc_count),
+      )
+      .sort((a, b) => b.doc_count - a.doc_count || (a.key < b.key ? -1 : 1))[0];
+    check(selected);
+    return selected.key;
+  };
+  return {
+    sex: pick(aggs.sex, wide),
+    department: pick(aggs.department, narrow),
+  };
+}
+
+export function wideBody(phase, filters) {
+  const field = phase === 'wideReference' ? code : city;
+  const filter =
+    phase === 'narrowCity'
+      ? { [department]: filters.department }
+      : { [sex]: filters.sex };
+  return {
+    size: 0,
+    track_total_hits: true,
+    ...(phase !== 'openCity' && {
+      query: { bool: { filter: [{ term: filter }] } },
+    }),
+    aggs: {
+      probe:
+        phase === 'wideCount'
+          ? { cardinality: { field } }
+          : { terms: { field, size: bucketSize } },
+    },
+  };
+}
+
+function matches(phase, n) {
+  if (phase === 'openCity') return n === docs;
+  if (phase === 'narrowCity') return narrow(n);
+  return wide(n);
+}
+
+export async function runWideProbe(search, filters, measure = measurePhase) {
+  const legs = {};
+  const comparison = {};
+  for (const phase of widePhases) {
+    const body = wideBody(phase, filters);
+    for (let i = 0; i < warmups; i++)
+      check(matches(phase, response(await search(body)).matchingDocuments));
+    const times = [];
+    const replies = await measure(phase, async () => {
+      const replies = [];
+      const start = performance.now();
+      let maxMs = 0;
+      while (times.length < maxRequests) {
+        const now = performance.now();
+        if (times.length >= minRequests && now - start + maxMs >= 9000) break;
+        replies.push(await search(body));
+        const ms = performance.now() - now;
+        times.push(ms);
+        maxMs = Math.max(maxMs, ms);
+      }
+      return replies;
+    });
+    const { matchingDocuments, aggs } = response(replies.pop());
+    check(matches(phase, matchingDocuments));
+    for (const bytes of replies)
+      check(response(bytes).matchingDocuments === matchingDocuments);
+
+    times.sort((a, b) => a - b);
+    const percentile = (p) => times[Math.ceil(times.length * p) - 1];
+    legs[phase] = {
+      matchingDocuments,
+      requests: times.length,
+      p50Ms: percentile(0.5),
+      p95Ms: percentile(0.95),
+      maxMs: times.at(-1),
+    };
+    const agg = aggs.probe;
+    if (phase === 'wideCount') {
+      check(count(agg?.value));
+      legs[phase].cardinality = agg.value;
+    } else {
+      const keys = new Map();
+      for (const b of buckets(agg)) {
+        check(
+          typeof b.key === 'string' && count(b.doc_count) && b.doc_count > 0,
+        );
+        const id = digest(b.key);
+        check(!keys.has(id));
+        keys.set(id, b.doc_count);
+      }
+      comparison[phase] = [...keys];
+      legs[phase].buckets = keys.size;
+    }
+  }
+  return { legs, comparison };
+}
+
+// Always report missing from and extra over ES, regardless of launch order.
+export function compareWide(es, surch) {
+  return Object.fromEntries(
+    widePhases
+      .filter((p) => p !== 'wideCount')
+      .map((phase) => {
+        const left = new Map(es[phase]);
+        const right = new Map(surch[phase]);
+        const sum = (keys) =>
+          [...keys.values()].reduce((total, n) => total + n, 0);
+        return [
+          phase,
+          {
+            missing: [...left.keys()].filter((k) => !right.has(k)).length,
+            extra: [...right.keys()].filter((k) => !left.has(k)).length,
+            changed: [...left].filter(
+              ([k, v]) => right.has(k) && right.get(k) !== v,
+            ).length,
+            equalBucketTotals: Number(sum(left) === sum(right)),
+          },
+        ];
+      }),
+  );
+}
+
+export function wideUnits(leg, phase) {
+  check(
+    matches(phase, leg.matchingDocuments) &&
+      count(leg.requests) &&
+      leg.requests >= minRequests &&
+      leg.requests <= maxRequests &&
+      positive(leg.p50Ms) &&
+      positive(leg.p95Ms) &&
+      positive(leg.maxMs) &&
+      leg.p50Ms <= leg.p95Ms &&
+      leg.p95Ms <= leg.maxMs &&
+      (phase === 'wideCount'
+        ? count(leg.cardinality)
+        : count(leg.buckets) && leg.buckets <= bucketSize),
+  );
+  return { requests: leg.requests };
+}
+
+export function wideResult(result, leg) {
+  const engine = result.groups.engine;
+  check(
+    positive(engine.cpuSeconds) &&
+      positive(result.cpuSecondsPerUnit) &&
+      positive(engine.maxMemory) &&
+      positive(engine.endMemory) &&
+      positive(result.perSecond.requests) &&
+      leg.maxMs <= result.wallSeconds * 1000,
+    'missing wide probe measurement',
+  );
+  const { matchingDocuments, p50Ms, p95Ms, maxMs, buckets, cardinality } = leg;
+  return {
+    ...result,
+    cpuMsPerRequest: result.cpuSecondsPerUnit * 1000,
+    matchingDocuments,
+    p50Ms,
+    p95Ms,
+    maxMs,
+    ...(result.phase === 'wideCount' ? { cardinality } : { buckets }),
+  };
+}
+
+export function wideSummary(first, probes, results) {
+  const second = first === 'es' ? 'surch' : 'es';
+  const differences = {};
+  const cacheHits = {};
+  for (const side of ['es', 'surch']) {
+    const { legs, cacheHits: hits } = probes[side];
+    check(
+      legs.wideCity.matchingDocuments === legs.wideCount.matchingDocuments &&
+        legs.wideCity.matchingDocuments ===
+          legs.wideReference.matchingDocuments,
+    );
+    for (const key of ['query', 'request'])
+      check(hits[key] === 0 || (side === 'surch' && hits[key] === null));
+    cacheHits[side] = { query: hits.query, request: hits.request };
+  }
+  for (const phase of widePhases) {
+    const es = probes.es.legs[phase];
+    const surch = probes.surch.legs[phase];
+    const equalMatchingDocuments = Number(
+      es.matchingDocuments === surch.matchingDocuments,
+    );
+    if (phase === 'wideCount') {
+      differences[phase] = {
+        es: es.cardinality,
+        surch: surch.cardinality,
+        equalMatchingDocuments,
+      };
+      continue;
+    }
+    const { missing, extra, changed, equalBucketTotals } =
+      probes[second].differences[phase];
+    check(
+      count(missing) &&
+        missing <= es.buckets &&
+        count(extra) &&
+        extra <= surch.buckets &&
+        count(changed) &&
+        changed <= es.buckets - missing &&
+        es.buckets - missing === surch.buckets - extra &&
+        [0, 1].includes(equalBucketTotals),
+    );
+    differences[phase] = {
+      missing,
+      extra,
+      changed,
+      equalMatchingDocuments,
+      equalBucketTotals,
+    };
+  }
+  return { results, differences, cacheHits };
+}
+
+export function wideTable({ results, differences }) {
+  const lines = [
+    '',
+    '## Wide aggregation probe after F16 checks',
+    '',
+    'Five warmup requests per leg. Peak is sampled memory.current. Elasticsearch cardinality may be estimated.',
+    '',
+    '| Engine | Leg | Matches | Requests | Wall s | p50 ms | p95 ms | Max ms | CPU s | CPU ms/request | Peak MiB | End MiB | Requests/s | Buckets or cardinality |',
+    '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+  ];
+  for (const r of results) {
+    const u = r.groups.engine;
+    lines.push(
+      '| ' +
+        [
+          r.engine,
+          r.phase,
+          r.matchingDocuments,
+          r.units.requests,
+          ...[
+            r.wallSeconds,
+            r.p50Ms,
+            r.p95Ms,
+            r.maxMs,
+            u.cpuSeconds,
+          r.cpuMsPerRequest,
+            u.maxMemory / 1048576,
+            u.endMemory / 1048576,
+            r.perSecond.requests,
+          ].map((n) => n.toFixed(3)),
+          r.buckets ?? r.cardinality,
+        ].join(' | ') +
+        ' |',
+    );
+  }
+  lines.push(
+    '',
+    'Missing and extra are relative to Elasticsearch. Equal totals use 1 for equal and 0 for different. Bucket totals sum the counts of returned buckets.',
+    '',
+    '| Leg | Missing keys | Extra keys | Changed counts | Equal matching totals | Equal bucket totals |',
+    '|---|---:|---:|---:|---:|---:|',
+  );
+  for (const phase of widePhases.filter((p) => p !== 'wideCount')) {
+    const d = differences[phase];
+    lines.push(
+      '| ' +
+        [
+          phase,
+          d.missing,
+          d.extra,
+          d.changed,
+          d.equalMatchingDocuments,
+          d.equalBucketTotals,
+        ].join(' | ') +
+        ' |',
+    );
+  }
+  const { es, surch, equalMatchingDocuments } = differences.wideCount;
+  lines.push(
+    '',
+    `wideCount cardinality was ${es} on Elasticsearch and ${surch} on surch. Equal matching totals = ${equalMatchingDocuments}.`,
+    '',
+  );
+  return lines.join('\n');
+}

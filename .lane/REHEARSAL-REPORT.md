@@ -71,6 +71,30 @@ Read the CSV section of `resources.md` and `resources.json.csvProbe` under the c
 
 **Checks at this pin.** 85 focused Node tests passed serially, including synthetic partitions, control isolation, path deltas, CPU comparisons, optional window verification, observer, plan and upload tests. Shell guards, syntax, the 31-module staging dependency check and the historical pool projection comparison passed. No live probe or paired run at this pin. The [VM order](VM-ORDER.md) remains on hold and clears the optional switch.
 
+## Wide aggregation probe for F16
+
+`PAIR_WIDE_PROBE=1` enables five direct searches on the restored `deces` alias after the normal phases, F16 panel and projection, and the optional CSV probe. It defaults to off and requires the `--u100` sample. Run with both probes and a published candidate digest and full OCI revision from the worktree root.
+
+```bash
+env -u DOCKER_HOST DOCKER_CONTEXT=kiri PAIR_FIRST=es PAIR_MODE=--u100 PAIR_CSV_PROBE=1 PAIR_WIDE_PROBE=1 bash packages/engine-bench/campaign/rehearse-pair.test.sh "$DIGEST" "$REVISION"
+```
+
+Omit both image arguments to measure the fixed baseline. The first engine selects the most frequent eligible `SEXE` term with at least 4,096 matches and the most frequent eligible `DEPARTEMENT_NAISSANCE` term with 1–2,048 matches. Both engines use those values and validate exact matching totals against the leg bounds. Filter values and bucket comparison material stay in private driver tmpfs.
+
+| Leg | Filter | Aggregation |
+|---|---|---|
+| `wideCity` | Selected sex | 10,000 terms on `COMMUNE_NAISSANCE.raw` |
+| `wideCount` | Selected sex | Cardinality of `COMMUNE_NAISSANCE.raw` |
+| `wideReference` | Selected sex | 10,000 terms on single-valued `CODE_INSEE_NAISSANCE` |
+| `narrowCity` | Selected department | 10,000 terms on `COMMUNE_NAISSANCE.raw` |
+| `openCity` | All 27,005 documents | 10,000 terms on `COMMUNE_NAISSANCE.raw` |
+
+Every request uses `size: 0` and `request_cache=false`. The driver also appends a distinct sequence of JSON whitespace to each request body to vary surch's raw-body cache key. Each leg has five untimed warmups, then up to 100 sequential requests. The driver targets about nine measured seconds per leg and applies a 55-second deadline to probe searches. Allow roughly one added minute per engine including sampling and setup, or about two minutes for the pair beyond the CSV probe.
+
+Read the wide probe table in `resources.md` and `resources.json.wideProbe`. Latencies include reading the response body, CPU comes from the engine cgroup, and peak memory is sampled. Missing or extra keys and changed bucket counts are reported relative to Elasticsearch. The table also reports equality of exact matching totals and summed bucket counts. Terms differences are recorded without failing the run. Both cardinalities are recorded because Elasticsearch may estimate. A leg without CPU, memory or throughput invalidates the measurement.
+
+The 27,005-document sample and warm, shared workstation support an initial before-and-after comparison. Keep the engine order and workstation conditions comparable across the two runs. These timings cannot establish production-scale cost or isolate contention.
+
 ## Live run at e81aba04 · small sample on a shared workstation
 
 On 25 December the conductor completed the staged ES-first `--u100` pair on kiri. DONE was sealed at 18:39:29 UTC with `evidence_complete=true`. The launcher had first refused a load of 6.69 in the French numeric locale. That attempt has no benchmark credit. Both engines in the completed pair had 1.5 CPUs and 4 GiB with matching swap caps. Each indexed 27,005 documents in 55 subchunks and completed native snapshot, restore, U, B and M. Each interactive leg ran 466 requests including 213 searches and 21 identifiers, closing 151 cursors. Each CSV leg processed 1,100 rows in 22 batches. Mixed overlap counts were 8 for ES and 78 for surch.

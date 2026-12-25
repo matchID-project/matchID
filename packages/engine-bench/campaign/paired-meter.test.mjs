@@ -20,6 +20,7 @@ import {
   resident,
 } from './linux-counters.mjs';
 import { report, supervise, phaseResult } from './paired-meter.mjs';
+import { widePhases } from './wide-probe.mjs';
 import { controls } from './f16-projection.mjs';
 import { terminalReader, timeIndex } from './index-clock.mjs';
 
@@ -336,7 +337,7 @@ function paired(t, profile = 'sample') {
       B,
       M: { ...U, ...B, overlap: 1 },
     });
-    let origin = side === 'surch' ? 0 : 30;
+    let origin = side === 'surch' ? 0 : 60;
     const window = (serve = false) => {
       const roles = serve
         ? ['engine', 'driver', 'backend', 'redis']
@@ -355,10 +356,10 @@ function paired(t, profile = 'sample') {
   return dir;
 }
 
-test('optional CSV windows are metered after M and verified separately from the twelve benchmark windows', (t) => {
+test('CSV and wide windows coexist and verify separately from the twelve benchmark windows', (t) => {
   const dir = paired(t);
   const path = (k) => join(dir, k + '.json');
-  write(path('run'), { ...read(path('run')), csvProbe: true });
+  write(path('run'), { ...read(path('run')), csvProbe: true, wideProbe: true });
   const phases = ['csvAll', 'csvZero', 'csvOther', 'csvOne'];
   const data = {
     shape: {
@@ -402,14 +403,87 @@ test('optional CSV windows are metered after M and verified separately from the 
       data.differences = Object.fromEntries(phases.map((k) => [k, 0]));
     const search = path(side + '-search');
     write(search, { ...read(search), csvProbe: data });
+    const legs = {};
+    const wideWindows = {};
+    const differences = {};
+    for (const phase of widePhases) {
+      legs[phase] = {
+        matchingDocuments:
+          phase === 'openCity' ? 27005 : phase === 'narrowCity' ? 52 : 8300,
+        requests: 100,
+        p50Ms: 1,
+        p95Ms: 3,
+        maxMs: 6,
+        ...(phase === 'wideCount'
+          ? { cardinality: side === 'es' ? 15 : 19 }
+          : { buckets: side === 'es' ? 100 : 99 }),
+      };
+      const wideRoles = ['engine', 'driver'];
+      wideWindows[phase] = {
+        wallUs: 1000000,
+        samples: [sample(++origin, wideRoles), sample(++origin, wideRoles)],
+        engineMemory: [],
+      };
+      if (phase !== 'wideCount')
+        differences[phase] = {
+          missing: 2,
+          extra: 1,
+          changed: 3,
+          equalBucketTotals: 0,
+        };
+    }
+    write(path(side + '-wide-samples'), wideWindows);
+    write(path(side + '-wide-probe'), {
+      legs,
+      cacheHits:
+        side === 'es'
+          ? { request: 0, query: 0 }
+          : { request: null, query: null },
+      ...(side === 'es' && { differences }),
+    });
   }
   const table = report(dir, '--u100');
   assert.match(table, /CSV probe/);
+  assert.match(table, /Wide aggregation probe/);
+  assert.match(
+    table,
+    /wideCount cardinality was 15 on Elasticsearch and 19 on surch/,
+  );
   assert.equal(report(dir, '--u100', true), table);
   const r = read(path('resources'));
   assert.equal(r.results.length, 12);
   assert.equal(r.csvProbe.results.length, 8);
   assert.equal(r.csvProbe.results[1].perSecond.requests, 184);
+  assert.equal(r.wideProbe.results.length, 10);
+  assert.equal(r.wideProbe.results[0].perSecond.requests, 100);
+  assert.equal(r.wideProbe.results[0].cpuMsPerRequest, 5);
+  assert.deepEqual(r.wideProbe.differences.wideCity, {
+    missing: 2,
+    extra: 1,
+    changed: 3,
+    equalMatchingDocuments: 1,
+    equalBucketTotals: 0,
+  });
+  const wideFile = path('es-wide-samples');
+  const measured = read(wideFile);
+  for (const key of ['cpuUs', 'memory']) {
+    const bad = structuredClone(measured);
+    delete bad.narrowCity.samples[1].engine[key];
+    write(wideFile, bad);
+    assert.throws(
+      () => report(dir, '--u100', true),
+      /missing resource counter/,
+    );
+  }
+  write(wideFile, measured);
+  const wideReceipt = path('es-wide-probe');
+  const complete = read(wideReceipt);
+  delete complete.legs.openCity.requests;
+  write(wideReceipt, complete);
+  assert.throws(() => report(dir, '--u100', true));
+  complete.legs.openCity.requests = 100;
+  write(wideReceipt, complete);
+  assert.equal(report(dir, '--u100', true), table);
   const p = path('es-serve-samples');
   const windows = read(p);
   delete windows.csvOne;

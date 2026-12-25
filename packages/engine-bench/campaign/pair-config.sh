@@ -8,7 +8,10 @@ pair_check_probe() {
   PAIR_CSV_PROBE=${PAIR_CSV_PROBE:-0}
   [[ $PAIR_CSV_PROBE == 0 || ( $PAIR_CSV_PROBE == 1 && $1 == sample && $2 == --u100 ) ]] ||
     { pair_error 'PAIR_CSV_PROBE must be 0 or 1 and requires the normal --u100 sample'; return 1; }
-  export PAIR_CSV_PROBE
+  PAIR_WIDE_PROBE=${PAIR_WIDE_PROBE:-0}
+  [[ $PAIR_WIDE_PROBE == 0 || ( $PAIR_WIDE_PROBE == 1 && $1 == sample && $2 == --u100 ) ]] ||
+    { pair_error 'PAIR_WIDE_PROBE must be 0 or 1 and requires the normal --u100 sample'; return 1; }
+  export PAIR_CSV_PROBE PAIR_WIDE_PROBE
 }
 
 pair_select_image() {

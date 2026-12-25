@@ -73,6 +73,10 @@ if [[ $PAIR_CSV_PROBE == 1 ]]; then
   jq -e '.csvProbe.results|length==8' "$collected/$run/resources.json" >/dev/null ||
     pair_error 'missing measured CSV probe'
 fi
+if [[ $PAIR_WIDE_PROBE == 1 ]]; then
+  jq -e '.wideProbe.results|length==10' "$collected/$run/resources.json" >/dev/null ||
+    pair_error 'missing measured wide probe'
+fi
 expected='["indexing","snapshot","restore","U","B","M"]'
 if [[ ${PAIR_MODE:---u100} == --terms ]]; then expected='["indexing","snapshot","restore","diagnostic"]'; fi
 if [[ ${PAIR_MODE:---u100} != --terms ]]; then

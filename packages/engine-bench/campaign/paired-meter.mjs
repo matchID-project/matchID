@@ -11,6 +11,13 @@ import { capture, memoryPoint, resolveRole } from './linux-counters.mjs';
 import { csvPhases } from './csv-probe.mjs';
 import { csvUnits, contrast, csvTable } from './csv-report.mjs';
 import {
+  widePhases,
+  wideUnits,
+  wideResult,
+  wideSummary,
+  wideTable,
+} from './wide-probe.mjs';
+import {
   consumption,
   continuity,
   rates,
@@ -23,6 +30,7 @@ const phases = (mode, arg, probe) =>
   ({
     ingest: ['indexing'],
     indexed: ['snapshot', 'restore'],
+    wide: widePhases,
     serve:
       arg === '--terms'
         ? ['diagnostic']
@@ -31,7 +39,9 @@ const phases = (mode, arg, probe) =>
 const roles = (mode) =>
   mode === 'serve'
     ? ['engine', 'backend', 'redis', 'driver']
-    : ['engine', 'dataprep', 'driver'];
+    : mode === 'wide'
+      ? ['engine', 'driver']
+      : ['engine', 'dataprep', 'driver'];
 
 export async function supervise(child, expected, take, memory) {
   const events = createInterface({ input: child.stdout });
@@ -117,7 +127,12 @@ const save = (dir, file, data) =>
     flag: 'wx',
     mode: 0o600,
   });
-const output = { ingest: 'clock', indexed: 'index', serve: 'search' };
+const output = {
+  ingest: 'clock',
+  indexed: 'index',
+  serve: 'search',
+  wide: 'wide-probe',
+};
 
 async function run(dir, tag, side, mode, arg) {
   check(/^bench-[a-f0-9-]{36}$/.test(tag) && ['es', 'surch'].includes(side));
@@ -135,7 +150,14 @@ async function run(dir, tag, side, mode, arg) {
           side,
           arg,
         ];
-  const expected = phases(mode, arg, load(dir, 'run').csvProbe);
+  const runConfig = load(dir, 'run');
+  if (mode === 'wide')
+    check(
+      runConfig.wideProbe === true &&
+        runConfig.profile === 'sample' &&
+        arg === '--u100',
+    );
+  const expected = phases(mode, arg, runConfig.csvProbe);
   const child = spawn('docker', ['exec', '-i', ...program], {
     stdio: ['pipe', 'pipe', 'inherit'],
   });
@@ -287,13 +309,18 @@ export function report(dir, speed, verify = false) {
     surch,
     surchRevision,
     csvProbe = false,
+    wideProbe = false,
   } = load(dir, 'run');
   check(
     typeof csvProbe === 'boolean' &&
-      (!csvProbe || (profile === 'sample' && speed === '--u100')),
+      typeof wideProbe === 'boolean' &&
+      (!(csvProbe || wideProbe) ||
+        (profile === 'sample' && speed === '--u100')),
   );
   const extra = [],
-    probes = {};
+    probes = {},
+    wideResults = [],
+    wideProbes = {};
   const identity = load(dir, 'surch-identity');
   check(
     /^sha256:[a-f0-9]{64}$/.test(identity.digest) &&
@@ -340,14 +367,22 @@ export function report(dir, speed, verify = false) {
     );
     const previous = { driver };
     if (csvProbe) probes[side] = search.csvProbe;
-    for (const mode of ['ingest', 'indexed', 'serve']) {
+    if (wideProbe) wideProbes[side] = read('wide-probe');
+    for (const mode of [
+      'ingest',
+      'indexed',
+      'serve',
+      ...(wideProbe ? ['wide'] : []),
+    ]) {
       const raw = read(mode + '-samples');
       const expected = phases(mode, speed, csvProbe);
       check(Object.keys(raw).length === expected.length);
       for (const phase of expected) {
         const window = raw[phase];
         const units = {};
-        if (mode !== 'serve') {
+        if (mode === 'wide') {
+          Object.assign(units, wideUnits(wideProbes[side].legs[phase], phase));
+        } else if (mode !== 'serve') {
           units.docs = index.docs;
           if (phase === 'indexing') {
             check(window.wallUs >= clock.wallUs - 1);
@@ -407,7 +442,9 @@ export function report(dir, speed, verify = false) {
           );
           result.jobRowsPerSecond = (units.rows * 1000) / ms;
         }
-        if (csvPhases.includes(phase)) {
+        if (mode === 'wide') {
+          wideResults.push(wideResult(result, wideProbes[side].legs[phase]));
+        } else if (csvPhases.includes(phase)) {
           const { changed, paths, batches } = probes[side].legs[phase];
           extra.push({ ...result, changed, paths, batches });
         } else results.push(result);
@@ -415,6 +452,7 @@ export function report(dir, speed, verify = false) {
     }
   }
   const probe = csvProbe ? contrast(first, probes, extra, results) : null;
+  const wide = wideProbe ? wideSummary(first, wideProbes, wideResults) : null;
   const table =
     'surch ' +
     surch +
@@ -424,7 +462,8 @@ export function report(dir, speed, verify = false) {
     resourceTable(results.map((r) => ({ ...r, usage: r.groups.engine }))) +
     '\n' +
     overhead([...results, ...extra]) +
-    (probe ? csvTable(probe) : '');
+    (probe ? csvTable(probe) : '') +
+    (wide ? wideTable(wide) : '');
   const summary = {
     schema: 2,
     surchIdentity: identity,
@@ -434,6 +473,7 @@ export function report(dir, speed, verify = false) {
     memoryIntervalMs,
     results,
     ...(probe && { csvProbe: probe }),
+    ...(wide && { wideProbe: wide }),
   };
   if (verify) {
     check(
@@ -476,6 +516,7 @@ if (
       'incomplete measured command',
       'boundary skew',
       'missing resource counter',
+      'missing wide probe measurement',
       'resource sampling gap',
       'resource counter reset',
       'resource summary mismatch',
@@ -486,7 +527,7 @@ if (
       : ['ENOENT', 'EACCES', 'EPERM', 'EEXIST'].includes(error.code)
         ? error.code
         : 'invalid evidence';
-    const mode = ['ingest', 'indexed', 'serve'].includes(args[1])
+    const mode = ['ingest', 'indexed', 'serve', 'wide'].includes(args[1])
       ? args[1]
       : 'report';
     console.error('phase measurement failed', mode, reason);
