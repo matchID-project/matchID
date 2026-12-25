@@ -173,7 +173,7 @@ async function evidence({
           final: settings,
           distinct: target,
           actions: target,
-          ...diagnostics(wall, threads),
+          ...diagnostics(wall, threads, target),
           log: wall - 4,
           polls: [{ start: wall - 1, end: wall, status: 'success' }],
           counts: x.run.counts.map((c) => ({ ...c, docs: target })),

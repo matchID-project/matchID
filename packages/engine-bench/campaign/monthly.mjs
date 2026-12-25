@@ -38,20 +38,29 @@ function clockError(r, plan) {
     ? error
     : null;
 }
-export function producer(r, plan) {
-  const { threads, target, root } = plan;
+// The build a plan selects and the seconds it may take. An unplanned build has
+// no allowance, so it must be refused before anything is triggered.
+function allowance({ threads, target, root, subset }) {
+  check([1, 8, 30].includes(threads) && (subset || threads === 30), 'threads');
   check(
     hash(root) &&
-      r.root === root &&
-      r.threads === threads &&
-      [1, 8, 30].includes(threads) &&
       Number.isSafeInteger(target) &&
       target > 0 &&
+      (subset === true || target === P.docs),
+    'plan',
+  );
+  return subset ? P.scale[threads] : 840;
+}
+export function producer(r, plan) {
+  const { threads, target, root } = plan,
+    cap = allowance(plan);
+  check(
+    r.root === root &&
+      r.threads === threads &&
       Number.isFinite(r.trigger) &&
       r.trigger >= 0 &&
       Number.isFinite(r.log),
   );
-  check(plan.subset === true || (threads === 30 && target === P.docs));
   for (const s of [r.submitted, r.live, r.final])
     check(s?.threads === threads && conforms({ ...s, threads: 30 }));
   check(
@@ -91,7 +100,7 @@ export function producer(r, plan) {
   check(
     r.polls.length &&
       wall > 0 &&
-      wall <= (plan.subset ? P.scale[threads] : 840),
+      wall <= cap,
   );
   check(
     typeof r.utc === 'string' &&
@@ -118,14 +127,22 @@ export function producer(r, plan) {
     );
     return { size, count };
   });
+  // Every action went out in one bulk, plus at most one bulk per retry.
+  const sent = bulk.reduce((n, b) => n + b.size * b.count, 0);
+  check(sent >= r.actions && sent <= r.actions + 500 * r.retries, 'bulk');
+  // One sample a minute, through the 90 s in which the count may settle.
   check(
-    Array.isArray(r.series) && r.series.length >= Math.floor(wall / 60) + 1,
+    Array.isArray(r.series) &&
+      r.series.length >= Math.floor(wall / 60) + 1 &&
+      r.series.length <= Math.floor((wall + 90) / 60) + 1,
+    'series',
   );
   const series = r.series.map(({ at, docs, cpu }, i) => {
     check(
       at === 60 * i &&
         Number.isSafeInteger(docs) &&
         docs >= 0 &&
+        docs <= target &&
         Number.isFinite(cpu) &&
         cpu >= 0,
     );
@@ -165,6 +182,7 @@ export async function measure(io, cap = 840) {
   throw Error('watchdog');
 }
 export async function execute(io, plan) {
+  const cap = allowance(plan);
   check((await io.timeout()) === 10, 'timeout');
   const submitted = await io.settings('submitted');
   const valid = (s) =>
@@ -182,7 +200,7 @@ export async function execute(io, plan) {
       },
       status: () => io.status(),
     },
-    plan.subset ? P.scale[plan.threads] : 840,
+    cap,
   );
   const final = await io.settings('final');
   const run = { ...(await io.evidence()), ...timed, submitted, live, final };

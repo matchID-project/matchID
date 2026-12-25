@@ -13,7 +13,7 @@ const plan = {
   },
   run = {
     ...plan,
-    ...diagnostics(605),
+    ...diagnostics(605, 30, 29516953),
     live: s,
     submitted: s,
     final: s,
@@ -158,18 +158,153 @@ test('finite diagnostics and watcher finish under the selected cap', async () =>
     /watchdog/,
   );
 });
-test('live timeout and settings checked before trigger', async () => {
-  let started = false;
-  await assert.rejects(
-    m.execute(
-      {
-        timeout: () => 11,
-        trigger() {
-          started = true;
-        },
-      },
+// A recipe that succeeds `wall` seconds after its trigger, on a fake clock.
+function recipe(plan, change = {}, wall = 605) {
+  let t = 1000;
+  const steps = [],
+    sealed = [];
+  const settings = { ...s, threads: plan.threads };
+  const io = {
+    timeout: () => 10,
+    settings: (phase) => {
+      steps.push(phase);
+      return { ...settings, ...change[phase] };
+    },
+    trigger: (submitted) => {
+      steps.push('trigger');
+      assert.equal(submitted.threads, plan.threads);
+    },
+    now: () => t,
+    sleep: (dt) => {
+      t += dt;
+    },
+    status: () => {
+      steps.at(-1) === 'poll' || steps.push('poll');
+      t += 1;
+      return t - 1000 >= wall ? 'success' : 'running';
+    },
+    evidence: () => ({
+      ...run,
+      ...plan,
+      ...diagnostics(wall, plan.threads, plan.target),
+      submitted: undefined,
+      live: undefined,
+      final: undefined,
+      overwrites: 0,
+      distinct: plan.target,
+      actions: plan.target,
+      counts: run.counts.map((c, i) => ({ ...c, docs: i ? plan.target : 1 })),
+    }),
+    seal: (...args) => {
+      steps.push('seal');
+      sealed.push(args);
+    },
+    ...change.io,
+  };
+  return { io, steps, sealed, elapsed: () => t - 1000 };
+}
+test('execute checks timeout and submitted settings before the trigger', async () => {
+  const good = recipe(plan);
+  const summary = await m.execute(good.io, plan);
+  assert.deepEqual(good.steps, [
+    'submitted',
+    'trigger',
+    'live',
+    'poll',
+    'final',
+    'seal',
+  ]);
+  const [[sealedRun, sealedSummary]] = good.sealed;
+  assert.deepEqual(sealedSummary, summary);
+  assert.equal(sealedRun.submitted.threads, 30);
+  assert.equal(summary.wall, sealedRun.polls.at(-1).end - 1000);
+  for (const timeout of [9, 11, '10', undefined]) {
+    const x = recipe(plan, { io: { timeout: () => timeout } });
+    await assert.rejects(m.execute(x.io, plan), /^Error: timeout$/);
+    assert.deepEqual(x.steps, []);
+  }
+  for (const submitted of [
+    { threads: 8 },
+    { bulk: 1000 },
+    { refresh: '-1' },
+    { quota: true },
+    { loader: undefined },
+  ]) {
+    const x = recipe(plan, { submitted });
+    await assert.rejects(m.execute(x.io, plan), /^Error: settings$/);
+    assert.deepEqual(x.steps, ['submitted']);
+  }
+});
+test('execute stops on wrong live or final settings and seals nothing', async () => {
+  for (const wrong of [{ threads: 8 }, { refresh: '-1' }, { timeout: 60 }]) {
+    const live = recipe(plan, { live: wrong });
+    await assert.rejects(m.execute(live.io, plan), /^Error: live$/);
+    // No poll was spent on a build that is already invalid.
+    assert.deepEqual(live.steps, ['submitted', 'trigger', 'live']);
+    const final = recipe(plan, { final: wrong });
+    await assert.rejects(m.execute(final.io, plan));
+    assert.equal(final.steps.at(-1), 'final');
+  }
+});
+const subset = (threads) => ({
+  ...plan,
+  subset: true,
+  target: 2000000,
+  threads,
+});
+test('the watchdog is the allowance of the selected build', async () => {
+  for (const [p, cap] of [
+    [plan, 840],
+    [subset(1), 660],
+    [subset(8), 300],
+    [subset(30), 240],
+  ]) {
+    const name = p.subset ? 'subset ' + p.threads : 'full';
+    const inside = recipe(p, {}, cap - 10);
+    assert.ok((await m.execute(inside.io, p)).wall <= cap, name);
+    const late = recipe(p, {}, Infinity);
+    await assert.rejects(m.execute(late.io, p), /^Error: watchdog$/, name);
+    // It fires at its own cap, not at the 840 s of the full build.
+    assert.ok(late.elapsed() >= cap && late.elapsed() < cap + 7, name);
+    assert.ok(!late.steps.includes('seal'));
+  }
+});
+test('an unplanned worker count never triggers a build', async () => {
+  for (const threads of [0, 2, 31, '30', undefined, null, 'toString', '__proto__'])
+    for (const p of [subset(threads), { ...plan, threads }]) {
+      const x = recipe(p);
+      await assert.rejects(m.execute(x.io, p), /^Error: threads$/);
+      assert.ok(!x.steps.includes('trigger'));
+    }
+  // Eight workers are planned on a subset only.
+  const x = recipe({ ...plan, threads: 8 });
+  await assert.rejects(m.execute(x.io, { ...plan, threads: 8 }), /threads/);
+  assert.ok(!x.steps.includes('trigger'));
+});
+test('bulk sizes and progress stay within what was indexed', () => {
+  const bulk = (n) => [{ size: 500, count: n }];
+  assert.throws(() => m.producer({ ...run, bulk: bulk(100) }, plan));
+  assert.throws(() => m.producer({ ...run, bulk: bulk(59035) }, plan));
+  // A recovered retry sends at most one more bulk of 500.
+  const [full, rest] = run.bulk;
+  m.producer({ ...run, bulk: [{ ...full, count: full.count + 1 }, rest] }, plan);
+  assert.throws(() =>
+    m.producer(
+      { ...run, bulk: [{ ...full, count: full.count + 2 }, rest] },
       plan,
     ),
   );
-  assert.equal(started, false);
+  assert.throws(() => m.producer({ ...run, bulk: [full] }, plan));
+  for (const series of [
+    [...run.series.slice(0, -1), { at: 600, docs: P.docs + 1, cpu: 2 }],
+    [
+      ...run.series,
+      ...[660, 720, 780].map((at) => ({ at, docs: P.docs, cpu: 2 })),
+    ],
+  ])
+    assert.throws(() => m.producer({ ...run, series }, plan));
+  m.producer(
+    { ...run, series: [...run.series, { at: 660, docs: P.docs, cpu: 1 }] },
+    plan,
+  );
 });
