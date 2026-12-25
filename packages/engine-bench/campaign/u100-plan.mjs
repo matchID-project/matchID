@@ -11,6 +11,8 @@ const census = {
   version: 7941,
   HEAD: 6,
 };
+// Past the opener's 10 s deadline and inside its 60 s cursor lifetime.
+export const lifetime = (gap) => gap > 10000 && gap < 60000;
 export function plan(seed, root, { version = 1, extraction = 1 } = {}) {
   check([version, extraction].every((x) => Number.isSafeInteger(x) && x > 0));
   check(Number.isInteger(seed) && hash(root));
@@ -35,7 +37,7 @@ export function plan(seed, root, { version = 1, extraction = 1 } = {}) {
         (i, k) =>
           k % 16 &&
           !continuations.has(k) &&
-          offset(i) > offset(searches[first]) + 10000,
+          lifetime(offset(i) - offset(searches[first])),
       );
     check(next > first);
     openers.set(first, chain);
@@ -79,7 +81,22 @@ export function plan(seed, root, { version = 1, extraction = 1 } = {}) {
     csv,
   };
 }
+// Compact public dates. The source writes an unknown month or day as 00.
+function compact(date) {
+  if (!/^\d{8}$/.test(date)) return false;
+  const [year, month, day] = [date.slice(0, 4), date.slice(4, 6), date.slice(6)];
+  return (
+    month <= '12' &&
+    day <= '31' &&
+    (month === '00' ||
+      day === '00' ||
+      Number(day) <= new Date(Date.UTC(+year, +month, 0)).getUTCDate())
+  );
+}
 export function seal(p, records, key, versions) {
+  // A release states how many records its thinnest stratum must hold.
+  const least = versions?.least ?? 1;
+  check(Number.isSafeInteger(least) && least > 0);
   check(digest(p) === digest(plan(p.seed, p.root, versions)));
   const pool = Array.from({ length: 6 }, () => []);
   for (const row of records) {
@@ -111,17 +128,21 @@ export function seal(p, records, key, versions) {
       sex,
     };
     check(Object.values(item).every((v) => typeof v === 'string' && v.trim()));
-    if (pool[stratum].length < 1100) pool[stratum].push(item);
+    check(compact(birthDate) && compact(deathDate));
+    check(pool[stratum].push(item) <= 1100);
   }
-  check(pool.every((x) => x.length));
+  check(pool.every((x) => x.length >= least));
   const plain = Buffer.from(JSON.stringify(pool));
-  check(plain.length <= limit - 28);
-  const iv = randomBytes(12),
-    cipher = createCipheriv('aes-256-gcm', key, iv);
-  cipher.setAAD(Buffer.from(digest(p)));
-  const body = Buffer.concat([cipher.update(plain), cipher.final()]);
-  plain.fill(0);
-  return Buffer.concat([iv, cipher.getAuthTag(), body]);
+  try {
+    check(plain.length <= limit - 28);
+    const iv = randomBytes(12),
+      cipher = createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(Buffer.from(digest(p)));
+    const body = Buffer.concat([cipher.update(plain), cipher.final()]);
+    return Buffer.concat([iv, cipher.getAuthTag(), body]);
+  } finally {
+    plain.fill(0);
+  }
 }
 export function materialize(p, bytes, key, versions) {
   check(
@@ -138,6 +159,7 @@ export function materialize(p, bytes, key, versions) {
   try {
     const pool = JSON.parse(plain);
     return {
+      strata: pool.map((x) => x.length),
       calls: p.calls.map((r) => {
         const group = pool[r.stratum],
           x = group[Math.floor(r.ordinal / 6) % group.length];
