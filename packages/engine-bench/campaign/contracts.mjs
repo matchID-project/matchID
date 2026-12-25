@@ -93,9 +93,10 @@ export function aggregation(input, after) {
         },
       };
     check(Object.hasOwn(fields, key));
-    return {
-      [key]: { terms: { field: fields[key], size: input.aggsSize ?? 250 } },
-    };
+    // UI name charts, default and stress. The design has no other size.
+    const { aggsSize = 250 } = input;
+    check([15, 250, 10000].includes(aggsSize));
+    return { [key]: { terms: { field: fields[key], size: aggsSize } } };
   }
   check(
     key === 'lastName' && second === 'firstName' && input.aggs.length === 2,
@@ -192,20 +193,26 @@ export function* fixture(size) {
   }
 }
 
-export function oracle(department) {
+const order = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+export function oracle(department, rows = fixture('oracle')) {
   const counts = new Map();
-  for (const row of fixture('oracle'))
+  for (const row of rows)
     if (row.DEPARTEMENT_NAISSANCE === department) {
-      const id = row.NOM + ' ' + row.PRENOM;
+      const id = JSON.stringify([row.NOM, row.PRENOM]);
       counts.set(id, (counts.get(id) ?? 0) + 1);
     }
-  const buckets = [...counts.keys()].sort().map((id) => {
-    const [lastName, firstName] = id.split(' ');
-    return Object.freeze({
-      key: Object.freeze({ lastName, firstName }),
-      doc_count: counts.get(id),
-    });
-  });
+  const buckets = [...counts]
+    .map(([id, doc_count]) => {
+      const [lastName, firstName] = JSON.parse(id);
+      return Object.freeze({
+        key: Object.freeze({ lastName, firstName }),
+        doc_count,
+      });
+    })
+    .sort(
+      ({ key: a }, { key: b }) =>
+        order(a.lastName, b.lastName) || order(a.firstName, b.firstName),
+    );
   const pages = [];
   for (let i = 0; i < buckets.length; i += 1000)
     pages.push(Object.freeze(buckets.slice(i, i + 1000)));
