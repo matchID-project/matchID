@@ -1,10 +1,113 @@
 # Paired benchmark rehearsal · 25 December 2026
 
-**HOLD · The instrumented code awaits the local pair.** [VM-ORDER.md](VM-ORDER.md) also requires a separate owner release. No provider resources were ordered, created or contacted. The earlier PRO2-L was already destroyed. The full rental remains blocked by a reproducible birth-city aggregation mismatch.
+**Baseline run passed. F16 differed.** The conductor ran the instrumented sample on kiri at `e81aba04`. The next [workstation replay](#reproduce-on-the-workstation) accepts a published surch digest and full revision. The updated code has passed offline checks only. [VM-ORDER.md](VM-ORDER.md) remains on hold for a live replay of the new pin and separate owner release. No machine was ordered.
 
-## F16 birth-city check · awaiting the next local sample
+## Live run at e81aba04 · small sample on a shared workstation
 
-Run the normal sample at `1cc92e27adff9790a7fb055841594b30fbe78c97`. Use the [workstation command](#reproduce-on-the-workstation) with the default ES-first order and `--u100` speed. One invocation covers both the resource measurements and the F16 check. Budget roughly 9–12 minutes on kiri with warm images, longer on cold pulls. The previous warm run took 520 s before the new instrumentation. The launcher still has a 25-minute timeout. No live run or VM was authorized for this change.
+On 25 December the conductor completed the staged ES-first `--u100` pair on kiri. DONE was sealed at 18:39:29 UTC with `evidence_complete=true`. The launcher had first refused a load of 6.69 in the French numeric locale. That attempt has no benchmark credit. Both engines in the completed pair had 1.5 CPUs and 4 GiB with matching swap caps. Each indexed 27,005 documents in 55 subchunks and completed native snapshot, restore, U, B and M. Each interactive leg ran 466 requests including 213 searches and 21 identifiers, closing 151 cursors. Each CSV leg processed 1,100 rows in 22 batches. Mixed overlap counts were 8 for ES and 78 for surch.
+
+- Private receipts are under `tmp/pair.zAa5rZcV/run/paired/collected/rehearsal/`. Resolve `runId` from `DONE.json`. The archive SHA-256 is `40bfdbf07880160f672ca0b73e3a04104e47e1cfcc8ae23951b83e048ec302d1`. The files stay outside Git.
+- I checked the archive hash and compared every extracted JSON file, `limits.txt` and `resources.md` against the tar members. The original meter verified the schema 1 report from the raw observations. The new counter and continuity checks also accepted the twelve archived windows. The tables below reproduce the collected measurements.
+- `run.json` pins `ghcr.io/rhanka/surch@sha256:04f6882d8d5a6727207a9c8d054e5eaae2daec4c178e879d7a8f91111c1f1dad` for the `7feb241` baseline. This archive predates the OCI revision, config ID and running-container cross-checks. Use the original code at `e81aba04` to verify schema 1.
+
+### Baseline verdict
+
+Both restored sources agreed on all 27,005 UIDs and ordered birth-city fields. After normalization 3,899 records had several distinct labels and 504 had repeated labels. There were zero missing and zero empty values. The all-values model and ES had 5,694 keys with **zero mismatches**. The last-value model and surch had 5,104 keys with **zero mismatches**. First-only gave 5,178 keys and 1,060 mismatches against surch. This supports last-only counting on this sample (`supportsLast=1`, `refutesLast=0`).
+
+ES to surch lost 590 keys, gained none and had 36 shared keys with lower counts, for **626 mismatches**. The birth-city API top 250 lost 20 keys and gained 20, with no shared count changes. The other five API panels agreed in order and counts. U and M each had one F16 difference. Re-evaluating those archived receipts with the new logic yields `F16=DIFFER`. The five additional wide controls below were absent from this archive.
+
+### Engine resources and completed work
+
+Wall time sets the rate denominator. CPU time and mean cores cover the counter window. Mixed rates share the full phase wall time.
+
+| Engine | Phase | Wall s | Counter s | CPU s | Mean cores | Throttled s | End MiB | Phase max MiB | Lifetime peak MiB | RSS max MiB | Docs/s | Requests/s | Searches/s | Rows/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| es | indexing | 8.723 | 8.726 | 7.345 | 0.842 | 1.143 | 1525.023 | 1525.023 | 1525.648 | 1448.969 | 3095.901 | — | — | — |
+| es | snapshot | 0.436 | 0.438 | 0.173 | 0.395 | 0.000 | 1522.891 | 1531.516 | 1547.523 | 1465.715 | 61885.839 | — | — | — |
+| es | restore | 0.452 | 0.453 | 0.269 | 0.593 | 0.043 | 1537.395 | 1537.527 | 1547.523 | 1467.945 | 59747.294 | — | — | — |
+| es | U | 99.796 | 99.798 | 8.750 | 0.088 | 0.000 | 1481.129 | 1507.719 | 1547.523 | 1484.387 | — | 4.670 | 2.134 | — |
+| es | B | 2.838 | 2.839 | 3.983 | 1.403 | 6.577 | 1483.055 | 1484.574 | 1547.523 | 1486.344 | — | — | — | 387.560 |
+| es | M | 99.793 | 99.794 | 8.671 | 0.087 | 6.337 | 1486.773 | 1487.504 | 1547.523 | 1489.902 | — | 4.670 | 2.134 | 11.023 |
+| surch | indexing | 7.021 | 7.024 | 1.511 | 0.215 | 0.000 | 105.621 | 105.621 | 106.586 | 95.805 | 3846.563 | — | — | — |
+| surch | snapshot | 0.076 | 0.078 | 0.048 | 0.617 | 0.000 | 124.355 | 124.355 | 158.051 | 75.340 | 355296.223 | — | — | — |
+| surch | restore | 0.098 | 0.099 | 0.077 | 0.776 | 0.000 | 149.613 | 149.613 | 158.051 | 78.180 | 274896.424 | — | — | — |
+| surch | U | 99.790 | 99.792 | 0.761 | 0.008 | 0.000 | 88.355 | 108.805 | 158.051 | 59.594 | — | 4.670 | 2.134 | — |
+| surch | B | 29.602 | 29.604 | 43.214 | 1.460 | 12.942 | 97.387 | 557.316 | 557.395 | 505.406 | — | — | — | 37.159 |
+| surch | M | 99.788 | 99.790 | 45.303 | 0.454 | 13.632 | 97.766 | 557.656 | 558.250 | 503.777 | — | 4.670 | 2.135 | 11.023 |
+
+U is unitary, B is bulk and M is mixed. End and phase maximum use sampled memory.current. Lifetime peak is memory.peak since container creation. RSS sums processes and can double-count shared pages.
+
+Storage rates count the documents represented by the snapshot or restore. Searches are a subset of interactive requests. Rows count completed CSV inputs.
+
+### Sampling overhead
+
+Reads include all roles. Sampler CPU excludes daemon and child processes. The clock column measures log polling inside dataprep. Boundary time is the counter span minus client wall time.
+
+| Engine | Phase | Full samples | Extra memory samples | Reads ms | Sampler CPU ms | Boundary ms | Clock CPU ms | Completion gap ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| es | indexing | 6 | 87 | 20.724 | 18.961 | 2.916 | 23.485 | 50.507 |
+| es | snapshot | 2 | 4 | 4.003 | 3.789 | 1.875 | — | — |
+| es | restore | 2 | 4 | 2.231 | 2.056 | 0.961 | — | — |
+| es | U | 51 | 996 | 164.118 | 151.965 | 2.655 | — | — |
+| es | B | 3 | 28 | 6.340 | 5.954 | 1.049 | — | — |
+| es | M | 51 | 996 | 141.053 | 129.670 | 1.259 | — | — |
+| surch | indexing | 5 | 70 | 15.587 | 14.333 | 3.797 | 19.125 | 50.566 |
+| surch | snapshot | 2 | 0 | 3.077 | 2.987 | 2.464 | — | — |
+| surch | restore | 2 | 0 | 1.790 | 1.756 | 1.022 | — | — |
+| surch | U | 51 | 996 | 162.415 | 149.478 | 2.765 | — | — |
+| surch | B | 16 | 295 | 43.833 | 40.226 | 1.819 | — | — |
+| surch | M | 51 | 996 | 135.730 | 126.609 | 1.132 | — | — |
+
+### Limits of the measurement
+
+All 949 full role observations had I/O counters and used local process RSS. There were zero `docker top` calls. Summed host Node CPU during reads was 647.784 ms. Producer log reads took 36.961 ms for ES and 20.395 ms for surch. The largest observed poll gaps were 62.609 and 74.609 ms respectively. The final detection intervals appear above. Sampling costs exclude shared daemon CPU, general event handling and the effect of scheduling contention. A slowdown percentage would need a separate comparison.
+
+This is one sequential, warm, shared-host sample. The two-worker engines can throttle at 1.5 cores. Throttled time can accumulate across threads. The longer surch B leg has more observations, while the two M windows both lasted about 100 s. The short surch storage operations had only endpoint samples. Treat peaks as observed lower bounds and mixed throughput as paced work. Disk and compression flags, scratch storage, restore settings and cache instrumentation differ by engine. These measurements cannot establish monthly capacity, cache equivalence or a production ranking.
+
+## Replay and review changes at `83d22fa1`
+
+The [launcher](../packages/engine-bench/campaign/rehearse-pair.test.sh) selects either the fixed baseline or an explicit digest and 40-hex revision. [Image checks](../packages/engine-bench/campaign/pair-config.sh) require an immutable `ghcr.io/rhanka/surch` RepoDigest, linux/amd64, a config ID and the requested `org.opencontainers.image.revision` before claiming the run. The runtime check matches the running container, config, original reference, OCI label and run label. The meter binds that container ID to every surch phase. The collected `run.json`, `surch-identity.json`, schema 2 `resources.json` and `resources.md` carry the identity. This verifies agreement with publisher metadata. It cannot establish build provenance independently.
+
+The workstation guard and slot test now share a C-locale decimal parser. The bootstrap's repeated load checks and CPU cap arithmetic also use C formatting. The bundle and remaining numeric rehearsal scripts pin the locale. Refusals report the condition, observed capacity and threshold where applicable. The French-locale fixture accepted 6.69 and 17.99, rejected 18.00, bad inputs and insufficient space, and checked the fractional CPU predicate. Private data and raw inspect output stay out of diagnostics.
+
+`parity.json` and the final console line distinguish a completed harness from an engine match. `F16=MATCH` requires matching ordered source data, the ES all-values oracle, identical wide birth-city keys and counts, all six ordered API panels and zero F16 differences in both U and M. Inspect `birthCityWide`, `api` and `timedDifferences` for the failing component. `DIFFER` records a disagreement. `INCONCLUSIVE` leaves the comparison open if the sources or oracle fail. `f16.json` retains only aggregate numbers, including `matchesEs` for the wide birth-city comparison.
+
+After each side's measurements the same scroll now includes death city, birth and death postal codes, and historical birth and death INSEE codes. These five array-producing branches of the monthly recipe have mapped keyword fields. `f16.json.other` counts records with several distinct **raw** values per field, checks source agreement by UID and compares the two engines' normalized term buckets directly. It makes no additional offline normalization assumption. `parity.json.multivalued` reports each field independently. `NO_MULTI` means no distinct raw multivalue example and equal results. Missing, truncated or incomparable evidence yields `INCONCLUSIVE`. Neither case counts as proof of a fix. Only birth city has the additional normalized projection models.
+
+**Light checks only on the new pin.** All 189 tests passed serially in `paired-meter`, `f16-projection`, `physical`, `replay`, `decision`, `evidence`, `load-window` and `replay-block` (`.test.mjs`). `pair-config.test.sh` used projected mock inspect outputs and rejected digest, revision, platform, config and run mismatches. Synthetic sample pages, both engine orders, failure cases and a local pack/collect round trip exercised the new evidence. The round trip recomputed the table and parity after collection. The campaign shell scripts, five order blocks and embedded host check passed syntax checks. No Docker daemon, engine, paired workload or guest was launched during this change.
+
+## Third Helium review of 8cbdc8f6..7c1f3031
+
+[Review 3](REVIEW-REHEARSAL-HELIUM-3.md) section 6 lists 15 new findings in the order below. **12 fixed, 3 rejected with evidence.** The live run predates these changes. The fixes have had light checks only.
+
+| §6 | Disposition | Evidence and limits |
+|---|---|---|
+| 1 · blocking RSS fallback | Fixed | `linux-counters.mjs` runs asynchronous `docker top` calls concurrently across roles, with a 1,250 ms timeout each. `supervise` prevents overlapping periodic full reads, keeps the fast timer available and timestamps closing counters immediately. A mock tests concurrency. The live baseline used only procfs. |
+| 2 · legacy polling and nulls | Fixed | `replay-run.mjs` retries a disappearing PID once. Container runs require cgroups. Incomplete reads and counter regressions fail. `pollReplay` serializes polls and joins the last read on exit. Offline runs without counters are labelled `measured=false`. Tests cover resets, polling failures and shutdown. |
+| 3 · hidden fallback overhead | Fixed | `rssReads` and the table separate proc reads and top calls and state the CPU scope. Shared daemon CPU cannot be attributed to a run from these cgroups. CLI and daemon CPU remain unmeasured and async read intervals can overlap. The 949 live reads needed zero external calls. |
+| 4 · producer contention and PUT | Fixed | `index-clock.mjs` allows 30 s for the single trigger response while polling immediately. No PUT retry or extension of recipe and engine transport deadlines. Polling still shares the producer cap. The clock measures read CPU, read duration, maximum gap and final interval. VM scheduling remains untested. |
+| 5 · missing I/O controller | Rejected | [G0 §5](REFRAME-DESIGN.md) requires disk I/O for release. `physical.mjs` rejects absent I/O, now explicitly tested. A rehearsal may report `io=null` if the controller is unavailable. Substituting zero or accepting missing release evidence would hide that limitation. Live coverage was 949/949. |
+| 6 · 2 s RSS, anon and file peaks | Rejected | G0 specifies boundaries and 2 s intervals. Process scans at 100 ms would multiply their frequency by 20. The table states the cadence and missed-spike limitation. The fast total charge and kernel lifetime peak remain separate. |
+| 7 · hidden failure reasons | Fixed | Producer and driver emit fixed reasons including `index deadline`, `producer PUT failed`, `log changed`, `old marker` and `meter missing`. Arbitrary service errors stay private. |
+| 8 · worker survives meter abort | Fixed | `supervise` sends an abort over stdin. `phase-client.mjs` exits on abort or lost input during a phase. A real test worker exited with code 1 without a signal. CLI termination and labelled cleanup remain backstops. |
+| 9 · JSON ordering | Fixed | `report` checks structural equality, enumerates expected phases and checks timestamps. A test reorders JSON keys. Generated Markdown must still match byte for byte. |
+| 10 · unattended upgrade wait | Rejected | The local systemd service runs `unattended-upgrade-shutdown --wait-for-signal` with `TimeoutStopSec=1800`. Waiting for this resident helper to exit naturally can exhaust the 180 s budget. The order masks new jobs, waits for actual package jobs, stops the helper and now verifies its terminal state. The package lock wait is bounded too. |
+| 11 · Node prerequisites | Fixed | `live-rehearsal.sh` probes Node 18+ in the running driver using the same outer image as the producer. The launcher, guest, Stage and Return check the host runtime. |
+| 12 · incomplete continuity | Fixed | `continuity` checks faults, PSI, I/O and both period counters when exposed. `report` tracks every persistent role across its windows, including the driver across both engines. The 12 archived windows passed. |
+| 13 · touching windows | Fixed | `physical.seal` and paired verification require strictly later starts. An equal-timestamp serving fixture now fails. |
+| 14 · positive marker cursor | Fixed | `terminalReader` commits the cursor and latches completion. A repeated poll succeeds without rereading bytes. |
+| 15 · omitted table fields | Fixed | Schema 2 publishes sampled anon and file peaks, job rows/s, upper indexing rate and poll read milliseconds. The original microseconds remain in the clock receipts. |
+
+### Remaining review sections
+
+- **§1 D1, D3–D7, D9–D11** retain the previous dispositions below. D2 is covered by item 10. D8 and §5 VM risk 2 are closed by checking `git diff --name-only` for both `6b82dce5..7c1f3031` and `1cc92e27..e81aba04`. Each changed only this report and the order. The new Stage package diff against `83d22fa1` also passed.
+- **§1 T1–T6 and §5 VM risks 1, 3–5** remain unverified on Scaleway. These include cloud identity, SBS lifecycle, host lock, default endpoint, cold pulls, installed Node and cgroup layout, first-boot package contention and four-core timing. The earlier Ubuntu guest used an identity shim and predates the meter. T7 has a reverse-order pass only on the earlier code. Monthly admission remains closed on kiri and the small guest.
+- **§§2–3 and §5 workstation risks 1–5** are covered by the live table, measurement limits and items 1, 3, 4 and 7. Required counters and worker protocol passed. The locale defect on the first launch is fixed separately. Actual pressure can still delay or refuse admission.
+- **§4 forks 1–3** remain distinct by design. `release-adapter.mjs` loads an independently pinned external adapter. There is no live release receipt here. Only S-A and a newly built ES reference must publish a snapshot. S-B and S-C are scale passes. Reused E21 provides no new builder measurements. Formal storage rates use the measured counter span in `decision.mjs`. The pair records client wall and span separately.
+- **§4 forks 4–7** are covered by items 5 and 2, the monthly restriction and the instrumented baseline. Legacy replay remains a separate diagnostic with fewer counters. The conductor demonstrated the paired meter at `e81aba04` on the sample only.
+- **§7** had two technical conditions on the reviewed baseline. The instrumented local run and package diff passed. The order now carries changed code, so its live check remains pending. The owner has not released spending.
+
+## F16 birth-city method
 
 After U/B/M, the terms panel, final counter reads and removal of the backend and Redis, a separate driver process queries the same restored alias before its engine is removed. Neither phase clocks nor counter windows include this work. The first side's hashed maps stay in private driver tmpfs until teardown and contribute to that driver's memory footprint. The full monthly run skips this sample diagnostic. The separate `--terms` mode retains its existing controls and skips U/B/M.
 
@@ -15,7 +118,7 @@ The launcher prints the numeric receipt after teardown. In the printed private r
 | Field | Interpretation |
 |---|---|
 | `multiple`, `repeated`, `noValue`, `empty` | Records with multiple distinct normalized labels, repeated normalized labels, no non-null value, or an explicit normalized empty string |
-| `keys.all`, `keys.last`, `lastVsEs.changed` | Predictions to test are 5,694, 5,104 and 36. These are historical expectations only. |
+| `keys.all`, `keys.last`, `lastVsEs.changed` | The measured baseline was 5,694, 5,104 and 36. A fixed image may change the engine comparison without changing these source projections. |
 | `allVsEs`, `lastVsEs`, `allVsSurch`, `lastVsSurch` | Full key-by-key comparisons of each proposed rule against each engine |
 | `firstVsEs`, `firstVsSurch`, `lastNonemptyVsSurch` | Controls for reversed selection and omission of empty projections |
 | `esVsSurch`, `allVsLast` | Observed and predicted directions of key loss and count changes |
@@ -25,13 +128,13 @@ The launcher prints the numeric receipt after teardown. In the printed private r
 
 Matching histograms can establish that the rule explains the observed sample discrepancy. They cannot prove which internal code path ran or whether all terms were added to postings. If the extra diagnostic fails, the runner still collects completed resource measurements and exits unsuccessfully. A conclusive refutation is a valid diagnostic outcome.
 
-**Light checks only.** All 15 tests passed in `f16-projection.test.mjs` and `paired-meter.test.mjs`, run serially. In-memory responses covered 28 pages per side with generated inputs, reversed order, the two live jq checks, duplicate and empty values, shared-count changes, ties between rules and invalid panels. The meter tests exercised local packing and collection with synthetic evidence. No engine, Docker command, paired rehearsal or VM ran. Live normalization, actual counts, runtime and measurement overhead remain unverified.
+**Pre-run checks at `1cc92e27`.** All 15 tests passed in `f16-projection.test.mjs` and `paired-meter.test.mjs`, run serially. In-memory responses covered 28 pages per side with generated inputs, reversed order, the two live jq checks, duplicate and empty values, shared-count changes, ties between rules and invalid panels. The meter tests exercised local packing and collection with synthetic evidence. The conductor subsequently verified the sample on kiri as recorded above.
 
-## Instrumentation update · awaiting execution
+## Measurement method
 
-The meter added at `6b82dce59189175c803c7ab88a6941182801e562` on `feat/bench-rehearsal` applies to both [bootstrap](../packages/engine-bench/campaign/bootstrap.sh) entry points, `--rehearse-pair` and `--rehearse-monthly`. All guest and engine results below this section are historical. The previous timings and caps cannot establish CPU or memory consumption. No Docker commands, engine runs, guest boots, builds or orders during this update. The surch diagnosis has priority on kiri.
+The meter added at `6b82dce59189175c803c7ab88a6941182801e562` on `feat/bench-rehearsal` applies to both [bootstrap](../packages/engine-bench/campaign/bootstrap.sh) entry points, `--rehearse-pair` and `--rehearse-monthly`. The earlier guest and engine results below predate these counters.
 
-### What the pair will collect
+### What the pair collects
 
 The two engines use the same client clocks, workload counts and host reader. The [meter](../packages/engine-bench/campaign/paired-meter.mjs) brackets each operation with an acknowledged start and end over an already running Docker exec. The worker uses monotonic microseconds. The host reads the engine last on entry and first on exit. The difference between counter span and worker wall time is visible as `boundaryMs`. Client clocks exclude the time spent waiting for acknowledgements.
 
@@ -44,7 +147,7 @@ The two engines use the same client clocks, workload counts and host reader. The
 | B · bulk | 1,100 validated input rows in 22 batches and queue reconciliation | Rows/s |
 | M · mixed | Both streams until the later finish, with positive overlap | Requests/s, searches/s and rows/s over one shared interval |
 
-The B and M receipts also give `jobRowsPerSecond` for the CSV job alone. CPU per unit uses docs, requests or rows. Mixed CPU covers both streams together. The separate `--terms` diagnostic exercises a source scan and control cases instead of U/B/M. Its row is labelled diagnostic. A completed rehearsal can still have comparison differences. These are operational rates with no parity verdict.
+The B and M receipts also give `jobRowsPerSecond` for the CSV job alone. CPU per unit uses docs, requests or rows. Mixed CPU covers both streams together. The separate `--terms` diagnostic exercises a source scan and control cases instead of U/B/M. Its row is labelled diagnostic. A completed rehearsal can still have comparison differences. The rates describe completed work. See the separate parity verdict for correctness.
 
 [Index timing](../packages/engine-bench/campaign/index-clock.mjs) uses the existing Node runtime inside the producer container. It reads only appended log bytes on a 50 ms timer, including markers split across reads, with no log content exported. The indexing rate uses the first positive observation. `*-clock.json` records the last negative poll start, first positive poll end, maximum observed gap, poll count, bytes read and cost. `completionGapMs` is the observed final interval, which can exceed 50 ms under scheduler delay. `upperDocsPerSecond` uses its earlier endpoint when available. The interval bounds marker detection only. It cannot bound application log buffering or prove the time of the last engine write.
 
@@ -62,15 +165,15 @@ The [G0 validator](../packages/engine-bench/campaign/physical.mjs) and [decision
 
 Production depends on the separately pinned release adapters for raw observations. No live adapter or production fleet was exercised. An older adapter providing only one trace per pass cannot establish phase coverage. The older replay command also separates 500 ms sampled cgroup maxima, lifetime peak and real RSS, and reports workload cores, throttling and rates when available. Its historical memory fields do not prove RSS.
 
-### Light checks on this revision
+### Initial light checks at `6b82dce5`
 
 All **176 tests passed** with `node --test --test-concurrency=1` on Node 22.22.1 in `packages/engine-bench/campaign`. The files were `paired-meter.test.mjs`, `physical.test.mjs`, `evidence.test.mjs`, `decision.test.mjs`, `load-window.test.mjs`, `replay-block.test.mjs` and `replay.test.mjs`. All five order blocks and the embedded host check passed Bash syntax validation. A static walk from the meter, producer clock, driver and two observer entry points found all 26 reachable modules in the staging list. No data or Docker archives were staged.
 
-Real local operations used small Node processes, kernel counters for the test process, and a local pack and collect round trip. Ten reads of my own cgroup took 0.501 ms wall and 454 µs process CPU for the fast memory reader and 2.489 ms wall and 2,480 µs process CPU for the counter reader. The latter had no delegated I/O controller. These short observations exclude RSS enumeration, the other groups, Docker, the client exchanges and the timer itself. They are a sanity check only. Production overhead awaits a paired run.
+Real local operations used small Node processes, kernel counters for the test process, and a local pack and collect round trip. Ten reads of my own cgroup took 0.501 ms wall and 454 µs process CPU for the fast memory reader and 2.489 ms wall and 2,480 µs process CPU for the counter reader. The latter had no delegated I/O controller. These short observations exclude RSS enumeration, the other groups, Docker, the client exchanges and the timer itself. They are a sanity check only. The sample overhead is reported above. Production overhead is unknown.
 
 Synthetic inputs supplied the cgroup layouts, hidden PID response, phase workloads, terminal log, sample and monthly receipts, archive contents and G0 manifests. Tests exercised actual child-process signalling, split log markers, timeout handling, unequal sample intervals, counter and quota changes, mixed denominators, missing windows and publication. No simulated engine numbers are presented as measurements.
 
-After the conductor releases the host, rerun the pinned sample through `rehearse-pair.test.sh` on kiri. Check both engines' raw traces, completion uncertainty and overhead, then repeat the changed Ubuntu setup and launch before reconsidering the order. Host cgroup visibility, the Docker exec protocol in the pinned containers, on-engine observer cost, and fresh VM preparation with the added package remain unproven. A rented machine is still required for the provider-specific checks below.
+The subsequent sample established host cgroup visibility and worker communication for that baseline. The updated package setup, instrumented guest path and provider lifecycle remain unverified.
 
 ### Prior evidence
 
@@ -233,29 +336,21 @@ This tests a continuous warm application sequence. It does not establish cold la
 
 ## Reproduce on the workstation
 
-Start in this worktree. Keep the existing private input directories outside Git. The test accepts kiri only. Check shared usage first and leave room for other writers. The preflight thresholds are checks at a point in time. It creates its own 0700 stage and logs the private receipt path. No external ordering step is involved.
+Start in this worktree at `83d22fa1` or its documentation-only successor. Wait for the shared host to be free. Supply `DIGEST` including `sha256:` and 64 lowercase hexadecimal digits, and `REVISION` as the full 40 lowercase hexadecimal digits of the corresponding OCI revision. Use the published runtime image digest. From the worktree root, run one command.
 
 ```bash
-set -euo pipefail
-mkdir -p "$PWD/tmp"
-export TMPDIR="$PWD/tmp" TMP="$PWD/tmp" TEMP="$PWD/tmp"
-main=/home/antoinefa/src/matchID/matchID
-export DOCKER_CONTEXT=kiri
-export BUNDLE_SRC="$main/tmp/worktrees/run-m-fleet-ingest/tmp/run-mm3-prep/bundle-mm3"
-export SAMPLE="$BUNDLE_SRC/../../dataprep-sample"
-export BENCH_REFS_DIR="$main/packages/deces-backend/backend/data"
-unset DOCKER_HOST PAIR_FIRST PAIR_MODE
-cd packages/engine-bench/campaign
-bash rehearse-pair.test.sh
+env -u DOCKER_HOST DOCKER_CONTEXT=kiri PAIR_FIRST=es PAIR_MODE=--u100 bash packages/engine-bench/campaign/rehearse-pair.test.sh "$DIGEST" "$REVISION"
 ```
 
-For a separate untimed diagnosis use `PAIR_MODE=--terms bash rehearse-pair.test.sh`. Use `PAIR_FIRST=surch` to invert the order. Each launch requires a fresh stage. Only the files in the allowlist are sent to the runner. The paired VM workload never needs S3 access. The legacy fleet's separate `--check-output` now needs Perl XML::Parser (Ubuntu package `libxml-parser-perl`, installed in the packages step). Use generated user-data from this revision, preconfigure both daemons and read the generated prefix from the manifest. The external historical `bundle-gen4.sh` assertion expecting a bare mm3 prefix remains incompatible.
+Omit both arguments for the fixed `7feb241` baseline. No registry tag or abbreviated commit is accepted. Expect roughly 9–12 minutes with warm images, longer on cold pulls. The bootstrap timeout is 25 minutes. The launcher locates the prepared bundle, sample and backend references relative to the shared Git checkout. `BUNDLE_SRC`, `SAMPLE` and `BENCH_REFS_DIR` can override the input directories. Staging uses only the frozen allowlist. The host guards require kiri, load below 18 and 52 decimal GB free before staging. The guards check again before pulls and starts. Each run prints a new private receipt directory. Look under `collected/rehearsal/<runId>/` for the identity, resource table, `f16.json` and `parity.json`.
+
+Use `PAIR_MODE=--terms` for the older separate control diagnosis or `PAIR_FIRST=surch` to invert the order. The normal replay above already includes the projection checks. The paired VM workload never needs S3 access. The legacy fleet's separate `--check-output` needs Perl XML::Parser (Ubuntu package `libxml-parser-perl`, installed in the packages step). Use generated user-data from this revision, preconfigure both daemons and read the generated prefix from the manifest. The external historical `bundle-gen4.sh` assertion expecting a bare mm3 prefix remains incompatible.
 
 ## Open gates
 
 - No provider VM was ordered. Only a released infrastructure rehearsal can establish stock, price, provider identity and cloud-init behavior, the actual image and visible memory, SBS identity, encryption, performance and persistence across a provider reboot, network throughput, deadline enforcement, deletion and empty inventory by ID.
 - Both sample engines use the original packaged applications in a private tmpfs root. Docker archive loading and the stock image entrypoints are outside this path. Only the two-file frozen monthly sample was ingested. The full 224-file, 29,357,141-record pass, resource peaks, snapshots and duration at scale remain unproven. `--rehearse-monthly` is denied on kiri and is outside this order.
-- A DONE receipt validates collection. It leaves F16 open. Keep the full rental blocked pending a separately pinned engine fix and rerun of the paired and aggregation checks. No remote S3 publication, decision-grade timing, pressure test or E21 recommendation was attempted in this review.
+- A DONE receipt validates collection. The baseline F16 discrepancy is established and the fix is pending. Keep the full rental blocked pending a separately pinned engine fix and rerun of the paired and aggregation checks. No remote S3 publication, decision-grade timing, pressure test or E21 recommendation was attempted in this review.
 
 ## Earlier direct runs · historical evidence only
 
