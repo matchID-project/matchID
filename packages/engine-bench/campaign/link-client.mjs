@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { check } from './reframe.mjs';
 import { business } from './comparison.mjs';
 const base64 = (x) => Buffer.from(JSON.stringify(x)).toString('base64url');
@@ -17,11 +17,39 @@ export function issue(key, now = Math.floor(Date.now() / 1000)) {
     body + '.' + createHmac('sha256', key).update(body).digest('base64url')
   );
 }
-export function batches(wire) {
+export function authorized(token, key, now = Math.floor(Date.now() / 1000)) {
+  try {
+    const [header, body, sig, ...rest] = token.split('.');
+    const read = (x) => JSON.parse(Buffer.from(x, 'base64url'));
+    const p = read(body);
+    return (
+      key.length >= 32 &&
+      !rest.length &&
+      read(header).alg === 'HS256' &&
+      timingSafeEqual(
+        createHmac('sha256', key)
+          .update(header + '.' + body)
+          .digest(),
+        Buffer.from(sig, 'base64url'),
+      ) &&
+      p.scopes?.length === 1 &&
+      p.scopes[0] === 'user' &&
+      Number.isInteger(p.iat) &&
+      p.exp === p.iat + 300 &&
+      p.iat <= now &&
+      p.exp > now
+    );
+  } catch {
+    return false;
+  }
+}
+export function batches(wire, index) {
+  check(/^deces-[a-z0-9-]+$/.test(index));
   check(wire.length === 22);
   wire.forEach((r, i) =>
     check(
-      r.batch === i &&
+      r.index === index &&
+        r.batch === i &&
         r.items === 50 &&
         r.failed === 0 &&
         r.attempt === 1 &&
@@ -32,7 +60,18 @@ export function batches(wire) {
 }
 export function upload(rows) {
   check(rows.length === 1100 && rows.every((r, i) => r.ordinal === i + 1));
-  const columns = ['ordinal', 'lastName', 'firstName', 'birthDate', 'fuzzy'];
+  const columns = [
+    'ordinal',
+    'lastName',
+    'firstName',
+    'birthDate',
+    'deathDate',
+    'birthDepartment',
+    'birthCity',
+    'sex',
+    'prune',
+    'fuzzy',
+  ];
   const content =
     [
       columns.join(','),
@@ -51,6 +90,7 @@ export function upload(rows) {
 export async function link({
   base,
   token,
+  index,
   rows,
   expected,
   score,
@@ -60,6 +100,11 @@ export async function link({
   now = () => performance.now(),
 }) {
   check(/^https?:\/\/127\.0\.0\.1:\d+\/deces\/api\/v1$/.test(base));
+  check(
+    typeof token === 'string' &&
+      token.trim().length > 0 &&
+      /^deces-[a-z0-9-]+$/.test(index),
+  );
   const start = now(),
     signal = AbortSignal.timeout(150000);
   async function call(path, body) {
@@ -83,7 +128,7 @@ export async function link({
     if (Array.isArray(result)) {
       const wall = now() - start;
       check(wall <= 150000 && business(expected, score(result)));
-      batches(await wire());
+      batches(await wire(), index);
       return { wall, valid: rows.length };
     }
     check(result.id === id && ['active', 'wait'].includes(result.status));

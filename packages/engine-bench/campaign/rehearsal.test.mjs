@@ -182,6 +182,7 @@ test('one multipart job with active poll and no-match download', async (t) => {
   await link({
     base: base + '/deces/api/v1',
     token,
+    index: 'deces-test',
     rows,
     expected: rows,
     score: (x) => x,
@@ -189,6 +190,7 @@ test('one multipart job with active poll and no-match download', async (t) => {
     wire: () =>
       Array.from({ length: 22 }, (_, batch) => ({
         batch,
+        index: 'deces-test',
         items: 50,
         failed: 0,
         start: batch,

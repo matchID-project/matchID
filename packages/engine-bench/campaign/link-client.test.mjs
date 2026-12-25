@@ -7,6 +7,7 @@ const rows = Array.from({ length: 1100 }, (_, i) => ({
   })),
   wire = Array.from({ length: 22 }, (_, batch) => ({
     batch,
+    index: 'deces-test',
     start: batch,
     end: batch + 1,
     items: 50,
@@ -25,6 +26,8 @@ test('one upload and complete download', async () => {
     id = 'a'.repeat(64);
   const opts = {
     rows,
+    token: 'token',
+    index: 'deces-test',
     base: 'http://127.0.0.1:1/deces/api/v1',
     expected: rows,
     wire: () => wire,
@@ -49,7 +52,10 @@ for (const change of [
 ])
   test('batch ' + JSON.stringify(change), () =>
     assert.throws(() =>
-      m.batches([...wire.slice(0, 21), { ...wire[21], ...change }]),
+      m.batches(
+        [...wire.slice(0, 21), { ...wire[21], ...change }],
+        'deces-test',
+      ),
     ),
   );
 import { createServer } from 'node:http';
@@ -139,6 +145,7 @@ async function csvStack(t, options, header = {}) {
     const result = await m.link({
       base: backend.url + '/deces/api/v1',
       token: 'token',
+      index: e.index,
       rows,
       expected: rows,
       score: (x) => x,
@@ -147,6 +154,7 @@ async function csvStack(t, options, header = {}) {
         const of = (kind) => events.slice(from).filter((x) => x.kind === kind);
         batch = of('end').map((end, i) => ({
           batch: i,
+          index: end.results[0].hits[0]._index,
           items: end.results.length,
           failed: end.results.filter((r) => r.failed || r.status !== 200)
             .length,
@@ -200,4 +208,37 @@ test('cache opt-in in an item header is refused', async (t) => {
   const s = await csvStack(t, {}, { request_cache: true });
   await assert.rejects(s.job);
   assert.equal(s.e.state.requests.length, 0);
+});
+
+test('missing token fails before any upload', async () => {
+  let sent = false;
+  await assert.rejects(
+    m.link({
+      rows,
+      index: 'deces-test',
+      base: 'http://127.0.0.1:1/deces/api/v1',
+      send: () => {
+        sent = true;
+        throw Error();
+      },
+    }),
+  );
+  assert.equal(sent, false);
+});
+test('every batch proves the concrete index', () => {
+  const good = wire.map((b) => ({ ...b, index: 'deces-test' }));
+  m.batches(good, 'deces-test');
+  good[17].index = 'deces-stale';
+  assert.throws(() => m.batches(good, 'deces-test'));
+});
+test('signature scope expiry and multipart fields', async () => {
+  const key = Buffer.alloc(32),
+    jwt = m.issue(key, 0);
+  assert.ok(m.authorized(jwt, key, 1));
+  assert.ok(!m.authorized(jwt, key, 300));
+  assert.ok(!m.authorized(jwt, Buffer.alloc(32, 2), 1));
+  const form = m.upload(
+    rows.map((x) => ({ ...x, lastName: 'A"B', birthCity: 'Town' })),
+  );
+  assert.match(await form.get('file').text(), /"A""B".*Town/);
 });
