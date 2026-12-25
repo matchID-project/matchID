@@ -45,7 +45,11 @@ export function producer(r, plan) {
       r.root === root &&
       r.threads === threads &&
       [1, 8, 30].includes(threads) &&
-      target > 0,
+      Number.isSafeInteger(target) &&
+      target > 0 &&
+      Number.isFinite(r.trigger) &&
+      r.trigger >= 0 &&
+      Number.isFinite(r.log),
   );
   check(plan.subset === true || (threads === 30 && target === P.docs));
   for (const s of [r.submitted, r.live, r.final])
@@ -76,6 +80,7 @@ export function producer(r, plan) {
     check(
       Number.isFinite(p.start) &&
         p.start >= end + (i ? 5 : 0) &&
+        Number.isFinite(p.end) &&
         p.end >= p.start &&
         p.status === (i === r.polls.length - 1 ? 'success' : 'running'),
     );
@@ -88,10 +93,53 @@ export function producer(r, plan) {
       wall > 0 &&
       wall <= (plan.subset ? P.scale[threads] : 840),
   );
+  check(
+    typeof r.utc === 'string' &&
+      r.utc.endsWith('Z') &&
+      Number.isFinite(Date.parse(r.utc)),
+  );
+  check(
+    Number.isSafeInteger(r.writers) && r.writers > 0 && r.writers <= threads,
+  );
+  const phases = {};
+  for (const k of ['read', 'transform', 'write', 'flush']) {
+    const t = r.phases?.[k];
+    check(Number.isFinite(t) && t >= 0);
+    phases[k] = t;
+  }
+  check(Array.isArray(r.bulk) && r.bulk.length);
+  const bulk = r.bulk.map(({ size, count }) => {
+    check(
+      Number.isSafeInteger(size) &&
+        size >= 1 &&
+        size <= 500 &&
+        Number.isSafeInteger(count) &&
+        count > 0,
+    );
+    return { size, count };
+  });
+  check(
+    Array.isArray(r.series) && r.series.length >= Math.floor(wall / 60) + 1,
+  );
+  const series = r.series.map(({ at, docs, cpu }, i) => {
+    check(
+      at === 60 * i &&
+        Number.isSafeInteger(docs) &&
+        docs >= 0 &&
+        Number.isFinite(cpu) &&
+        cpu >= 0,
+    );
+    return { at, docs, cpu };
+  });
   const stable = settled(r.counts, target),
     error = clockError(r, plan);
   return {
     wall,
+    utc: r.utc,
+    bulk,
+    series,
+    writers: r.writers,
+    phases,
     L: L === undefined || error === null ? null : Math.max(0, L - error),
     U: error === null ? null : wall + error,
     log: r.log,
@@ -100,14 +148,15 @@ export function producer(r, plan) {
     retries: r.retries,
   };
 }
-export async function measure(io) {
+export async function measure(io, cap = 840) {
   const trigger = io.now(),
     polls = [];
   await io.trigger();
-  while (io.now() - trigger <= 840) {
+  while (io.now() - trigger <= cap) {
     const start = io.now(),
       status = await io.status(),
       end = io.now();
+    check(end - trigger <= cap, 'watchdog');
     polls.push({ start, end, status });
     if (status === 'success') return { trigger, polls };
     check(status === 'running');
@@ -115,13 +164,46 @@ export async function measure(io) {
   }
   throw Error('watchdog');
 }
+export async function execute(io, plan) {
+  check((await io.timeout()) === 10, 'timeout');
+  const submitted = await io.settings('submitted');
+  const valid = (s) =>
+    s?.threads === plan.threads && conforms({ ...s, threads: 30 });
+  check(valid(submitted), 'settings');
+  let live;
+  const timed = await measure(
+    {
+      now: () => io.now(),
+      sleep: (t) => io.sleep(t),
+      trigger: async () => {
+        await io.trigger(submitted);
+        live = await io.settings('live');
+        check(valid(live), 'live');
+      },
+      status: () => io.status(),
+    },
+    plan.subset ? P.scale[plan.threads] : 840,
+  );
+  const final = await io.settings('final');
+  const run = { ...(await io.evidence()), ...timed, submitted, live, final };
+  const summary = producer(run, plan);
+  await io.seal(run, summary);
+  return summary;
+}
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   try {
-    const { run, plan } = JSON.parse(readFileSync(process.argv[2]));
-    console.log(JSON.stringify(producer(run, plan)));
+    if (process.argv[2] === '--produce') {
+      const { io, release } = await (
+        await import('./release-adapter.mjs')
+      ).context('monthly', process.argv[3]);
+      console.log(JSON.stringify(await execute(io, release.monthly)));
+    } else {
+      const { run, plan } = JSON.parse(readFileSync(process.argv[2]));
+      console.log(JSON.stringify(producer(run, plan)));
+    }
   } catch {
     console.error('Monthly evidence rejected');
     process.exitCode = 2;

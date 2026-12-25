@@ -1,3 +1,4 @@
+import { diagnostics } from './monthly.fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as m from './monthly.mjs';
@@ -12,6 +13,7 @@ const plan = {
   },
   run = {
     ...plan,
+    ...diagnostics(605),
     live: s,
     submitted: s,
     final: s,
@@ -44,6 +46,7 @@ const plan = {
   };
 test('recovered retry and overhead', () => {
   const x = m.producer(run, plan);
+  assert.equal(x.writers, 30);
   assert.equal(x.L, 590);
   assert.equal(x.U, 607);
   assert.equal(x.wall, 605);
@@ -128,4 +131,45 @@ test('lag converges inside the budget and permanent deficit does not', () => {
   assert.throws(() =>
     m.settled(series(every(6)).map((s) => ({ ...s, docs: P.docs - 1 }))),
   );
+});
+test('finite diagnostics and watcher finish under the selected cap', async () => {
+  for (const change of [
+    { trigger: null },
+    { log: Infinity },
+    { series: [] },
+    { writers: 31 },
+    { utc: null },
+    { phases: null },
+  ])
+    assert.throws(() => m.producer({ ...run, ...change }, plan));
+  let t = 0;
+  await assert.rejects(
+    m.measure(
+      {
+        now: () => t,
+        trigger() {},
+        status() {
+          t = 241;
+          return 'success';
+        },
+      },
+      240,
+    ),
+    /watchdog/,
+  );
+});
+test('live timeout and settings checked before trigger', async () => {
+  let started = false;
+  await assert.rejects(
+    m.execute(
+      {
+        timeout: () => 11,
+        trigger() {
+          started = true;
+        },
+      },
+      plan,
+    ),
+  );
+  assert.equal(started, false);
 });
