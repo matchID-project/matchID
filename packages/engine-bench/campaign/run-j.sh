@@ -12,6 +12,8 @@ fi
 if [[ ${BENCH_PROFILE:-} == reframe ]]; then
   if [[ ${1:-} == --produce ]]; then exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/monthly.mjs" "$@"; fi
   if [[ ${1:-} == --check-monthly ]]; then "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/phase-gate.mjs" --verify >/dev/null || exit 2; shift; exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/monthly.mjs" "$@"; fi
+  # Not behind the receipt: it orders nothing and touches no input. A refusal here only leaves strict gain OPEN.
+  if [[ ${1:-} =~ ^--(serve|probe|local)$ ]]; then exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/clock-probe.mjs" "$@"; fi
   exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/phase-gate.mjs" "$@"
 fi
 set -Eeuo pipefail

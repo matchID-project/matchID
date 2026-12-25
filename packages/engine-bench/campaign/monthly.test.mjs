@@ -4,12 +4,22 @@ import assert from 'node:assert/strict';
 import * as m from './monthly.mjs';
 import { P, digest } from './reframe.mjs';
 import { monthlySettings as s } from './es-audit.mjs';
-const plan = {
+import { record } from './clock-probe.mjs';
+// Exactly 2 s: 1.28 s from the last row and 0.72 s of reserve.
+const probed = {
+    run: digest('run'),
+    builder: digest('builder'),
+    reference: digest('driver'),
+    takenAt: 940,
+    samples: [...Array(31).fill([0, 0, 0, 0]), [0, 1279, 1279, 0]],
+  },
+  clock = record(probed),
+  plan = {
     root: digest(1),
     threads: 30,
     target: P.docs,
     uidProof: digest(2),
-    clock: { error: 2, proof: digest(3) },
+    clock,
   },
   run = {
     ...plan,
@@ -30,12 +40,14 @@ const plan = {
     refreshes: 1,
     durable: true,
     log: 600,
+    run: clock.run,
+    boot: clock.builder,
     error: 2,
-    clockProof: digest(3),
-    trigger: 0,
+    clockProof: clock.proof,
+    trigger: 1000,
     polls: [
-      { start: 592, end: 593, status: 'running' },
-      { start: 602, end: 605, status: 'success' },
+      { start: 1592, end: 1593, status: 'running' },
+      { start: 1602, end: 1605, status: 'success' },
     ],
     counts: Array.from({ length: 8 }, (_, i) => ({
       docs: i ? P.docs : 1,
@@ -76,13 +88,108 @@ test('unproved clock error gives no bound and keeps the wall', () => {
     [{}, undefined],
     [{}, { error: 2 }],
     [{ clockProof: undefined }, { error: 2 }],
-    [{ error: -1 }, { error: -1, proof: digest(3) }],
+    [{ error: -1 }, { ...plan.clock, error: -1 }],
+    // The form accepted before the samples were part of the plan.
+    [{}, { error: 2, proof: plan.clock.proof }],
   ].map(([c, k], i) => [c, i < 6 ? plan.clock : k])) {
     const x = m.producer({ ...run, ...change }, { ...plan, clock });
     assert.equal(x.L, null);
     assert.equal(x.U, null);
     assert.equal(x.wall, 605);
   }
+});
+// Bounds of the same run with another record. The run echoes that record.
+const bounds = (record, change = {}) => {
+  const { L, U, wall } = m.producer(
+    { ...run, error: record?.error, clockProof: record?.proof, ...change },
+    { ...plan, clock: record },
+  );
+  // P4 reads the wall, whatever the clock.
+  assert.equal(wall, 605);
+  return [L, U];
+};
+const proved = [590, 607],
+  open = [null, null];
+test('a clock record is fresh for 300 s before the trigger', () => {
+  for (const [takenAt, want] of [
+    [1000, proved],
+    [940, proved],
+    [700, proved],
+    [1000.001, open],
+    [699.999, open],
+    [-1, open],
+  ])
+    assert.deepEqual(bounds(record({ ...probed, takenAt })), want, takenAt);
+});
+test('the run and the plan name one campaign, boot and record', () => {
+  assert.deepEqual(bounds(clock), proved);
+  const other = digest('other');
+  for (const change of [
+    { run: other },
+    { boot: other },
+    { boot: clock.reference },
+    { error: 1.999 },
+    { clockProof: other },
+    ...['run', 'boot', 'error', 'clockProof'].map((k) => ({ [k]: undefined })),
+  ])
+    assert.deepEqual(bounds(clock, change), open, JSON.stringify(change));
+  // Signed again, so that only the comparison can refuse it.
+  assert.deepEqual(bounds(record({ ...probed, run: other })), open);
+  assert.deepEqual(bounds(record({ ...probed, builder: other })), open);
+  assert.deepEqual(
+    bounds(record({ ...probed, run: other }), { run: other }),
+    proved,
+  );
+  // Absent on both sides is no equality.
+  assert.deepEqual(
+    bounds(record({ ...probed, run: undefined }), { run: undefined }),
+    open,
+  );
+  assert.deepEqual(
+    bounds(record({ ...probed, builder: undefined }), { boot: undefined }),
+    open,
+  );
+  // A probe of the builder by itself, as phase 0 does.
+  assert.deepEqual(bounds(record({ ...probed, reference: probed.builder })), open);
+});
+test('the lower bound stops at zero', () => {
+  const samples = [...Array(31).fill([0, 0, 0, 0]), [0, 599279, 599279, 0]];
+  assert.deepEqual(bounds(record({ ...probed, samples })), [0, 1205]);
+});
+test('a malformed clock gives no bound and never costs the wall', () => {
+  const loop = {};
+  loop.self = loop;
+  const { samples } = clock;
+  for (const x of [
+    null,
+    42,
+    'x',
+    [],
+    {},
+    loop,
+    { ...clock, samples: [7, ...samples.slice(1)] },
+    { ...clock, samples: Array(32) },
+    { ...clock, samples: Array(10000).fill(samples[0]) },
+    { ...clock, samples: [[0n, 0n, 0n, 0n], ...samples.slice(1)] },
+    { ...clock, samples: [[-1, 0, 0, 0], ...samples.slice(1)] },
+    { ...clock, takenAt: -1 },
+    { ...clock, takenAt: 940n },
+    { ...clock, run: clock.run.toUpperCase() },
+    { ...clock, samples: loop },
+  ])
+    assert.deepEqual(bounds(x), open);
+});
+test('a trigger that is no positive number is no reference for the age', () => {
+  const { polls: _, ...echo } = run;
+  const at = (trigger, takenAt = 0) => {
+    const x = record({ ...probed, takenAt });
+    return m.clockError({ ...echo, clockProof: x.proof, trigger }, { clock: x });
+  };
+  assert.equal(at(1), 2);
+  for (const trigger of [0, -1, NaN, Infinity, undefined, null, '1', 1n])
+    assert.equal(at(trigger), null, String(trigger));
+  assert.equal(m.clockError(null, { clock }), null);
+  assert.equal(m.clockError(run, null), null);
 });
 test('no nonterminal poll leaves only the lower bound missing', () => {
   const x = m.producer({ ...run, polls: run.polls.slice(1) }, plan);

@@ -1,5 +1,6 @@
 import { P, check, hash } from './reframe.mjs';
 import { conforms } from './es-audit.mjs';
+import { recompute } from './clock-probe.mjs';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 // Polls sleep 5 s and then pay their own overhead. As for every sampler (§6 G0)
@@ -26,17 +27,31 @@ export function settled(series, target = P.docs) {
   check(since !== undefined && last - since >= 30, 'count unstable');
   return { first, confirmed: last };
 }
-// Bounds exist only for a clock error pinned with its proof in the plan. The
-// value declared by the run alone leaves the strict claim OPEN, never P4.
-function clockError(r, plan) {
-  const { error, proof } = plan.clock ?? {};
-  return hash(proof) &&
-    r.clockProof === proof &&
-    Number.isFinite(error) &&
-    error >= 0 &&
-    r.error === error
-    ? error
-    : null;
+// Bounds exist only for a clock record of the plan that recomputes, and that the
+// run used: same campaign, same boot, and a probe at most `age` seconds before
+// the trigger. Anything else leaves the strict claim OPEN, never P4, so this
+// returns null and never throws. It sees one build. decision.mjs compares them.
+// `run`, `boot`, `error` and `clockProof` are echoes that the run evidence must
+// carry. measure() returns only the trigger and the polls: echoing them live is
+// lot 14.
+export function clockError(r, plan) {
+  try {
+    const { clock } = plan,
+      error = recompute(clock);
+    return error !== null &&
+      r.error === error &&
+      r.clockProof === clock.proof &&
+      r.run === clock.run &&
+      r.boot === clock.builder &&
+      Number.isFinite(r.trigger) &&
+      r.trigger > 0 &&
+      clock.takenAt <= r.trigger &&
+      r.trigger - clock.takenAt <= P.clock.age
+      ? error
+      : null;
+  } catch {
+    return null;
+  }
 }
 // The build a plan selects and the seconds it may take. An unplanned build has
 // no allowance, so it must be refused before anything is triggered.

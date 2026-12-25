@@ -22,6 +22,7 @@ import assert from 'node:assert/strict';
 import * as m from './decision.mjs';
 import { P, digest } from './reframe.mjs';
 import { monthlySettings as s } from './es-audit.mjs';
+import { record } from './clock-probe.mjs';
 import { plan } from './u100-plan.mjs';
 const root = reference('PASS').audit.root,
   pin = {
@@ -29,52 +30,77 @@ const root = reference('PASS').audit.root,
     threads: 30,
     target: P.docs,
     uidProof: root,
-    clock: { error: 0, proof: root },
   },
   { id, ...audit } = reference('PASS').audit;
 function compare(w, L = null) {
   const ref = { ...audit, L };
   return m.indexing({ ...ref, id: digest(ref) }, builds(w));
 }
+// The record of builder `i`. Its bound is 0.721 s unless `ms` are added.
+const clock = (i, { ms = 0, ...change } = {}) =>
+  record({
+    run: digest('campaign'),
+    builder: digest('boot ' + i),
+    reference: digest('driver'),
+    takenAt: 0.5,
+    samples: [...Array(31).fill([0, 0, 0, 0]), [0, ms, ms, 0]],
+    ...change,
+  });
+// The same build with another record, echoed by its run.
+const timed = (b, clock) => ({
+  ...b,
+  plan: { ...b.plan, clock },
+  run: {
+    ...b.run,
+    run: clock.run,
+    boot: clock.builder,
+    error: clock.error,
+    clockProof: clock.proof,
+  },
+});
+// The trigger is at 1 s. The walls stay exact, as both ends share one binade.
 function builds(w) {
-  return w.map((wall, i) => ({
-    slot: ['S-A', 'S-B', 'S-C'][i],
-    host: 'h' + i,
-    block: 'b' + i,
-    flavor: 'PRO2-L',
-    comparable: true,
-    plan: pin,
-    run: {
-      ...pin,
-      live: s,
-      submitted: s,
-      final: s,
-      failed: 0,
-      dropped: 0,
-      hard: 0,
-      oom: 0,
-      retries: 0,
-      recovered: 0,
-      distinct: P.docs,
-      overwrites: 0,
-      actions: P.docs,
-      quiet: true,
-      refreshes: 1,
-      durable: true,
-      ...diagnostics(wall),
-      log: 500,
-      error: 0,
-      clockProof: root,
-      trigger: 0,
-      polls: [{ start: wall - 1, end: wall, status: 'success' }],
-      counts: Array.from({ length: 7 }, (_, i) => ({
-        docs: P.docs,
-        shards: 1,
-        writes: 0,
-        t: i * 5,
-      })),
-    },
-  }));
+  return w.map((wall, i) =>
+    timed(
+      {
+        slot: ['S-A', 'S-B', 'S-C'][i],
+        host: 'h' + i,
+        block: 'b' + i,
+        flavor: 'PRO2-L',
+        comparable: true,
+        plan: pin,
+        run: {
+          ...pin,
+          live: s,
+          submitted: s,
+          final: s,
+          failed: 0,
+          dropped: 0,
+          hard: 0,
+          oom: 0,
+          retries: 0,
+          recovered: 0,
+          distinct: P.docs,
+          overwrites: 0,
+          actions: P.docs,
+          quiet: true,
+          refreshes: 1,
+          durable: true,
+          ...diagnostics(wall),
+          log: 500,
+          trigger: 1,
+          polls: [{ start: wall, end: wall + 1, status: 'success' }],
+          counts: Array.from({ length: 7 }, (_, i) => ({
+            docs: P.docs,
+            shards: 1,
+            writes: 0,
+            t: i * 5,
+          })),
+        },
+      },
+      clock(i),
+    ),
+  );
 }
 for (const [walls, L, p4, strict] of [
   [[690, 690.758, 691], null, 'PASS', 'OPEN'],
@@ -192,7 +218,7 @@ async function evidence({
           actions: target,
           ...diagnostics(wall, threads, target),
           log: wall - 4,
-          polls: [{ start: wall - 1, end: wall, status: 'success' }],
+          polls: [{ start: wall, end: wall + 1, status: 'success' }],
           counts: x.run.counts.map((c) => ({ ...c, docs: target })),
         },
       };
@@ -604,7 +630,7 @@ test('indexing and scaling gate the decision without the strict claim', async ()
   assert.equal(decide((d) => d.builds.pop()).decision, 'OPEN');
   const plateau = decide((d) => {
     for (const x of d.points.filter((x) => x.plan.threads === 8))
-      x.run.polls = [{ start: 200, end: 210, status: 'success' }];
+      x.run.polls = [{ start: 201, end: 211, status: 'success' }];
   });
   assert.equal(plateau.scale, 'FAIL');
   assert.equal(plateau.decision, 'FAIL');
@@ -690,14 +716,21 @@ test('strict gain ignores a self-reported clock error and P4 stands', () => {
     status((b) => ({ plan: { ...b.plan, clock: undefined } })),
     ['PASS', 'OPEN'],
   );
-  // A proved but large uncertainty overlaps the reference bound.
-  assert.deepEqual(
-    status((b) => ({
-      plan: { ...b.plan, clock: { error: 100, proof: root } },
-      run: { ...b.run, error: 100 },
-    })),
-    ['PASS', 'OPEN'],
-  );
+  // A proved but large uncertainty overlaps the reference bound. One that only
+  // reaches it does too.
+  const shifted = (ms) =>
+    m.indexing(
+      ref,
+      builds([600, 601, 602]).map((b, i) => timed(b, clock(i, { ms }))),
+    );
+  for (const [ms, strict] of [
+    [99279, 'OPEN'],
+    [77279, 'OPEN'],
+    [77278, 'PASS'],
+  ]) {
+    const x = shifted(ms);
+    assert.deepEqual([x.P4, x.strict], ['PASS', strict], String(ms));
+  }
 });
 test('hard failures attribute both sides, metadata drain does not change search goodput', () => {
   for (const key of ['telemetry', 'barrier', 'cache']) {
