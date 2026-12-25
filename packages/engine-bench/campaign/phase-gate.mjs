@@ -5,6 +5,7 @@ import {
   classes,
   regressions,
   repeated,
+  negatives,
   allowed,
 } from './phase-0.mjs';
 import { readFileSync } from 'node:fs';
@@ -31,7 +32,27 @@ export function verify(receipt, release, work = []) {
   );
   check(
     r.matrix.length === r.rows.reduce((n, x) => n + x.attempted, 0) &&
-      r.matrix.every((x) => x.matched === true),
+      new Set(
+        r.matrix.map((x) =>
+          [x.size, x.engine, x.form, x.positive, x.variant].join(),
+        ),
+      ).size === r.matrix.length &&
+      r.matrix.every(
+        (x) =>
+          // A probe that threw has no contract to match. It can only belong to
+          // a form that this receipt records as failed and its owner excludes.
+          (x.matched === true && x.threw === undefined) ||
+          (x.matched === false &&
+            x.threw === true &&
+            r.exclusions.some((e) => e.form === x.form) &&
+            r.rows.some(
+              (y) =>
+                y.size === x.size &&
+                y.engine === x.engine &&
+                y.form === x.form &&
+                ['WRONG', 'UNSUPPORTED'].includes(y.status),
+            )),
+      ),
   );
   const required = r.full === 'verified' ? [...sizes, 'full'] : sizes;
   check(
@@ -55,6 +76,21 @@ export function verify(receipt, release, work = []) {
         );
       }
   }
+  check(r.negatives.length === required.length * 2 * negatives.length);
+  for (const size of required)
+    for (const engine of ['ES', 'surch'])
+      for (const control of negatives)
+        check(
+          r.negatives.filter(
+            (x) =>
+              x.size === size &&
+              x.engine === engine &&
+              x.control === control &&
+              (control === 'unmapped-department'
+                ? x.buckets === 0
+                : x.pages > 0),
+          ).length === 1,
+        );
   check(r.cache.length === required.length * 2 * repeated.length);
   for (const size of required)
     for (const engine of ['ES', 'surch'])
