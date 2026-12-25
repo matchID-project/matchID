@@ -41,3 +41,50 @@ test('late orphan and unrelated resource', async () => {
   await assert.rejects(r.cleanup());
 });
 test('unarmed', () => assert.throws(() => m.validateArm({}, scope)));
+
+test('invalid scope never installs and scope zone must match', async () => {
+  let called = false;
+  await assert.rejects(
+    m.arm(
+      {
+        install() {
+          called = true;
+        },
+      },
+      { ...scope, zone: 'other' },
+    ),
+  );
+  assert.equal(called, false);
+  assert.throws(() =>
+    m.validateArm(arm, { ...scope, arm: arm.id, zone: 'other' }),
+  );
+});
+test('release order, concurrent expiry and same-run anomaly', async () => {
+  let list = [],
+    deleted = [],
+    freeze = 0;
+  const p = {
+    record: (x) => list.push(x),
+    remove: (x) => {
+      deleted.push(x.id);
+      list = list.filter((y) => x !== y);
+    },
+    inventory: () => ({ complete: true, resources: list, pending: 0 }),
+    freeze() {
+      freeze++;
+    },
+    pause() {},
+  };
+  const r = new m.Reaper(p, arm, { ...scope, arm: arm.id });
+  for (const kind of ['volume', 'server'])
+    await r.register({ ...resource, slot: 'S-A', kind, id: kind });
+  await r.release('S-A');
+  assert.deepEqual(deleted, ['server', 'volume']);
+  assert.equal(r.ids.size, 0);
+  list = [resource, { ...resource, id: 'foreign', temporary: false }];
+  const results = await Promise.allSettled([r.cleanup(), r.cleanup()]);
+  assert.equal(freeze, 1);
+  assert.deepEqual(deleted, ['server', 'volume', 'late']);
+  assert.deepEqual(results[0].reason.survivors, ['foreign']);
+  await assert.rejects(r.register(resource));
+});
