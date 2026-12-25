@@ -1,13 +1,16 @@
 import { check, hash, digest } from './reframe.mjs';
 import { execFileSync } from 'node:child_process';
+// Every expiry is a Unix second. An offset from T0 or a count of milliseconds
+// falls outside these bounds and is refused before anything is armed.
+export const epoch = (t) => Number.isSafeInteger(t) && t >= 1e9 && t < 1e11;
+const unixNow = () => Date.now() / 1000;
 function validate(scope) {
   check(
     hash(scope.run) &&
       scope.zone === 'fr-par-2' &&
       typeof scope.project === 'string' &&
       scope.project.length > 0 &&
-      Number.isSafeInteger(scope.expiry) &&
-      scope.expiry > 0,
+      epoch(scope.expiry),
   );
 }
 const kinds = ['server', 'volume', 'ip', 'rule'];
@@ -21,7 +24,6 @@ export function validateArm(receipt, scope) {
       scope.project &&
       body.zone === 'fr-par-2' &&
       body.expiry === scope.expiry &&
-      Number.isSafeInteger(body.expiry) &&
       body.detached === true &&
       hash(body.timer) &&
       digest(body) === id &&
@@ -31,20 +33,24 @@ export function validateArm(receipt, scope) {
 export async function arm(service, scope) {
   validate(scope);
   const timer = await service.install(scope);
+  // Read back what was installed. A handle alone proves no expiry.
   check(
     hash(timer) &&
-      (await service.active(timer)) &&
-      (await service.independent()),
+      (await service.active(scope)) === true &&
+      (await service.elapses(scope)) === scope.expiry &&
+      (await service.independent(scope)) === true,
+    'timer',
   );
   const body = { ...scope, timer, detached: true };
   return { ...body, id: digest(body) };
 }
 export class Reaper {
-  constructor(provider, receipt, scope) {
+  constructor(provider, receipt, scope, now = unixNow) {
     validateArm(receipt, scope);
     this.receipt = receipt;
     this.provider = provider;
     this.scope = scope;
+    this.now = now;
     this.ids = new Map();
     this.frozen = false;
   }
@@ -66,13 +72,22 @@ export class Reaper {
   }
   async release(slot) {
     check(slot);
-    for (const x of [...this.ids.values()].sort(
-      (a, b) => kinds.indexOf(a.kind) - kinds.indexOf(b.kind),
-    ))
-      if (x.slot === slot && this.owns(x)) {
+    const mine = [...this.ids.values()]
+      .filter((x) => x.slot === slot && this.owns(x))
+      .sort((a, b) => kinds.indexOf(a.kind) - kinds.indexOf(b.kind));
+    for (const x of mine) {
+      // Once frozen, the sweep alone removes resources.
+      check(!this.frozen, 'frozen');
+      try {
         await this.provider.remove(x);
         this.ids.delete(x.id);
+      } catch {
+        /* Try the others first. This one stays registered. */
       }
+    }
+    const survivors = mine.filter((x) => this.ids.has(x.id)).map((x) => x.id);
+    if (survivors.length)
+      throw Object.assign(Error('release incomplete'), { survivors });
   }
   cleanup() {
     return (this.running ??= this.sweep().finally(() => {
@@ -93,16 +108,20 @@ export class Reaper {
         .filter((x) => x.run === this.scope.run)
         .map((x) => x.id);
       if (!survivors.length && state.pending === 0) {
+        const asked = this.now();
         const proof = await p.independent(this.scope);
         if (
-          proof.complete &&
+          ['run', 'zone', 'project'].every((k) => proof[k] === this.scope[k]) &&
+          proof.complete === true &&
           proof.pending === 0 &&
           kinds.every((k) => proof[k] === 0) &&
-          Number.isFinite(proof.at)
+          // Taken for this request. Allow 5 s between the two host clocks.
+          Number.isFinite(proof.at) &&
+          proof.at >= asked - 5 &&
+          proof.at <= this.now() + 5
         ) {
           const receipt = {
             ...proof,
-            run: this.scope.run,
             errors,
             cost: (await p.cost?.(this.scope)) ?? null,
           };
@@ -156,15 +175,36 @@ export function provider(command) {
       );
   return api;
 }
-export function systemTimer(executable, exec = execFileSync) {
-  check(executable.startsWith('/'));
-  let unit;
+export function systemTimer(executable, exec = execFileSync, now = unixNow) {
+  check(/^\/[\w./-]+$/.test(executable));
+  const unit = (scope) => 'bench-expiry-' + scope.run;
+  const show = (name, keys) =>
+    Object.fromEntries(
+      exec(
+        '/usr/bin/systemctl',
+        [
+          'show',
+          '--timestamp=unix',
+          ...keys.flatMap((k) => ['-p', k]),
+          name,
+        ],
+        { encoding: 'utf8' },
+      )
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => [
+          line.slice(0, line.indexOf('=')),
+          line.slice(line.indexOf('=') + 1),
+        ]),
+    );
   return {
     install(scope) {
       validate(scope);
-      unit = 'bench-expiry-' + scope.run;
+      const left = scope.expiry - now();
+      check(left > 0 && left <= 86400, 'expiry');
       const args = [
-        '--unit=' + unit,
+        '--unit=' + unit(scope),
+        '--slice=system.slice',
         '--on-calendar=@' + scope.expiry,
         '--timer-property=AccuracySec=1s',
         executable,
@@ -173,15 +213,29 @@ export function systemTimer(executable, exec = execFileSync) {
       exec('/usr/bin/systemd-run', args);
       return digest(args);
     },
-    active: () =>
-      exec('/usr/bin/systemctl', ['is-active', unit + '.timer'], {
-        encoding: 'utf8',
-      }).trim() === 'active',
-    independent: () =>
-      exec(
-        '/usr/bin/systemctl',
-        ['show', '-p', 'PartOf', '--value', unit + '.timer'],
-        { encoding: 'utf8' },
-      ).trim() === '',
+    active(scope) {
+      const x = show(unit(scope) + '.timer', ['ActiveState', 'Unit']);
+      return x.ActiveState === 'active' && x.Unit === unit(scope) + '.service';
+    },
+    elapses: (scope) =>
+      Number(
+        /^@(\d+)$/.exec(
+          show(unit(scope) + '.timer', ['NextElapseUSecRealtime'])
+            .NextElapseUSecRealtime,
+        )?.[1],
+      ),
+    // Neither unit may stop with the supervisor or run in its session slice.
+    independent(scope) {
+      const own = ['PartOf', 'BindsTo'];
+      const timer = show(unit(scope) + '.timer', own),
+        job = show(unit(scope) + '.service', [...own, 'Slice', 'ExecStart']);
+      return (
+        [timer, job].every((x) => own.every((k) => x[k] === '')) &&
+        job.Slice === 'system.slice' &&
+        job.ExecStart?.includes(
+          ' argv[]=' + executable + ' ' + scope.run + ' ;',
+        ) === true
+      );
+    },
   };
 }

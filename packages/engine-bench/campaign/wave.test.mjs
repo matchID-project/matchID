@@ -46,6 +46,7 @@ const pins = Object.fromEntries(
     ]),
   ),
   receipt = await run(adapter, pins);
+const T0 = 1790000000;
 // One fake provider and one discrete clock in seconds from T0.
 async function campaign(branch, patch = {}) {
   const ref = reference(branch),
@@ -54,16 +55,21 @@ async function campaign(branch, patch = {}) {
     project: 'fixture',
     run: digest(7),
     zone: P.zone,
-    expiry: plan.expiry,
+    expiry: T0 + plan.expiry,
   };
   const armed = await arm(
-    { install: () => h, active: () => true, independent: () => true },
+    {
+      install: () => h,
+      active: () => true,
+      independent: () => true,
+      elapses: () => scope.expiry,
+    },
     scope,
   );
   scope.arm = armed.id;
   const release = {
     ...ref,
-    t0: 0,
+    t0: T0,
     run: scope.run,
     zone: scope.zone,
     project: scope.project,
@@ -85,7 +91,8 @@ async function campaign(branch, patch = {}) {
       resources = resources.filter((y) => y.id !== x.id);
     },
     pause() {},
-    independent: () => ({
+    independent: ({ run, zone, project }) => ({
+      ...{ run, zone, project },
       complete: true,
       pending: 0,
       at: c.now(),
@@ -125,7 +132,7 @@ async function campaign(branch, patch = {}) {
     claimOnce: (id) => claims.push(id),
     ...patch,
   };
-  const reaper = new Reaper(provider, armed, scope);
+  const reaper = new Reaper(provider, armed, scope, c.now);
   const of = (kind, slot) =>
     log.filter(([k, s]) => k.startsWith(kind) && (!slot || s === slot));
   return {
@@ -224,7 +231,7 @@ test('nothing is ordered without an armed, matching reaper', async () => {
     x,
     x.release,
     Object.assign(Object.create(x.reaper), {
-      scope: { ...x.scope, expiry: 3601 },
+      scope: { ...x.scope, expiry: T0 + 3601 },
     }),
   );
   await refused(
@@ -239,7 +246,8 @@ test('nothing is ordered on OPEN, an unrehearsed plan or ineligible work', async
   for (const change of [
     { audit: sign({ ...body, status: 'OPEN' }) },
     { rehearsed: digest('other') },
-    { t0: 1 },
+    { t0: T0 + 1 },
+    { t0: 0 },
     { work: ['other'] },
     { snapshot: undefined },
   ])

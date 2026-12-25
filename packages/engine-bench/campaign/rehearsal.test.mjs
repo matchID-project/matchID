@@ -217,10 +217,15 @@ test('no order without detached receipt and total cleanup after third builder re
     project: 'fixture',
     run: digest(7),
     zone: P.zone,
-    expiry: 3600,
+    expiry: 1790003600,
   };
   const a = await arm(
-    { install: () => digest(1), active: () => true, independent: () => true },
+    {
+      install: () => digest(1),
+      active: () => true,
+      independent: () => true,
+      elapses: () => scope.expiry,
+    },
     scope,
   );
   scope.arm = a.id;
@@ -234,7 +239,7 @@ test('no order without detached receipt and total cleanup after third builder re
   const receipt = await run(io, pins);
   const release = {
     ...ref,
-    t0: 0,
+    t0: 1790000000,
     run: scope.run,
     zone: scope.zone,
     project: scope.project,
@@ -251,7 +256,8 @@ test('no order without detached receipt and total cleanup after third builder re
     inventory: () => ({ complete: true, pending: 0, resources }),
     remove: (x) => (resources = resources.filter((y) => y.id !== x.id)),
     pause() {},
-    independent: () => ({
+    independent: ({ run, zone, project }) => ({
+      ...{ run, zone, project },
       complete: true,
       pending: 0,
       at: 1,
@@ -277,7 +283,7 @@ test('no order without detached receipt and total cleanup after third builder re
       return [server];
     },
   };
-  const reaper = new Reaper(provider, a, scope);
+  const reaper = new Reaper(provider, a, scope, () => 1);
   await assert.rejects(wave(adapter, release, receipt, { scope }));
   assert.equal(orders, 0);
   await assert.rejects(wave(adapter, { ...release, arm: a }, receipt, reaper));
