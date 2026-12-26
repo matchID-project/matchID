@@ -1013,6 +1013,7 @@ async function csvDecisions(leg, observer, output) {
     }
     const prior = readOptional(file);
     if (!prior) return { status: 'unavailable', reason: 'Elasticsearch CSV scoring evidence unavailable', ...diagnostics };
+    checkName = 'CSV scoring comparison';
     return { status: 'compared', ...compareCsvDecisions(prior, rows), ...diagnostics };
   } catch (error) {
     return { status: 'unavailable', reason: checkName + ' at ' + csvReplayLocation(error),

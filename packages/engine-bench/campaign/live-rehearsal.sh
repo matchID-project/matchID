@@ -42,6 +42,12 @@ node -e 'process.exit(+ (parseInt(process.versions.node, 10) < 18))' ||
   { log "need Node 18+ for the host sampler"; exit 1; }
 [[ -r /sys/fs/cgroup/cgroup.controllers ]] || { log "need cgroup v2"; exit 1; }
 read -r ncpu mem < <(docker info --format '{{.NCPU}} {{.MemTotal}}') || pair_error 'Docker capacity unavailable'
+# Kiri's local daemon can omit MemTotal. The scale launcher has already
+# verified that the daemon, its data directory and the supervisor are local.
+if [[ $profile == scale && $mem == 0 ]]; then
+  mem=$(awk '/^MemTotal:/ {printf "%.0f\n", $2 * 1024; found=1} END {exit !found}' /proc/meminfo) ||
+    pair_error 'host memory capacity unavailable'
+fi
 # The sample peaks at 9 GiB in containers. Allow for reserved pages on
 # 16 decimal GB machines and insist on 2 GiB of available headroom.
 (( ncpu >= 4 && mem >= 12 * 1024**3 )) || { log "need 4 CPUs and 12 GiB visible"; exit 1; }
@@ -241,6 +247,10 @@ ram driver "$api" 0.75 "$driver_mem" --network-alias elasticsearch --network-ali
 wait_for driver 90 test -e /ram/ready
 docker exec "$tag-driver" node -e 'process.exit(Number(parseInt(process.versions.node,10)<18))' ||
   pair_error 'driver and producer image requires Node 18+'
+if [[ $profile == scale ]]; then
+  docker exec "$tag-driver" node -e 'process.exit(Number(typeof AbortSignal.any !== "function"))' ||
+    pair_error 'scale driver requires AbortSignal.any'
+fi
 measure() { node "$B/paired-meter.mjs" "${evidence:-$OUT/evidence}" "$tag" "$side" "$@"; }
 engine_storage() {
   local uid=$1 data=$2 reuse=$3 vol
@@ -421,7 +431,8 @@ scale_dataprep_evidence() {
 scale_expected_input() {
   local raw
   raw=$(cat "$OUT/evidence/scale-input-raw.json") || return 1
-  timeout 220 docker exec "$tag-dataprep" node /bench/campaign/scale-input-count.mjs +    expected "$raw" > "$OUT/evidence/scale-input.json" || return 1
+  timeout 220 docker exec "$tag-dataprep" node /bench/campaign/scale-input-count.mjs \
+    expected "$raw" > "$OUT/evidence/scale-input.json" || return 1
   # Transfer the private UID set directly between the two tmpfs mounts.
   timeout 15 docker exec "$tag-dataprep" cat /ram/expected-uids |
     timeout 15 docker exec -i "$tag-driver" sh -ec 'umask 077; cat > /ram/expected-uids' || return 1
@@ -579,6 +590,7 @@ if [[ $profile == scale ]]; then
   done
 fi
 if [[ $profile == scale && $PAIR_SCALE_INDEX_ONLY == 0 ]]; then
+  pass=1
   for side in "${order[@]}"; do
     evidence="$OUT/evidence/pass-1-$side"
     if [[ $(cat "$OUT/evidence/pass-1-es/count.status" 2>/dev/null || :) != measured ||
@@ -587,7 +599,7 @@ if [[ $profile == scale && $PAIR_SCALE_INDEX_ONLY == 0 ]]; then
       scale_close_engine
       continue
     fi
-    node "$B/scale-guard.mjs" progress "$side" 'pass 1' restart
+    node "$B/scale-guard.mjs" progress "$side" "pass $pass" restart
     if start_engine 1; then
       if scale_phase reopen reopen "$pair_docs"; then
         docs=$pair_docs

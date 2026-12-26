@@ -175,3 +175,21 @@ test('CSV scoring follows the archived gates for nonfinite intermediate scores a
   assert.deepEqual(result.rows[0].engineScoreDeltas, [100]);
   assert.deepEqual(result.rows[0].decision, ['backend engine score fallback', 'engine score gate']);
 });
+
+test('CSV replay distinguishes a nonfinite backend score from a threshold miss', () => {
+  const uid = 'invented-candidate';
+  const batches = Array.from({ length: 22 }, (_, batch) => ({ request: [],
+    replies: Array.from({ length: 50 }, (_, row) => ({ hits: batch === 0 && row === 0 ?
+      [{ _id: uid, _score: 5, _source: { UID: uid } }] : [] })),
+  }));
+  const inspect = (score) => inspectCsvRows(batches, {
+    inputs: Array.from({ length: 1100 }, (_, i) => ({ ordinal: i + 1 })), mapping: {},
+    rows: Array.from({ length: 1100 }, (_, i) => i === 0 && Number.isFinite(score) ? [[uid, score]] : [null]),
+  }, (_input, _hits, trace) => {
+    trace('beforePenalty', { score }, 0.3, 0);
+    if (!Number.isFinite(score)) return [];
+    trace('afterPenalty', { score }, 0.3, 0);
+    return [{ id: uid, score }];
+  });
+  assert.deepEqual(compareCsvDecisions(inspect(NaN), inspect(0.5)).rows[0].decision, ['nonfinite backend score']);
+});

@@ -95,6 +95,32 @@ test('the scale prefix emits only the requested invented lines and fails on trun
   assert.notEqual(run('2').status, 0);
 });
 
+test('the scale launcher sends the expected counter mode and raw receipt as separate arguments', (t) => {
+  const out = scratch(t);
+  mkdirSync(join(out, 'evidence'));
+  const raw = '{"inputRows": 100000, "rawExtraCopies": 0}';
+  writeFileSync(join(out, 'evidence/scale-input-raw.json'), raw + '\n');
+  const launcher = readFileSync(join(cwd, 'live-rehearsal.sh'), 'utf8');
+  const entry = launcher.match(/^scale_expected_input\(\) \{\n[\s\S]*?^\}/m);
+  assert.ok(entry);
+  const proc = spawnSync('bash', ['-euo', 'pipefail', '-c', `${entry[0]}
+    OUT=$1 tag=fixture
+    timeout() { shift; "$@"; }
+    docker() {
+      case "$2" in
+        fixture-dataprep)
+          if [[ $3 == node ]]; then printf '%s\\0' "$@"; fi ;;
+        -i) cat >/dev/null ;;
+        *) return 1 ;;
+      esac
+    }
+    scale_expected_input
+  `, 'fixture', out], { encoding: 'utf8' });
+  assert.equal(proc.status, 0, proc.stderr);
+  assert.deepEqual(readFileSync(join(out, 'evidence/scale-input.json'), 'utf8').split('\0'),
+    ['exec', 'fixture-dataprep', 'node', '/bench/campaign/scale-input-count.mjs', 'expected', raw, '']);
+});
+
 test('medium stages the first 300,000 full input lines in order with the opposition fixture', (t) => {
   const source = scratch(t);
   const dest = join(source, 'medium');
@@ -860,6 +886,8 @@ test('scale identifier checks accept input duplicates and reject a block lost by
   const accepted = indexPair(leg('es', 5, complete), leg('surch', 5, complete), counts);
   assert.equal(accepted.failure, null);
   assert.equal(accepted.expectedRecords, 5);
+  const expanded = (side) => ({ ...leg(side, 5, complete), recipe: { expectedRows: 7, retries: 0 } });
+  assert.match(indexPair(expanded('es'), expanded('surch'), counts).failure, /recipe row count differs/);
   assert.equal(indexPair(leg('es', 5, complete), leg('surch', 5, complete)).agreement, null);
 
   const incomplete = await scanIndexIds(fake(records.slice(2)), expected);

@@ -14,6 +14,8 @@ const projectFile = join('recipes', 'deces_dataprep.yml');
 const logDir = '/ram/root/matchID/log';
 const output = '/ram/root/run/scratch/scale-expected.csv';
 const expectedIds = '/ram/expected-uids';
+// On kiri, the full invented input took under 23 seconds including writing the UID set,
+// with two recipe threads and a 1.5 CPU cap.
 const recipeSeconds = 180;
 
 export async function countRawInput(dir) {

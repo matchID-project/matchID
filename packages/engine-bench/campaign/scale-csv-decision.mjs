@@ -102,6 +102,7 @@ export function inspectCsvRows(batches, output, score) {
         // A NaN produced by the archived scorer fails its threshold comparison.
         if (stage === 'fallback') candidate.fallback = true;
         else if (Number.isFinite(result.score)) candidate[stage] = result.score;
+        else candidate.nonfinite = true;
       }) : []).filter(({ id }) => id != null).map(({ id, score }) => [id, score]);
       for (const candidate of candidates) {
         const value = candidate.afterPenalty ?? candidate.beforePenalty;
@@ -132,7 +133,8 @@ function selectionDecision(es, surch, selectedEs, selectedSurch, orderChanged) {
       if (!candidate) decisions.add('candidate membership');
       else if (!candidate.eligible) {
         if (own.get(key)?.fallback || candidate.fallback) decisions.add('backend engine score fallback');
-        if (candidate.beforePenalty !== undefined || candidate.engineScore > 0) decisions.add('backend threshold');
+        if (candidate.nonfinite) decisions.add('nonfinite backend score');
+        else if (candidate.beforePenalty !== undefined || candidate.engineScore > 0) decisions.add('backend threshold');
         else decisions.add('engine score gate');
       }
     }

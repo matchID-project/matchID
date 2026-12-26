@@ -180,7 +180,7 @@ export function indexPair(es, surch, input) {
     failures.push('input distinct record count unavailable');
   if (Object.values(expectedRowsByEngine).includes(null)) failures.push('recipe row count unavailable');
   else if (expectedRows === null) failures.push('recipe row counts disagree');
-  else if (input && expectedRows < input.eligibleRows) failures.push('recipe row count below eligible input rows');
+  else if (input && expectedRows !== input.eligibleRows) failures.push('recipe row count differs from eligible input rows');
   if (![es, surch].every((engine) => engine.indexed && engine.recipe?.retries === 0))
     failures.push('indexing evidence failed or dataprep retried');
   for (const [side, count] of Object.entries(counts)) {
