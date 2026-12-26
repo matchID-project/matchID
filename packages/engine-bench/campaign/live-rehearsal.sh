@@ -365,12 +365,15 @@ scale_serve() {
     if (( restored )); then measure csv "$docs" "$probe_baseline" || :; fi
     measure wide "$docs" "$probe_baseline" || :
     measure probe-end "$probe_baseline" 2>"$evidence/probe-end.log" ||
-      scale_status probe-end 'failed final probe health check'
+      scale_status probe-end failed
   else
-    scale_status probe-start 'failed to read initial engine identity or cgroup counters'
+    scale_status probe-start failed
   fi
 }
 start_dataprep() {
+  local -a tz=()
+  # Dataprep logs naive local timestamps. The scale scanner reads them as UTC.
+  if [[ $profile == scale ]]; then tz=(-e TZ=UTC); fi
   ram dataprep "$dp" "$dp_cpu" "$dp_mem" -v "$B/../../deces-dataprep/projects/deces-dataprep:/project:ro" \
     -v "$B/..:/bench:ro" \
     -v "$SAMPLE:/ram/root/run/bench-input:ro" -e BACKEND_PORT=8081 -e NO_AUTH=True -e ES_HOST=engine \
@@ -378,7 +381,7 @@ start_dataprep() {
     -e CHUNK_SIZE=75000 -e RECIPE_THREADS=32 -e RECIPE_QUEUE=34 -e DATAGOUV_CONNECTOR=upload \
     -e "FILES_TO_PROCESS=$filter" -e DATAPREP_PROJECT_NAME=deces-dataprep \
     -e STORAGE_ACCESS_KEY=unused -e STORAGE_SECRET_KEY=unused -e STORAGE_BUCKET=unused \
-    -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 || return 1
+    -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 "${tz[@]}" || return 1
   wait_for dataprep 90 test -d /ram/root/matchID/log
 }
 dataprep_check() { docker exec "$tag-dataprep" sh -ec '
@@ -398,7 +401,7 @@ scale_dataprep_evidence() {
   local wait_ms=$1 start
   start=$(jq -r '.startedAtMs // 0' "$evidence/$side-clock.json" 2>/dev/null) || start=0
   timeout 25 docker exec "$tag-dataprep" node /bench/campaign/scale-index-validation.mjs \
-    scan /ram/root/matchID/log "$start" "$wait_ms" > "$evidence/$side-dataprep.json" 2>/dev/null
+    scan /ram/root/matchID/log "$start" "$wait_ms" "$input_lines" > "$evidence/$side-dataprep.json" 2>/dev/null
 }
 schedule=("${order[@]}")
 if [[ $profile == scale ]]; then
@@ -447,16 +450,18 @@ for side in "${schedule[@]}"; do
     scale_index_counters after
     remove_role dataprep optional
     if [[ $validation_error && $wait_ms != 0 ]]; then scale_status indexing "$validation_error"; fi
-    if [[ $wait_ms == 0 || $validation_error ]]; then
+    if [[ $wait_ms == 0 ]]; then
       scale_close_engine
       continue
     fi
-    scale_status indexing measured
+    if [[ -z $validation_error ]]; then scale_status indexing measured; fi
   else
     measure ingest "$deadline"
   fi
   if [[ $profile == scale ]]; then
-    if ! scale_phase count count; then
+    position=first
+    if (( leg_index % 2 == 0 )); then position=second; fi
+    if ! scale_phase count count "$pass-$position"; then
       scale_close_engine
       continue
     fi
@@ -467,10 +472,6 @@ for side in "${schedule[@]}"; do
     fi
     if (( docs > input_lines )); then
       scale_status count "failed indexed-record count $docs exceeds the input line count $input_lines"
-    elif [[ -z $pair_docs ]]; then
-      pair_docs=$docs
-    elif [[ $docs != "$pair_docs" ]]; then
-      scale_status count "failed indexed-record count $docs disagrees with earlier count $pair_docs"
     fi
     if [[ $PAIR_SCALE_INDEX_ONLY == 0 && $(cat "$evidence/count.status") == measured ]]; then
       scale_close_engine retain
@@ -524,12 +525,34 @@ for side in "${schedule[@]}"; do
   remove_role engine "$engine_removal"
   remove_volumes
 done
+if [[ $profile == scale ]]; then
+  for ((pass=1; pass<=PAIR_SCALE_REPEATS; pass++)); do
+    pair_file="$OUT/evidence/pass-$pass-pair.json"
+    first=${order[(pass - 1) % 2]}
+    reason='identifier validation receipt unavailable'
+    if node "$B/scale-index-validation.mjs" pair "$OUT/evidence" "$pass" "$first" > "$pair_file"; then
+      reason=$(jq -r '.failure // empty' "$pair_file")
+    fi
+    if [[ $reason ]]; then
+      node "$B/scale-guard.mjs" progress pair "pass $pass" 'indexed identifiers failed'
+      for side in "${order[@]}"; do
+        evidence="$OUT/evidence/pass-$pass-$side"
+        if [[ $(cat "$evidence/count.status" 2>/dev/null || :) == measured ]]; then
+          scale_status count "failed $reason"
+        fi
+      done
+    else
+      pair_docs=$(jq -er '.expectedRecords' "$pair_file")
+      node "$B/scale-guard.mjs" progress pair "pass $pass" 'indexed identifiers agreed'
+    fi
+  done
+fi
 if [[ $profile == scale && $PAIR_SCALE_INDEX_ONLY == 0 ]]; then
   for side in "${order[@]}"; do
     evidence="$OUT/evidence/pass-1-$side"
     if [[ $(cat "$OUT/evidence/pass-1-es/count.status" 2>/dev/null || :) != measured ||
           $(cat "$OUT/evidence/pass-1-surch/count.status" 2>/dev/null || :) != measured ]]; then
-      scale_skip 'validated, equal counts from both engines required' reopen
+      scale_skip 'validated index coverage and identifier agreement required' reopen
       scale_close_engine
       continue
     fi

@@ -18,25 +18,89 @@ const driverReasons = new Set([
   'observer rejected an engine response', 'observer worker failed', 'bulk queue observation unavailable',
   'unstable or invalid indexed count', 'incomplete snapshot', 'incomplete restore',
   'cross-engine F16 baseline unavailable', 'F16 source order or UID validation failed',
+  'incomplete or invalid indexed identifier scan',
 ]);
 
 const httpReason = /^HTTP ([1-5]\d{2})$/;
+const errorTypes = new Set([
+  'backend_job_limit', 'es_rejected_execution_exception', 'rejected_execution_exception',
+  'too_many_requests_exception', 'too_many_requests', 'rate_limit_exceeded', 'search_phase_execution_exception',
+  'circuit_breaking_exception', 'resource_exhausted', 'queue_full', 'search_queue_full', 'overloaded',
+  'unclassified',
+]);
+const attributedHTTP = /^HTTP (429) (backend|engine|unknown) ([a-z_]+)(?: via HTTP ([1-5]\d{2}))?$/;
+const httpDetails = (reason) => {
+  const [, status, origin, errorType, apiStatus] = attributedHTTP.exec(reason) ?? [];
+  if (errorTypes.has(errorType)) return { httpStatus: Number(status), origin, errorType,
+    ...(apiStatus && { apiHttpStatus: Number(apiStatus) }) };
+};
+
+export function httpErrorType(text, origin) {
+  try {
+    const { error, msg } = JSON.parse(text);
+    if (origin === 'backend' && /^There is already \d+ running or waiting jobs$/.test(msg))
+      return 'backend_job_limit';
+    const type = [error?.type, error?.root_cause?.[0]?.type, error]
+      .find((value) => value !== 'backend_job_limit' && errorTypes.has(value));
+    if (type) return type;
+  } catch {
+    // The response can be empty or use a non-JSON error format.
+  }
+  return 'unclassified';
+}
+
 export const safeDriverReason = (reason) =>
-  driverReasons.has(reason) || httpReason.test(reason) || cacheHitReason.test(reason);
+  driverReasons.has(reason) || httpReason.test(reason) || cacheHitReason.test(reason) ||
+  Boolean(httpDetails(reason));
+
+export function driverFailure(error, reason) {
+  return 'scale failure ' + (phaseLocation(error) ?? '-') + ' ' + reason;
+}
 
 export function driverDiagnosis(stderr) {
-  const match = /^scale failure ([a-z][a-z0-9-]*\.mjs):(\d+) ([^\n]+)$/m.exec(stderr);
+  const match = /^scale failure (?:(?<file>[a-z][a-z0-9-]*\.mjs):(?<line>\d+)|-) (?<reason>[^\n]+)$/m.exec(stderr);
   if (!match) return;
-  const [, file, line, reason] = match;
+  const { file, line, reason } = match.groups;
+  const location = { file: file ?? null, line: line ? Number(line) : null };
   const hits = cacheHitReason.exec(reason);
   if (hits) {
     const [, boundary, counter, count] = hits;
     if (Number.isSafeInteger(Number(count)))
-      return { file, line: Number(line), code: 'cache hits', boundary, counter, count: Number(count), reason };
+      return { ...location, code: 'cache hits', boundary, counter, count: Number(count), reason };
   }
+  const details = httpDetails(reason);
+  if (details) return { ...location, code: 'HTTP', ...details, reason };
   const http = httpReason.exec(reason);
   if (http)
-    return { file, line: Number(line), code: 'HTTP', httpStatus: Number(http[1]), reason };
+    return { ...location, code: 'HTTP', httpStatus: Number(http[1]), reason };
   if (driverReasons.has(reason))
-    return { file, line: Number(line), code: reason, reason };
+    return { ...location, code: reason, reason };
+}
+
+const hostCodes = new Set([
+  'ENOENT', 'EACCES', 'EPERM', 'EEXIST', 'EIO', 'ENOSPC', 'EMFILE', 'ENFILE', 'ENOMEM',
+  'EAGAIN', 'EINTR', 'ETIMEDOUT', 'EPIPE', 'ECONNRESET', 'ECONNREFUSED', 'ESRCH', 'EINVAL',
+  'ENOTDIR', 'ENODEV', 'EBADF', 'ECANCELED',
+  'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', 'ABORT_ERR', 'ERR_STREAM_DESTROYED', 'ERR_STREAM_PREMATURE_CLOSE',
+]);
+const systemCalls = new Set(['open', 'read', 'stat', 'write', 'rename', 'spawn docker', 'spawnSync docker']);
+const operations = new Set(['docker top', 'docker inspect', 'decode meter receipt', 'driver process']);
+const signals = new Set(['SIGKILL', 'SIGTERM', 'SIGINT']);
+const errorNames = new Set(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'TimeoutError', 'AbortError']);
+
+export function meterCause(error) {
+  const cause = error.cause ?? error;
+  const code = hostCodes.has(cause.code) ? cause.code : null;
+  const operation = operations.has(error.meterOperation) ? error.meterOperation : null;
+  const signal = signals.has(cause.signal) ? cause.signal : null;
+  return {
+    errorType: errorNames.has(cause.name) ? cause.name : null,
+    code,
+    syscall: systemCalls.has(cause.syscall) ? cause.syscall : null,
+    operation,
+    signal,
+    exitCode: operation && Number.isSafeInteger(cause.code ?? cause.status) ? cause.code ?? cause.status : null,
+    timeout: cause.name === 'TimeoutError' || code === 'ETIMEDOUT' ||
+      (operation === 'docker top' && cause.killed === true && signal === 'SIGKILL'),
+  };
 }

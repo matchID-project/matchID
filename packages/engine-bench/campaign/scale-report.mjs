@@ -4,6 +4,7 @@ import { contrast, csvTable, csvUnits } from "./csv-report.mjs";
 import { csvPhases } from "./csv-probe.mjs";
 import { overhead, phaseResult, roles } from "./paired-meter.mjs";
 import { phaseLocation } from "./phase-diagnosis.mjs";
+import { pairReceipt } from "./scale-index-validation.mjs";
 import { resourceTable } from "./phase-resources.mjs";
 import { widePhases, wideResult, wideTable, wideUnits } from "./wide-probe.mjs";
 
@@ -86,7 +87,8 @@ export function scaleReport(dir, config, stop) {
   const { step, repeats, indexOnly, surch, surchRevision } = config;
   const lines = step === "small" ? 100000 : 969803;
   const results = [], csv = [], wide = [], passes = [], states = [];
-  const csvDiff = {}, wideDiff = {};
+  const indexPairs = [];
+  const csvDiff = {}, csvDifferenceFields = {}, wideDiff = {};
   const csvCache = { es: emptyCache(), surch: emptyCache() };
   const wideCache = { es: emptyCache(), surch: emptyCache() };
   const csvProbes = {};
@@ -106,10 +108,19 @@ export function scaleReport(dir, config, stop) {
     states.push({ pass, engine, phase, status, reason, ...(diagnosis && { diagnosis }) });
   };
   for (let pass = 1; pass <= repeats; pass++) {
+    const savedPair = json(dir, "pass-" + pass + "-pair");
+    // A stop can arrive after a scan completes and before the runner compares
+    // the receipts. Preserve any evidence written up to that point.
+    const pair = savedPair ?? pairReceipt(dir, pass, engines[(pass - 1) % 2]);
+    indexPairs.push({ pass, ...pair });
+    if (pair.agreement !== true || pair.failure)
+      state(pass, "pair", "indexed identifier validation", savedPair || pair.agreement !== null ? "failed" : "not measured",
+        pair?.failure ?? "identifier validation receipt unavailable");
     for (const engine of pass % 2 ? engines : [...engines].reverse()) {
       const path = join(dir, "pass-" + pass + "-" + engine);
       const load = (file) => json(path, engine + "-" + file);
       const docs = countFor(pass, engine);
+      const scanElapsedMs = load("count")?.scanElapsedMs ?? null;
       const size = Number(read(path, "index-bytes.txt")) || null;
       const dataprep = load("dataprep");
       const subchunks = dataprep?.subchunks ?? null;
@@ -118,7 +129,7 @@ export function scaleReport(dir, config, stop) {
         .map((key) => [key, counterDelta(before, after, key)]));
       const identity = json(path, "surch-identity");
       const servingIdentity = json(path, "surch-serving-identity");
-      passes.push({ pass, engine, docs, indexBytes: size, subchunks, dataprep, engineCounters,
+      passes.push({ pass, engine, docs, indexBytes: size, subchunks, dataprep, engineCounters, scanElapsedMs,
         counterHttpStatus: { before: before?.httpStatus ?? null, after: after?.httpStatus ?? null },
         ...(identity && { identity }), ...(servingIdentity && { servingIdentity }) });
       const receipt = (phase, prerequisite) => {
@@ -151,7 +162,8 @@ export function scaleReport(dir, config, stop) {
       const counted = receipt("count", "successful indexing required");
       if (counted && !docs) state(pass, engine, "count validation", "failed", "invalid indexed-record count");
       const clock = load("clock");
-      const verifiedDocs = index && counted && docs !== null && engines.every((side) =>
+      const verifiedDocs = index && counted && docs !== null && pair?.agreement === true &&
+        pair.failure === null && pair.expectedRecords === docs && engines.every((side) =>
         countFor(pass, side) === docs && read(join(dir, "pass-" + pass + "-" + side), "count.status") === "measured");
       const wallSeconds = clock?.wallUs == null ? null : clock.wallUs / 1e6;
       Object.assign(passes.at(-1), {
@@ -174,11 +186,11 @@ export function scaleReport(dir, config, stop) {
         }
       }
       if (index && !verifiedDocs) {
-        state(pass, engine, "indexing rate", "not measured", "validated, equal counts from both engines required");
+        state(pass, engine, "indexing rate", "not measured", "validated index coverage and identifier agreement required");
       }
       if (index && docs && !size) state(pass, engine, "index size", "not measured", "volume size unavailable");
       if (indexOnly) continue;
-      receipt("reopen", "validated, equal counts from both engines required");
+      receipt("reopen", "validated index coverage and identifier agreement required");
       receipt("pool", "validated reopened index and first-engine query pool required");
       const snapshot = receipt("snapshot", "validated reopened index required");
       const restore = receipt("restore", "successful snapshot required");
@@ -235,7 +247,15 @@ export function scaleReport(dir, config, stop) {
         if (probe) {
           caches[engine] = probe.cacheHits;
           Object.assign(diffs, probe.differences);
-          if (mode === "csv") csvProbes[engine] = probe;
+          if (mode === "csv") {
+            csvProbes[engine] = probe;
+            Object.assign(csvDifferenceFields, probe.differenceFields);
+          }
+          for (const [phase, cache] of Object.entries(probe.cacheChecks ?? {}))
+            state(pass, engine, phase + " cache check", cache.status === "verified" ? "measured" : cache.status,
+              cache.reason ?? "verified");
+          for (const [phase, detail] of Object.entries(probe.comparisonUnavailable ?? {}))
+            state(pass, engine, phase + " comparison", detail === "CSV requests differ" ? "failed" : "not measured", detail);
           for (const [counter, count] of Object.entries(probe.cacheHits))
             if (count > 0) state(pass, engine, mode + " probe cache", "failed",
               "cache hits " + counter + " " + count);
@@ -267,9 +287,11 @@ export function scaleReport(dir, config, stop) {
     }
   }
   const counts = passes.map((p) => p.docs);
-  const agreement = counts.every((n) => n !== null) && new Set(counts).size === 1;
+  const agreement = counts.every((n) => n !== null) && new Set(counts).size === 1 &&
+    passes.every((p) => p.verifiedDocs !== null);
   if (!agreement) state(null, "pair", "indexed-record agreement", counts.every(Boolean) ? "failed" : "not measured",
-    counts.every(Boolean) ? "engine counts differ" : "one or more counts unavailable");
+    !counts.every(Boolean) ? "one or more counts unavailable" :
+      new Set(counts).size !== 1 ? "engine counts differ" : "index coverage or identifier agreement unverified");
   const teardown = read(dir, "teardown.txt");
   const cleanup = json(dir, "cleanup");
   if (teardown === "0") {
@@ -281,7 +303,8 @@ export function scaleReport(dir, config, stop) {
   let csvSummary = { results: csv, differences: csvDiff, cacheHits: csvCache,
     shape: csvReference?.shape, offlineMatch: csvReference?.offlineMatch };
   if (csv.length === 2 * csvPhases.length && engines.every((side) =>
-    csvProbes[side].sameMixed && results.some((r) =>
+    csvProbes[side].sameMixed && csvPhases.every((phase) =>
+      csvProbes[side].cacheChecks?.[phase]?.status === "verified") && results.some((r) =>
       r.engine === side && r.phase === "B" && r.cacheCheck?.status === "verified"))) {
     try {
       csvSummary = contrast("es", csvProbes, csv, results);
@@ -289,6 +312,7 @@ export function scaleReport(dir, config, stop) {
       state(1, "pair", "CSV comparison", "failed", "CSV shape or comparison evidence disagrees");
     }
   }
+  csvSummary.differenceFields = csvDifferenceFields;
 
   const document = [
     "surch local and unpublished image ID " + surch + " revision " + surchRevision,
@@ -326,6 +350,18 @@ export function scaleReport(dir, config, stop) {
       fixed(c ? c.maxMemory / 1048576 : null), entry.indexBytes].map((v) => v ?? "—").join(" | ") + " |");
   }
   document.push("", "### Indexing diagnostics", "");
+  document.push("Recipe row counts come from the prepared frames independently of bulk acknowledgements. " +
+    "A row shortfall can also come from duplicate UIDs.", "");
+  for (const p of indexPairs) {
+    const number = (value) => value ?? "unknown";
+    document.push("- Pass " + p.pass + ". Identifier agreement " +
+      (p.agreement === true ? "yes" : p.agreement === false ? "no" : "unknown") +
+      ". Expected distinct records " + number(p.expectedRecords) +
+      ". Recipe rows ES " + number(p.expectedRowsByEngine?.es) + ", surch " + number(p.expectedRowsByEngine?.surch) +
+      ". Row shortfall ES " + number(p.missingRows?.es) + ", surch " + number(p.missingRows?.surch) +
+      ". IDs missing relative to peer ES " + number(p.missingIdsVsPeer?.es) +
+      ", surch " + number(p.missingIdsVsPeer?.surch) + ".");
+  }
   for (const p of passes) {
     const counters = p.engineCounters;
     const retryLogs = p.dataprep?.retryPositions?.map((x) =>
@@ -340,6 +376,7 @@ export function scaleReport(dir, config, stop) {
       (p.engine === "es" ? ". Engine write queue rejections " + (counters.writeRejected ?? "unknown") +
         ", indexing pressure rejections " + (counters.indexingPressureRejected ?? "unknown") :
         ". Engine bulk admissions " + (counters.bulkAdmitted ?? "unknown")) +
+      (p.scanElapsedMs !== null ? ". Identifier scan " + fixed(p.scanElapsedMs / 1000) + " s" : "") +
       (retryLogs.length ? ". Retried positions " + retryLogs.join(", ") : "") + ".");
   }
   if (!indexOnly) {
@@ -359,6 +396,14 @@ export function scaleReport(dir, config, stop) {
         bulk(match("B")), bulk(match("M"))].join(" | ") + " |");
     }
     if (csv.length) document.push(csvTable(csvSummary));
+    if (Object.keys(csvDifferenceFields).length) {
+      document.push("", "CSV cross-engine differences by field. Each reply can contribute to several counts.", "",
+        "| Phase | Total | Relation | Members | Order | Scores | Sort | Representation |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|");
+      for (const [phase, fields] of Object.entries(csvDifferenceFields))
+        document.push("| " + [phase, fields.total, fields.relation, fields.members, fields.order,
+          fields.scores, fields.sort, fields.representation].join(" | ") + " |");
+    }
     const esCount = wide.find((r) => r.phase === "wideCount" && r.engine === "es");
     const esCity = wide.find((r) => r.phase === "wideCity" && r.engine === "es");
     if (wide.length) document.push(wideTable({
@@ -387,11 +432,12 @@ export function scaleReport(dir, config, stop) {
   }
   document.push("", "## Phase status", "", "| Pass | Engine | Phase | Status | Reason |", "|---:|---|---|---|---|");
   for (const s of states) document.push("| " +
-    [s.pass ?? "—", s.engine, s.phase, s.status, s.reason].join(" | ") + " |");
+    [s.pass ?? "—", s.engine, s.phase, s.status, s.reason +
+      (s.diagnosis?.file ? " [" + s.diagnosis.file + ":" + s.diagnosis.line + "]" : "")].join(" | ") + " |");
   save(dir, "resources.md", document.join("\n") + "\n");
   save(dir, "resources.json", JSON.stringify({
     profile: "scale", ...config, inputLines: lines, indexedRecords: agreement ? counts[0] : null,
-    stop: stopReason, teardown, cleanup, passes, results, csv, csvSummary, wide, wideDifferences: wideDiff, states,
+    stop: stopReason, teardown, cleanup, indexPairs, passes, results, csv, csvSummary, wide, wideDifferences: wideDiff, states,
   }) + "\n");
   return Boolean(stopReason || states.some((s) => s.status !== "measured"));
 }

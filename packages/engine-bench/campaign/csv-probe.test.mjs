@@ -6,6 +6,7 @@ import {
   pathCounters,
   pathDelta,
   compareProbe,
+  csvReplyFingerprint,
   csvPhases,
 } from './csv-probe.mjs';
 import { contrast } from './csv-report.mjs';
@@ -24,6 +25,34 @@ const body = {
   sort: [{ _score: 'desc' }],
 };
 const ordinary = { query: leaf };
+
+test('scale CSV counts raw reply differences independently by field', () => {
+  const total = { value: 3, relation: 'eq' };
+  const hits = [
+    { _id: 'invented-a', _score: 1, sort: [1] },
+    { _id: 'invented-b', _score: 2 },
+    { _id: 'invented-c', _score: 3, sort: [3] },
+  ];
+  const fingerprint = (total, hits) => csvReplyFingerprint(total, hits, true);
+  const baseline = fingerprint(total, hits);
+  const replies = [
+    fingerprint({ value: 4, relation: 'gte' }, hits),
+    fingerprint(total, [hits[1], hits[0], hits[2]]),
+    fingerprint(total, [hits[0], hits[1], { ...hits[2], _id: 'invented-d' }]),
+    fingerprint(total, [{ ...hits[0], _score: 1.0000001 }, hits[1], hits[2]]),
+    fingerprint(total, [hits[0], { ...hits[1], sort: null }, hits[2]]),
+    fingerprint({ relation: 'eq', value: 3 }, hits),
+    baseline,
+  ];
+  const comparison = (replies) => ({ batchHash: 'invented-wire', fingerprints: { csvAll: replies } });
+  const fields = {};
+  assert.deepEqual(compareProbe(comparison(replies.map(() => baseline)), comparison(replies), fields),
+    { csvAll: 6 });
+  assert.deepEqual(fields, { csvAll: {
+    total: 1, relation: 1, members: 1, order: 1, scores: 1, sort: 1, representation: 1,
+  } });
+  assert.doesNotMatch(JSON.stringify(fields), /invented/);
+});
 
 test('zero means an explicit local zero and a nonempty should with no required local clauses', () => {
   const c = classify(body);

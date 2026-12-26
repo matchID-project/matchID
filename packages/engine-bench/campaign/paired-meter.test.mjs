@@ -32,8 +32,8 @@ import { controls } from './f16-projection.mjs';
 import { terminalReader, timeIndex } from './index-clock.mjs';
 import { estimate, floors, limit } from './scale-guard.mjs';
 import { scaleReport } from './scale-report.mjs';
-import { indexingFailure, scanDataprep } from './scale-index-validation.mjs';
-import { driverDiagnosis, phaseLocation } from './phase-diagnosis.mjs';
+import { indexPair, indexingFailure, scanDataprep, scanIndexIds } from './scale-index-validation.mjs';
+import { driverDiagnosis, driverFailure, meterCause, phaseLocation } from './phase-diagnosis.mjs';
 import { servingCacheCheck, servingCacheSnapshot } from './timed-search.mjs';
 
 const cwd = fileURLToPath(new URL('.', import.meta.url));
@@ -204,7 +204,8 @@ test('scale serving retries slow counter reads and uses the same verdicts for bo
         } } },
       }));
     } else {
-      res.end(call >= 7 ? '# TYPE invented_counter counter\n' : 'surch_search_cache_hit_total ' + count + '\n');
+      res.end(call === 7 ? '# TYPE invented_counter counter\n' :
+        call === 8 ? 'surch_search_cache_hit_total malformed\n' : 'surch_search_cache_hit_total ' + count + '\n');
     }
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -229,7 +230,8 @@ test('scale serving retries slow counter reads and uses the same verdicts for bo
       { status: 'failed', reason: 'cache hits after request 2' });
     const partial = await servingCacheSnapshot(url, 'fixture', engine);
     assert.deepEqual(servingCacheCheck(before, partial),
-      { status: 'unknown', reason: 'after counter missing or invalid, counter missing or invalid' });
+      { status: 'unknown', reason: engine === 'es' ? 'after incomplete shard counters, incomplete shard counters' :
+        'after counter absent, counter parse failure' });
   }));
 });
 
@@ -246,6 +248,17 @@ test('failure diagnostics preserve local source and known counter facts only', (
     file: 'csv-probe.mjs', line: 22, code: 'HTTP', httpStatus: 429, reason: 'HTTP 429',
   });
   assert.equal(driverDiagnosis('scale failure csv-probe.mjs:22 HTTP 429 invented private text\n'), undefined);
+  const error = { cause: { name: 'Error', code: 'ENOENT', syscall: 'open', path: '/private/fixture' } };
+  assert.deepEqual(meterCause(error), {
+    errorType: 'Error', code: 'ENOENT', syscall: 'open', signal: null, operation: null, exitCode: null, timeout: false,
+  });
+  assert.equal(meterCause({ meterOperation: 'docker top', killed: true, signal: 'SIGKILL' }).timeout, true);
+  assert.equal(meterCause({ meterOperation: 'docker inspect', status: 1 }).exitCode, 1);
+  assert.equal(meterCause(new SyntaxError('private malformed payload')).errorType, 'SyntaxError');
+  assert.deepEqual(driverDiagnosis(driverFailure({}, 'HTTP 429 backend backend_job_limit')), {
+    file: null, line: null, code: 'HTTP', httpStatus: 429, origin: 'backend', errorType: 'backend_job_limit',
+    reason: 'HTTP 429 backend backend_job_limit',
+  });
 });
 
 test('v2 layouts, kernel units, swap refusal and namespace-hidden PID fallback', async (t) => {
@@ -681,6 +694,11 @@ test('scale report keeps every indexing pass and rejects disagreement between co
   const dir = scratch(t);
   const config = { step: 'full', repeats: 3, indexOnly: true, surch: 'sha256:' + id, surchRevision: 'b'.repeat(40) };
   for (let pass = 1; pass <= 3; pass++) {
+    write(join(dir, 'pass-' + pass + '-pair.json'), indexPair(
+      { side: 'es', indexed: true, recipe: { expectedRows: 953321 }, count: { docs: 953321 } },
+      { side: 'surch', indexed: true, recipe: { expectedRows: 953321 }, count: { docs: 953321,
+        comparison: { agreement: true, missingFromBaseline: 0, missingFromCurrent: 0 } } },
+    ));
     for (const engine of ['es', 'surch']) {
       const path = join(dir, 'pass-' + pass + '-' + engine);
       mkdirSync(path);
@@ -716,6 +734,48 @@ test('scale report keeps every indexing pass and rejects disagreement between co
   assert.equal(load().passes.find((p) => p.pass === 3 && p.engine === 'es').verifiedDocs, null);
 });
 
+test('scale identifier scans detect different losses at equal counts and use recipe rows for shared losses', async () => {
+  const records = Array.from({ length: 5 }, (_, i) => 'Invented' + String(i).padStart(4, '0'));
+  const fake = (uids, size, methods) => {
+    let offset = 0;
+    return async (path, body, method) => {
+      methods?.push(method ?? path);
+      if (method === 'DELETE') {
+        assert.deepEqual(body, { scroll_id: ['invented-scroll'] });
+        return {};
+      }
+      if (offset) assert.equal(path, '/_search/scroll');
+      else assert.deepEqual(body._source, ['UID']);
+      const hits = uids.slice(offset, offset + size).map((_id) => ({ _id, _source: { UID: _id } }));
+      offset += size;
+      return { _scroll_id: 'invented-scroll', _shards: { failed: 0 }, hits: { hits } };
+    };
+  };
+  const baseline = await scanIndexIds(fake(records.slice(0, 4), 2), 4, { retain: true });
+  assert.equal(baseline.ids.byteLength, 48);
+  const recipe = { expectedRows: 5 };
+  const side = (side, count) => ({ side, count, recipe, indexed: true });
+  const es = side('es', { docs: 4 });
+  const peer = { baseline: baseline.ids, baselineDigest: baseline.digest };
+  const different = await scanIndexIds(fake(records.slice(1), 3), 4, peer);
+  const mismatched = indexPair(es, side('surch', { docs: 4, comparison: different.comparison }));
+  assert.equal(mismatched.agreement, false);
+  assert.deepEqual(mismatched.missingIdsVsPeer, { es: 1, surch: 1 });
+  assert.deepEqual(mismatched.missingRows, { es: 1, surch: 1 });
+  assert.match(mismatched.failure, /identifier sets disagree/);
+  const same = await scanIndexIds(fake(records.slice(0, 4), 1), 4, peer);
+  const sharedLoss = indexPair(es, side('surch', { docs: 4, comparison: same.comparison }));
+  assert.equal(sharedLoss.agreement, true);
+  assert.equal(sharedLoss.expectedRows, 5);
+  assert.equal(sharedLoss.expectedRecords, null);
+  assert.match(sharedLoss.failure, /indexed count differs/);
+  assert.doesNotMatch(JSON.stringify(sharedLoss), /Invented|invented-scroll|digest/);
+  const methods = [];
+  await assert.rejects(scanIndexIds(fake([records[0], records[0]], 1, methods), 2), /identifier scan/);
+  assert.equal(methods.at(-1), 'DELETE');
+  await assert.rejects(scanIndexIds(fake(records.slice(0, 2), 2), 3), /identifier scan/);
+});
+
 test('scale dataprep scan counts successful retries and retains only value-free failure evidence', async (t) => {
   const dir = scratch(t);
   const file = join(dir, 'fixture-deces_dataprep.log');
@@ -723,11 +783,18 @@ test('scale dataprep scan counts successful retries and retains only value-free 
   const inserted = `${prefix} - chunk 0 : write - inserted subchunk 7, 500 lines to engine/index`;
   const retry = `${prefix} - chunk 1 : write - inserted subchunk 7, 500 lines to engine/index on 2th try`;
   const success = `${prefix} - end : run - fixture ran successfully`;
+  const recipe = [1, 2].flatMap((chunk) => [
+    `${prefix} - chunk ${chunk} - subchunk 1 in file ${chunk}/2 secret : run_chunk - proceed 600 rows from deces_src with recipe deces_dataprep`,
+    `${prefix} - chunk ${chunk - 1} : write - wrote 500 to deces_index after recipe deces_dataprep`,
+  ]);
   const scan = () => scanDataprep(dir, Date.parse('2026-12-26T01:00:00Z'));
-  writeFileSync(file, [inserted, retry, success].join('\n'));
+  writeFileSync(file, [inserted, retry, ...recipe, success].join('\n'));
   writeFileSync(join(dir, 'fixture-deces_dataprep.reject.csv'), 'Ooops fixture reject payload\n');
   const receipt = await scan();
-  assert.equal(indexingFailure(receipt), null);
+  assert.equal(indexingFailure(receipt, 1200), null);
+  assert.equal(receipt.outputRows, 1000);
+  assert.equal(receipt.inputRows, 1200);
+  assert.match(indexingFailure(receipt, 1201), /recipe row evidence incomplete/);
   assert.equal(receipt.subchunks, 2);
   assert.equal(receipt.insertedLines, 1000);
   assert.equal(receipt.retries, 1);
@@ -737,6 +804,10 @@ test('scale dataprep scan counts successful retries and retains only value-free 
     successElapsedMs: 4123, firstFailureElapsedMs: null, cause: 'unknown',
   }]);
   assert.match(indexingFailure({ ...receipt, terminalSuccess: 0 }), /terminal success marker missing/);
+  writeFileSync(file, [inserted, retry, ...recipe.slice(0, -1), success].join('\n'));
+  assert.match(indexingFailure(await scan(), 1200), /recipe row evidence incomplete/);
+  writeFileSync(file, [inserted, retry, ...recipe, success].join('\n').replace('500 to deces_index', '501 to deces_index'));
+  assert.match(indexingFailure(await scan(), 1200), /subchunk acknowledgements disagree/);
   writeFileSync(file, [inserted, retry, retry, retry, success].join('\n'));
   assert.match(indexingFailure(await scan()), /retry budget exceeded \(3 retries/);
   writeFileSync(file, [inserted, retry.replace('2th', '3th'), success].join('\n'));
@@ -776,25 +847,48 @@ test('scale report keeps serving numbers with an unknown cache check and shows f
     U: { unitary, searches: 213, identifiers: 21 },
     cacheCheck: { status: 'unknown', reason: 'before timeout, HTTP 503' },
   });
-  write(join(es, 'es-B.json'), { B: { bulk }, cacheCheck: { status: 'verified' } });
+  write(join(es, 'es-B.json'), { B: { bulk }, cacheCheck: { status: 'unknown', reason: 'before counter absent' } });
   for (const phase of ['U', 'B']) {
     const roles = ['engine', 'backend', 'redis', 'driver'];
     write(join(es, 'es-' + phase + '-samples.json'), {
       [phase]: { wallUs: 1000000, engineMemory: [], samples: [sample(1, roles), sample(2, roles)] },
     });
   }
+  const csvFields = { total: 4, relation: 2, members: 1, order: 3, scores: 1000, sort: 0, representation: 0 };
+  const surch = join(dir, 'pass-1-surch');
+  mkdirSync(surch);
+  write(join(surch, 'surch-serving-identity.json'), {
+    imageId: config.surch, ociRevision: config.surchRevision, containerId: id,
+  });
+  write(join(surch, 'surch-csv-probe.json'), {
+    shape: { batches: 22, items: 1100, itemsByBatch: Array(22).fill(50),
+      zeroByBatch: Array(22).fill(10), zero: 220, other: 880 },
+    sameMixed: 0, offlineMatch: 1,
+    legs: { csvAll: { items: 1100, batches: 22, changed: 0, paths: {
+      paths: null, general: null, topkExactBool: null, fullScanFallback: null,
+    } } },
+    differences: { csvAll: 1000 }, differenceFields: { csvAll: csvFields },
+    failures: {}, cacheHits: { request: null, query: null },
+    cacheChecks: { csvAll: { status: 'unknown', reason: 'after counter parse failure' } },
+  });
+  write(join(surch, 'surch-csv-samples.json'), { csvAll: {
+    wallUs: 1000000, engineMemory: [], samples: [sample(1, ['engine', 'driver']), sample(2, ['engine', 'driver'])],
+  } });
   writeFileSync(join(dir, 'teardown.txt'), '0\n');
   write(join(dir, 'cleanup.json'), { containers: 0, volumes: 1, networks: null });
   assert.equal(scaleReport(dir, config), true);
-  const { results, states } = read(join(dir, 'resources.json'));
+  const { results, states, csvSummary } = read(join(dir, 'resources.json'));
   assert.deepEqual(results.map(({ phase, wallSeconds, cacheCheck }) => [phase, wallSeconds, cacheCheck.status]),
-    [['U', 1, 'unknown'], ['B', 1, 'verified']]);
+    [['U', 1, 'unknown'], ['B', 1, 'unknown']]);
+  assert.deepEqual(csvSummary.differenceFields.csvAll, csvFields);
   assert.equal(states.find((s) => s.phase === 'M' && s.engine === 'es').diagnosis.count, 2);
   const report = readFileSync(join(dir, 'resources.md'), 'utf8');
   assert.match(report, /U cache check \| unknown \| before timeout, HTTP 503/);
   assert.match(report, /indexing \| failed \| failed dataprep log validation \(failedSubchunk 1, http429 1\)/);
   assert.match(report, /Recipe log lines with HTTP 429 1, ConnectionTimeout 0, SerializationError 0/);
-  assert.match(report, /M \| failed \| cache hits after query 2/);
+  assert.match(report, /M \| failed \| cache hits after query 2 \[live-rehearsal.mjs:1020\]/);
+  assert.match(report, /csvAll cache check \| unknown \| after counter parse failure/);
+  assert.match(report, /csvAll \| 4 \| 2 \| 1 \| 3 \| 1000 \| 0 \| 0/);
   assert.match(report, /csvAll \| not measured \| restored index required/);
   assert.match(report, /teardown \| failed .*containers 0, volumes 1, networks unknown/);
 });

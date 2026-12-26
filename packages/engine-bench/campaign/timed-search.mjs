@@ -68,14 +68,15 @@ export async function cacheSnapshot(
       unavailable?.('HTTP ' + response.status);
     } catch (error) {
       unavailable?.(error.name === 'TimeoutError' ? 'timeout' :
-        error instanceof SyntaxError ? 'invalid counter response' : 'counter read failed');
+        error instanceof SyntaxError ? profile === 'scale' ? 'counter parse failure' : 'invalid counter response' :
+        'counter read failed');
     }
     return null;
   };
   if (engine === 'surch') {
     let hits = null, absent = false;
     const metrics = await get(`${origin}/_prometheus_metrics`, (response) => response.text());
-    if (metrics) {
+    if (metrics !== null) {
       const series = metrics
         .split(/\r?\n/)
         .map((x) => x.trim())
@@ -88,12 +89,14 @@ export async function cacheSnapshot(
             )?.[1],
         );
         hits = hitCount(values.reduce((sum, v) => sum + Number(v), 0));
+        if (profile === 'scale' && hits === null) unavailable?.('counter parse failure');
       } else if (/^# TYPE /m.test(metrics)) {
         if (profile === 'legacy' || lazyProved === true) hits = 0;
         // Only the positive control may start from this. No leg counts it as zero.
         else absent = true;
-      }
+      } else if (profile === 'scale') unavailable?.('invalid counter response');
     }
+    if (profile === 'scale' && absent) unavailable?.('counter absent');
     return {
       query_cache_enabled: null,
       query_cache_hits: null,
@@ -108,6 +111,13 @@ export async function cacheSnapshot(
   const shards = hits?._shards;
   const complete = Number.isSafeInteger(shards?.successful) && shards.successful > 0 &&
     shards.total === shards.successful && shards.failed === 0;
+  if (profile === 'scale' && hits) {
+    const values = [stats?.query_cache?.hit_count, stats?.request_cache?.hit_count];
+    if (values.some((value) => value !== undefined && hitCount(value) === null))
+      unavailable?.('counter parse failure');
+    else if (values.includes(undefined)) unavailable?.('counter absent');
+    else if (!complete) unavailable?.('incomplete shard counters');
+  }
   const statCount = (value) =>
     profile === 'scale' && !complete && value === 0 ? null : hitCount(value);
   const entry =
@@ -159,7 +169,7 @@ export async function servingCacheSnapshot(url, index, engine, timeouts = servin
       [name, snapshot[name + '_cache_hits']]));
     const values = Object.values(counters);
     if (values.every((count) => count !== null) || values.some((count) => count > 0)) break;
-    issues.push(issue ?? 'counter missing or invalid');
+    issues.push(issue ?? 'invalid counter response');
   }
   return { counters, issues };
 }

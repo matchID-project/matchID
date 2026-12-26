@@ -1,6 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import { check, digest } from './reframe.mjs';
 import { measurePhase, checkSearchLimit } from './phase-client.mjs';
+import { httpErrorType } from './phase-diagnosis.mjs';
 
 export const widePhases = [
   'wideCity',
@@ -45,7 +46,11 @@ export function wideSearch(engine, deadline, send = fetch, serial = 0, requestMs
       redirect: 'error',
       signal: AbortSignal.timeout(Math.min(requestMs, remaining)),
     });
-    if (requestMs > 10000 && !response.ok) checkSearchLimit(await response.text());
+    if (requestMs > 10000 && !response.ok) {
+      const text = await response.text();
+      if (response.status === 429) throw Error('HTTP 429 engine ' + httpErrorType(text, 'engine'));
+      checkSearchLimit(text);
+    }
     check(response.ok, 'HTTP ' + response.status);
     return Buffer.from(await response.arrayBuffer());
   };

@@ -7,12 +7,18 @@ import { check } from './reframe.mjs';
 
 const read = (p) => readFileSync(p, 'utf8').trim();
 const now = () => Number(process.hrtime.bigint()) / 1e9;
-const docker = (...args) =>
-  execFileSync('docker', args, {
-    encoding: 'utf8',
-    timeout: 5000,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  }).trim();
+function docker(...args) {
+  try {
+    return execFileSync('docker', args, {
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch (error) {
+    error.meterOperation = 'docker inspect';
+    throw error;
+  }
+}
 
 export function cgroupPath(id, root = '/sys/fs/cgroup') {
   check(/^[0-9a-f]{64}$/.test(id));
@@ -141,12 +147,17 @@ export function checkProbeEngineMemory(dir, includePeak = false) {
 // Docker filters ps by the PID column. Drop that column before saving anything.
 const exec = promisify(execFile);
 async function dockerTop(...args) {
-  const { stdout } = await exec('docker', args, {
-    timeout: 1250,
-    killSignal: 'SIGKILL',
-    encoding: 'utf8',
-  });
-  return stdout;
+  try {
+    const { stdout } = await exec('docker', args, {
+      timeout: 1250,
+      killSignal: 'SIGKILL',
+      encoding: 'utf8',
+    });
+    return stdout;
+  } catch (error) {
+    error.meterOperation = 'docker top';
+    throw error;
+  }
 }
 export async function resident({ dir, id }, proc = '/proc', top = dockerTop) {
   const pids = read(dir + '/cgroup.procs').split(/\s+/);
@@ -203,7 +214,7 @@ export function counters({ dir, id, probeEngine }) {
   const events = fields(file('memory.events'));
   const quota = file('cpu.max'),
     limit = file('memory.max');
-  check(/^(max|\d+) \d+$/.test(quota));
+  check(/^(max|\d+) \d+$/.test(quota), 'invalid CPU quota');
   // A delegated group can have CPU and memory controllers without io.
   const io = existsSync(dir + '/io.stat')
     ? [...file('io.stat').matchAll(/\b[wr]bytes=(\d+)/g)].reduce(

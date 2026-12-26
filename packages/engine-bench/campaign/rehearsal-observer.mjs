@@ -5,6 +5,7 @@ import { workerData } from 'node:worker_threads';
 import { proxy } from './attempts.mjs';
 import { receive } from './observer-worker.mjs';
 import { check } from './reframe.mjs';
+import { httpErrorType } from './phase-diagnosis.mjs';
 
 export function identifierClause(query) {
   if (!query || typeof query !== 'object') return false;
@@ -14,21 +15,25 @@ export function identifierClause(query) {
   );
 }
 if (workerData?.port) wire(workerData);
-function wire({ port, index, engine, csvProbe, csvBatches = 44 }) {
+function wire({ port, index, engine, csvProbe, csvBatches = 44, scale = false }) {
   const batches = csvProbe ? [] : null;
   const open = new Map(),
     records = [];
-  let fault = false;
+  let fault = false, engine429;
   const server = proxy(
     new URL(engine),
     (e) => {
       try {
-        const event = receive(e);
+        const event = receive(e, scale ? httpErrorType : undefined);
         if (e.kind === 'start')
           open.set(e.sequence, { op: e.operation, start: e.time });
         const r = open.get(e.sequence);
-        if (e.kind === 'response') r.status = e.status;
+        if (e.kind === 'response') {
+          r.status = e.status;
+          if (scale && r.status === 429) engine429 = 'unclassified';
+        }
         if (e.kind === 'end') {
+          if (event.errorType) engine429 = event.errorType;
           r.end = e.time;
           if (r.status !== 200 || event.failed)
             console.error('wire status', r.op, r.status);
@@ -79,6 +84,9 @@ function wire({ port, index, engine, csvProbe, csvBatches = 44 }) {
 
   server.listen(9200, () => port.postMessage({ ready: true }));
   port.on('message', (op) => {
+    if (scale && op === 'http429')
+      return port.postMessage({ diagnosis: { engine: engine429,
+        complete: !fault && [...open.values()].every((request) => request.end != null) } });
     if (op === 'csv' && !fault && !open.size && batches?.length === csvBatches)
       return port.postMessage({ batches: batches.splice(0) });
     if (fault || (op === 'drain' && open.size))

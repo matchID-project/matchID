@@ -12,7 +12,7 @@ import {
   probeEngineBaseline, probeEngineFaultReason, resolveRole,
 } from './linux-counters.mjs';
 import { probeDeadlines } from './probe-deadlines.mjs';
-import { driverDiagnosis, phaseLocation } from './phase-diagnosis.mjs';
+import { driverDiagnosis, meterCause, phaseLocation } from './phase-diagnosis.mjs';
 import { csvPhases } from './csv-probe.mjs';
 import { csvUnits, contrast, csvTable } from './csv-report.mjs';
 import {
@@ -58,7 +58,7 @@ export const roles = (mode) =>
 
 export async function supervise(child, expected, take, memory, timeoutMs, onWindow) {
   const events = createInterface({ input: child.stdout });
-  const exit = once(child, 'close').catch(() => [null]);
+  const exit = once(child, 'close').catch((error) => [null, null, error]);
   const windows = {};
   let receipt, active, timer, fast, failed, pending, killTimer;
   const abort = (error) => {
@@ -124,19 +124,28 @@ export async function supervise(child, expected, take, memory, timeoutMs, onWind
         active = null;
       } else {
         check(!active && expected.length === Object.keys(windows).length);
-        receipt = JSON.parse(line);
+        try {
+          receipt = JSON.parse(line);
+        } catch (error) {
+          error.meterOperation = 'decode meter receipt';
+          throw error;
+        }
         child.stdin.end();
         continue;
       }
       child.stdin.write('ok\n');
     }
-    const [code] = await exit;
+    const [code, signal, spawnError] = await exit;
+    if (spawnError) throw spawnError;
     if (failed) throw failed;
     if (code === 124) throw new DOMException('probe deadline', 'TimeoutError');
-    check(
-      code === 0 && !failed && !active && receipt,
-      'incomplete measured command',
-    );
+    if (code !== 0 || active || !receipt) {
+      const error = Error('incomplete measured command');
+      error.meterOperation = 'driver process';
+      error.status = code;
+      error.signal = signal;
+      throw error;
+    }
     return { windows, receipt };
   } finally {
     clearTimeout(watchdog);
@@ -166,7 +175,7 @@ export async function optionalLegs(expected, measure, checkpoint) {
   const receipt = {
     legs: {},
     failures: {},
-    ...(checkpoint && { reasons: {} }),
+    ...(checkpoint && { reasons: {}, cacheChecks: {}, differenceFields: {}, comparisonUnavailable: {} }),
     differences: {},
     cacheHits: { query: null, request: null },
   };
@@ -197,6 +206,11 @@ export async function optionalLegs(expected, measure, checkpoint) {
       receipt.sameMixed = data.sameMixed;
     }
     Object.assign(receipt.differences, data.differences);
+    if (checkpoint) {
+      if (data.cacheCheck) receipt.cacheChecks[phase] = data.cacheCheck;
+      Object.assign(receipt.differenceFields, data.differenceFields);
+      if (data.comparisonUnavailable) receipt.comparisonUnavailable[phase] = data.comparisonUnavailable;
+    }
     for (const key of ['query', 'request']) {
       const hits = data.cacheHits[key];
       if (hits === null) unavailable.add(key);
@@ -223,10 +237,21 @@ const meterReasons = [
   'resource counter reset', 'resource summary mismatch', 'resource table mismatch',
 ];
 
+function meterReason(error) {
+  const { errorType, code, operation, syscall, signal, exitCode, timeout } = meterCause(error);
+  if (meterReasons.includes(error.message) || error.message === 'invalid CPU quota') return error.message;
+  if (error.message === 'invalid evidence') return 'meter validation failed';
+  if (operation === 'decode meter receipt') return 'meter receipt parse failure';
+  if (operation) return operation + (timeout ? ' timeout' : ' failed') +
+    (code ? ' (' + code + ')' : signal ? ' (' + signal + ')' : exitCode !== null ? ' (exit ' + exitCode + ')' : '');
+  if (timeout) return 'phase deadline exceeded';
+  if (code) return [syscall, code].filter(Boolean).join(' ');
+  if (errorType === 'SyntaxError') return 'meter parse failure';
+  return 'phase validation or resource counter failed';
+}
+
 function scaleReason(error) {
-  return probeEngineFaultReason(error) ?? error.scaleReason ??
-    (error.name === 'TimeoutError' ? 'phase deadline exceeded' :
-      meterReasons.includes(error.message) ? error.message : 'phase validation or resource counter failed');
+  return probeEngineFaultReason(error) ?? error.scaleReason ?? meterReason(error);
 }
 
 // Keep a small vocabulary of driver errors. Never save response bodies or
@@ -240,9 +265,11 @@ function driverReason(stderr) {
 function saveDiagnosis(dir, side, phase, error) {
   const reason = scaleReason(error);
   const [file, line] = (phaseLocation(error) ?? phaseLocation(new Error()) ?? '').split(':');
+  const cause = meterCause(error);
   save(dir, side + '-' + phase + '-failure', {
     phase, file: file || null, line: Number(line) || null, code: reason,
     ...error.driverDiagnosis, reason,
+    ...((!error.driverDiagnosis || cause.code || cause.operation) && { meterCause: cause }),
   });
   return reason;
 }
@@ -250,17 +277,21 @@ function saveDiagnosis(dir, side, phase, error) {
 async function run(dir, tag, side, mode, arg, baseline, servingLeg) {
   check(/^bench-[a-f0-9-]{36}$/.test(tag) && ['es', 'surch'].includes(side));
   const optional = mode === 'wide' || mode === 'csv';
-  if (mode === 'probe-start') {
-    console.log(probeEngineBaseline(tag));
-    return;
-  }
-  if (mode === 'probe-end') {
-    const reason = inspectProbeEngineFault(tag, arg);
-    save(dir, side + '-probe-health', reason ? [reason] : []);
-    return;
-  }
   const runConfig = load(dir, 'run');
   const scale = runConfig.profile === 'scale';
+  if (mode === 'probe-start' || mode === 'probe-end') {
+    try {
+      if (mode === 'probe-start') console.log(probeEngineBaseline(tag));
+      else {
+        const reason = inspectProbeEngineFault(tag, arg);
+        save(dir, side + '-probe-health', reason ? [reason] : []);
+      }
+    } catch (error) {
+      if (scale) saveDiagnosis(dir, side, mode, error);
+      throw error;
+    }
+    return;
+  }
   if (!optional) baseline = undefined;
   const records = scale && !['count', 'ingest'].includes(mode) ? Number(arg) : undefined;
   const progress = scale ? (await import('./scale-guard.mjs')).progress : null;
@@ -285,7 +316,7 @@ async function run(dir, tag, side, mode, arg, baseline, servingLeg) {
             '/bench/campaign/live-rehearsal.mjs',
             mode,
             side,
-            scale ? '--u100' : arg,
+            scale && mode !== 'count' ? '--u100' : arg,
             ...(leg || servingLeg ? [leg ?? servingLeg] : []),
           ];
     const env = records === undefined ? [] : ['-e', 'REHEARSAL_DOCS=' + records];
@@ -311,7 +342,7 @@ async function run(dir, tag, side, mode, arg, baseline, servingLeg) {
         error.scaleReason = error.driverDiagnosis?.reason ?? driverReason(stderr);
         try {
           const health = inspectProbeEngineFault(tag, baseline);
-          error.scaleReason = [error.scaleReason, health].filter(Boolean).join(', ') || undefined;
+          if (health) error.scaleReason = [error.scaleReason ?? meterReason(error), health].join(', ');
         } catch {
           // Preserve the driver reason if the health read itself fails.
         }

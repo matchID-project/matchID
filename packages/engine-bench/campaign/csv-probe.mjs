@@ -4,6 +4,7 @@ import { check, digest } from './reframe.mjs';
 import { classify, encode, offlineMatch, summarize } from './csv-shapes.mjs';
 import { measurePhase, checkSearchLimit } from './phase-client.mjs';
 import { csvBatchMs, scaleCsvBatchMs } from './probe-deadlines.mjs';
+import { httpErrorType } from './phase-diagnosis.mjs';
 
 export const csvPhases = ['csvAll', 'csvZero', 'csvOther', 'csvOne'];
 
@@ -82,11 +83,56 @@ export function pathDelta(a, b) {
   );
 }
 
+export function csvReplyFingerprint(total, hits, scale = false) {
+  const raw = digest([total, hits.map((h) => [h._id, h._score, h.sort])]);
+  if (!scale) return raw;
+  // Occurrence order makes repeated IDs comparable without dropping them.
+  const occurrences = new Map();
+  const rows = hits.map((hit) => {
+    const id = digest(hit._id);
+    const occurrence = (occurrences.get(id) ?? 0) + 1;
+    occurrences.set(id, occurrence);
+    return [id + ':' + occurrence,
+      digest([Object.hasOwn(hit, '_score'), hit._score]),
+      digest([Object.hasOwn(hit, 'sort'), hit.sort])];
+  });
+  return {
+    raw, rows,
+    total: digest([typeof total, total?.value ?? total]),
+    relation: digest([Object.hasOwn(total ?? {}, 'relation'), total?.relation]),
+    representation: digest([total && typeof total === 'object' ? Object.entries(total)
+      .map(([key, value]) => ['value', 'relation'].includes(key) ? [key] : [key, value]) : total == null]),
+  };
+}
+
+const replyFields = ['total', 'relation', 'members', 'order', 'scores', 'sort', 'representation'];
+
+export function csvReplyDifferences(a, b) {
+  const left = new Map(a.rows.map(([id, ...values]) => [id, values]));
+  const right = new Map(b.rows.map(([id, ...values]) => [id, values]));
+  const leftShared = [...left.keys()].filter((id) => right.has(id));
+  const rightShared = [...right.keys()].filter((id) => left.has(id));
+  const differences = {
+    total: a.total !== b.total,
+    relation: a.relation !== b.relation,
+    members: leftShared.length !== left.size || rightShared.length !== right.size,
+    order: leftShared.some((id, i) => id !== rightShared[i]),
+    scores: leftShared.some((id) => left.get(id)[0] !== right.get(id)[0]),
+    sort: leftShared.some((id) => left.get(id)[1] !== right.get(id)[1]),
+    representation: a.representation !== b.representation,
+  };
+  if (a.raw !== b.raw && !Object.values(differences).some(Boolean)) differences.representation = true;
+  return differences;
+}
+
+const changedReply = (a, b) => Object.values(csvReplyDifferences(a, b)).some(Boolean);
+
 function results(bytes, count, scale) {
   const { responses } = JSON.parse(bytes);
   check(responses.length === count);
   return responses.map((r) => {
     if (r.timed_out === true) throw new DOMException('probe deadline', 'TimeoutError');
+    if (scale && r.status === 429) throw Error('HTTP 429 engine ' + httpErrorType(JSON.stringify(r), 'engine'));
     if (scale && r.error) checkSearchLimit(JSON.stringify(r.error));
     check(
       !r.error &&
@@ -100,7 +146,7 @@ function results(bytes, count, scale) {
       Array.isArray(hits) &&
         hits.every((h) => h._index === 'deces-rehearsal' && h._id != null),
     );
-    return digest([total, hits.map((h) => [h._id, h._score, h.sort])]);
+    return csvReplyFingerprint(total, hits, scale);
   });
 }
 
@@ -138,7 +184,11 @@ export async function probe(engine, side, wire, phase, all = null, scale = false
         },
         signal: AbortSignal.timeout(scale ? scaleCsvBatchMs : csvBatchMs),
       });
-      if (scale && !r.ok) checkSearchLimit(await r.text());
+      if (scale && !r.ok) {
+        const text = await r.text();
+        if (r.status === 429) throw Error('HTTP 429 engine ' + httpErrorType(text, 'engine'));
+        checkSearchLimit(text);
+      }
       check(r.ok, 'HTTP ' + r.status);
       out.push(Buffer.from(await r.arrayBuffer()));
     }
@@ -155,7 +205,7 @@ export async function probe(engine, side, wire, phase, all = null, scale = false
         .slice(i * 50, i * 50 + 50)
         .filter((_, j) => p.indices.includes(j) === (phase !== 'csvOther'));
       check(expected.length === selected.length);
-      changed += expected.filter((h, k) => h !== selected[k]).length;
+      changed += expected.filter((h, k) => scale ? changedReply(h, selected[k]) : h !== selected[k]).length;
     }
     hashes.push(...selected);
   }
@@ -169,13 +219,24 @@ export async function probe(engine, side, wire, phase, all = null, scale = false
   return { report, comparison: { batchHash, fingerprints } };
 }
 
-export function compareProbe(a, b) {
+export function compareProbe(a, b, fields) {
   check(a.batchHash === b.batchHash);
   return Object.fromEntries(
     csvPhases.filter((p) => a.fingerprints[p] && b.fingerprints[p]).map((p) => {
       const left = a.fingerprints[p],
         right = b.fingerprints[p];
       check(left.length === right.length);
+      if (fields) {
+        const counts = Object.fromEntries(replyFields.map((field) => [field, 0]));
+        let changed = 0;
+        for (const [i, reply] of left.entries()) {
+          const differences = csvReplyDifferences(reply, right[i]);
+          if (Object.values(differences).some(Boolean)) changed++;
+          for (const field of replyFields) counts[field] += Number(differences[field]);
+        }
+        fields[p] = counts;
+        return [p, changed];
+      }
       return [p, left.filter((v, i) => v !== right[i]).length];
     }),
   );

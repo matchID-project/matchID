@@ -29,7 +29,7 @@ function project(r) {
     })),
   };
 }
-export function receive(event) {
+export function receive(event, classifyError) {
   const { sequence, kind } = event;
   if (kind === 'start') {
     check(streams.size < 128 && !streams.has(sequence));
@@ -67,6 +67,15 @@ export function receive(event) {
   if (kind === 'end' || kind === 'error') {
     streams.delete(sequence);
     retained -= stream.bytes;
+    if (kind === 'end' && classifyError && stream.status === 429) {
+      let errorType = 'unclassified';
+      try {
+        errorType = classifyError(decode(Buffer.concat(stream.output), stream.response), 'engine');
+      } catch {
+        // A malformed error body cannot obscure the observed HTTP status.
+      }
+      return { ...event, failed: true, status: 429, errorType };
+    }
     if (kind === 'end' && stream.operation !== 'control') {
       event.status = stream.status;
       if (stream.status !== 200) return { ...event, failed: true };
