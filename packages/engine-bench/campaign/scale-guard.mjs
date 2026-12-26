@@ -15,6 +15,9 @@ export const floors = { disk: 47500 * MiB, memory: 6000000000 };
 // run-file allowance, including receipts. This leaves about 1,015 MiB for
 // merges and filesystem variation. Revisit after measuring the small peak.
 const mediumDiskReserve = 3 * GiB;
+// The scale recipe overlaps several transforms and writers at larger inputs.
+// Reserve their memory in admission before either engine starts.
+const dataprepGiB = { small: 4, medium: 7, full: 10 };
 
 export function capacities() {
   const root = statfsSync("/");
@@ -36,7 +39,8 @@ export function estimate(step, indexOnly) {
   // copies for the serving engine plus the other engine's unopened index.
   return {
     disk: step === "medium" ? mediumDiskReserve : (step === "small" ? 2 : indexOnly ? 4 : 6) * GiB,
-    memory: 10.5 * GiB,
+    // Reserve both engine and driver caps and 0.5 GiB for host-side work.
+    memory: (dataprepGiB[step] + 6.5) * GiB,
   };
 }
 
@@ -105,6 +109,7 @@ async function supervise(root, command) {
     step: process.env.PAIR_SCALE_STEP,
     repeats: Number(process.env.PAIR_SCALE_REPEATS),
     indexOnly: process.env.PAIR_SCALE_INDEX_ONLY === "1",
+    dataprepLimitGiB: dataprepGiB[process.env.PAIR_SCALE_STEP],
     surch: process.env.PAIR_SURCH_IMAGE_ID,
     surchRevision: process.env.PAIR_SURCH_REVISION,
   };
@@ -178,7 +183,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     const [mode, ...args] = process.argv.slice(2);
     if (mode === "progress") progress(...args);
-    else if (mode === "check" || mode === "admit") {
+    else if (mode === "dataprep-limit") {
+      const cap = dataprepGiB[process.env.PAIR_SCALE_STEP];
+      if (!Number.isInteger(cap)) throw Error("invalid scale step");
+      console.log(cap + "g");
+    } else if (mode === "check" || mode === "admit") {
       const host = capacities();
       const reserve = mode === "admit"
         ? estimate(process.env.PAIR_SCALE_STEP, process.env.PAIR_SCALE_INDEX_ONLY === "1")

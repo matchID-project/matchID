@@ -26,6 +26,7 @@ import {
   probeEngineFaultReason,
   probeEngineState,
   resident,
+  roleMemoryFaults,
 } from './linux-counters.mjs';
 import { optionalLegs, report, supervise, phaseResult } from './paired-meter.mjs';
 import { probeDeadlines, scaleCsvBatchMs, scaleHttpMs, scaleIdPageMs, scaleIdScanMs } from './probe-deadlines.mjs';
@@ -65,8 +66,11 @@ test('scale admission reserves workspace above both continuous floors', () => {
   assert.equal(estimate('small', true).disk, 2048 * MiB);
   assert.equal(need.disk, 6144 * MiB);
   assert.equal(estimate('full', true).disk, 4096 * MiB);
+  assert.equal(estimate('small', true).memory, 10.5 * 1024 * MiB);
+  assert.equal(need.memory, 16.5 * 1024 * MiB);
   const medium = estimate('medium', false);
   assert.deepEqual(estimate('medium', true), medium);
+  assert.equal(medium.memory, 13.5 * 1024 * MiB);
   assert.ok(medium.disk > estimate('small', false).disk && medium.disk < need.disk);
   const host = { disk: floors.disk + medium.disk, memory: floors.memory + medium.memory };
   assert.equal(limit(host, medium), '');
@@ -410,7 +414,19 @@ test('v2 layouts, kernel units, swap refusal and namespace-hidden PID fallback',
     writeFileSync(join(dir, 'memory.swap.peak'), '1');
     assert.throws(() => checkProbeEngineMemory(dir, true), (err) =>
       probeEngineFaultReason(err) === 'engine used swap');
+    let memory;
+    const record = (value) => { memory = value; };
+    assert.throws(() => counters(group, record), /swap/);
+    assert.deepEqual(roleMemoryFaults(memory), ['swap current=0 B, peak=1 B, sampled maximum=0 B']);
+    writeFileSync(join(dir, 'memory.swap.peak'), '0');
+    writeFileSync(join(dir, 'memory.events'), 'oom 2\noom_kill 0');
+    assert.throws(() => counters(group, record), /OOM/);
+    assert.deepEqual(roleMemoryFaults(memory), ['memory.events oom=2']);
     writeFileSync(join(dir, 'memory.events'), 'oom 1\noom_kill 1');
+    assert.throws(() => counters(group, record), /OOM/);
+    assert.deepEqual(roleMemoryFaults(memory), ['memory.events oom=1', 'memory.events oom_kill=1']);
+    assert.equal(memory.peak, 8192);
+    assert.equal(memory.limit, 4294967296);
     assert.throws(() => counters(engine), (err) =>
       probeEngineFaultReason(err) === 'engine OOM killed');
   }
@@ -816,18 +832,31 @@ test('scale report keeps every indexing pass and rejects disagreement between co
 test('medium report applies the 300,000-line count bound', (t) => {
   const dir = scratch(t);
   const config = { step: 'medium', repeats: 1, indexOnly: true };
+  const memory = {
+    peak: 4294967296, limit: 4294967296, oom: 3, oomKill: 2, swapCurrent: 0,
+    swapPeak: 0, dockerOomKilled: false, source: 'cgroup',
+  };
+  const reason = 'dataprep memory.events oom=3, memory.events oom_kill=2 (peak 4294967296 B, limit 4294967296 B)';
   for (const [engine, docs] of [['es', 300000], ['surch', 300001]]) {
     const path = join(dir, 'pass-1-' + engine);
     mkdirSync(path);
     write(join(path, engine + '-count.json'), { docs });
     writeFileSync(join(path, 'count.status'), 'measured');
+    if (engine === 'es') {
+      writeFileSync(join(path, 'indexing.status'), 'failed');
+      write(join(path, 'es-indexing-failure.json'), { reason, roleMemory: { dataprep: memory } });
+    }
   }
   assert.equal(scaleReport(dir, config), true);
   const report = read(join(dir, 'resources.json'));
   assert.equal(report.inputLines, 300000);
   assert.deepEqual(report.passes.map(({ docs }) => docs), [300000, null]);
   assert.equal(report.indexedRecords, null);
-  assert.match(readFileSync(join(dir, 'resources.md'), 'utf8'), /Scale medium has 300000 input lines/);
+  assert.deepEqual(report.passes[0].memory.indexing.dataprep, memory);
+  const table = readFileSync(join(dir, 'resources.md'), 'utf8');
+  assert.match(table, /Scale medium has 300000 input lines/);
+  assert.ok(table.includes(reason));
+  assert.ok(table.includes('| 1 | es | indexing | dataprep | 4096.000 | 4096.000 | 3 | 2 | 0 | 0 | — | false | cgroup |'));
 });
 
 test('scale input accounting counts raw extra copies, UID collapse and opposition', async (t) => {

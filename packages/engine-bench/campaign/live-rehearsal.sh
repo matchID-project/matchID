@@ -142,6 +142,7 @@ workers=2 engine_cpu=1.5 engine_mem=4g heap=1g dp_cpu=1.5 dp_mem=4g deadline=180
 if [[ $profile == scale ]]; then
   . "$B/scale-input.sh"
   input_lines=$(scale_input_lines "$PAIR_SCALE_STEP")
+  dp_mem=$(node "$B/scale-guard.mjs" dataprep-limit)
   # Interpolate the 600 s and 1200 s ingest budgets by input lines, rounding up.
   line_span=$((969803 - 100000))
   deadline=$((600 + (600 * (input_lines - 100000) + line_span - 1) / line_span))
@@ -273,9 +274,15 @@ if [[ $profile == sample && ${1:---u100} != --terms ]]; then projection=pending;
 scale_status() {
   printf '%s\n' "$2" > "$evidence/$1.status"
   local diagnosis="$evidence/$side-$1-failure.json"
-  if [[ $2 == failed* && ( ! -s $diagnosis || $2 == 'failed HTTP 429 '* ) ]]; then
-    jq -n --arg phase "$1" --argjson line "${BASH_LINENO[0]}" --arg code "$2" \
-      '{phase:$phase,file:"live-rehearsal.sh",line:$line,code:$code,reason:$code}' > "$diagnosis"
+  local memory="$evidence/$side-$1-memory.json"
+  if [[ $2 == 'failed HTTP 429 '* && -s $diagnosis ]]; then
+    jq --arg reason "$2" 'if .memoryFault then . else .reason = $reason | .code = $reason end' "$diagnosis" > "$diagnosis.next"
+    mv "$diagnosis.next" "$diagnosis"
+  elif [[ $2 == failed* && ! -s $diagnosis ]]; then
+    [[ -s $memory ]] || memory=/dev/null
+    jq -n --arg phase "$1" --argjson line "${BASH_LINENO[0]}" --arg code "$2" --slurpfile memory "$memory" \
+      '{phase:$phase,file:"live-rehearsal.sh",line:$line,code:$code,reason:$code}
+       + if $memory[0] then {roleMemory:$memory[0]} else {} end' > "$diagnosis"
   fi
 }
 scale_skip() {
@@ -372,6 +379,7 @@ scale_serve() {
       for leg in U B M; do scale_phase "$leg" serve "$docs" - "$leg" || :; done
       scale_phase terms terms "$docs" || :
     else
+      measure startup-memory backend
       scale_skip 'backend or Redis startup failed' U B M terms
     fi
     for role in backend redis; do
@@ -455,12 +463,14 @@ for side in "${schedule[@]}"; do
     cp "$OUT/evidence/run.json" "$evidence/"
     node "$B/scale-guard.mjs" progress "$side" "pass $pass" startup
     if ! start_engine 0; then
-      scale_status indexing 'not measured because engine startup failed'
+      measure startup-memory engine
+      scale_status indexing failed
       scale_close_engine
       continue
     fi
     if ! start_dataprep; then
-      scale_status indexing 'failed dataprep startup'
+      measure startup-memory dataprep
+      scale_status indexing failed
       if docker inspect "$tag-dataprep" >/dev/null 2>&1; then remove_role dataprep optional; fi
       scale_close_engine
       continue
@@ -468,7 +478,8 @@ for side in "${schedule[@]}"; do
     if [[ ! -s $OUT/evidence/scale-input.json ]]; then
       node "$B/scale-guard.mjs" progress pair 'expected identifiers'
       if ! scale_expected_input; then
-        scale_status indexing 'not measured because input validation failed'
+        measure startup-memory expected
+        scale_status indexing failed
         exit 1
       fi
     fi
@@ -606,7 +617,8 @@ if [[ $profile == scale && $PAIR_SCALE_INDEX_ONLY == 0 ]]; then
         scale_serve
       fi
     else
-      scale_status reopen 'failed engine restart'
+      measure startup-memory reopen
+      scale_status reopen failed
     fi
     scale_close_engine
   done

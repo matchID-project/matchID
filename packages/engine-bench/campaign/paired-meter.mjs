@@ -8,8 +8,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { check } from './reframe.mjs';
 import {
-  capture, engineFaultReasons, inspectProbeEngineFault, memoryPoint,
-  probeEngineBaseline, probeEngineFaultReason, resolveRole,
+  capture, engineFaultReasons, inspectProbeEngineFault, inspectRoleMemory, memoryPoint,
+  probeEngineBaseline, probeEngineFaultReason, resolveRole, roleMemory, roleMemoryFaults,
 } from './linux-counters.mjs';
 import { probeDeadlines } from './probe-deadlines.mjs';
 import { driverDiagnosis, meterCause, phaseLocation } from './phase-diagnosis.mjs';
@@ -252,6 +252,14 @@ function meterReason(error) {
   return 'phase validation or resource counter failed';
 }
 
+function memoryFaultReason(roleMemory) {
+  return Object.entries(roleMemory ?? {}).flatMap(([role, counters]) => {
+    const faults = roleMemoryFaults(counters);
+    return faults.length ? [role + ' ' + faults.join(', ') +
+      ' (peak ' + (counters.peak ?? 'unknown') + ' B, limit ' + (counters.limit ?? 'unknown') + ' B)'] : [];
+  }).join('. ');
+}
+
 function scaleReason(error) {
   if (error.driverDiagnosis?.httpStatus === 429) return error.scaleReason ?? error.driverDiagnosis.reason;
   return probeEngineFaultReason(error) ?? error.scaleReason ?? meterReason(error);
@@ -266,12 +274,14 @@ function driverReason(stderr) {
 }
 
 function saveDiagnosis(dir, side, phase, error) {
-  const reason = scaleReason(error);
+  const memoryFault = memoryFaultReason(error.roleMemory);
+  const reason = memoryFault || scaleReason(error);
   const [file, line] = (phaseLocation(error) ?? phaseLocation(new Error()) ?? '').split(':');
   const cause = meterCause(error);
   save(dir, side + '-' + phase + '-failure', {
     phase, file: file || null, line: Number(line) || null, code: reason,
     ...error.driverDiagnosis, reason,
+    ...(error.roleMemory && { roleMemory: error.roleMemory, memoryFault: Boolean(memoryFault) }),
     ...((!error.driverDiagnosis || cause.code || cause.operation) && { meterCause: cause }),
   });
   return reason;
@@ -282,15 +292,42 @@ async function run(dir, tag, side, mode, arg, baseline, servingLeg) {
   const optional = mode === 'wide' || mode === 'csv';
   const runConfig = load(dir, 'run');
   const scale = runConfig.profile === 'scale';
+  const failureMemory = (roleMode, previous = {}) => Object.fromEntries(roles(roleMode).map((role) =>
+    [role, inspectRoleMemory(tag, role, previous[role])]));
+  if (scale && mode === 'startup-memory') {
+    const startup = {
+      engine: ['indexing', 'ingest', 'engine startup failed'],
+      dataprep: ['indexing', 'ingest', 'dataprep startup failed'],
+      expected: ['indexing', 'ingest', 'expected identifier set failed'],
+      backend: ['backend-startup', 'serve', 'backend or Redis startup failed'],
+      reopen: ['reopen', 'count', 'engine restart failed'],
+    };
+    check(Object.hasOwn(startup, arg));
+    const [phase, roleMode, reason] = startup[arg];
+    const error = Error('container state');
+    error.scaleReason = reason;
+    error.roleMemory = failureMemory(roleMode);
+    saveDiagnosis(dir, side, phase, error);
+    return;
+  }
   if (mode === 'probe-start' || mode === 'probe-end') {
     try {
       if (mode === 'probe-start') console.log(probeEngineBaseline(tag));
       else {
         const reason = inspectProbeEngineFault(tag, arg);
         save(dir, side + '-probe-health', reason ? [reason] : []);
+        if (scale && reason) {
+          const error = Error('container state');
+          error.scaleReason = reason;
+          error.roleMemory = failureMemory('wide');
+          saveDiagnosis(dir, side, mode, error);
+        }
       }
     } catch (error) {
-      if (scale) saveDiagnosis(dir, side, mode, error);
+      if (scale) {
+        error.roleMemory = failureMemory('wide');
+        saveDiagnosis(dir, side, mode, error);
+      }
       throw error;
     }
     return;
@@ -306,9 +343,32 @@ async function run(dir, tag, side, mode, arg, baseline, servingLeg) {
   if (records !== undefined) check(Number.isSafeInteger(records) && records > 0);
   const expected = scale && mode === 'serve' ? [servingLeg] : phases(mode, arg);
   const measured = async (leg) => {
-    const groups = Object.fromEntries(
-      roles(mode).map((k) => [k, resolveRole(tag, k, k === 'engine' ? baseline : undefined)]),
-    );
+    const groups = {};
+    const lastMemory = {};
+    const phase = leg ?? servingLeg ?? ({ ingest: 'indexing', project: 'F16' })[mode] ?? mode;
+    try {
+      for (const role of roles(mode))
+        groups[role] = resolveRole(tag, role, role === 'engine' ? baseline : undefined);
+      const result = await measureLeg(leg, groups, scale && ((role, memory) => {
+        lastMemory[role] = { ...memory, swapObserved: Math.max(memory.swapCurrent, lastMemory[role]?.swapObserved ?? 0) };
+      }));
+      if (scale) {
+        const memory = Object.fromEntries(Object.entries(groups).map(([role, group]) => {
+          const snapshot = roleMemory(group.dir);
+          return [role, { ...snapshot, swapObserved: Math.max(snapshot.swapCurrent, lastMemory[role]?.swapObserved ?? 0),
+            dockerOomKilled: false, source: 'cgroup' }];
+        }));
+        if (Object.values(memory).some((counters) => roleMemoryFaults(counters).length))
+          throw Error('swap or OOM');
+        save(dir, side + '-' + phase + '-memory', memory);
+      }
+      return result;
+    } catch (error) {
+      if (scale) error.roleMemory = failureMemory(mode, lastMemory);
+      throw error;
+    }
+  };
+  const measureLeg = async (leg, groups, recordMemory) => {
     const program =
       mode === 'ingest'
         ? [groups.dataprep.id, 'node', '/bench/campaign/index-clock.mjs', arg]
@@ -333,7 +393,7 @@ async function run(dir, tag, side, mode, arg, baseline, servingLeg) {
       result = await supervise(
         child,
         leg ? [leg] : expected,
-        (first) => capture(groups, first),
+        (first) => capture(groups, first, undefined, recordMemory),
         () => memoryPoint(groups.engine),
         scale && mode === 'ingest' ? (Number(arg) + 150) * 1000 :
           leg || scale ? probeDeadlines(mode, scale).host : undefined,

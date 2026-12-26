@@ -143,6 +143,50 @@ export function checkProbeEngineMemory(dir, includePeak = false) {
   checkProbeMemoryEvents(Math.max(swap, peak), fields(read(dir + '/memory.events')));
 }
 
+export function roleMemory(dir) {
+  const file = (name) => read(dir + '/' + name);
+  const current = bytes(file('memory.current'));
+  const limit = file('memory.max');
+  const swapPeakPath = dir + '/memory.swap.peak';
+  const swapCurrent = bytes(file('memory.swap.current'));
+  const swapPeak = existsSync(swapPeakPath) ? bytes(read(swapPeakPath)) : null;
+  const events = fields(file('memory.events'));
+  return {
+    current, peak: bytes(file('memory.peak')), limit: limit === 'max' ? limit : bytes(limit),
+    swapCurrent, swapPeak, oom: bytes(events.oom), oomKill: bytes(events.oom_kill),
+  };
+}
+
+export function roleMemoryFaults(memory) {
+  const faults = [];
+  if (memory.oom > 0) faults.push('memory.events oom=' + memory.oom);
+  if (memory.oomKill > 0) faults.push('memory.events oom_kill=' + memory.oomKill);
+  if (memory.dockerOomKilled) faults.push('Docker OOMKilled');
+  if (Math.max(memory.swapCurrent ?? 0, memory.swapPeak ?? 0, memory.swapObserved ?? 0) > 0)
+    faults.push('swap current=' + memory.swapCurrent + ' B, peak=' + (memory.swapPeak ?? 'unknown') +
+      ' B, sampled maximum=' + (memory.swapObserved ?? memory.swapCurrent) + ' B');
+  return faults;
+}
+
+export function inspectRoleMemory(tag, role, previous) {
+  let limit = previous?.limit ?? null;
+  let dockerOomKilled = null;
+  try {
+    const [id, label, killed, configuredLimit] = docker(
+      'inspect', '-f', '{{.Id}} {{index .Config.Labels "matchid.rehearsal"}} {{.State.OOMKilled}} {{.HostConfig.Memory}}',
+      tag + '-' + role,
+    ).split(' ');
+    check(label === tag && ['true', 'false'].includes(killed), 'container state');
+    dockerOomKilled = killed === 'true';
+    limit = bytes(configuredLimit) || 'max';
+    const memory = roleMemory(cgroupPath(id));
+    return { ...memory, swapObserved: Math.max(memory.swapCurrent, previous?.swapObserved ?? 0),
+      dockerOomKilled, source: 'cgroup' };
+  } catch {
+    return { ...previous, limit, dockerOomKilled, source: previous ? 'last sample' : 'unavailable' };
+  }
+}
+
 // A PID namespace can hide the daemon's PIDs (including cgroup.procs = 0).
 // Docker filters ps by the PID column. Drop that column before saving anything.
 const exec = promisify(execFile);
@@ -204,16 +248,18 @@ export function memoryPoint({ dir, probeEngine }) {
   };
 }
 
-export function counters({ dir, id, probeEngine }) {
+export function counters({ dir, id, probeEngine }, recordMemory) {
   const file = (name) => read(dir + '/' + name);
   const at = now();
   const cpu = fields(file('cpu.stat'));
-  const memory = bytes(file('memory.current'));
-  const peak = bytes(file('memory.peak'));
+  const recorded = recordMemory && roleMemory(dir);
+  if (recorded) recordMemory(recorded);
+  const memory = recorded?.current ?? bytes(file('memory.current'));
+  const peak = recorded?.peak ?? bytes(file('memory.peak'));
   const stat = fields(file('memory.stat'));
-  const events = fields(file('memory.events'));
+  const events = recorded ? { oom: recorded.oom, oom_kill: recorded.oomKill } : fields(file('memory.events'));
   const quota = file('cpu.max'),
-    limit = file('memory.max');
+    limit = recorded?.limit ?? file('memory.max');
   check(/^(max|\d+) \d+$/.test(quota), 'invalid CPU quota');
   // A delegated group can have CPU and memory controllers without io.
   const io = existsSync(dir + '/io.stat')
@@ -223,7 +269,7 @@ export function counters({ dir, id, probeEngine }) {
       )
     : null;
   const psi = bytes(file('memory.pressure').match(/^full .*total=(\d+)/m)?.[1]);
-  const swap = bytes(file('memory.swap.current'));
+  const swap = recorded ? Math.max(recorded.swapCurrent, recorded.swapPeak ?? 0) : bytes(file('memory.swap.current'));
   const oom = bytes(events.oom) + bytes(events.oom_kill);
   if (probeEngine) checkProbeMemoryEvents(swap, events);
   check(swap === 0 && oom === 0, 'swap or OOM');
@@ -263,7 +309,7 @@ function host() {
   };
 }
 
-export async function capture(groups, first, readResident = resident) {
+export async function capture(groups, first, readResident = resident, recordMemory) {
   const started = now();
   const cpu = process.cpuUsage();
   const roles = Object.keys(groups);
@@ -279,7 +325,7 @@ export async function capture(groups, first, readResident = resident) {
   const before = first && (await getRss());
   const system = first && host();
   for (const role of first ? [...roles].reverse() : roles)
-    values[role] = counters(groups[role]);
+    values[role] = counters(groups[role], recordMemory && ((memory) => recordMemory(role, memory)));
   const rss = before || (await getRss());
   for (const role of roles) Object.assign(values[role], rss[role]);
   const machine = system || host();

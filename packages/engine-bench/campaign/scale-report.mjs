@@ -10,6 +10,9 @@ import { resourceTable } from "./phase-resources.mjs";
 import { widePhases, wideResult, wideTable, wideUnits } from "./wide-probe.mjs";
 
 const engines = ["es", "surch"];
+const memoryPhases = ["indexing", "count", "reopen", "pool", "snapshot", "restore",
+  "backend-startup", "U", "B", "M", "terms", "F16", "probe-start",
+  ...csvPhases, ...widePhases, "probe-end"];
 const cityRows = [
   ["narrowCity", "City statistics on a narrow selection"],
   ["wideCity", "City statistics on a wide selection"],
@@ -36,6 +39,12 @@ function json(dir, name) {
   }
 }
 const save = (dir, name, text) => writeFileSync(join(dir, name), text, { mode: 0o600 });
+
+function recordedLimits(dir) {
+  const lines = read(dir, "limits.txt") ?? "";
+  return Object.fromEntries([...lines.matchAll(/^(?:both|es|surch) (\w+) \d+ (\d+) \d+$/gm)]
+    .map(([, role, memory]) => [role, Number(memory)]));
+}
 
 function counterDelta(before, after, key) {
   const a = before?.[key], b = after?.[key];
@@ -134,7 +143,12 @@ export function scaleReport(dir, config, stop) {
         .map((key) => [key, counterDelta(before, after, key)]));
       const identity = json(path, "surch-identity");
       const servingIdentity = json(path, "surch-serving-identity");
+      const memory = Object.fromEntries(memoryPhases.flatMap((phase) => {
+        const values = load(phase + "-failure")?.roleMemory ?? load(phase + "-memory");
+        return values ? [[phase, values]] : [];
+      }));
       passes.push({ pass, engine, docs, indexBytes: size, subchunks, dataprep, dataprepPatch, engineCounters, scanElapsedMs,
+        memory, memoryLimits: { ...recordedLimits(dir), ...recordedLimits(path) },
         counterHttpStatus: { before: before?.httpStatus ?? null, after: after?.httpStatus ?? null },
         ...(identity && { identity }), ...(servingIdentity && { servingIdentity }) });
       const receipt = (phase, prerequisite) => {
@@ -304,8 +318,12 @@ export function scaleReport(dir, config, stop) {
           }
         }
       }
+      const backendStartup = load("backend-startup-failure");
+      if (backendStartup)
+        state(pass, engine, "backend startup", "failed", backendStartup.reason, backendStartup);
+      const probeEnd = load("probe-end-failure");
       for (const fault of load("probe-health") ?? [])
-        state(pass, engine, "probe engine health", "failed", fault);
+        state(pass, engine, "probe engine health", "failed", probeEnd?.reason ?? fault, probeEnd);
     }
   }
   const counts = passes.map((p) => p.docs);
@@ -396,7 +414,7 @@ export function scaleReport(dir, config, stop) {
       "and below 16 s on the second. Actual sleep and wall time without it are unknown for retried passes. " +
       "Subchunks run in parallel, so some or all of a sleep may overlap other work. " +
       "A small rate gap on a pass with a retry is insufficient to distinguish engine performance.", "",
-    "| Pass | Engine | Indexed records | Distinct records/s | Wall s | Input chunks | Inserted subchunks | Retries on inserted subchunks | Requested retry sleep bound (s) | Wall s without retry sleep | Cause | CPU s | Throttled s | Throttled periods | Peak MiB | Index bytes on disk |",
+    "| Pass | Engine | Indexed records | Distinct records/s | Wall s | Input chunks | Inserted subchunks | Retries on inserted subchunks | Requested retry sleep bound (s) | Wall s without retry sleep | Cause | CPU s | Throttled s | Throttled periods | Sampled max MiB | Index bytes on disk |",
     "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|");
   for (const entry of passes) {
     const r = results.find((row) => row.phase === "indexing" && row.pass === entry.pass && row.engine === entry.engine);
@@ -410,6 +428,29 @@ export function scaleReport(dir, config, stop) {
         "unknown" : fixed(entry.wallWithoutRetryWaitSeconds), retry?.retries === 0 ? "—" : causes || "unknown",
       fixed(c?.cpuSeconds), fixed(c?.throttledSeconds), c?.throttledPeriods,
       fixed(c ? c.maxMemory / 1048576 : null), entry.indexBytes].map((v) => v ?? "—").join(" | ") + " |");
+  }
+  document.push("", "### Container memory", "",
+    ...(config.dataprepLimitGiB == null ? [] : [
+      "Configured scale dataprep cap " + config.dataprepLimitGiB + " GiB per pass. " +
+      "The table shows the observed container limits.", "",
+    ]),
+    "Caps apply equally to both engines' passes. Peak is kernel memory.peak since container creation. " +
+    "OOM columns are lifetime event counters. A dash means the reading is unavailable.", "",
+    "| Pass | Engine | Phase | Role | Peak MiB | Limit MiB | oom | oom_kill | Swap current B | Swap peak B | Swap sampled max B | Docker OOMKilled | Source |",
+    "|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|");
+  for (const { pass, engine, memory, memoryLimits } of passes) {
+    const indexing = Object.fromEntries(roles("ingest").map((role) => [role, memory.indexing?.[role] ?? {}]));
+    for (const phase of memoryPhases) {
+      const values = phase === "indexing" ? indexing : memory[phase];
+      if (!values) continue;
+      for (const [role, c] of Object.entries(values)) {
+        const limit = c.limit ?? memoryLimits[role];
+        document.push("| " + [pass, engine, phase, role, fixed(c.peak == null ? null : c.peak / 1048576),
+          typeof limit === "number" ? fixed(limit / 1048576) : limit,
+          c.oom, c.oomKill, c.swapCurrent, c.swapPeak, c.swapObserved, c.dockerOomKilled,
+          c.source ?? "unavailable"].map((value) => value ?? "—").join(" | ") + " |");
+      }
+    }
   }
   document.push("", "### Indexing diagnostics", "");
   document.push("The private input count uses the recipe's fixed-width parser, Unicode normalization, " +
