@@ -2,8 +2,8 @@
 # Stream only the files used by the paired runner. Never stream a whole checkout,
 # cache, Docker context, /etc/bench or backend data directory.
 set -euo pipefail
-[[ ! -t 1 && $# == 1 && ($1 == sample || $1 == monthly) ]] ||
-  { echo 'stage-rehearsal requires sample or monthly and a non-terminal output stream' >&2; exit 2; }
+[[ ! -t 1 && $# == 1 && ($1 == sample || $1 == monthly || $1 == scale) ]] ||
+  { echo 'stage-rehearsal requires sample, monthly or scale and a non-terminal output stream' >&2; exit 2; }
 B=$(cd -- "$(dirname -- "$0")" && pwd)
 : "${BENCH_REFS_DIR:?}" "${BUNDLE_SRC:?}"
 (cd "$BENCH_REFS_DIR" && sha256sum -c --strict --status "$B/rehearsal-refs.sha256") ||
@@ -22,6 +22,12 @@ if [[ $1 == sample ]]; then
     { echo 'sample checksum mismatch' >&2; exit 1; }
   payload+=(packages/engine-bench/campaign/rehearsal-input.sha256)
   inputs=(-C "$SAMPLE" deces-1970.txt.gz fichier-opposition-deces-261209.csv.gz)
+elif [[ $1 == scale ]]; then
+  opposition=fichier-opposition-deces-261209.csv.gz
+  (cd "$SAMPLE" && grep -F "  $opposition" "$B/rehearsal-input.sha256" | sha256sum -c --strict --status) ||
+    { echo 'opposition checksum mismatch' >&2; exit 1; }
+  payload+=(packages/engine-bench/campaign/{scale-input.sh,scale-guard.mjs})
+  inputs=(-C "$SAMPLE" "$opposition")
 else
   # The full monthly objects are staged separately by the owner in stage/input.
   payload+=(packages/engine-bench/campaign/monthly-input.sha256)

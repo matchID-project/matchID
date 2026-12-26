@@ -138,7 +138,7 @@ test('failed and duplicate source scans still release the latest scroll', async 
 
 // In-memory response doubles. Generate the full page count without loading
 // any sample, opening a socket, or using real queries or documents.
-function mock(side) {
+function mock(side, scale = false) {
   const es = side === 'es';
   const examples = [
     ['Q0', 'Q1', 'Q0'],
@@ -170,7 +170,7 @@ function mock(side) {
       }
       assert.deepEqual(body, {
         size: 0,
-        aggs: { termsTest: { terms: { field: field + '.raw', size: 10000 } } },
+        aggs: { termsTest: { terms: { field: field + '.raw', size: scale ? 65536 : 10000 } } },
       });
       return payload(
         es
@@ -199,10 +199,10 @@ function mock(side) {
       ]);
     const offset = 1000 * calls.pages++;
     const hits = Array.from(
-      { length: Math.min(1000, 27005 - offset) },
+      { length: Math.min(1000, (scale ? 1201 : 27005) - offset) },
       (_, i) => {
         const index = offset + i;
-        const x = { UID: String(index) };
+        const x = { UID: scale ? String(index).padStart(4, '0') : String(index) };
         if (!index)
           for (const name of Object.values(controls))
             x[name.split('.')[0]] = ['0', '1'];
@@ -212,11 +212,26 @@ function mock(side) {
     );
     return {
       _scroll_id: String(calls.pages),
-      hits: { hits: es ? hits : hits.reverse() },
+      hits: { hits: es || scale ? hits : hits.reverse() },
     };
   };
   return { request, calls };
 }
+
+test('scale F16 streams sorted sources and retains only comparison counts', async () => {
+  const es = await observe(mock('es', true).request, 'es', 1201, true);
+  const surch = await observe(mock('surch', true).request, 'surch', 1201, true);
+  assert.equal(es.source.uids, surch.source.uids);
+  assert.equal(es.source.cities, surch.source.cities);
+  const receipt = compare(es, surch);
+  assert.equal(receipt.records, 1201);
+  assert.equal(receipt.supportsLast, 1);
+  assert.equal(receipt.esVsSurch.mismatches, 3);
+  surch.source.cities = 'changed';
+  const changed = compare(es, surch);
+  assert.equal(changed.sourceCityChanged, null);
+  assert.equal(changed.supportsLast, 0);
+});
 const source = (side) => ({
   side,
   source: [[digest(0), digest(1)]],

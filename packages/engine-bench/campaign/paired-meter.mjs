@@ -2,7 +2,7 @@
 // both boundaries, including for sub-second work. Never parse application logs.
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
@@ -30,25 +30,32 @@ import {
 
 export const intervalMs = 2000;
 export const memoryIntervalMs = 100;
-const phases = (mode, arg) =>
+export const phases = (mode, arg) =>
   ({
     ingest: ['indexing'],
     indexed: ['snapshot', 'restore'],
     wide: widePhases,
     csv: csvPhases,
+    snapshot: ['snapshot'],
+    restore: ['restore'],
+    count: [],
+    reopen: [],
+    pool: [],
+    project: [],
+    terms: [],
     serve:
       arg === '--terms'
         ? ['diagnostic']
         : ['U', 'B', 'M'],
   })[mode];
-const roles = (mode) =>
-  mode === 'serve'
+export const roles = (mode) =>
+  mode === 'serve' || mode === 'terms'
     ? ['engine', 'backend', 'redis', 'driver']
-    : mode === 'wide' || mode === 'csv'
+    : ['wide', 'csv', 'count', 'reopen', 'pool', 'project', 'snapshot', 'restore'].includes(mode)
       ? ['engine', 'driver']
       : ['engine', 'dataprep', 'driver'];
 
-export async function supervise(child, expected, take, memory, timeoutMs) {
+export async function supervise(child, expected, take, memory, timeoutMs, onWindow) {
   const events = createInterface({ input: child.stdout });
   const exit = once(child, 'close').catch(() => [null]);
   const windows = {};
@@ -112,6 +119,7 @@ export async function supervise(child, expected, take, memory, timeoutMs) {
         if (failed) throw failed;
         windows[name].samples.push(last);
         windows[name].wallUs = +micros;
+        onWindow?.(name, windows[name]);
         active = null;
       } else {
         check(!active && expected.length === Object.keys(windows).length);
@@ -152,16 +160,21 @@ const output = {
   serve: 'search',
 };
 
-export async function optionalLegs(expected, measure) {
+export async function optionalLegs(expected, measure, checkpoint) {
   const windows = {};
   const receipt = {
     legs: {},
     failures: {},
+    ...(checkpoint && { reasons: {} }),
     differences: {},
     cacheHits: { query: null, request: null },
   };
   const engineFaults = new Set();
   const unavailable = new Set();
+  const saveProgress = () => {
+    if (engineFaults.size) receipt.engineFaults = [...engineFaults];
+    checkpoint?.(windows, receipt);
+  };
   for (const phase of expected) {
     let result;
     try {
@@ -170,6 +183,8 @@ export async function optionalLegs(expected, measure) {
       receipt.failures[phase] = error.name === 'TimeoutError' ? 'timed out' : 'failed';
       const reason = probeEngineFaultReason(error);
       if (reason) engineFaults.add(reason);
+      if (checkpoint) receipt.reasons[phase] = scaleReason(error);
+      saveProgress();
       continue;
     }
     const data = result.receipt;
@@ -186,6 +201,7 @@ export async function optionalLegs(expected, measure) {
       if (hits === null) unavailable.add(key);
       else receipt.cacheHits[key] = (receipt.cacheHits[key] ?? 0) + hits;
     }
+    saveProgress();
   }
   if (!Object.keys(receipt.failures).length)
     for (const key of unavailable) receipt.cacheHits[key] = null;
@@ -193,7 +209,29 @@ export async function optionalLegs(expected, measure) {
   return { windows, receipt };
 }
 
-async function run(dir, tag, side, mode, arg, baseline) {
+function replace(dir, file, value) {
+  save(dir, file + '.next', value);
+  renameSync(dir + '/' + file + '.next.json', dir + '/' + file + '.json');
+}
+
+function scaleReason(error) {
+  return probeEngineFaultReason(error) ?? error.scaleReason ??
+    (error.name === 'TimeoutError' ? 'phase deadline exceeded' :
+      'phase validation or resource counter failed');
+}
+
+// Keep a small vocabulary of driver errors. Never save response bodies or
+// stderr from an application or Node crash.
+function driverReason(stderr) {
+  if (/JavaScript heap out of memory|Allocation failed -/.test(stderr)) return 'driver heap exhausted';
+  const reason = /(?:^|\n)(?:failed \S+(?: \S+)*? live-rehearsal\.mjs:\d+:\d+ |optional probe failed \w+ )([^\n]+)(?:\n|$)/.exec(stderr)?.[1];
+  if (reason && /^(?:HTTP \d{3}|deadline|validation|result window limit|search bucket limit|bucket limit or truncated aggregation|no eligible (?:narrow|wide) filter|no shared (?:query pool|wide probe filter)|no CSV capture|backend rejected search|observer rejected an engine response|unstable or invalid indexed count|incomplete snapshot|incomplete restore|cross-engine F16 baseline unavailable|F16 source order or UID validation failed)$/.test(reason))
+    return reason;
+  if (/^index deadline$/m.test(stderr)) return 'index deadline exceeded';
+  if (/^producer PUT failed$/m.test(stderr)) return 'dataprep trigger failed';
+}
+
+async function run(dir, tag, side, mode, arg, baseline, servingLeg) {
   check(/^bench-[a-f0-9-]{36}$/.test(tag) && ['es', 'surch'].includes(side));
   const optional = mode === 'wide' || mode === 'csv';
   if (mode === 'probe-start') {
@@ -206,13 +244,17 @@ async function run(dir, tag, side, mode, arg, baseline) {
     return;
   }
   const runConfig = load(dir, 'run');
+  const scale = runConfig.profile === 'scale';
+  if (!optional) baseline = undefined;
+  const records = scale && !['count', 'ingest'].includes(mode) ? Number(arg) : undefined;
+  const progress = scale ? (await import('./scale-guard.mjs')).progress : null;
   if (optional)
     check(
       runConfig[mode + 'Probe'] === true &&
-        runConfig.profile === 'sample' &&
-        arg === '--u100' && baseline,
+        (scale || (runConfig.profile === 'sample' && arg === '--u100')) && baseline,
     );
-  const expected = phases(mode, arg);
+  if (records !== undefined) check(Number.isSafeInteger(records) && records > 0);
+  const expected = scale && mode === 'serve' ? [servingLeg] : phases(mode, arg);
   const measured = async (leg) => {
     const groups = Object.fromEntries(
       roles(mode).map((k) => [k, resolveRole(tag, k, k === 'engine' ? baseline : undefined)]),
@@ -223,47 +265,82 @@ async function run(dir, tag, side, mode, arg, baseline) {
         : [
             groups.driver.id,
             'node',
+            ...(scale && mode === 'project' ? ['--max-old-space-size=600'] : []),
             '/bench/campaign/live-rehearsal.mjs',
             mode,
             side,
-            arg,
-            ...(leg ? [leg] : []),
+            scale ? '--u100' : arg,
+            ...(leg || servingLeg ? [leg ?? servingLeg] : []),
           ];
-    const child = spawn('docker', ['exec', '-i', ...program], {
-      stdio: ['pipe', 'pipe', 'inherit'],
+    const env = records === undefined ? [] : ['-e', 'REHEARSAL_DOCS=' + records];
+    const child = spawn('docker', ['exec', '-i', ...env, ...program], {
+      stdio: ['pipe', 'pipe', scale ? 'pipe' : 'inherit'],
     });
-    const result = await supervise(
-      child,
-      leg ? [leg] : expected,
-      (first) => capture(groups, first),
-      () => memoryPoint(groups.engine),
-      leg ? probeDeadlines(mode).host : undefined,
-    );
+    let stderr = '';
+    child.stderr?.on('data', (data) => { stderr = (stderr + data).slice(-8192); });
+    let result;
+    try {
+      result = await supervise(
+        child,
+        leg ? [leg] : expected,
+        (first) => capture(groups, first),
+        () => memoryPoint(groups.engine),
+        scale && mode === 'ingest' ? (Number(arg) + 150) * 1000 :
+          leg || scale ? probeDeadlines(mode, scale).host : undefined,
+        scale ? (name, window) => save(dir, side + '-' + name + '-window', window) : undefined,
+      );
+    } catch (error) {
+      if (scale) {
+        error.scaleReason = driverReason(stderr);
+        try {
+          error.scaleReason = inspectProbeEngineFault(tag, baseline) ?? error.scaleReason;
+        } catch {
+          // Preserve the driver reason if the health read itself fails.
+        }
+      }
+      throw error;
+    }
     for (const group of Object.values(groups)) group.verify();
     return result;
   };
   if (optional) {
+    const checkpoint = scale ? (windows, receipt) => {
+      replace(dir, side + '-' + mode + '-samples', windows);
+      replace(dir, side + '-' + mode + '-probe', receipt);
+    } : undefined;
     const { windows, receipt } = await optionalLegs(expected, async (leg) => {
+      progress?.(side, dir.split('/').at(-1).replace(/^(pass)-(\d+)-.*$/, '$1 $2'), leg);
       const result = await measured(leg);
       const { windows, receipt } = result;
       const units = mode === 'wide'
-        ? wideUnits(receipt.legs[leg], leg)
-        : csvUnits(receipt, leg);
+        ? wideUnits(receipt.legs[leg], leg, records, scale ? 65536 : undefined)
+        : csvUnits(receipt, leg, scale);
       const row = phaseResult(side, leg, windows[leg], roles(mode), units);
       if (mode === 'wide') wideResult(row, receipt.legs[leg]);
       for (const hit of Object.values(receipt.cacheHits))
         check(hit === null || (Number.isSafeInteger(hit) && hit >= 0));
       return result;
-    });
-    save(dir, side + '-' + mode + '-samples', windows);
-    save(dir, side + '-' + mode + '-probe', receipt);
+    }, checkpoint);
+    if (checkpoint) checkpoint(windows, receipt);
+    else {
+      save(dir, side + '-' + mode + '-samples', windows);
+      save(dir, side + '-' + mode + '-probe', receipt);
+    }
     return;
   }
-  const { windows, receipt } = await measured();
+  let result;
+  try {
+    result = await measured();
+  } catch (error) {
+    if (scale) console.error(scaleReason(error));
+    throw error;
+  }
+  const { windows, receipt } = result;
   if (mode === 'indexed')
     receipt.wallMs = load(dir, side + '-clock').wallUs / 1000;
-  save(dir, side + '-' + mode + '-samples', windows);
-  save(dir, side + '-' + output[mode], receipt);
+  const part = mode === 'serve' && scale ? servingLeg : mode;
+  save(dir, side + '-' + part + '-samples', windows);
+  save(dir, side + '-' + (scale && mode !== 'ingest' ? part : output[mode]), receipt);
 }
 
 export function phaseResult(engine, phase, window, groupNames, units) {
@@ -329,11 +406,11 @@ export function phaseResult(engine, phase, window, groupNames, units) {
     extraMemorySamples: engineMemory.length,
     samplerCpuSeconds: readings.reduce((n, s) => n + s.samplerCpuUs, 0) / 1e6,
     sampleReadMs: readings.reduce((n, s) => n + s.sampleMs, 0),
-    ...rates(wallSeconds, units, usage.cpuSeconds),
+    ...(units ? rates(wallSeconds, units, usage.cpuSeconds) : { units: {}, perSecond: {} }),
   };
 }
 
-function overhead(results) {
+export function overhead(results) {
   const lines = [
     '### Sampling overhead',
     '',

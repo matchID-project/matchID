@@ -1,0 +1,294 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { contrast, csvTable, csvUnits } from "./csv-report.mjs";
+import { csvPhases } from "./csv-probe.mjs";
+import { overhead, phaseResult, roles } from "./paired-meter.mjs";
+import { resourceTable } from "./phase-resources.mjs";
+import { widePhases, wideResult, wideTable, wideUnits } from "./wide-probe.mjs";
+
+const engines = ["es", "surch"];
+const cityRows = [
+  ["narrowCity", "City statistics on a narrow selection"],
+  ["wideCity", "City statistics on a wide selection"],
+  ["wideCount", "City count on a wide selection"],
+];
+const fixed = (n) => n == null ? "—" : n.toFixed(3);
+const emptyCache = () => ({ query: null, request: null });
+
+function read(dir, file) {
+  try {
+    return readFileSync(join(dir, file), "utf8").trim();
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  }
+}
+function json(dir, name) {
+  try {
+    return JSON.parse(read(dir, name + ".json"));
+  } catch (error) {
+    // A stop can interrupt a receipt write. Preserve other completed phases.
+    if (!(error instanceof SyntaxError)) throw error;
+    return null;
+  }
+}
+const save = (dir, name, text) => writeFileSync(join(dir, name), text, { mode: 0o600 });
+
+function reason(log) {
+  return log?.split("\n").find((line) => line && !line.startsWith("phase measurement failed")) ??
+    "phase validation or resource counter failed";
+}
+
+function serviceUnits(search, phase) {
+  if (phase !== "B" && (search.unitary.requests !== 466 || search.searches !== 213 ||
+    search.identifiers !== 21 || search.unitary.cursorsClosed !== 151))
+    throw Error("invalid unitary counts");
+  if (phase !== "U" && (search.bulk.rows !== 1100 || search.bulk.batches !== 22))
+    throw Error("invalid bulk counts");
+  if (phase === "M" && !(search.overlap > 0)) throw Error("no mixed overlap");
+  return {
+    ...(phase !== "B" && { requests: search.unitary.requests, searches: search.searches }),
+    ...(phase !== "U" && { rows: search.bulk.rows }),
+  };
+}
+
+function cityExactness(phase, row, esCity, differences) {
+  if (phase === "wideCount") {
+    if (esCity?.matchingDocuments !== row.matchingDocuments) return "unknown";
+    return row.cardinality === esCity.buckets ? "agrees with ES terms count" : "differs from ES terms count";
+  }
+  if (row.engine === "es") return "complete ES terms";
+  const comparison = differences[phase];
+  if (!comparison) return "pair parity unknown";
+  return comparison.equalMatchingDocuments && comparison.equalBucketTotals &&
+    !comparison.missing && !comparison.extra && !comparison.changed
+    ? "agrees with ES terms" : "differs from ES terms";
+}
+
+export function scaleReport(dir, config, stop) {
+  const { step, repeats, indexOnly, surch, surchRevision } = config;
+  const lines = step === "small" ? 100000 : 969803;
+  const results = [], csv = [], wide = [], passes = [], states = [];
+  const csvDiff = {}, wideDiff = {};
+  const csvCache = { es: emptyCache(), surch: emptyCache() };
+  const wideCache = { es: emptyCache(), surch: emptyCache() };
+  const csvProbes = {};
+  const stopReceipt = read(dir, "stop.txt");
+  const stopReason = stopReceipt ? [...new Set(stopReceipt.split("\n"))].join(", ") : stop ?? null;
+  const state = (pass, engine, phase, status, reason = "") =>
+    states.push({ pass, engine, phase, status, reason });
+  for (let pass = 1; pass <= repeats; pass++) {
+    for (const engine of engines) {
+      const path = join(dir, "pass-" + pass + "-" + engine);
+      const load = (file) => json(path, engine + "-" + file);
+      const count = load("count")?.docs;
+      const docs = Number.isSafeInteger(count) && count > 0 && count <= lines ? count : null;
+      const size = Number(read(path, "index-bytes.txt")) || null;
+      const subchunks = Number(read(path, "subchunks.txt")) || null;
+      const identity = json(path, "surch-identity");
+      const servingIdentity = json(path, "surch-serving-identity");
+      passes.push({ pass, engine, docs, indexBytes: size, subchunks,
+        ...(identity && { identity }), ...(servingIdentity && { servingIdentity }) });
+      const receipt = (phase, prerequisite) => {
+        const status = read(path, phase + ".status");
+        if (status === "measured") {
+          state(pass, engine, phase, status);
+          return true;
+        }
+        state(pass, engine, phase, status?.startsWith("failed") ? "failed" : "not measured",
+          status === "failed" ? reason(read(path, phase + ".log")) :
+            status ?? stopReason ?? prerequisite);
+        return false;
+      };
+      const measured = (mode, phase, part, units, add = {}, wallUs) => {
+        const window = load(part + "-samples")?.[phase];
+        if (wallUs !== undefined) {
+          if (window.wallUs < wallUs - 1) throw Error("invalid indexing clock");
+          window.wallUs = wallUs;
+        }
+        const result = phaseResult(engine, phase, window, roles(mode), units);
+        const image = phase === "indexing" ? identity : servingIdentity;
+        if (engine === "surch" && (image?.imageId !== surch ||
+          image.ociRevision !== surchRevision ||
+          window.samples[0].engine.id !== image.containerId)) throw Error("surch image mismatch");
+        return { ...result, pass, ...add };
+      };
+      const index = receipt("indexing", "engine or dataprep did not reach the indexing clock");
+      const counted = receipt("count", "successful indexing required");
+      if (counted && !docs) state(pass, engine, "count validation", "failed", "invalid indexed-record count");
+      const clock = load("clock");
+      if (clock) {
+        try {
+          const verifiedDocs = index && docs;
+          const row = measured("ingest", "indexing", "ingest", verifiedDocs ? { docs } : null, {
+            indexBytes: size,
+            pollCpuMs: clock.pollCpuUs / 1000,
+            pollReadMs: clock.pollReadUs / 1000,
+            completionGapMs: (clock.wallUs - clock.lastNegativeUs) / 1000,
+            upperDocsPerSecond: verifiedDocs && clock.lastNegativeUs > 0 ? (docs * 1e6) / clock.lastNegativeUs : null,
+          }, clock.wallUs);
+          results.push(row);
+        } catch {
+          state(pass, engine, "indexing metrics", "failed", "invalid clock, container identity or resource evidence");
+        }
+      }
+      if (index && !docs) {
+        state(pass, engine, "indexing rate", "not measured", "validated engine record count required");
+      }
+      if (index && docs && !size) state(pass, engine, "index size", "not measured", "volume size unavailable");
+      if (indexOnly) continue;
+      receipt("reopen", "validated, equal counts from both engines required");
+      receipt("pool", "validated reopened index and first-engine query pool required");
+      const snapshot = receipt("snapshot", "validated reopened index required");
+      const restore = receipt("restore", "successful snapshot required");
+      const pool = load("pool");
+      if (pool) passes.at(-1).pool = pool;
+      for (const [phase, mode, ok] of [
+        ["snapshot", "snapshot", snapshot], ["restore", "restore", restore],
+        ...["U", "B", "M"].map((phase) => [phase, "serve",
+          receipt(phase, "restored index, backend and shared query pool required")]),
+      ]) {
+        if (!ok) continue;
+        try {
+          const search = load(phase)?.[phase];
+          const units = mode === "serve" ? serviceUnits(search, phase) : { docs };
+          const add = search ? {
+            matches: {
+              ...(search.unitary && { searches: search.unitary.matchedSearches,
+                searched: search.searches, identifiers: search.identifiers }),
+              ...(search.bulk && { rows: search.bulk.matched, submitted: search.bulk.rows }),
+            },
+            ...(search.bulk && { jobRowsPerSecond: search.bulk.rows * 1000 / search.bulk.wallMs }),
+          } : {};
+          results.push(measured(mode, phase, phase, units, add));
+        } catch {
+          state(pass, engine, phase + " metrics", "failed", "invalid resource evidence");
+        }
+      }
+      receipt("terms", "restored index and backend required");
+      receipt("F16", "restored index and ES reference required");
+      if (load("project")) passes.at(-1).F16 = load("project");
+      if (load("terms")) passes.at(-1).terms = load("terms");
+      for (const [mode, phases, rows, caches, diffs] of [
+        ["csv", csvPhases, csv, csvCache, csvDiff], ["wide", widePhases, wide, wideCache, wideDiff],
+      ]) {
+        const probe = load(mode + "-probe");
+        if (probe) {
+          caches[engine] = probe.cacheHits;
+          Object.assign(diffs, probe.differences);
+          if (mode === "csv") csvProbes[engine] = probe;
+          if (Object.values(probe.cacheHits).some((hits) => hits > 0))
+            state(pass, engine, mode + " probe cache", "failed", "cache hits during the probe");
+        }
+        for (const phase of phases) {
+          const leg = probe?.legs[phase];
+          if (!leg) {
+            state(pass, engine, phase, probe?.failures[phase] ? "failed" : "not measured",
+              probe?.reasons?.[phase] ?? stopReason ?? (mode === "csv"
+                ? "restored index and CSV capture required" : "live engine and validated index required"));
+            continue;
+          }
+          try {
+            const units = mode === "csv" ? csvUnits(probe, phase, true) : wideUnits(leg, phase, docs, 65536);
+            const row = measured(mode, phase, mode, units);
+            rows.push(mode === "csv" ? { ...row, changed: leg.changed, paths: leg.paths, batches: leg.batches } :
+              { ...wideResult(row, leg), paths: leg.paths, source: leg.source });
+            state(pass, engine, phase, "measured");
+          } catch {
+            state(pass, engine, phase, "failed", "invalid probe resource evidence");
+          }
+        }
+      }
+      for (const fault of load("probe-health") ?? [])
+        state(pass, engine, "probe engine health", "failed", fault);
+    }
+  }
+  const counts = passes.map((p) => p.docs);
+  const agreement = counts.every((n) => n !== null) && new Set(counts).size === 1;
+  if (!agreement) state(null, "pair", "indexed-record agreement", counts.every(Boolean) ? "failed" : "not measured",
+    counts.every(Boolean) ? "engine counts differ" : "one or more counts unavailable");
+  const teardown = read(dir, "teardown.txt");
+  if (teardown === "0") state(null, "pair", "teardown", "failed", "labelled Docker objects could not all be removed");
+  const csvReference = csvProbes.es ?? csvProbes.surch;
+  let csvSummary = { results: csv, differences: csvDiff, cacheHits: csvCache,
+    shape: csvReference?.shape, offlineMatch: csvReference?.offlineMatch };
+  if (csv.length === 2 * csvPhases.length && engines.every((side) =>
+    csvProbes[side].sameMixed && results.some((r) => r.engine === side && r.phase === "B"))) {
+    try {
+      csvSummary = contrast("es", csvProbes, csv, results);
+    } catch {
+      state(1, "pair", "CSV comparison", "failed", "CSV shape or comparison evidence disagrees");
+    }
+  }
+
+  const document = [
+    "surch local and unpublished image ID " + surch + " revision " + surchRevision,
+    "",
+    "Scale " + step + " has " + lines + " input lines. " +
+      (agreement ? "All passes agreed on " + counts[0] + " indexed records." : "Indexed-record agreement is unconfirmed."),
+    ...(stopReason ? ["", "The run stopped (" + stopReason + ")."] : []),
+    "",
+  ];
+  const scoped = (rows) => rows.map((r) => ({
+    ...r, engine: repeats > 1 ? r.engine + " (pass " + r.pass + ")" : r.engine,
+  }));
+  document.push(resourceTable(results.map((r) => ({
+    ...r, slot: repeats > 1 ? "pass " + r.pass : undefined, usage: r.groups.engine,
+  }))),
+    overhead(scoped([...results, ...csv, ...wide])));
+  document.push("## Indexing passes", "",
+    "| Pass | Engine | Indexed records | Records/s | Wall s | CPU s | Throttled s | Throttled periods | Peak MiB | Index bytes on disk |",
+    "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+  for (const entry of passes) {
+    const r = results.find((row) => row.phase === "indexing" && row.pass === entry.pass && row.engine === entry.engine);
+    const c = r?.groups.engine;
+    document.push("| " + [entry.pass, entry.engine, entry.docs, fixed(r?.perSecond.docs), fixed(r?.wallSeconds),
+      fixed(c?.cpuSeconds), fixed(c?.throttledSeconds), c?.throttledPeriods,
+      fixed(c ? c.maxMemory / 1048576 : null), entry.indexBytes].map((v) => v ?? "—").join(" | ") + " |");
+  }
+  if (!indexOnly) {
+    document.push("", "## Workload matches", "",
+      "Both engines use the same pool selected from the scale index on Elasticsearch. Bulk submits 1,100 CSV rows per job.",
+      "",
+      "| Engine | Positive unitary searches in U | Positive unitary searches in M | CSV rows with a match in B | CSV rows with a match in M |",
+      "|---|---|---|---|---|");
+    for (const engine of engines) {
+      const match = (phase) => results.find((r) => r.engine === engine && r.phase === phase)?.matches;
+      const unitary = (m) => m?.searches == null ? "—" :
+        m.searches + " / " + m.searched + " (" + m.identifiers + " ID lookups verified)";
+      const bulk = (m) => m?.rows == null ? "—" : m.rows + " / " + m.submitted;
+      document.push("| " + [engine, unitary(match("U")), unitary(match("M")),
+        bulk(match("B")), bulk(match("M"))].join(" | ") + " |");
+    }
+    if (csv.length) document.push(csvTable(csvSummary));
+    if (wide.length) document.push(wideTable({ results: wide, differences: wideDiff, cacheHits: wideCache }));
+  }
+  document.push("", "## City probes", "",
+    "| Probe | Elasticsearch (matches, CPU ms/request, p95 ms, exactness) | surch (matches, CPU ms/request, p95 ms, exactness, search paths) |",
+    "|---|---|---|");
+  const ref = wide.find((r) => r.phase === "wideCity" && r.engine === "es");
+  for (const [phase, label] of cityRows) {
+    const cells = engines.map((engine) => {
+      const row = wide.find((r) => r.phase === phase && r.engine === engine);
+      if (!row) {
+        const s = states.find((s) => s.phase === phase && s.engine === engine);
+        return "—, —, —, " + (s ? s.status + " (" + s.reason + ")" : "not measured (indexing-only)");
+      }
+      return [row.matchingDocuments, fixed(row.cpuMsPerRequest), fixed(row.p95Ms),
+        cityExactness(phase, row, ref, wideDiff),
+        ...(engine === "surch" ? [row.paths?.paths ?? "unknown"] : []),
+        ...(row.source === "original" ? ["original index"] : []),
+      ].join(", ");
+    });
+    document.push("| " + [label, ...cells].join(" | ") + " |");
+  }
+  document.push("", "## Phase status", "", "| Pass | Engine | Phase | Status | Reason |", "|---:|---|---|---|---|");
+  for (const s of states) document.push("| " +
+    [s.pass ?? "—", s.engine, s.phase, s.status, s.reason].join(" | ") + " |");
+  save(dir, "resources.md", document.join("\n") + "\n");
+  save(dir, "resources.json", JSON.stringify({
+    profile: "scale", ...config, inputLines: lines, indexedRecords: agreement ? counts[0] : null,
+    stop: stopReason, teardown, passes, results, csv, csvSummary, wide, wideDifferences: wideDiff, states,
+  }) + "\n");
+  return Boolean(stopReason || states.some((s) => s.status !== "measured"));
+}

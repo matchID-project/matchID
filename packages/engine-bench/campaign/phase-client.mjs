@@ -5,6 +5,13 @@ import { once } from 'node:events';
 import { check } from './reframe.mjs';
 import { phaseAckMs } from './probe-deadlines.mjs';
 
+export function checkSearchLimit(details) {
+  if (/max_result_window|result window is too large/i.test(details))
+    throw Error('result window limit');
+  if (/too_many_buckets_exception|search.max_buckets/i.test(details))
+    throw Error('search bucket limit');
+}
+
 let channel;
 async function signal(line) {
   if (!channel) {

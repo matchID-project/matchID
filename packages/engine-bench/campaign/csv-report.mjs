@@ -3,7 +3,7 @@ import { check } from './reframe.mjs';
 import { csvPhases } from './csv-probe.mjs';
 
 const count = (n) => Number.isSafeInteger(n) && n >= 0;
-export function csvUnits(probe, phase) {
+export function csvUnits(probe, phase, scale = false) {
   const { shape, legs } = probe;
   const leg = legs[phase];
   const n =
@@ -23,7 +23,7 @@ export function csvUnits(probe, phase) {
       shape.other === 1100 - shape.zero,
   );
   check(
-    probe.sameMixed === 1 &&
+    (probe.sameMixed === 1 || (scale && probe.sameMixed === 0)) &&
       [0, 1].includes(probe.offlineMatch) &&
       leg.batches === 22 &&
       leg.items === n &&

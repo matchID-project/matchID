@@ -2,7 +2,7 @@
 // Retain the original envelope boundaries and pair order even for a subset.
 import { check, digest } from './reframe.mjs';
 import { classify, encode, offlineMatch, summarize } from './csv-shapes.mjs';
-import { measurePhase } from './phase-client.mjs';
+import { measurePhase, checkSearchLimit } from './phase-client.mjs';
 import { csvBatchMs } from './probe-deadlines.mjs';
 
 export const csvPhases = ['csvAll', 'csvZero', 'csvOther', 'csvOne'];
@@ -59,7 +59,7 @@ export function pathCounters(text) {
   return counts;
 }
 
-async function metrics(engine, side) {
+export async function metrics(engine, side) {
   if (side === 'surch') {
     try {
       const r = await fetch(engine + '/_prometheus_metrics', {
@@ -82,11 +82,12 @@ export function pathDelta(a, b) {
   );
 }
 
-function results(bytes, count) {
+function results(bytes, count, scale) {
   const { responses } = JSON.parse(bytes);
   check(responses.length === count);
   return responses.map((r) => {
     if (r.timed_out === true) throw new DOMException('probe deadline', 'TimeoutError');
+    if (scale && r.error) checkSearchLimit(JSON.stringify(r.error));
     check(
       !r.error &&
         !r.timed_out &&
@@ -103,16 +104,17 @@ function results(bytes, count) {
   });
 }
 
-export async function probe(engine, side, wire, phase, all = null) {
-  check(wire.length === 44);
+export async function probe(engine, side, wire, phase, all = null, scale = false) {
+  check(wire.length === 44 || (scale && wire.length === 22));
   const batches = wire.slice(0, 22);
   const shape = summarize(batches);
   const batchHash = digest(batches);
-  check(batchHash === digest(wire.slice(22)));
+  const sameMixed = wire.length === 44 && batchHash === digest(wire.slice(22));
+  if (!scale) check(sameMixed);
   const report = {
     shape,
     offlineMatch: Number(offlineMatch(batches)),
-    sameMixed: 1,
+    sameMixed: Number(sameMixed),
     legs: {},
   };
   const parts = batches.map(partition);
@@ -134,8 +136,9 @@ export async function probe(engine, side, wire, phase, all = null) {
           'content-type': 'application/x-ndjson',
           'accept-encoding': 'identity',
         },
-        signal: AbortSignal.timeout(csvBatchMs),
+        signal: AbortSignal.timeout(scale ? 45000 : csvBatchMs),
       });
+      if (scale && !r.ok) checkSearchLimit(await r.text());
       check(r.ok, 'HTTP ' + r.status);
       out.push(Buffer.from(await r.arrayBuffer()));
     }
@@ -145,7 +148,7 @@ export async function probe(engine, side, wire, phase, all = null) {
   let changed = phase === 'csvAll' || all ? 0 : null;
   for (const [i, bytes] of replies.entries()) {
     const p = parts[i];
-    const selected = results(bytes, p[phase].length / 2);
+    const selected = results(bytes, p[phase].length / 2, scale);
     if (phase !== 'csvAll' && all) {
       check(all.batchHash === batchHash);
       const expected = all.fingerprints.csvAll

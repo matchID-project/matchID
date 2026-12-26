@@ -3,6 +3,7 @@ import test from 'node:test';
 import { performance } from 'node:perf_hooks';
 import {
   chooseFilters,
+  chooseScaleFilter,
   compareWide,
   runWideProbe,
   widePhases,
@@ -40,6 +41,26 @@ test('selects the largest eligible buckets with stable ties', async () => {
       }),
     ),
   );
+});
+
+test('scale filters use the indexed count and a bounded city-code fallback', async () => {
+  const fields = [];
+  const search = async (body) => {
+    const { field, size } = body.aggs.filter.terms;
+    fields.push(field);
+    const candidates = {
+      SEXE: [bucket('fixture-wide', 330000)],
+      DEPARTEMENT_NAISSANCE: [bucket('fixture-oversize', 2049)],
+      CODE_INSEE_NAISSANCE: [bucket('fixture-code', 2048), bucket('fixture-smaller', 2047)],
+    };
+    assert.equal(size, field === 'SEXE' ? 10 : field === 'DEPARTEMENT_NAISSANCE' ? 256 : 65536);
+    return reply(940000, { filter: { buckets: candidates[field] } });
+  };
+  assert.deepEqual(await chooseScaleFilter(search, 940000, true),
+    { CODE_INSEE_NAISSANCE: 'fixture-code' });
+  assert.deepEqual(await chooseScaleFilter(search, 940000, false), { SEXE: 'fixture-wide' });
+  assert.deepEqual(fields, ['DEPARTEMENT_NAISSANCE', 'CODE_INSEE_NAISSANCE', 'SEXE']);
+  await assert.rejects(chooseScaleFilter(search, 939999, false));
 });
 
 test('warms and measures serial alias searches with the same parsed body per leg', async () => {

@@ -108,7 +108,7 @@ export async function timeIndex(
 
 async function run() {
   const deadline = Number(process.argv[2]);
-  check([180, 2700].includes(deadline));
+  check([180, 600, 1200, 2700].includes(deadline));
   const api = 'http://127.0.0.1:8081/matchID/api/v0';
   let c;
   for (let i = 0; i < 80; i++) {

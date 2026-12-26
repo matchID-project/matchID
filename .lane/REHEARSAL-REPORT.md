@@ -1,6 +1,49 @@
 # Paired benchmark rehearsal · 25 December 2026
 
-**Baseline run passed. F16 differed.** The conductor ran the instrumented sample on kiri at `e81aba04`. The next [workstation replay](#reproduce-on-the-workstation) accepts a published surch digest and full revision. The updated code has passed offline checks only. [VM-ORDER.md](VM-ORDER.md) remains on hold for a live replay of the new pin and separate owner release. No machine was ordered.
+**Baseline run passed. F16 differed.** The conductor ran the instrumented sample on kiri at `e81aba04`. The next [workstation replay](#reproduce-on-the-workstation) accepts a published surch digest and full revision. The updated sample code has passed offline checks only. [VM-ORDER.md](VM-ORDER.md) remains on hold for a live replay of the new pin and separate owner release. No machine was ordered.
+
+## Kiri scale rehearsal at 22:15
+
+Run from the worktree root on kiri. The launcher uses the pinned Elasticsearch 8.6.1 image and checks the local surch image ID and OCI revision. Both engines run one at a time with 1.5 CPUs, 4 GiB RAM and swap disabled. The launcher uses the same prepared archives and backend references as the sample. It refuses VM slots and the monthly profile.
+
+Set the pins and the shared slot deadline once. The commands below cap small at 18 minutes and leave the rest of the slot for full and, if time permits, repeated indexing. The budget calculation allows 45 seconds for teardown before 23:15 local time.
+
+```bash
+surch_image=sha256:0c7f271e862bfc57b5ce3d6bbed919c74d2f3b4d7ba5f52e1882dc63443dfe52
+surch_revision=0595214863426ed2e8e58d968e1b371c36569e51
+slot_end=$(date -d '2026-12-25 23:15:00' +%s)
+scale_budget() {
+  LC_ALL=C.UTF-8 awk -v left="$((slot_end - $(date +%s) - 45))" -v cap="${1:-60}" \
+    'BEGIN { if (left <= 0) exit 1; printf "%.3f\n", (left/60 < cap ? left/60 : cap) }'
+}
+
+env -u DOCKER_HOST -u PAIR_SURCH_DIGEST LC_ALL=C.UTF-8 DOCKER_CONTEXT=kiri PAIR_SCALE_MAX_MINUTES="$(scale_budget 18)" \
+  bash packages/engine-bench/campaign/scale-rehearsal.sh small --local-image "$surch_image" "$surch_revision"
+
+env -u DOCKER_HOST -u PAIR_SURCH_DIGEST LC_ALL=C.UTF-8 DOCKER_CONTEXT=kiri PAIR_SCALE_MAX_MINUTES="$(scale_budget)" \
+  bash packages/engine-bench/campaign/scale-rehearsal.sh full --local-image "$surch_image" "$surch_revision"
+
+env -u DOCKER_HOST -u PAIR_SURCH_DIGEST LC_ALL=C.UTF-8 DOCKER_CONTEXT=kiri PAIR_SCALE_MAX_MINUTES="$(scale_budget)" \
+  bash packages/engine-bench/campaign/scale-rehearsal.sh full --local-image "$surch_image" "$surch_revision" --index-only 3
+```
+
+`small` builds a private gzip with the first 100,000 lines of `deces-1975.txt.gz`. `full` uses both original gzip files, totalling 969,803 input lines, or 35.9 times today's indexed sample. Both use the frozen opposition file. The launcher refreshes and counts each completed index. It requires equal engine counts before serving and checks the count again after reopening each index. Indexing-only alternates ES and surch for each fresh pair and reports every pass.
+
+Scale selects the first 1,104 eligible records among the first 2,000 hits in UID order from the scale index on ES. Both engines use that pool with the existing seeded plan, including its synthetic no-match controls. The private report gives the pool size, positive result counts for the 213 unitary searches in U and M, checked identifier lookups, and CSV rows with at least one candidate out of 1,100 in B and M. CSV replay uses the captured scale workload and labels any failure by leg.
+
+The city report covers a narrow selection of 1–2,048 matches and a wide selection of at least 4,096 matches. Elasticsearch chooses the filters once for both engines. The narrow fallback is a birth-city code if no department fits. The report compares complete terms responses and checks both cardinalities against the complete ES city terms count when available. Surch path-counter deltas bracket each measured window, after warmups. F16 streams the full sorted source, keeps fingerprints inside the driver and reports only comparison counts or an unavailable source comparison.
+
+Read `resources.md`, `resources.json` and the per-engine receipts under the printed private directory. The runner reports disk on `/` and host `MemAvailable` for each phase. Admission reserves an estimated 2 GiB of additional disk for small, 6 GiB for full, or 4 GiB for full indexing-only, plus 9.5 GiB of host memory. These estimates include staged inputs, index and merge space, and the retained index, snapshot and restore volumes where applicable. The watchdog checks every second and stops below 47,500 MiB of free space on `/` or 6 decimal GB of `MemAvailable`. Docker cleanup uses the run label, temporary data is removed, and receipts and the stop reason are kept. Exit `10` indicates incomplete phase evidence or count disagreement. Exit `12` indicates a watchdog stop or operator interrupt.
+
+| Step | Indexing at 3,000 ES / 4,000 surch records/s | Elapsed planning estimate |
+|---|---:|---:|
+| Small | ES 33 s, surch 25 s | 12–18 min |
+| Full | ES 5 min 23 s, surch 4 min 02 s | 23–40 min |
+| Three full indexing pairs | 28 min 17 s total indexing | 31–38 min |
+
+Indexing extrapolates from the supplied rates and uses input lines as an upper-bound proxy for indexed records. U and M alone account for about 6 min 40 s per step across both engines. Slower dataprep, index merges or disk contention, startup and reopen time, backend or CSV timeouts, and F16 and wide scans can push elapsed time past the slot. Three full indexing pairs are unlikely to fit after both serving runs. With a shorter remainder, the same indexing-only command accepts `small` or a lower repeat count.
+
+The kiri smoke test reopened, snapshotted and restored 8,192 invented documents per engine. Both engines completed all five wide probe legs, with 1,200 narrow matches and 5,500 wide matches. Surch reported 100 measured paths per leg. The test removed its containers, volumes and network. The real scale input, end-to-end serving and CSV workload, and the watchdog under live host pressure remain unverified.
 
 ## Optional probe hardening for the candidate replay
 

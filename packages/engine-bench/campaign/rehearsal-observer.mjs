@@ -14,7 +14,7 @@ export function identifierClause(query) {
   );
 }
 if (workerData?.port) wire(workerData);
-function wire({ port, index, engine, csvProbe }) {
+function wire({ port, index, engine, csvProbe, csvBatches = 44 }) {
   const batches = csvProbe ? [] : null;
   const open = new Map(),
     records = [];
@@ -49,7 +49,7 @@ function wire({ port, index, engine, csvProbe }) {
               r.items = count;
               if (batches) {
                 check(
-                  batches.length < 44 && event.request.length === 2 * count,
+                  batches.length < csvBatches && event.request.length === 2 * count,
                 );
                 batches.push(event.request);
               }
@@ -79,7 +79,7 @@ function wire({ port, index, engine, csvProbe }) {
 
   server.listen(9200, () => port.postMessage({ ready: true }));
   port.on('message', (op) => {
-    if (op === 'csv' && !fault && !open.size && batches?.length === 44)
+    if (op === 'csv' && !fault && !open.size && batches?.length === csvBatches)
       return port.postMessage({ batches: batches.splice(0) });
     if (fault || (op === 'drain' && open.size))
       return port.postMessage({ fault: true });

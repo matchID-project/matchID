@@ -1,6 +1,6 @@
 import { performance } from 'node:perf_hooks';
 import { check, digest } from './reframe.mjs';
-import { measurePhase } from './phase-client.mjs';
+import { measurePhase, checkSearchLimit } from './phase-client.mjs';
 
 export const widePhases = [
   'wideCity',
@@ -20,10 +20,10 @@ const minRequests = 5;
 const maxRequests = 100;
 const count = (n) => Number.isSafeInteger(n) && n >= 0;
 const positive = (n) => Number.isFinite(n) && n > 0;
-const wide = (n) => count(n) && n >= 4096 && n < docs;
+const wide = (n, records = docs) => count(n) && n >= 4096 && n < records;
 const narrow = (n) => count(n) && n >= 1 && n <= 2048;
 
-export function wideSearch(engine, deadline, send = fetch, serial = 0) {
+export function wideSearch(engine, deadline, send = fetch, serial = 0, requestMs = 10000) {
   return async (body) => {
     // Both engines parse the same JSON. Surch's raw-body cache key also
     // changes on each request, even if an image ignores request_cache.
@@ -43,14 +43,15 @@ export function wideSearch(engine, deadline, send = fetch, serial = 0) {
         'accept-encoding': 'identity',
       },
       redirect: 'error',
-      signal: AbortSignal.timeout(Math.min(10000, remaining)),
+      signal: AbortSignal.timeout(Math.min(requestMs, remaining)),
     });
+    if (requestMs > 10000 && !response.ok) checkSearchLimit(await response.text());
     check(response.ok, 'HTTP ' + response.status);
     return Buffer.from(await response.arrayBuffer());
   };
 }
 
-function response(bytes) {
+function response(bytes, records = docs) {
   const r = JSON.parse(bytes);
   if (r.timed_out === true) throw new DOMException('probe deadline', 'TimeoutError');
   check(
@@ -60,18 +61,42 @@ function response(bytes) {
       r._shards.failed === 0,
   );
   const total = r.hits?.total;
-  check(total?.relation === 'eq' && count(total.value) && total.value <= docs);
+  check(total?.relation === 'eq' && count(total.value) && total.value <= records);
   return { matchingDocuments: total.value, aggs: r.aggregations };
 }
 
-function buckets(agg) {
+function buckets(agg, size = bucketSize) {
   check(
     Array.isArray(agg?.buckets) &&
-      agg.buckets.length <= bucketSize &&
+      agg.buckets.length <= size &&
       (agg.sum_other_doc_count ?? 0) === 0 &&
       (agg.doc_count_error_upper_bound ?? 0) === 0,
+    size !== bucketSize ? 'bucket limit or truncated aggregation' : undefined,
   );
   return agg.buckets;
+}
+
+export async function chooseScaleFilter(search, records, isNarrow) {
+  const pick = async (field, size, eligible) => {
+    const { matchingDocuments, aggs } = response(await search({
+      size: 0, track_total_hits: true,
+      aggs: { filter: { terms: { field, size } } },
+    }), records);
+    check(matchingDocuments === records);
+    const selected = buckets(aggs.filter, size)
+      .filter((b) => typeof b.key === 'string' && b.key && eligible(b.doc_count))
+      .sort((a, b) => b.doc_count - a.doc_count ||
+        Number(a.key > b.key) - Number(a.key < b.key))[0];
+    return selected ? { [field]: selected.key } : null;
+  };
+  if (isNarrow) {
+    const filter = await pick(department, 256, narrow) ?? await pick(code, 65536, narrow);
+    check(filter, 'no eligible narrow filter');
+    return filter;
+  }
+  const filter = await pick(sex, 10, (n) => wide(n, records));
+  check(filter, 'no eligible wide filter');
+  return filter;
 }
 
 export async function chooseFilters(search) {
@@ -102,12 +127,12 @@ export async function chooseFilters(search) {
   };
 }
 
-export function wideBody(phase, filters) {
+export function wideBody(phase, filters, size = bucketSize) {
   const field = phase === 'wideReference' ? code : city;
-  const filter =
-    phase === 'narrowCity'
+  const filter = filters.term ??
+    (phase === 'narrowCity'
       ? { [department]: filters.department }
-      : { [sex]: filters.sex };
+      : { [sex]: filters.sex });
   return {
     size: 0,
     track_total_hits: true,
@@ -118,28 +143,29 @@ export function wideBody(phase, filters) {
       probe:
         phase === 'wideCount'
           ? { cardinality: { field } }
-          : { terms: { field, size: bucketSize } },
+          : { terms: { field, size } },
     },
   };
 }
 
-function matches(phase, n) {
-  if (phase === 'openCity') return n === docs;
+function matches(phase, n, records = docs) {
+  if (phase === 'openCity') return n === records;
   if (phase === 'narrowCity') return narrow(n);
-  return wide(n);
+  return wide(n, records);
 }
 
 export async function runWideProbe(
   search, filters, measure = measurePhase, phases = widePhases,
+  records = docs, size = bucketSize,
 ) {
   const legs = {};
   const comparison = {};
   for (const phase of phases) {
-    const body = wideBody(phase, filters);
+    const body = wideBody(phase, filters, size);
     for (let i = 0; i < warmups; i++) {
-      const warmup = response(await search(body));
-      check(matches(phase, warmup.matchingDocuments));
-      if (phase !== 'wideCount') buckets(warmup.aggs.probe);
+      const warmup = response(await search(body), records);
+      check(matches(phase, warmup.matchingDocuments, records));
+      if (phase !== 'wideCount') buckets(warmup.aggs.probe, size);
     }
     const times = [];
     const replies = await measure(phase, async () => {
@@ -156,12 +182,12 @@ export async function runWideProbe(
       }
       return replies;
     });
-    const { matchingDocuments, aggs } = response(replies.pop());
-    check(matches(phase, matchingDocuments));
+    const { matchingDocuments, aggs } = response(replies.pop(), records);
+    check(matches(phase, matchingDocuments, records));
     for (const bytes of replies) {
-      const earlier = response(bytes);
+      const earlier = response(bytes, records);
       check(earlier.matchingDocuments === matchingDocuments);
-      if (phase !== 'wideCount') buckets(earlier.aggs.probe);
+      if (phase !== 'wideCount') buckets(earlier.aggs.probe, size);
     }
 
     times.sort((a, b) => a - b);
@@ -179,7 +205,7 @@ export async function runWideProbe(
       legs[phase].cardinality = agg.value;
     } else {
       const keys = new Map();
-      for (const b of buckets(agg)) {
+      for (const b of buckets(agg, size)) {
         check(
           typeof b.key === 'string' && count(b.doc_count) && b.doc_count > 0,
         );
@@ -219,9 +245,9 @@ export function compareWide(es, surch) {
   );
 }
 
-export function wideUnits(leg, phase) {
+export function wideUnits(leg, phase, records = docs, size = bucketSize) {
   check(
-    matches(phase, leg.matchingDocuments) &&
+    matches(phase, leg.matchingDocuments, records) &&
       count(leg.requests) &&
       leg.requests >= minRequests &&
       leg.requests <= maxRequests &&
@@ -232,7 +258,7 @@ export function wideUnits(leg, phase) {
       leg.p95Ms <= leg.maxMs &&
       (phase === 'wideCount'
         ? count(leg.cardinality)
-        : count(leg.buckets) && leg.buckets <= bucketSize),
+        : count(leg.buckets) && leg.buckets <= size),
   );
   return { requests: leg.requests };
 }

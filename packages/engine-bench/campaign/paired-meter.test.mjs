@@ -29,6 +29,8 @@ import { probeDeadlines } from './probe-deadlines.mjs';
 import { widePhases } from './wide-probe.mjs';
 import { controls } from './f16-projection.mjs';
 import { terminalReader, timeIndex } from './index-clock.mjs';
+import { estimate, floors, limit } from './scale-guard.mjs';
+import { scaleReport } from './scale-report.mjs';
 
 const cwd = fileURLToPath(new URL('.', import.meta.url));
 function scratch(t) {
@@ -41,6 +43,62 @@ function scratch(t) {
 const read = (file) => JSON.parse(readFileSync(file));
 const write = (file, value) => writeFileSync(file, JSON.stringify(value));
 const id = 'a'.repeat(64);
+
+test('scale admission reserves workspace above both continuous floors', () => {
+  const need = estimate('full', false);
+  assert.equal(limit(floors), '');
+  assert.equal(limit({ ...floors, disk: floors.disk - 1 }), 'free disk on /');
+  assert.equal(limit({ ...floors, memory: floors.memory - 1 }), 'host MemAvailable');
+  assert.equal(limit(floors, need), 'free disk on / and host MemAvailable');
+  assert.equal(limit({ disk: floors.disk + need.disk, memory: floors.memory + need.memory }, need), '');
+  assert.ok(estimate('full', true).disk < need.disk);
+});
+
+test('the scale prefix emits only the requested invented lines and fails on truncation', (t) => {
+  const dir = scratch(t);
+  const source = join(dir, 'invented.gz'), output = join(dir, 'prefix.gz');
+  const text = 'invented one\ninvented two\ninvented three\n';
+  writeFileSync(source, execFileSync('gzip', ['-c'], { input: text }));
+  const run = (limit) => spawnSync('bash', ['-euo', 'pipefail', '-c',
+    '. ./scale-input.sh; scale_prefix "$@"', 'fixture', source, output, limit], { cwd });
+  assert.equal(run('2').status, 0);
+  assert.equal(execFileSync('gzip', ['-dc', output], { encoding: 'utf8' }), text.split('\n').slice(0, 2).join('\n') + '\n');
+  assert.notEqual(run('4').status, 0);
+  writeFileSync(source, readFileSync(source).subarray(0, -4));
+  assert.notEqual(run('2').status, 0);
+});
+
+test('scale mode refuses VM slots and the monthly profile before staging', () => {
+  const args = ['small', '--local-image', 'sha256:' + id, 'a'.repeat(40)];
+  for (const overrides of [{ VM_SLOT: 'paired-sample' }, { BENCH_PROFILE: 'monthly' }]) {
+    const proc = spawnSync('bash', ['scale-rehearsal.sh', ...args], {
+      cwd, encoding: 'utf8', env: { ...process.env, DOCKER_CONTEXT: 'kiri', ...overrides },
+    });
+    assert.notEqual(proc.status, 0);
+    assert.match(proc.stderr, /requires a non-root user on kiri/);
+  }
+  const proc = spawnSync('bash', ['bootstrap.sh', '--rehearse-monthly'], {
+    cwd, encoding: 'utf8',
+    env: { ...process.env, PAIR_SCALE_STEP: 'full', BENCH_ROOT: '/srv/bench' },
+  });
+  assert.notEqual(proc.status, 0);
+  assert.match(proc.stderr + proc.stdout, /scale settings require/);
+});
+
+test('scale watchdog stops a worker and preserves interrupted phase evidence', (t) => {
+  const dir = scratch(t);
+  const proc = spawnSync(process.execPath, ['scale-guard.mjs', 'run', dir, 'bash', '-c',
+    'mkdir -p "$1/run/paired/evidence"; trap \'echo 1 > "$1/run/paired/evidence/teardown.txt"; exit 1\' TERM; sleep 20',
+    'fixture', dir], { cwd, encoding: 'utf8', timeout: 5000,
+    env: { ...process.env, PAIR_SCALE_STEP: 'small', PAIR_SCALE_REPEATS: '1',
+      PAIR_SCALE_MAX_MINUTES: '0.001', PAIR_SCALE_INDEX_ONLY: '0' },
+  });
+  assert.equal(proc.status, 12);
+  const out = join(dir, 'run/paired/evidence');
+  assert.equal(readFileSync(join(out, 'stop.txt'), 'utf8').trim(), 'slot deadline');
+  assert.equal(read(join(out, 'resources.json')).teardown, '1');
+  assert.match(readFileSync(join(out, 'resources.md'), 'utf8'), /City count on a wide selection/);
+});
 
 test('v2 layouts, kernel units, swap refusal and namespace-hidden PID fallback', async (t) => {
   const root = scratch(t);
@@ -461,6 +519,77 @@ function paired(t, profile = 'sample') {
   }
   return dir;
 }
+
+test('scale report keeps every indexing pass and rejects disagreement between counts', (t) => {
+  const dir = scratch(t);
+  const config = { step: 'full', repeats: 3, indexOnly: true, surch: 'sha256:' + id, surchRevision: 'b'.repeat(40) };
+  for (let pass = 1; pass <= 3; pass++) {
+    for (const engine of ['es', 'surch']) {
+      const path = join(dir, 'pass-' + pass + '-' + engine);
+      mkdirSync(path);
+      const put = (name, data) => write(join(path, engine + '-' + name + '.json'), data);
+      for (const phase of ['indexing', 'count'])
+        writeFileSync(join(path, phase + '.status'), 'measured');
+      writeFileSync(join(path, 'subchunks.txt'), '1910');
+      writeFileSync(join(path, 'index-bytes.txt'), String(pass * 1000));
+      put('count', { docs: 953321 });
+      put('clock', { wallUs: 990000, lastNegativeUs: 980000, pollCpuUs: 20, pollReadUs: 40 });
+      const roles = ['engine', 'dataprep', 'driver'];
+      put('ingest-samples', {
+        indexing: { wallUs: 1000000, engineMemory: [], samples: [sample(1, roles), sample(2, roles)] },
+      });
+      if (engine === 'surch') put('identity', { imageId: config.surch, ociRevision: config.surchRevision, containerId: id });
+    }
+  }
+  const load = () => read(join(dir, 'resources.json'));
+  assert.equal(scaleReport(dir, config), false);
+  assert.equal(load().indexedRecords, 953321);
+  assert.deepEqual(load().results.map(({ pass, engine, indexBytes }) => [pass, engine, indexBytes]), [
+    [1, 'es', 1000], [1, 'surch', 1000], [2, 'es', 2000], [2, 'surch', 2000], [3, 'es', 3000], [3, 'surch', 3000],
+  ]);
+  const table = readFileSync(join(dir, 'resources.md'), 'utf8');
+  assert.match(table, /indexing pass 3/);
+  assert.equal((table.match(/not measured \(indexing-only\)/g) ?? []).length, 6);
+  write(join(dir, 'pass-3-surch/surch-count.json'), { docs: 953320 });
+  assert.equal(scaleReport(dir, config), true);
+  assert.equal(load().indexedRecords, null);
+  assert.equal(load().results.length, 6);
+});
+
+test('scale city rows show dynamic matches, timing, terms parity, and path counters', (t) => {
+  const dir = scratch(t);
+  const config = { step: 'small', repeats: 1, indexOnly: false, surch: 'sha256:' + id, surchRevision: 'b'.repeat(40) };
+  for (const engine of ['es', 'surch']) {
+    const path = join(dir, 'pass-1-' + engine);
+    mkdirSync(path);
+    const put = (name, data) => write(join(path, engine + '-' + name + '.json'), data);
+    put('count', { docs: 98321 });
+    if (engine === 'surch')
+      put('serving-identity', { imageId: config.surch, ociRevision: config.surchRevision, containerId: id });
+    const roles = ['engine', 'driver'];
+    const legs = {}, windows = {};
+    for (const phase of ['wideCity', 'wideCount', 'narrowCity']) {
+      legs[phase] = {
+        matchingDocuments: phase === 'narrowCity' ? 2048 : 60000,
+        requests: 10, p50Ms: 2, p95Ms: 5, maxMs: 7,
+        ...(phase === 'wideCount' ? { cardinality: engine === 'es' ? 799 : 800 } : { buckets: 800 }),
+        ...(engine === 'surch' && { paths: { paths: 10 } }),
+      };
+      windows[phase] = { wallUs: 1000000, engineMemory: [], samples: [sample(1, roles), sample(2, roles)] };
+    }
+    put('wide-samples', windows);
+    put('wide-probe', {
+      legs, failures: {}, cacheHits: { request: 0, query: 0 },
+      differences: engine === 'es' ? {} : Object.fromEntries(['wideCity', 'narrowCity'].map((phase) =>
+        [phase, { missing: 0, extra: 0, changed: 0, equalMatchingDocuments: 1, equalBucketTotals: 1 }])),
+    });
+  }
+  assert.equal(scaleReport(dir, config), true);
+  const table = readFileSync(join(dir, 'resources.md'), 'utf8');
+  assert.match(table, /City statistics on a narrow selection \| 2048, [\d.]+, 5\.000, complete ES terms \| 2048, [\d.]+, 5\.000, agrees with ES terms, 10/);
+  assert.match(table, /City statistics on a wide selection \| 60000, [\d.]+, 5\.000, complete ES terms \| 60000/);
+  assert.match(table, /City count on a wide selection \| 60000, [\d.]+, 5\.000, differs from ES terms count \| 60000, [\d.]+, 5\.000, agrees with ES terms count, 10/);
+});
 
 function addProbes(dir) {
   const path = (k) => join(dir, k + '.json');

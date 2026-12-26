@@ -7,11 +7,26 @@ B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 pair_select_image
 [[ $# -le 1 && ${1:---u100} =~ ^--(u100|fast|terms)$ ]] || pair_error 'unknown paired mode'
 unset BENCH_PROFILE
-[[ ${VM_SLOT:-} =~ ^paired-(sample|monthly)$ && ${OUT:-} == "${ROOT:-}/run/paired" ]] ||
+[[ ${VM_SLOT:-} =~ ^paired-(sample|monthly|scale)$ && ${OUT:-} == "${ROOT:-}/run/paired" ]] ||
   pair_error 'use the paired bootstrap entry point'
 slot_locked "$lock" || { log "missing bootstrap lock"; exit 1; }
 profile=${VM_SLOT#paired-}
-pair_check_probe "$profile" "${1:---u100}"
+if [[ $profile == scale ]]; then
+  [[ $EUID != 0 && ${DOCKER_CONTEXT:-} == kiri && -z ${DOCKER_HOST:-} &&
+     $ROOT != /srv/bench && ${PAIR_SCALE_GUARD_PID:-} == "$PPID" &&
+     -v PAIR_SURCH_IMAGE_ID && ${1:---u100} == --u100 &&
+     ${PAIR_SCALE_STEP:-} =~ ^(small|full)$ && ${PAIR_SCALE_INDEX_ONLY:-} =~ ^[01]$ &&
+     ${PAIR_SCALE_REPEATS:-} =~ ^([1-9]|[1-9][0-9])$ &&
+     ( $PAIR_SCALE_INDEX_ONLY == 1 || $PAIR_SCALE_REPEATS == 1 ) ]] ||
+    pair_error 'invalid workstation scale settings'
+  export PAIR_CSV_PROBE=1 PAIR_WIDE_PROBE=1
+  if [[ $PAIR_SCALE_INDEX_ONLY == 1 ]]; then
+    PAIR_CSV_PROBE=0 PAIR_WIDE_PROBE=0
+  fi
+  PAIR_FIRST=es
+else
+  pair_check_probe "$profile" "${1:---u100}"
+fi
 storage=volume
 PAIR_FIRST=${PAIR_FIRST:-es}
 case "$PAIR_FIRST" in
@@ -37,33 +52,68 @@ es=docker.elastic.co/elasticsearch/elasticsearch@sha256:159534b0af912835c708face
 tag=bench-$(cat /proc/sys/kernel/random/uuid)
 label="matchid.rehearsal=$tag"
 net=
+interrupted=0
 guard() {
-  slot_locked "$lock" || pair_error 'lost bootstrap lock'
+  slot_locked "$lock" || { pair_error 'lost bootstrap lock'; return 1; }
   "$storage_probe" "${1:-run}" || pair_error "storage or load guard refused ${1:-run}"
+}
+cleanup_docker() {
+  if [[ $profile == scale ]]; then timeout -k 2s 8s docker "$@"; else docker "$@"; fi
 }
 remove_volumes() {
   local volumes vol
-  volumes=$(docker volume ls -q --filter "label=$label") || return 1
+  volumes=$(cleanup_docker volume ls -q --filter "label=$label") || return 1
   for vol in $volumes; do
-    docker volume rm "$vol" >/dev/null || return 1
+    cleanup_docker volume rm "$vol" >/dev/null || return 1
   done
-  volumes=$(docker volume ls -q --filter "label=$label") || return 1
+  volumes=$(cleanup_docker volume ls -q --filter "label=$label") || return 1
   [[ -z $volumes ]]
 }
 cleanup() {
   local id ids networks
-  ids=$(docker ps -aq --filter "label=$label") || return 1
+  ids=$(cleanup_docker ps -aq --filter "label=$label") || return 1
   for id in $ids; do
-    docker rm -fv "$id" >/dev/null || return 1
+    cleanup_docker rm -fv "$id" >/dev/null || return 1
   done
   remove_volumes || return 1
-  if [[ $net ]]; then docker network rm "$net" >/dev/null || return 1; net=; fi
-  ids=$(docker ps -aq --filter "label=$label") || return 1
-  networks=$(docker network ls -q --filter "label=$label") || return 1
+  if [[ $profile == scale ]]; then
+    networks=$(cleanup_docker network ls -q --filter "label=$label") || return 1
+    for id in $networks; do cleanup_docker network rm "$id" >/dev/null || return 1; done
+  elif [[ $net ]]; then
+    docker network rm "$net" >/dev/null || return 1
+    net=
+  fi
+  ids=$(cleanup_docker ps -aq --filter "label=$label") || return 1
+  networks=$(cleanup_docker network ls -q --filter "label=$label") || return 1
   [[ -z $ids && -z $networks ]]
 }
-trap 'cleanup || exit 1' EXIT
-trap 'exit 1' INT TERM
+finish() {
+  local status=$?
+  trap - EXIT INT TERM
+  if [[ $profile == scale ]]; then
+    # Retry labelled cleanup if an interrupted Docker command was still settling.
+    local i cleaned=0
+    for i in 1 2 3; do
+      if cleanup; then
+        if (( ! interrupted )); then cleaned=1; break; fi
+        # Recheck after an interrupted Docker create has had time to settle.
+        sleep 1
+        if cleanup; then cleaned=1; break; fi
+      fi
+      sleep 1
+    done
+    [[ ! -d $OUT/input ]] || rm -rf -- "$OUT/input"
+    if [[ -d $OUT/evidence ]]; then
+      printf '%s\n' "$cleaned" > "$OUT/evidence/teardown.txt"
+    fi
+    (( cleaned )) || exit 1
+  else
+    cleanup || exit 1
+  fi
+  exit "$status"
+}
+trap finish EXIT
+trap 'interrupted=1; exit 1' INT TERM
 if [[ -v PAIR_SURCH_IMAGE_ID ]]; then
   pair_check_image
   for ref in "$node_img" "$es"; do
@@ -94,7 +144,16 @@ archive "$cache" c5a6c7a3c593cbdd0f6a9614cbf5b21d8728d5a8bfcbef85878ebce3d243468
   pair_error 'frozen reference data checksum failed'
 filter='deces-1970\.txt\.gz'
 workers=2 engine_cpu=1.5 engine_mem=4g heap=1g dp_cpu=1.5 dp_mem=4g deadline=180
-if [[ $profile == monthly ]]; then
+if [[ $profile == scale ]]; then
+  deadline=600
+  input_lines=100000
+  filter='deces-1975\.txt\.gz'
+  if [[ $PAIR_SCALE_STEP == full ]]; then
+    deadline=1200
+    input_lines=969803
+    filter='deces-(1975|2000)\.txt\.gz'
+  fi
+elif [[ $profile == monthly ]]; then
   # Only reachable via --rehearse-monthly on the spending owner's VM.
   [[ $(awk '/MemTotal/ {print $2}' /proc/meminfo) -ge 126000000 && $(nproc) -ge 14 ]] ||
     pair_error 'monthly requires 14 CPUs and 126000000 KiB of RAM'
@@ -109,15 +168,26 @@ else
   manifest=$B/rehearsal-input.sha256
   [[ $(find "$SAMPLE" -mindepth 1 | wc -l) == 2 ]] || pair_error 'sample requires exactly two input files'
 fi
-[[ -z $(find "$SAMPLE" -mindepth 1 ! -type f -print -quit) ]] || pair_error 'non-regular input file'
-(cd "$SAMPLE" && sha256sum --strict -c --status "$manifest") || pair_error 'input manifest checksum failed'
+if [[ $profile != scale ]]; then
+  [[ -z $(find "$SAMPLE" -mindepth 1 ! -type f -print -quit) ]] || pair_error 'non-regular input file'
+  (cd "$SAMPLE" && sha256sum --strict -c --status "$manifest") || pair_error 'input manifest checksum failed'
+fi
 guard
 slot_claim || { log "already claimed"; exit 1; }
 mkdir -m 700 "$OUT"
 since=$(date -u +%FT%TZ)
 mkdir "$OUT/evidence" "$OUT/run"
 printf 'Disposable Docker rehearsal\n' > "$OUT/evidence/runner.log"
-INPUT_ROOT=$(sha256sum "$manifest" | cut -d' ' -f1)
+if [[ $profile == scale ]]; then
+  . "$B/scale-input.sh"
+  node "$B/scale-guard.mjs" progress pair input
+  scale_input "$PAIR_SCALE_STEP" "$PAIR_SCALE_SOURCE" "$SAMPLE/fichier-opposition-deces-261209.csv.gz" "$OUT/input"
+  rm -- "$SAMPLE/fichier-opposition-deces-261209.csv.gz"
+  SAMPLE=$OUT/input
+  INPUT_ROOT=$(cd "$SAMPLE" && sha256sum -- *.gz | sha256sum | cut -d' ' -f1)
+else
+  INPUT_ROOT=$(sha256sum "$manifest" | cut -d' ' -f1)
+fi
 export INPUT_ROOT
 jq -n --arg first "$PAIR_FIRST" --arg profile "$profile" --arg storage "$storage" --arg root "$INPUT_ROOT" \
   --arg es "$es" --arg surch "$surch" --arg revision "$PAIR_SURCH_REVISION" --arg node "$node_img" \
@@ -128,13 +198,13 @@ net=$(docker network create --internal --label "$label" "$tag")
 start() {
   local role=$1 cpu=$2 mem=$3 caps
   shift 3
-  guard
+  guard || return 1
   docker run -d --pull=never --network "$net" --network-alias "$role" --name "$tag-$role" \
-    --label "$label" --log-driver none --cpus "$cpu" --memory "$mem" --memory-swap "$mem" "$@" >/dev/null
-  caps=$(docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' "$tag-$role")
+    --label "$label" --log-driver none --cpus "$cpu" --memory "$mem" --memory-swap "$mem" "$@" >/dev/null || return 1
+  caps=$(docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' "$tag-$role") || return 1
   awk -v c="$cpu" -v m="$mem" 'BEGIN{bytes=m*(m~/g$/?1073741824:1048576)} {exit !($1==c*1e9 && $2==bytes && $3==bytes)}' <<<"$caps" ||
-    pair_error "unexpected CPU, memory or swap cap for $role"
-  printf '%s %s %s\n' "$side" "$role" "$caps" >> "$OUT/evidence/limits.txt"
+    { pair_error "unexpected CPU, memory or swap cap for $role"; return 1; }
+  printf '%s %s %s\n' "$side" "$role" "$caps" >> "${evidence:-$OUT/evidence}/limits.txt"
 }
 ram() {
   local role=$1 image=$2 cpu=$3 mem=$4
@@ -169,72 +239,56 @@ ram driver "$api" 0.75 1g --network-alias elasticsearch --network-alias smtp-sin
 wait_for driver 90 test -e /ram/ready
 docker exec "$tag-driver" node -e 'process.exit(Number(parseInt(process.versions.node,10)<18))' ||
   pair_error 'driver and producer image requires Node 18+'
-measure() { node "$B/paired-meter.mjs" "$OUT/evidence" "$tag" "$side" "$@"; }
+measure() { node "$B/paired-meter.mjs" "${evidence:-$OUT/evidence}" "$tag" "$side" "$@"; }
 engine_storage() {
-  local uid=$1 data=$2 vol
-  guard
-  for vol in "$tag-data" "$tag-snap"; do
-    docker volume create --label "$label" "$vol" >/dev/null
-    [[ $(docker volume inspect -f '{{index .Labels "matchid.rehearsal"}}' "$vol") == "$tag" ]]
+  local uid=$1 data=$2 reuse=$3 vol
+  guard || return 1
+  data_vol=$tag-data snap_vol=$tag-snap
+  if [[ $profile == scale ]]; then data_vol+=-$side; snap_vol+=-$side; fi
+  for vol in "$data_vol" "$snap_vol"; do
+    if (( ! reuse )); then docker volume create --label "$label" "$vol" >/dev/null || return 1; fi
+    [[ $(docker volume inspect -f '{{index .Labels "matchid.rehearsal"}}' "$vol") == "$tag" ]] || return 1
   done
-  docker run --rm --cpus 0.1 --memory 64m --memory-swap 64m --label "$label" --log-driver none --pull=never --network none --user 0:0 \
-    --read-only --cap-drop ALL --cap-add CHOWN -v "$tag-data:/data" -v "$tag-snap:/snap" \
-    "$node_img" chown "$uid" /data /snap
-  mounts=(-v "$tag-data:$data" -v "$tag-snap:/snap")
+  if (( ! reuse )); then
+    docker run --rm --cpus 0.1 --memory 64m --memory-swap 64m --label "$label" --log-driver none --pull=never --network none --user 0:0 \
+      --read-only --cap-drop ALL --cap-add CHOWN -v "$data_vol:/data" -v "$snap_vol:/snap" \
+      "$node_img" chown "$uid" /data /snap || return 1
+  fi
+  mounts=(-v "$data_vol:$data" -v "$snap_vol:/snap")
 }
 projection=off
 if [[ $profile == sample && ${1:---u100} != --terms ]]; then projection=pending; fi
-for side in "${order[@]}"; do
-  echo "starting $side" >&2
-  if [[ $side == es ]]; then
-    engine_storage 1000 /usr/share/elasticsearch/data
-    start engine "$engine_cpu" "$engine_mem" "${mounts[@]}" -e path.repo=/snap \
-      --tmpfs /usr/share/elasticsearch/logs:uid=1000,size=32m --tmpfs /scratch:uid=1000,size=128m,exec \
-      -e ES_TMPDIR=/scratch -e discovery.type=single-node -e xpack.security.enabled=false \
-      -e xpack.ml.enabled=false -e ingest.geoip.downloader.enabled=false \
-      -e cluster.routing.allocation.disk.threshold_enabled=false \
-      -e "ES_JAVA_OPTS=-Xms$heap -Xmx$heap -XX:ActiveProcessorCount=$workers" "$es"
+scale_status() {
+  printf '%s\n' "$2" > "$evidence/$1.status"
+}
+scale_skip() {
+  local reason=$1 phase
+  shift
+  for phase; do
+    node "$B/scale-guard.mjs" progress "$side" "pass $pass" "$phase" 'not measured'
+    scale_status "$phase" "$reason"
+  done
+}
+scale_phase() {
+  local phase=$1
+  shift
+  node "$B/scale-guard.mjs" progress "$side" "pass $pass" "$phase"
+  if measure "$@" 2>"$evidence/$phase.log"; then
+    scale_status "$phase" measured
   else
-    engine_storage 65532 /data
-    start engine "$engine_cpu" "$engine_mem" "${mounts[@]}" -e SURCH_PORT=9200 -e SURCH_HOST=0.0.0.0 \
-      -e SURCH_DATA_DIR=/data -e SURCH_ELASTIC_PRODUCT_COMPAT=1 -e SURCH_POSTINGS_DISK=1 \
-      -e SURCH_SEARCH_THREADS="$workers" -e SURCH_BULK_THREADS="$workers" -e RAYON_NUM_THREADS="$workers" \
-      -e SURCH_SEARCH_QUEUE_CAPACITY=1000 -e SURCH_SEARCH_QUEUE_BYTES=104857600 \
-      -e SURCH_SOURCE_COMPRESS=1 -e SURCH_IDMAP_DISK=1 -e SURCH_PREFIX_DISK=1 \
-      -e SURCH_FLUSH_BUDGET_BYTES=268435456 -e SURCH_MERGE_FANIN=8 \
-      -e SURCH_MERGE_MAX_DOCS=7000000 -e SURCH_DENSIFY_BUDGET_DOCS=1000000 "$surch"
-    pair_record_container > "$OUT/evidence/surch-identity.json"
+    scale_status "$phase" failed
+    return 1
   fi
-  wait_for driver 240 node -e 'fetch("http://engine:9200/",{signal:AbortSignal.timeout(1000)}).then(x=>process.exit(+!x.ok),()=>process.exit(1))'
-  ram dataprep "$dp" "$dp_cpu" "$dp_mem" -v "$B/../../deces-dataprep/projects/deces-dataprep:/project:ro" \
-    -v "$B/..:/bench:ro" \
-    -v "$SAMPLE:/ram/root/run/bench-input:ro" -e BACKEND_PORT=8081 -e NO_AUTH=True -e ES_HOST=engine \
-    -e ES_THREADS=30 -e ES_CHUNK=500 -e ES_MAX_TRIES=3 -e ES_PRELOAD=[] \
-    -e CHUNK_SIZE=75000 -e RECIPE_THREADS=32 -e RECIPE_QUEUE=34 -e DATAGOUV_CONNECTOR=upload \
-    -e "FILES_TO_PROCESS=$filter" -e DATAPREP_PROJECT_NAME=deces-dataprep \
-    -e STORAGE_ACCESS_KEY=unused -e STORAGE_SECRET_KEY=unused -e STORAGE_BUCKET=unused \
-    -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1
-  wait_for dataprep 90 test -d /ram/root/matchID/log
-  guard
-  # The producer clocks the PUT through the terminal marker inside its
-  # existing outer Node runtime. Keep validation outside that clock.
-  measure ingest "$deadline"
-  inserted=$(docker exec "$tag-dataprep" sh -ec '
-    cd /ram/root/matchID/log
-    i=0
-    until grep -q "end : run.*successfully" *deces_dataprep*; do
-      i=$((i+1)); [ "$i" -le 50 ] || exit 1; sleep 0.1
-    done
-    ! grep -Eq "Ooops|ConnectionTimeout|BulkIndexError|failed after|HTTP[[:space:]]+429|es_rejected_execution_exception|Too Many Requests|elasticsearch bulk of subchunk .* failed|inserted subchunk .* on [0-9]+(st|nd|rd|th) try" *deces_dataprep* || exit 1
-    grep -c "inserted subchunk " *deces_dataprep*
-  ')
-  [[ $inserted =~ ^[0-9]+$ ]]
-  if [[ $profile == sample ]]; then (( inserted == 55 )); else (( inserted >= 58715 )); fi
-  guard
-  measure indexed "$inserted"
-  remove_role dataprep
-  ram redis "$cache" 0.25 640m
-  wait_for redis 45 chroot /ram/root redis-cli ping
+}
+scale_size() {
+  docker run --rm --cpus 0.1 --memory 64m --memory-swap 64m --label "$label" \
+    --log-driver none --pull=never --network none --user 0:0 --read-only \
+    -v "$data_vol:/data:ro" "$node_img" du -s -B1 /data |
+    awk 'NR==1 && $1~/^[1-9][0-9]*$/ {print $1; ok=1} END {exit !ok}'
+}
+start_backend() {
+  ram redis "$cache" 0.25 640m || return 1
+  wait_for redis 45 chroot /ram/root redis-cli ping || return 1
   ram backend "$api" 1.25 2g \
     -v "$BENCH_REFS_DIR/communes.json:/refs/communes.json:ro" \
     -v "$BENCH_REFS_DIR/disposable-mail.txt:/refs/disposable-mail.txt:ro" \
@@ -249,6 +303,161 @@ for side in "${order[@]}"; do
     -e COMMUNES_JSON=/refs/communes.json -e DISPOSABLE_MAIL=/refs/disposable-mail.txt \
     -e DB_JSON=/refs/userDB.json -e WIKIDATA_LINKS=/refs/wikidata.json -e JOBS=/data/jobs -e PROOFS=/data/proofs \
     -e REDIS_PORT=6379 -e REDIS_HOST=redis -e BACKEND_TOKEN_KEY
+}
+start_engine() {
+  local reuse=$1 identity=surch-identity
+  if (( reuse )); then identity=surch-serving-identity; fi
+  if [[ $profile != scale ]]; then echo "starting $side" >&2; fi
+  if [[ $side == es ]]; then
+    engine_storage 1000 /usr/share/elasticsearch/data "$reuse" || return 1
+    start engine "$engine_cpu" "$engine_mem" "${mounts[@]}" -e path.repo=/snap \
+      --tmpfs /usr/share/elasticsearch/logs:uid=1000,size=32m --tmpfs /scratch:uid=1000,size=128m,exec \
+      -e ES_TMPDIR=/scratch -e discovery.type=single-node -e xpack.security.enabled=false \
+      -e xpack.ml.enabled=false -e ingest.geoip.downloader.enabled=false \
+      -e cluster.routing.allocation.disk.threshold_enabled=false \
+      -e "ES_JAVA_OPTS=-Xms$heap -Xmx$heap -XX:ActiveProcessorCount=$workers" "$es" || return 1
+  else
+    engine_storage 65532 /data "$reuse" || return 1
+    start engine "$engine_cpu" "$engine_mem" "${mounts[@]}" -e SURCH_PORT=9200 -e SURCH_HOST=0.0.0.0 \
+      -e SURCH_DATA_DIR=/data -e SURCH_ELASTIC_PRODUCT_COMPAT=1 -e SURCH_POSTINGS_DISK=1 \
+      -e SURCH_SEARCH_THREADS="$workers" -e SURCH_BULK_THREADS="$workers" -e RAYON_NUM_THREADS="$workers" \
+      -e SURCH_SEARCH_QUEUE_CAPACITY=1000 -e SURCH_SEARCH_QUEUE_BYTES=104857600 \
+      -e SURCH_SOURCE_COMPRESS=1 -e SURCH_IDMAP_DISK=1 -e SURCH_PREFIX_DISK=1 \
+      -e SURCH_FLUSH_BUDGET_BYTES=268435456 -e SURCH_MERGE_FANIN=8 \
+      -e SURCH_MERGE_MAX_DOCS=7000000 -e SURCH_DENSIFY_BUDGET_DOCS=1000000 "$surch" || return 1
+    pair_record_container > "${evidence:-$OUT/evidence}/$identity.json" || return 1
+  fi
+  wait_for driver 240 node -e 'fetch("http://engine:9200/",{signal:AbortSignal.timeout(1000)}).then(x=>process.exit(+!x.ok),()=>process.exit(1))'
+}
+scale_close_engine() {
+  if docker inspect "$tag-engine" >/dev/null 2>&1; then remove_role engine optional; fi
+  if [[ $PAIR_SCALE_INDEX_ONLY == 1 ]]; then remove_volumes; fi
+}
+scale_serve() {
+  # The canonical pool comes from ES. Snapshot and direct probes can still
+  # run if pool selection fails.
+  scale_phase pool pool "$docs" || :
+  restored=0
+  if scale_phase snapshot snapshot "$docs"; then
+    if scale_phase restore restore "$docs"; then restored=1; fi
+  else
+    scale_skip 'successful snapshot required' restore
+  fi
+  if (( restored )); then
+    if start_backend; then
+      for leg in U B M; do scale_phase "$leg" serve "$docs" - "$leg" || :; done
+      scale_phase terms terms "$docs" || :
+    else
+      scale_skip 'backend or Redis startup failed' U B M terms
+    fi
+    for role in backend redis; do
+      if docker inspect "$tag-$role" >/dev/null 2>&1; then remove_role "$role" optional; fi
+    done
+    scale_phase F16 project "$docs" || :
+  else
+    scale_skip 'restored index required' U B M terms F16
+  fi
+  if probe_baseline=$(measure probe-start); then
+    if (( restored )); then measure csv "$docs" "$probe_baseline" || :; fi
+    measure wide "$docs" "$probe_baseline" || :
+    measure probe-end "$probe_baseline" || :
+  fi
+}
+start_dataprep() {
+  ram dataprep "$dp" "$dp_cpu" "$dp_mem" -v "$B/../../deces-dataprep/projects/deces-dataprep:/project:ro" \
+    -v "$B/..:/bench:ro" \
+    -v "$SAMPLE:/ram/root/run/bench-input:ro" -e BACKEND_PORT=8081 -e NO_AUTH=True -e ES_HOST=engine \
+    -e ES_THREADS=30 -e ES_CHUNK=500 -e ES_MAX_TRIES=3 -e ES_PRELOAD=[] \
+    -e CHUNK_SIZE=75000 -e RECIPE_THREADS=32 -e RECIPE_QUEUE=34 -e DATAGOUV_CONNECTOR=upload \
+    -e "FILES_TO_PROCESS=$filter" -e DATAPREP_PROJECT_NAME=deces-dataprep \
+    -e STORAGE_ACCESS_KEY=unused -e STORAGE_SECRET_KEY=unused -e STORAGE_BUCKET=unused \
+    -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 || return 1
+  wait_for dataprep 90 test -d /ram/root/matchID/log
+}
+dataprep_check() { docker exec "$tag-dataprep" sh -ec '
+  cd /ram/root/matchID/log
+  i=0
+  until grep -q "end : run.*successfully" *deces_dataprep*; do
+    i=$((i+1)); [ "$i" -le 50 ] || exit 1; sleep 0.1
+  done
+  ! grep -Eq "Ooops|ConnectionTimeout|BulkIndexError|failed after|HTTP[[:space:]]+429|es_rejected_execution_exception|Too Many Requests|elasticsearch bulk of subchunk .* failed|inserted subchunk .* on [0-9]+(st|nd|rd|th) try" *deces_dataprep* || exit 1
+  grep -c "inserted subchunk " *deces_dataprep*
+'; }
+schedule=("${order[@]}")
+if [[ $profile == scale ]]; then
+  for ((i=1; i<PAIR_SCALE_REPEATS; i++)); do schedule+=("${order[@]}"); done
+fi
+pass=0
+pair_docs=
+for side in "${schedule[@]}"; do
+  if [[ $profile == scale ]]; then
+    if [[ $side == es ]]; then ((pass+=1)); fi
+    evidence="$OUT/evidence/pass-$pass-$side"
+    mkdir "$evidence"
+    cp "$OUT/evidence/run.json" "$evidence/"
+    node "$B/scale-guard.mjs" progress "$side" "pass $pass" startup
+    if ! start_engine 0; then
+      scale_status indexing 'not measured because engine startup failed'
+      scale_close_engine
+      continue
+    fi
+    if ! start_dataprep; then
+      scale_status indexing 'dataprep startup failed'
+      if docker inspect "$tag-dataprep" >/dev/null 2>&1; then remove_role dataprep optional; fi
+      scale_close_engine
+      continue
+    fi
+  else
+    start_engine 0
+    start_dataprep
+  fi
+  guard
+  # The producer clocks the PUT through the terminal marker inside its
+  # existing outer Node runtime. Keep validation outside that clock.
+  if [[ $profile == scale ]]; then
+    if ! scale_phase indexing ingest "$deadline"; then
+      remove_role dataprep optional
+      scale_close_engine
+      continue
+    fi
+  else
+    measure ingest "$deadline"
+  fi
+  if [[ $profile == scale ]]; then
+    if inserted=$(dataprep_check 2>/dev/null) && [[ $inserted =~ ^[1-9][0-9]*$ ]]; then
+      printf '%s\n' "$inserted" > "$evidence/subchunks.txt"
+    else
+      scale_status indexing 'failed dataprep terminal validation (recipe or bulk failure)'
+      remove_role dataprep optional
+      scale_close_engine
+      continue
+    fi
+    remove_role dataprep optional
+    if ! scale_phase count count; then
+      scale_close_engine
+      continue
+    fi
+    docs=$(jq -er '.docs' "$evidence/$side-count.json")
+    if bytes=$(scale_size); then printf '%s\n' "$bytes" > "$evidence/index-bytes.txt"; fi
+    if [[ -z $pair_docs ]]; then pair_docs=$docs; fi
+    if (( docs > input_lines )); then
+      scale_status count 'failed indexed-record count exceeds the input line count'
+    elif [[ $docs != "$pair_docs" ]]; then
+      scale_status count 'failed indexed-record count disagrees with another pass'
+    fi
+    if [[ $PAIR_SCALE_INDEX_ONLY == 0 ]]; then
+      docker stop --time 30 "$tag-engine" >/dev/null || :
+    fi
+    scale_close_engine
+    continue
+  fi
+  inserted=$(dataprep_check)
+  [[ $inserted =~ ^[0-9]+$ ]]
+  if [[ $profile == sample ]]; then (( inserted == 55 )); else (( inserted >= 58715 )); fi
+  guard
+  measure indexed "$inserted"
+  remove_role dataprep
+  start_backend
   guard
   measure serve "${1:---u100}"
   remove_role backend
@@ -287,8 +496,29 @@ for side in "${order[@]}"; do
   remove_role engine "$engine_removal"
   remove_volumes
 done
+if [[ $profile == scale && $PAIR_SCALE_INDEX_ONLY == 0 ]]; then
+  for side in "${order[@]}"; do
+    evidence="$OUT/evidence/pass-1-$side"
+    if [[ $(cat "$OUT/evidence/pass-1-es/count.status" 2>/dev/null || :) != measured ||
+          $(cat "$OUT/evidence/pass-1-surch/count.status" 2>/dev/null || :) != measured ]]; then
+      scale_skip 'validated, equal counts from both engines required' reopen
+      continue
+    fi
+    node "$B/scale-guard.mjs" progress "$side" 'pass 1' restart
+    if start_engine 1; then
+      if scale_phase reopen reopen "$pair_docs"; then
+        docs=$pair_docs
+        scale_serve
+      fi
+    else
+      scale_status reopen 'engine restart failed'
+    fi
+    scale_close_engine
+  done
+fi
 remove_role driver
 unset BACKEND_TOKEN_KEY
+if [[ $profile == scale ]]; then exit 0; fi
 node "$B/paired-meter.mjs" "$OUT/evidence" report "${1:---u100}"
 if [[ $projection == done ]]; then
   node "$B/f16-projection.mjs" "$OUT/evidence" report || projection=failed

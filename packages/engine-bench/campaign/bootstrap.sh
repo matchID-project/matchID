@@ -16,6 +16,7 @@
 #   bash user-data-<slot>.sh --check-output list only, before ordering the VM
 #   bash bootstrap.sh --rehearse-pair      staged sample on Scaleway or kiri
 #   bash bootstrap.sh --rehearse-monthly   paired, full frozen monthly inputs
+#   bash bootstrap.sh --rehearse-scale     private kiri scale input, via scale-rehearsal.sh
 #   BENCH_ROOT=<dir> bash bootstrap.sh --image-check
 #                                           contrôle l'identité des images du
 #                                           manifeste (mode de recette, sans
@@ -164,7 +165,7 @@ for arg in "$@"; do
     --force) FORCE=1 ;;
     --check-s3env) MODE=check-s3env ;;
     --check-output) MODE=check-output ;;
-    --rehearse-pair|--rehearse-monthly) MODE=${arg#--} ;;
+    --rehearse-pair|--rehearse-monthly|--rehearse-scale) MODE=${arg#--} ;;
     --emit-helpers=*) MODE=emit-helpers; EMIT_DIR=${arg#*=} ;;
     --image-check) MODE=image-check ;;
     --image-select=*) MODE=image-select; SELECT_MANIFEST=${arg#*=} ;;
@@ -1705,6 +1706,10 @@ scaleway_host() {
   [[ $EUID == 0 && ! -e /.dockerenv && $(cat /run/cloud-init/cloud-id) == scaleway ]]
 }
 
+scale_storage() {
+  node "$ROOT/stage/packages/engine-bench/campaign/scale-guard.mjs" check
+}
+
 pair_host() {
   if [[ $ROOT == /srv/bench ]]; then
     scaleway_host || { log 'expected a Scaleway host, root and cloud-init identity'; return 1; }
@@ -1713,32 +1718,45 @@ pair_host() {
     lock=/run/bench-bootstrap.lock
     storage_probe=slot_storage
   else
-    [[ $EUID != 0 && ${DOCKER_CONTEXT:-} == kiri && $VM_SLOT == paired-sample &&
+    [[ $EUID != 0 && ${DOCKER_CONTEXT:-} == kiri && $VM_SLOT =~ ^paired-(sample|scale)$ &&
        $ROOT =~ ^/home/[^,[:space:]]+/tmp/pair\.[a-zA-Z0-9]{8}$ &&
        $ROOT == "$(pwd -P)" && -O $ROOT && $(stat -c %a "$ROOT") == 700 ]] ||
       { log 'kiri requires non-root, sample mode and an owned 0700 pair directory under worktree tmp'; return 1; }
     endpoint=unix:///run/kiri/docker.sock
     lock=${ROOT%/*}/bench-bootstrap.lock
     storage_probe=kiri_storage
+    if [[ $VM_SLOT == paired-scale ]]; then storage_probe=scale_storage; fi
   fi
   [[ $(docker context inspect "$DOCKER_CONTEXT" --format '{{.Endpoints.docker.Host}}') == "$endpoint" ]] ||
     { log 'unexpected Docker context endpoint'; return 1; }
 }
 
-if [[ $MODE == rehearse-pair || $MODE == rehearse-monthly ]]; then
+if [[ $MODE == rehearse-pair || $MODE == rehearse-monthly || $MODE == rehearse-scale ]]; then
   # No S3 keys and no power commands. The external owner schedules deletion
   # before creation. The same admission code guards both VM paths.
   umask 077
   [[ $# == 1 && -z ${DOCKER_HOST:-} && -z $VM_SLOT && -z $VM_ROLE ]] ||
     { log 'paired bootstrap requires one mode and no DOCKER_HOST, VM_SLOT or VM_ROLE'; exit 2; }
-  if [[ -v PAIR_SURCH_IMAGE_ID && ( $MODE != rehearse-pair || $ROOT == /srv/bench ) ]]; then
+  if [[ $MODE == rehearse-scale ]]; then
+    [[ $ROOT != /srv/bench && ${BENCH_PROFILE:-scale} == scale && ${PAIR_SCALE_GUARD_PID:-} == "$PPID" &&
+       ${PAIR_SCALE_STEP:-} =~ ^(small|full)$ && -v PAIR_SURCH_IMAGE_ID ]] ||
+      { log 'scale requires the local kiri entry point and image'; exit 2; }
+  elif [[ -v PAIR_SCALE_STEP ]]; then
+    log 'scale settings require --rehearse-scale on kiri'
+    exit 2
+  elif [[ -v PAIR_SURCH_IMAGE_ID && ( $MODE != rehearse-pair || $ROOT == /srv/bench ) ]]; then
     log 'local surch requires the workstation sample profile'
     exit 2
   fi
   VM_SLOT=paired-sample
   if [[ $MODE == rehearse-monthly ]]; then VM_SLOT=paired-monthly; fi
+  if [[ $MODE == rehearse-scale ]]; then VM_SLOT=paired-scale; fi
   pair_host || { log "unrecognized rehearsal host"; exit 2; }
-  slot_lock "$lock" || { log "another bootstrap owns this machine"; exit 1; }
+  if [[ $MODE == rehearse-scale ]]; then
+    slot_locked "$lock" || { log 'scale requires the launcher lock'; exit 1; }
+  else
+    slot_lock "$lock" || { log "another bootstrap owns this machine"; exit 1; }
+  fi
   "$storage_probe" boot && "$storage_probe" run || { log "disk admission failed"; exit 1; }
   [[ ! -e $RUN && ! -L $RUN ]] || { log "already claimed"; exit 1; }
   [[ ! -L $ROOT/scratch ]] || { log "refusing symlinked scratch directory"; exit 1; }

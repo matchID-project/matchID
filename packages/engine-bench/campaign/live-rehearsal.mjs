@@ -1,15 +1,16 @@
 // Run only inside the private rehearsal network. Stdout is the receipt.
 // No server-provided string, raw exception, identity or request is logged.
-import { readFileSync, writeFileSync, writeSync } from 'node:fs';
+import { readFileSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
 import { restoreBody } from './native-restore.mjs';
 import { readback } from './serving.mjs';
 import { selectPool } from './sample-pool.mjs';
-import { probe, compareProbe, csvPhases } from './csv-probe.mjs';
+import { probe, compareProbe, csvPhases, metrics, pathDelta } from './csv-probe.mjs';
 import {
   chooseFilters,
+  chooseScaleFilter,
   compareWide,
   runWideProbe,
   wideSearch,
@@ -25,7 +26,7 @@ import { lookup } from 'node:dns/promises';
 import { cacheSnapshot, cacheEvidence } from './timed-search.mjs';
 import { createSinkServer } from '../smtp-sink.mjs';
 import { check, digest, sha } from './reframe.mjs';
-import { measurePhase } from './phase-client.mjs';
+import { measurePhase, checkSearchLimit } from './phase-client.mjs';
 import {
   probeAliasMs, probeDeadlines, probeLookupMs, wideFilterMs, wideSearchMs,
 } from './probe-deadlines.mjs';
@@ -36,20 +37,31 @@ import {
 } from './f16-projection.mjs';
 const [mode, side, speed, leg] = process.argv.slice(2);
 const optional = mode === 'wide' || mode === 'csv';
-// Stop the driver itself even if the host timeout severs docker exec first.
-if (optional) setTimeout(() => failProbe('deadline', 124), probeDeadlines(mode).driver).unref();
 const reference = side === (process.env.PAIR_FIRST || 'es');
 let engine = 'http://engine:9200';
 let api = 'http://backend:8080/deces/api/v1';
 const full = process.env.REHEARSAL_PROFILE === 'monthly';
+const scale = process.env.REHEARSAL_PROFILE === 'scale';
 const csvProbe = process.env.PAIR_CSV_PROBE === '1';
-const expected = full ? 29357141 : 27005;
+const expected = scale ? Number(process.env.REHEARSAL_DOCS) : full ? 29357141 : 27005;
+// Stop the driver even if the host timeout severs docker exec first.
+if (optional || scale)
+  setTimeout(() => optional ? failProbe('deadline', 124) : process.exit(124),
+    probeDeadlines(mode, scale).driver).unref();
 const seed = plan(7, process.env.INPUT_ROOT);
 const key = Buffer.from(process.env.BACKEND_TOKEN_KEY, 'hex');
 function failure(e) {
   if (e.message === 'meter missing') return 'meter missing';
   if (/^HTTP \d+$/.test(e.message)) return e.message;
+  if (scale && ['bucket limit or truncated aggregation', 'no eligible narrow filter',
+    'no eligible wide filter', 'no shared query pool', 'no CSV capture',
+    'unstable or invalid indexed count', 'result window limit', 'search bucket limit',
+    'backend rejected search', 'observer rejected an engine response', 'no shared wide probe filter',
+    'incomplete snapshot', 'incomplete restore', 'cross-engine F16 baseline unavailable',
+    'F16 source order or UID validation failed'].includes(e.message))
+    return e.message;
   if (e.name === 'TimeoutError') return 'deadline';
+  if (scale && e.message === 'link deadline') return 'deadline';
   if (e.message === 'invalid evidence') return 'validation';
   const code = e.cause?.code || e.code;
   return [
@@ -73,7 +85,7 @@ function failProbe(code, status) {
 }
 const send = (url, init) =>
   fetch(url, {
-    signal: AbortSignal.timeout(probeAliasMs),
+    signal: AbortSignal.timeout(scale ? 30000 : probeAliasMs),
     redirect: 'error',
     ...init,
     // Each independent API call and cursor close has its own socket.
@@ -83,11 +95,11 @@ const send = (url, init) =>
 const json = async (url, body, method = body ? 'POST' : 'GET') => {
   const res = await send(url, {
     method,
-    ...(full &&
+    ...((full || scale) &&
       url.startsWith(engine) &&
-      mode === 'indexed' && {
+      ['indexed', 'snapshot', 'restore', 'count', 'reopen', 'pool'].includes(mode) && {
         signal: AbortSignal.timeout(
-          url.includes('/_snapshot/') ? 900000 : 120000,
+          url.includes('/_snapshot/') ? (scale ? 180000 : 900000) : 120000,
         ),
       }),
     ...(body && {
@@ -95,6 +107,8 @@ const json = async (url, body, method = body ? 'POST' : 'GET') => {
       body: JSON.stringify(body),
     }),
   });
+  // Classify known limits locally. The response can contain request values.
+  if (scale && !res.ok) checkSearchLimit(await res.text());
   check(res.ok, 'HTTP ' + res.status);
   return res.json();
 };
@@ -103,7 +117,7 @@ const save = (file, data) =>
 const read = (file) => JSON.parse(readFileSync('/ram/' + file));
 let phase = 'connect';
 async function ready(url) {
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < (scale ? 25 : 80); i++) {
     try {
       return await json(url);
     } catch {
@@ -112,33 +126,48 @@ async function ready(url) {
   }
   throw Error('unready');
 }
-async function indexed() {
+const count = async () => {
+  const result = await json(engine + '/deces/_count');
+  if (scale) check(!result._shards?.failed && !result.terminated_early, 'unstable or invalid indexed count');
+  return result.count;
+};
+async function countIndexed() {
   phase = 'refresh';
   await json(engine + '/deces/_refresh', null, 'POST');
   phase = 'count';
-  const count = async () => (await json(engine + '/deces/_count')).count;
   const docs = await count();
-  check(docs === expected);
-  const stable = async () => {
-    for (let i = 0; i < (full ? 6 : 1); i++) {
-      await sleep(full ? 5000 : 2000);
-      check((await count()) === expected);
-    }
-  };
-  await stable();
-  phase = 'pool';
-  {
-    const hits = (
-      await json(engine + '/deces/_search?request_cache=false', {
-        size: 2000,
-        sort: ['UID'],
-        query: { match_all: {} },
-      })
-    ).hits.hits;
-    const rows = selectPool(hits, seed.root);
-    if (reference)
-      writeFileSync('/ram/pool', seal(seed, rows, key), { mode: 0o600 });
+  check(scale && mode === 'count' ? Number.isSafeInteger(docs) && docs > 0 : docs === expected,
+    scale ? 'unstable or invalid indexed count' : undefined);
+  await stable(docs);
+  return { docs };
+}
+async function stable(docs) {
+  for (let i = 0; i < (full ? 6 : 1); i++) {
+    await sleep(full ? 5000 : 2000);
+    check((await count()) === docs, scale ? 'unstable or invalid indexed count' : undefined);
   }
+}
+async function pool() {
+  phase = 'pool';
+  if (scale && !reference) {
+    check(readOptional('pool-count'), 'no shared query pool');
+    return read('pool-count');
+  }
+  const hits = (
+    await json(engine + '/deces/_search?request_cache=false', {
+      size: 2000,
+      sort: ['UID'],
+      query: { match_all: {} },
+    })
+  ).hits.hits;
+  const rows = selectPool(hits, seed.root);
+  if (reference)
+    writeFileSync('/ram/pool', seal(seed, rows, key), { mode: 0o600 });
+  const receipt = { selected: rows.length, examined: hits.length };
+  if (scale) save('pool-count', receipt);
+  return receipt;
+}
+async function snapshot() {
   phase = 'register';
   await json(
     engine + '/_snapshot/bench',
@@ -153,7 +182,10 @@ async function indexed() {
       'PUT',
     ),
   );
-  check(snap.snapshot?.state === 'SUCCESS');
+  check(snap.snapshot?.state === 'SUCCESS', scale ? 'incomplete snapshot' : undefined);
+  return { snapshot: true };
+}
+async function restore() {
   phase = 'restore';
   const dst = 'deces-rehearsal';
   const body = restoreBody(dst);
@@ -164,7 +196,7 @@ async function indexed() {
       body,
     ),
   );
-  check(!r.snapshot?.shards?.failed);
+  check(!r.snapshot?.shards?.failed, scale ? 'incomplete restore' : undefined);
   phase = 'restored count';
   check((await json(engine + '/' + dst + '/_count')).count === expected);
   if (side === 'es')
@@ -178,7 +210,14 @@ async function indexed() {
     actions: [{ add: { index: dst, alias: 'deces' } }],
   });
   check((await count()) === expected);
-  await stable();
+  await stable(expected);
+  return { restore: true };
+}
+async function indexed() {
+  const { docs } = await countIndexed();
+  await pool();
+  await snapshot();
+  await restore();
   return {
     side,
     docs,
@@ -194,7 +233,7 @@ async function wire(index) {
   const worker = new Worker(
     new URL('./rehearsal-observer.mjs', import.meta.url),
     {
-      workerData: { port: port2, index, engine, csvProbe },
+      workerData: { port: port2, index, engine, csvProbe, ...(scale && { csvBatches: 22 }) },
       transferList: [port2],
     },
   );
@@ -209,7 +248,7 @@ async function wire(index) {
     const reply = once(port, 'message', { signal });
     if (op) port.postMessage(op);
     const [r] = await reply;
-    check(!r.fault);
+    check(!r.fault, scale ? 'observer rejected an engine response' : undefined);
     return r;
   };
   check((await ask()).ready);
@@ -228,7 +267,9 @@ async function interactive(data, origin) {
     post = [];
   let closed = 0,
     active = 0,
-    failed = false;
+    failed = false,
+    matchedSearches = 0,
+    requestError;
   const tasks = [];
   for (const row of seed.calls) {
     const due = origin + row.offset * (speed === '--fast' ? 0.12 : 1);
@@ -265,7 +306,8 @@ async function interactive(data, origin) {
             );
           elapsed = performance.now() - start;
           const x = response.response;
-          check(!response.error && Number.isInteger(x.total));
+          if (scale && response.error) checkSearchLimit(JSON.stringify(response.error));
+          check(!response.error && Number.isInteger(x?.total), scale ? 'backend rejected search' : undefined);
           if (route === 'agg') {
             check(Array.isArray(x.aggregations));
             const buckets = x.aggregations.map(({ key, doc_count }) => {
@@ -314,11 +356,15 @@ async function interactive(data, origin) {
         }
         elapsed ??= performance.now() - start;
         latencies.push(elapsed);
-        if (route === 'POST' || route === 'GET') search.push(elapsed);
+        if (route === 'POST' || route === 'GET') {
+          search.push(elapsed);
+          if (scale && response.response.total > 0) matchedSearches++;
+        }
         if (route === 'POST') post.push(elapsed);
       })()
         .catch((e) => {
           failed = true;
+          if (scale) requestError ??= e;
           console.error(
             'request failed',
             row.route,
@@ -333,17 +379,19 @@ async function interactive(data, origin) {
         .finally(() => active--),
     );
   }
-  check(!(await Promise.all(tasks)).includes(false));
+  const outcomes = await Promise.all(tasks);
+  if (requestError) throw requestError;
+  check(!outcomes.includes(false));
   check(
     cursors.size === 0 &&
       closed === 151 &&
       latencies.length === 466 &&
-      Math.max(...latencies) <= 10000,
+      Math.max(...latencies) <= (scale ? 30000 : 10000),
   );
   check(
     search.length === 213 &&
       post.length === 165 &&
-      performance.now() - origin <= 110000,
+      performance.now() - origin <= (scale ? 135000 : 110000),
   );
   const p95 = (xs) =>
     Math.round(xs.sort((a, b) => a - b)[Math.ceil(0.95 * xs.length) - 1]);
@@ -354,6 +402,7 @@ async function interactive(data, origin) {
     searchP95Ms: p95(search),
     postP95Ms: p95(post),
     maxLagMs: Math.round(Math.max(...lag)),
+    ...(scale && { matchedSearches }),
   };
 }
 async function arm() {
@@ -480,7 +529,9 @@ async function termsPanel(observer) {
     panel[field] = { buckets: rows.length, ordered };
     if (reference) save(file, rows);
     else {
-      const ref = new Map(read(file));
+      const prior = scale ? readOptional(file) : read(file);
+      if (!prior) continue;
+      const ref = new Map(prior);
       const missing = [...ref].filter(([k]) => !keys.has(k));
       const extra = rows.filter(([k]) => !ref.has(k));
       const changed = rows.filter(([k, v]) => ref.has(k) && ref.get(k) !== v);
@@ -710,9 +761,24 @@ async function project() {
   check(!full);
   engine =
     'http://' + (await lookup('engine', { family: 4 })).address + ':9200';
-  const current = await observeF16(engineRequest, side, expected);
-  if (reference) return save('projection', current);
-  return compareF16(read('projection'), current);
+  if (scale && !reference)
+    check(readOptional('projection-ready'), 'cross-engine F16 baseline unavailable');
+  const current = await observeF16(engineRequest, side, expected, scale);
+  if (reference) {
+    save('projection', current);
+    if (scale) {
+      save('projection-ready', true);
+      return { records: expected, reference: true };
+    }
+    return;
+  }
+  const result = compareF16(read('projection'), current);
+  if (scale) {
+    // Free the reference before serving the diagnostic probes.
+    unlinkSync('/ram/projection');
+    unlinkSync('/ram/projection-ready');
+  }
+  return result;
 }
 
 function readOptional(file) {
@@ -738,6 +804,12 @@ async function probeEngine() {
   } finally {
     timer.abort();
   }
+  if (scale && mode === 'wide') {
+    const settings = await json(engine + '/deces/_settings?flat_settings=true');
+    const index = Object.keys(settings).join();
+    check(['deces-rehearsal', 'deces'].includes(index) && (await count()) === expected);
+    return index;
+  }
   const index = 'deces-rehearsal';
   check(Object.keys(await json(engine + '/_alias/deces')).join() === index);
   return index;
@@ -760,28 +832,48 @@ async function wide() {
   check(widePhases.includes(leg));
   const index = await probeEngine();
   const before = await cacheSnapshot(engine, index, side);
-  let filters = leg === 'openCity' ? {} : readOptional('wide-filters');
-  if (!filters && reference) {
+  const filterFile = scale
+    ? leg === 'narrowCity' ? 'narrow-filter' : 'wide-filter'
+    : 'wide-filters';
+  let filters = leg === 'openCity' ? {} : readOptional(filterFile);
+  if (!filters && reference && scale) {
+    filters = { term: await chooseScaleFilter(
+      wideSearch(engine, performance.now() + 45000, fetch, 1024, 30000),
+      expected, leg === 'narrowCity',
+    ) };
+    save(filterFile, filters);
+  } else if (!filters && reference) {
     filters = await chooseFilters(
       wideSearch(engine, performance.now() + wideFilterMs, fetch, 1024),
     );
     save('wide-filters', filters);
   }
-  check(filters);
+  check(filters, scale ? 'no shared wide probe filter' : undefined);
   // Each leg gets fresh time and its own range of raw-body cache keys.
-  let deadline = performance.now() + wideSearchMs;
+  let deadline = performance.now() + (scale ? 120000 : wideSearchMs);
   const search = wideSearch(
-    engine, () => deadline, fetch, 128 * widePhases.indexOf(leg),
+    engine, () => deadline, fetch, 128 * widePhases.indexOf(leg), scale ? 30000 : 10000,
   );
-  const measure = (name, work) => {
+  let paths;
+  const measure = async (name, work) => {
+    const metricsStart = performance.now();
+    const before = scale ? await metrics(engine, side) : null;
+    deadline += performance.now() - metricsStart;
     const waitingSince = performance.now();
-    return measurePhase(name, () => {
+    const result = await measurePhase(name, () => {
       // The host's start acknowledgment has its own budget.
       deadline += performance.now() - waitingSince;
       return work();
     });
+    if (scale) paths = pathDelta(before, await metrics(engine, side));
+    return result;
   };
-  const { legs, comparison } = await runWideProbe(search, filters, measure, [leg]);
+  const { legs, comparison } = await runWideProbe(search, filters, measure, [leg],
+    expected, scale ? 65536 : undefined);
+  if (scale) {
+    legs[leg].paths = paths;
+    legs[leg].source = index === 'deces' ? 'original' : 'restored';
+  }
   const receipt = { legs, cacheHits: await probeCache(index, before) };
   if (reference) save('wide-' + leg, comparison);
   else {
@@ -802,9 +894,11 @@ async function csv() {
   const index = await probeEngine();
   const before = await cacheSnapshot(engine, index, side);
   const all = leg === 'csvAll' ? null : readOptional(side + '-csvAll');
-  const { report, comparison } = await probe(
-    engine, side, read(side + '-csv-wire'), leg, all,
-  );
+  const wire = scale
+    ? [readOptional(side + '-B-wire'), readOptional(side + '-M-wire')].filter(Boolean).flat()
+    : read(side + '-csv-wire');
+  check(wire.length, 'no CSV capture');
+  const { report, comparison } = await probe(engine, side, wire, leg, all, scale);
   report.cacheHits = await probeCache(index, before);
   if (reference || leg === 'csvAll') save(side + '-' + leg, comparison);
   if (!reference) {
@@ -831,12 +925,18 @@ async function serve() {
   const v = await ready(api + '/version');
   check(v.uniqRecordsCount === expected && !v.error);
   await observer.drain();
+  if (mode === 'terms') {
+    phase = 'F16 API terms';
+    return termsPanel(observer);
+  }
   if (speed === '--terms') {
     phase = 'diagnostic';
     return measurePhase('diagnostic', () => diagnoseTerms(observer));
   }
   phase = 'pool';
-  const data = materialize(seed, readFileSync('/ram/pool'), key);
+  const sealedPool = scale && !readOptional('pool-count') ? null : readFileSync('/ram/pool');
+  check(sealedPool, 'no shared query pool');
+  const data = materialize(seed, sealedPool, key);
   // Functional sequence. Take one identical untimed request before U.
   phase = 'warmup';
   const warm = seed.calls.find((r) => r.route === 'POST' && !r.open);
@@ -844,9 +944,9 @@ async function serve() {
   check((await observer.drain()).filter((x) => x.interactive).length === 1);
   const report = { side, speed, plan: digest(seed), warmup: 1 };
   report.before = await cacheSnapshot(engine, index, side);
-  for (const leg of ['U', 'B', 'M']) {
+  for (const leg of scale ? [process.argv[5]] : ['U', 'B', 'M']) {
     phase = leg;
-    console.error(side, leg, 'start');
+    if (!scale) console.error(side, leg, 'start');
     const stop = leg === 'U' ? null : await arm();
     let origin;
     const streams = await measurePhase(leg, () => {
@@ -887,7 +987,11 @@ async function serve() {
       const name = leg + '-' + kind;
       if (reference) save(name, results);
       else {
-        const baseline = read(name);
+        const baseline = scale ? readOptional(name) : read(name);
+        if (!baseline) {
+          metrics[kind] = { ...stats, referenceAvailable: false };
+          continue;
+        }
         const discrepancies = {};
         for (const [i, v] of results.entries()) {
           const ref = baseline[i];
@@ -920,7 +1024,11 @@ async function serve() {
       metrics[kind] = stats;
     }
     report[leg] = metrics;
-    console.error('completed', leg, JSON.stringify(metrics));
+    if (!scale) console.error('completed', leg, JSON.stringify(metrics));
+    if (scale && csvProbe && b) {
+      const batches = await observer.csv();
+      if (batches?.length === 22) save(side + '-' + leg + '-wire', batches);
+    }
   }
   report.after = await cacheSnapshot(engine, index, side);
   for (const key of ['request_cache_hits', 'query_cache_hits']) {
@@ -932,6 +1040,7 @@ async function serve() {
         if (reading !== null) check(reading === 0);
     }
   }
+  if (scale) return report;
   phase = 'terms';
   report.terms = await termsPanel(observer);
   report.comparison = reference
@@ -955,7 +1064,10 @@ async function serve() {
   return report;
 }
 try {
-  const receipt = await { indexed, serve, project, wide, csv }[mode]();
+  const receipt = await {
+    indexed, serve, terms: serve, project, wide, csv,
+    count: countIndexed, reopen: countIndexed, pool, snapshot, restore,
+  }[mode]();
   if (receipt)
     await new Promise((resolve) =>
       process.stdout.write(JSON.stringify(receipt) + '\n', resolve),
