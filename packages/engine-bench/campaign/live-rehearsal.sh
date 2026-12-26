@@ -271,7 +271,7 @@ scale_phase() {
   shift
   node "$B/scale-guard.mjs" progress "$side" "pass $pass" "$phase"
   if measure "$@" 2>"$evidence/$phase.log"; then
-    scale_status "$phase" measured
+    if [[ $phase != indexing ]]; then scale_status "$phase" measured; fi
   else
     scale_status "$phase" failed
     return 1
@@ -390,15 +390,28 @@ dataprep_check() { docker exec "$tag-dataprep" sh -ec '
   ! grep -Eq "Ooops|ConnectionTimeout|BulkIndexError|failed after|HTTP[[:space:]]+429|es_rejected_execution_exception|Too Many Requests|elasticsearch bulk of subchunk .* failed|inserted subchunk .* on [0-9]+(st|nd|rd|th) try" *deces_dataprep* || exit 1
   grep -c "inserted subchunk " *deces_dataprep*
 ' dataprep-check "${1:-50}"; }
+scale_index_counters() {
+  timeout 6 docker exec "$tag-driver" node /bench/campaign/scale-index-validation.mjs counters "$side" \
+    > "$evidence/$side-index-counters-$1.json" 2>/dev/null || :
+}
+scale_dataprep_evidence() {
+  local wait_ms=$1 start
+  start=$(jq -r '.startedAtMs // 0' "$evidence/$side-clock.json" 2>/dev/null) || start=0
+  timeout 25 docker exec "$tag-dataprep" node /bench/campaign/scale-index-validation.mjs \
+    scan /ram/root/matchID/log "$start" "$wait_ms" > "$evidence/$side-dataprep.json" 2>/dev/null
+}
 schedule=("${order[@]}")
 if [[ $profile == scale ]]; then
-  for ((i=1; i<PAIR_SCALE_REPEATS; i++)); do schedule+=("${order[@]}"); done
+  for ((i=1; i<PAIR_SCALE_REPEATS; i++)); do
+    if ((i % 2)); then schedule+=("${order[1]}" "${order[0]}"); else schedule+=("${order[@]}"); fi
+  done
 fi
-pass=0
+leg_index=0
 pair_docs=
 for side in "${schedule[@]}"; do
   if [[ $profile == scale ]]; then
-    if [[ $side == es ]]; then ((pass+=1)); fi
+    pass=$((leg_index / 2 + 1))
+    ((leg_index+=1))
     evidence="$OUT/evidence/pass-$pass-$side"
     mkdir "$evidence"
     cp "$OUT/evidence/run.json" "$evidence/"
@@ -422,24 +435,27 @@ for side in "${schedule[@]}"; do
   # The producer clocks the PUT through the terminal marker inside its
   # existing outer Node runtime. Keep validation outside that clock.
   if [[ $profile == scale ]]; then
+    scale_index_counters before
+    wait_ms=15000
     if ! scale_phase indexing ingest "$deadline"; then
-      remove_role dataprep optional
+      wait_ms=0
+    fi
+    validation_error='failed dataprep log evidence unavailable'
+    if scale_dataprep_evidence "$wait_ms"; then
+      validation_error=$(jq -r '.failure // empty' "$evidence/$side-dataprep.json")
+    fi
+    scale_index_counters after
+    remove_role dataprep optional
+    if [[ $validation_error && $wait_ms != 0 ]]; then scale_status indexing "$validation_error"; fi
+    if [[ $wait_ms == 0 || $validation_error ]]; then
       scale_close_engine
       continue
     fi
+    scale_status indexing measured
   else
     measure ingest "$deadline"
   fi
   if [[ $profile == scale ]]; then
-    if inserted=$(dataprep_check 150 2>/dev/null) && [[ $inserted =~ ^[1-9][0-9]*$ ]]; then
-      printf '%s\n' "$inserted" > "$evidence/subchunks.txt"
-    else
-      scale_status indexing 'failed dataprep terminal validation (recipe or bulk failure)'
-      remove_role dataprep optional
-      scale_close_engine
-      continue
-    fi
-    remove_role dataprep optional
     if ! scale_phase count count; then
       scale_close_engine
       continue
@@ -450,11 +466,11 @@ for side in "${schedule[@]}"; do
       printf '%s\n' "$bytes" > "$evidence/index-bytes.txt"
     fi
     if (( docs > input_lines )); then
-      scale_status count 'failed indexed-record count exceeds the input line count'
+      scale_status count "failed indexed-record count $docs exceeds the input line count $input_lines"
     elif [[ -z $pair_docs ]]; then
       pair_docs=$docs
     elif [[ $docs != "$pair_docs" ]]; then
-      scale_status count 'failed indexed-record count disagrees with another pass'
+      scale_status count "failed indexed-record count $docs disagrees with earlier count $pair_docs"
     fi
     if [[ $PAIR_SCALE_INDEX_ONLY == 0 && $(cat "$evidence/count.status") == measured ]]; then
       scale_close_engine retain

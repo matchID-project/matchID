@@ -35,6 +35,11 @@ function json(dir, name) {
 }
 const save = (dir, name, text) => writeFileSync(join(dir, name), text, { mode: 0o600 });
 
+function counterDelta(before, after, key) {
+  const a = before?.[key], b = after?.[key];
+  return Number.isSafeInteger(a) && Number.isSafeInteger(b) && b >= a ? b - a : null;
+}
+
 function reason(log) {
   return log?.split("\n").find((line) => line && !line.startsWith("phase measurement failed")) ??
     "phase validation or resource counter failed";
@@ -87,6 +92,10 @@ export function scaleReport(dir, config, stop) {
   const csvProbes = {};
   const stopReceipt = read(dir, "stop.txt");
   const stopReason = stopReceipt ? [...new Set(stopReceipt.split("\n"))].join(", ") : stop ?? null;
+  const countFor = (pass, engine) => {
+    const count = json(join(dir, "pass-" + pass + "-" + engine), engine + "-count")?.docs;
+    return Number.isSafeInteger(count) && count > 0 && count <= lines ? count : null;
+  };
   const state = (pass, engine, phase, status, reason = "", diagnosis) => {
     if (status === "failed" && !diagnosis) {
       const source = {};
@@ -97,16 +106,20 @@ export function scaleReport(dir, config, stop) {
     states.push({ pass, engine, phase, status, reason, ...(diagnosis && { diagnosis }) });
   };
   for (let pass = 1; pass <= repeats; pass++) {
-    for (const engine of engines) {
+    for (const engine of pass % 2 ? engines : [...engines].reverse()) {
       const path = join(dir, "pass-" + pass + "-" + engine);
       const load = (file) => json(path, engine + "-" + file);
-      const count = load("count")?.docs;
-      const docs = Number.isSafeInteger(count) && count > 0 && count <= lines ? count : null;
+      const docs = countFor(pass, engine);
       const size = Number(read(path, "index-bytes.txt")) || null;
-      const subchunks = Number(read(path, "subchunks.txt")) || null;
+      const dataprep = load("dataprep");
+      const subchunks = dataprep?.subchunks ?? null;
+      const before = load("index-counters-before"), after = load("index-counters-after");
+      const engineCounters = Object.fromEntries(["writeRejected", "indexingPressureRejected", "bulkAdmitted"]
+        .map((key) => [key, counterDelta(before, after, key)]));
       const identity = json(path, "surch-identity");
       const servingIdentity = json(path, "surch-serving-identity");
-      passes.push({ pass, engine, docs, indexBytes: size, subchunks,
+      passes.push({ pass, engine, docs, indexBytes: size, subchunks, dataprep, engineCounters,
+        counterHttpStatus: { before: before?.httpStatus ?? null, after: after?.httpStatus ?? null },
         ...(identity && { identity }), ...(servingIdentity && { servingIdentity }) });
       const receipt = (phase, prerequisite) => {
         const status = read(path, phase + ".status");
@@ -138,9 +151,16 @@ export function scaleReport(dir, config, stop) {
       const counted = receipt("count", "successful indexing required");
       if (counted && !docs) state(pass, engine, "count validation", "failed", "invalid indexed-record count");
       const clock = load("clock");
+      const verifiedDocs = index && counted && docs !== null && engines.every((side) =>
+        countFor(pass, side) === docs && read(join(dir, "pass-" + pass + "-" + side), "count.status") === "measured");
+      const wallSeconds = clock?.wallUs == null ? null : clock.wallUs / 1e6;
+      Object.assign(passes.at(-1), {
+        verifiedDocs: verifiedDocs ? docs : null,
+        wallSeconds,
+        wallWithoutRetryWaitSeconds: index && dataprep?.retries === 0 ? wallSeconds : null,
+      });
       if (clock) {
         try {
-          const verifiedDocs = index && docs;
           const row = measured("ingest", "indexing", "ingest", verifiedDocs ? { docs } : null, {
             indexBytes: size,
             pollCpuMs: clock.pollCpuUs / 1000,
@@ -153,8 +173,8 @@ export function scaleReport(dir, config, stop) {
           state(pass, engine, "indexing metrics", "failed", "invalid clock, container identity or resource evidence");
         }
       }
-      if (index && !docs) {
-        state(pass, engine, "indexing rate", "not measured", "validated engine record count required");
+      if (index && !verifiedDocs) {
+        state(pass, engine, "indexing rate", "not measured", "validated, equal counts from both engines required");
       }
       if (index && docs && !size) state(pass, engine, "index size", "not measured", "volume size unavailable");
       if (indexOnly) continue;
@@ -286,14 +306,41 @@ export function scaleReport(dir, config, stop) {
   }))),
     overhead(scoped([...results, ...csv, ...wide])));
   document.push("## Indexing passes", "",
-    "| Pass | Engine | Indexed records | Records/s | Wall s | CPU s | Throttled s | Throttled periods | Peak MiB | Index bytes on disk |",
-    "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+    "Retries include a random sleep. The recipe bounds the requested sleep below 4 s on the first retry " +
+      "and below 16 s on the second. Actual sleep and wall time without it are unknown for retried passes. " +
+      "Subchunks run in parallel, so some or all of a sleep may overlap other work. " +
+      "A small rate gap on a pass with a retry is insufficient to distinguish engine performance.", "",
+    "| Pass | Engine | Verified indexed records | Records/s | Wall s | Inserted subchunks | Retries on inserted subchunks | Requested retry sleep bound (s) | Wall s without retry sleep | Cause | CPU s | Throttled s | Throttled periods | Peak MiB | Index bytes on disk |",
+    "|---:|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|");
   for (const entry of passes) {
     const r = results.find((row) => row.phase === "indexing" && row.pass === entry.pass && row.engine === entry.engine);
     const c = r?.groups.engine;
-    document.push("| " + [entry.pass, entry.engine, entry.docs, fixed(r?.perSecond.docs), fixed(r?.wallSeconds),
+    const retry = entry.dataprep;
+    const sleepBound = retry && !retry.failure ?
+      retry.retries ? "0 to <" + retry.retryWaitUpperSeconds : "0" : "unknown";
+    const causes = [...new Set(retry?.retryPositions?.map((item) => item.cause))].join(", ");
+    document.push("| " + [entry.pass, entry.engine, entry.verifiedDocs, fixed(r?.perSecond.docs), fixed(entry.wallSeconds),
+      entry.subchunks, retry?.retries, sleepBound, entry.wallWithoutRetryWaitSeconds == null ?
+        "unknown" : fixed(entry.wallWithoutRetryWaitSeconds), retry?.retries === 0 ? "—" : causes || "unknown",
       fixed(c?.cpuSeconds), fixed(c?.throttledSeconds), c?.throttledPeriods,
       fixed(c ? c.maxMemory / 1048576 : null), entry.indexBytes].map((v) => v ?? "—").join(" | ") + " |");
+  }
+  document.push("", "### Indexing diagnostics", "");
+  for (const p of passes) {
+    const counters = p.engineCounters;
+    const retryLogs = p.dataprep?.retryPositions?.map((x) =>
+      "chunk " + (x.chunk ?? "unknown") + " subchunk " + x.subchunk + " (log " + x.log + " line " +
+      x.line + ", first failure elapsed ms " + (x.firstFailureElapsedMs ?? "unknown") +
+      ", success elapsed ms " + (x.successElapsedMs ?? "unknown") + ")") ?? [];
+    const logged = p.dataprep?.counts;
+    document.push("- Pass " + p.pass + " " + p.engine +
+      ". Recipe log lines with HTTP 429 " + (logged?.http429 ?? "unknown") +
+      ", ConnectionTimeout " + (logged?.connectionTimeout ?? "unknown") +
+      ", SerializationError " + (logged?.serializationError ?? "unknown") +
+      (p.engine === "es" ? ". Engine write queue rejections " + (counters.writeRejected ?? "unknown") +
+        ", indexing pressure rejections " + (counters.indexingPressureRejected ?? "unknown") :
+        ". Engine bulk admissions " + (counters.bulkAdmitted ?? "unknown")) +
+      (retryLogs.length ? ". Retried positions " + retryLogs.join(", ") : "") + ".");
   }
   if (!indexOnly) {
     document.push("The F16, narrow-filter fallback and wide terms requests use a 65,536-bucket bound. " +

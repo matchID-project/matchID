@@ -68,6 +68,7 @@ export async function timeIndex(
     lastNegativeUs = 0,
     pollCpuUs = 0,
     pollReadUs = 0;
+  const startedAtMs = Date.now();
   const start = now();
   const request = trigger();
   // Observe terminal progress even if the PUT doesn't return immediately.
@@ -91,6 +92,7 @@ export async function timeIndex(
       return {
         request,
         clock: {
+          startedAtMs,
           wallUs,
           lastNegativeUs,
           maxGapUs,

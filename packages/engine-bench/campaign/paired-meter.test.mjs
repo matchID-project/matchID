@@ -32,6 +32,7 @@ import { controls } from './f16-projection.mjs';
 import { terminalReader, timeIndex } from './index-clock.mjs';
 import { estimate, floors, limit } from './scale-guard.mjs';
 import { scaleReport } from './scale-report.mjs';
+import { indexingFailure, scanDataprep } from './scale-index-validation.mjs';
 import { driverDiagnosis, phaseLocation } from './phase-diagnosis.mjs';
 import { servingCacheCheck, servingCacheSnapshot } from './timed-search.mjs';
 
@@ -686,7 +687,8 @@ test('scale report keeps every indexing pass and rejects disagreement between co
       const put = (name, data) => write(join(path, engine + '-' + name + '.json'), data);
       for (const phase of ['indexing', 'count'])
         writeFileSync(join(path, phase + '.status'), 'measured');
-      writeFileSync(join(path, 'subchunks.txt'), '1910');
+      put('dataprep', { subchunks: 1910, retries: pass === 2 && engine === 'surch' ? 1 : 0,
+        retryWaitUpperSeconds: 4, retryPositions: [] });
       writeFileSync(join(path, 'index-bytes.txt'), String(pass * 1000));
       put('count', { docs: 953321 });
       put('clock', { wallUs: 990000, lastNegativeUs: 980000, pollCpuUs: 20, pollReadUs: 40 });
@@ -701,15 +703,55 @@ test('scale report keeps every indexing pass and rejects disagreement between co
   assert.equal(scaleReport(dir, config), false);
   assert.equal(load().indexedRecords, 953321);
   assert.deepEqual(load().results.map(({ pass, engine, indexBytes }) => [pass, engine, indexBytes]), [
-    [1, 'es', 1000], [1, 'surch', 1000], [2, 'es', 2000], [2, 'surch', 2000], [3, 'es', 3000], [3, 'surch', 3000],
+    [1, 'es', 1000], [1, 'surch', 1000], [2, 'surch', 2000], [2, 'es', 2000], [3, 'es', 3000], [3, 'surch', 3000],
   ]);
   const table = readFileSync(join(dir, 'resources.md'), 'utf8');
   assert.match(table, /indexing pass 3/);
+  assert.match(table, /\| 2 \| surch \| 953321 \| .* \| 1910 \| 1 \| 0 to <4 \| unknown \| unknown \|/);
   assert.equal((table.match(/not measured \(indexing-only\)/g) ?? []).length, 6);
   write(join(dir, 'pass-3-surch/surch-count.json'), { docs: 953320 });
   assert.equal(scaleReport(dir, config), true);
   assert.equal(load().indexedRecords, null);
   assert.equal(load().results.length, 6);
+  assert.equal(load().passes.find((p) => p.pass === 3 && p.engine === 'es').verifiedDocs, null);
+});
+
+test('scale dataprep scan counts successful retries and retains only value-free failure evidence', async (t) => {
+  const dir = scratch(t);
+  const file = join(dir, 'fixture-deces_dataprep.log');
+  const prefix = '2026-12-26 01:00:04.123456 - 0:00:04.123456';
+  const inserted = `${prefix} - chunk 0 : write - inserted subchunk 7, 500 lines to engine/index`;
+  const retry = `${prefix} - chunk 1 : write - inserted subchunk 7, 500 lines to engine/index on 2th try`;
+  const success = `${prefix} - end : run - fixture ran successfully`;
+  const scan = () => scanDataprep(dir, Date.parse('2026-12-26T01:00:00Z'));
+  writeFileSync(file, [inserted, retry, success].join('\n'));
+  writeFileSync(join(dir, 'fixture-deces_dataprep.reject.csv'), 'Ooops fixture reject payload\n');
+  const receipt = await scan();
+  assert.equal(indexingFailure(receipt), null);
+  assert.equal(receipt.subchunks, 2);
+  assert.equal(receipt.insertedLines, 1000);
+  assert.equal(receipt.retries, 1);
+  assert.equal(receipt.retryWaitUpperSeconds, 4);
+  assert.deepEqual(receipt.retryPositions, [{
+    log: 1, line: 2, chunk: 1, subchunk: 7, lines: 500, retries: 1,
+    successElapsedMs: 4123, firstFailureElapsedMs: null, cause: 'unknown',
+  }]);
+  assert.match(indexingFailure({ ...receipt, terminalSuccess: 0 }), /terminal success marker missing/);
+  writeFileSync(file, [inserted, retry, retry, retry, success].join('\n'));
+  assert.match(indexingFailure(await scan()), /retry budget exceeded \(3 retries/);
+  writeFileSync(file, [inserted, retry.replace('2th', '3th'), success].join('\n'));
+  assert.match(indexingFailure(await scan()), /one per subchunk/);
+  writeFileSync(file, [inserted, retry, success,
+    `${prefix} - chunk 1 : write - Ooops: elasticsearch bulk of subchunk 8 failed after 3 tries secret BulkIndexError HTTP 429 es_rejected_execution_exception`,
+    `${prefix} - chunk 1 : write - ConnectionTimeout Too Many Requests SerializationError`,
+  ].join('\n'));
+  const failed = await scan();
+  assert.equal(failed.counts.failedSubchunk, 1);
+  assert.equal(failed.counts.rejectedExecution, 1);
+  assert.equal(failed.counts.connectionTimeout, 1);
+  assert.equal(failed.counts.http429, 1);
+  assert.match(indexingFailure(failed), /failed dataprep log validation/);
+  assert.doesNotMatch(JSON.stringify(failed), /secret|engine\/index|payload/);
 });
 
 test('scale report keeps serving numbers with an unknown cache check and shows failure reasons', (t) => {
@@ -719,6 +761,11 @@ test('scale report keeps serving numbers with an unknown cache check and shows f
   mkdirSync(es);
   for (const phase of ['U', 'B']) writeFileSync(join(es, phase + '.status'), 'measured');
   for (const phase of ['M', 'restore', 'probe-start']) writeFileSync(join(es, phase + '.status'), 'failed');
+  const indexFailure = 'failed dataprep log validation (failedSubchunk 1, http429 1)';
+  writeFileSync(join(es, 'indexing.status'), indexFailure);
+  write(join(es, 'es-dataprep.json'), { failure: indexFailure, subchunks: 199, retries: 1,
+    counts: { failedSubchunk: 1, http429: 1, connectionTimeout: 0, serializationError: 0 },
+    retryWaitUpperSeconds: 4, retryPositions: [] });
   write(join(es, 'es-M-failure.json'), {
     phase: 'M', file: 'live-rehearsal.mjs', line: 1020, code: 'cache hits',
     boundary: 'after', counter: 'query', count: 2, reason: 'cache hits after query 2',
@@ -745,6 +792,8 @@ test('scale report keeps serving numbers with an unknown cache check and shows f
   assert.equal(states.find((s) => s.phase === 'M' && s.engine === 'es').diagnosis.count, 2);
   const report = readFileSync(join(dir, 'resources.md'), 'utf8');
   assert.match(report, /U cache check \| unknown \| before timeout, HTTP 503/);
+  assert.match(report, /indexing \| failed \| failed dataprep log validation \(failedSubchunk 1, http429 1\)/);
+  assert.match(report, /Recipe log lines with HTTP 429 1, ConnectionTimeout 0, SerializationError 0/);
   assert.match(report, /M \| failed \| cache hits after query 2/);
   assert.match(report, /csvAll \| not measured \| restored index required/);
   assert.match(report, /teardown \| failed .*containers 0, volumes 1, networks unknown/);
