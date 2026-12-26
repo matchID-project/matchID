@@ -3,7 +3,7 @@
 import { check, digest } from './reframe.mjs';
 import { classify, encode, offlineMatch, summarize } from './csv-shapes.mjs';
 import { measurePhase, checkSearchLimit } from './phase-client.mjs';
-import { csvBatchMs } from './probe-deadlines.mjs';
+import { csvBatchMs, scaleCsvBatchMs } from './probe-deadlines.mjs';
 
 export const csvPhases = ['csvAll', 'csvZero', 'csvOther', 'csvOne'];
 
@@ -136,7 +136,7 @@ export async function probe(engine, side, wire, phase, all = null, scale = false
           'content-type': 'application/x-ndjson',
           'accept-encoding': 'identity',
         },
-        signal: AbortSignal.timeout(scale ? 45000 : csvBatchMs),
+        signal: AbortSignal.timeout(scale ? scaleCsvBatchMs : csvBatchMs),
       });
       if (scale && !r.ok) checkSearchLimit(await r.text());
       check(r.ok, 'HTTP ' + r.status);

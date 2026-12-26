@@ -1707,7 +1707,10 @@ scaleway_host() {
 }
 
 scale_storage() {
-  node "$ROOT/stage/packages/engine-bench/campaign/scale-guard.mjs" check
+  local status=0
+  node "$ROOT/stage/packages/engine-bench/campaign/scale-guard.mjs" check || status=$?
+  if (( status == 12 )); then exit 12; fi
+  return "$status"
 }
 
 pair_host() {

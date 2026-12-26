@@ -29,6 +29,7 @@ import { check, digest, sha } from './reframe.mjs';
 import { measurePhase, checkSearchLimit } from './phase-client.mjs';
 import {
   probeAliasMs, probeDeadlines, probeLookupMs, wideFilterMs, wideSearchMs,
+  scaleBulkMs, scaleHttpMs, scaleWideFilterMs, scaleWideSearchMs,
 } from './probe-deadlines.mjs';
 import {
   scan,
@@ -85,7 +86,7 @@ function failProbe(code, status) {
 }
 const send = (url, init) =>
   fetch(url, {
-    signal: AbortSignal.timeout(scale ? 30000 : probeAliasMs),
+    signal: AbortSignal.timeout(scale ? scaleHttpMs.engine : probeAliasMs),
     redirect: 'error',
     ...init,
     // Each independent API call and cursor close has its own socket.
@@ -95,11 +96,17 @@ const send = (url, init) =>
 const json = async (url, body, method = body ? 'POST' : 'GET') => {
   const res = await send(url, {
     method,
-    ...((full || scale) &&
+    ...(scale && url.includes('?wait_for_completion=true') && (mode === 'snapshot' || mode === 'restore') && {
+      signal: AbortSignal.timeout(scaleHttpMs[mode]),
+    }),
+    ...(scale && url.startsWith(engine) && ['count', 'reopen', 'pool'].includes(mode) && {
+      signal: AbortSignal.timeout(scaleHttpMs.indexedRead),
+    }),
+    ...(full &&
       url.startsWith(engine) &&
       ['indexed', 'snapshot', 'restore', 'count', 'reopen', 'pool'].includes(mode) && {
         signal: AbortSignal.timeout(
-          url.includes('/_snapshot/') ? (scale ? 180000 : 900000) : 120000,
+          url.includes('/_snapshot/') ? 900000 : 120000,
         ),
       }),
     ...(body && {
@@ -435,6 +442,7 @@ async function bulk(data, index, observer, stop) {
     token: issue(key.toString('hex')),
     index,
     rows: data.csv,
+    ...(scale && { timeoutMs: scaleBulkMs }),
     send: (url, init) => send(api + url.slice(loopback.length), init),
     wire: async () =>
       (await observer.batches()).map((r, batch) => ({
@@ -805,8 +813,11 @@ async function probeEngine() {
     timer.abort();
   }
   if (scale && mode === 'wide') {
-    const settings = await json(engine + '/deces/_settings?flat_settings=true');
-    const index = Object.keys(settings).join();
+    const aliases = await json(engine + '/_alias/deces').catch((error) => {
+      if (error.message !== 'HTTP 404') throw error;
+      return null;
+    });
+    const index = aliases ? Object.keys(aliases).join() : 'deces';
     check(['deces-rehearsal', 'deces'].includes(index) && (await count()) === expected);
     return index;
   }
@@ -838,7 +849,7 @@ async function wide() {
   let filters = leg === 'openCity' ? {} : readOptional(filterFile);
   if (!filters && reference && scale) {
     filters = { term: await chooseScaleFilter(
-      wideSearch(engine, performance.now() + 45000, fetch, 1024, 30000),
+      wideSearch(engine, performance.now() + scaleWideFilterMs, fetch, 1024, scaleHttpMs.engine),
       expected, leg === 'narrowCity',
     ) };
     save(filterFile, filters);
@@ -850,9 +861,9 @@ async function wide() {
   }
   check(filters, scale ? 'no shared wide probe filter' : undefined);
   // Each leg gets fresh time and its own range of raw-body cache keys.
-  let deadline = performance.now() + (scale ? 120000 : wideSearchMs);
+  let deadline = performance.now() + (scale ? scaleWideSearchMs : wideSearchMs);
   const search = wideSearch(
-    engine, () => deadline, fetch, 128 * widePhases.indexOf(leg), scale ? 30000 : 10000,
+    engine, () => deadline, fetch, 128 * widePhases.indexOf(leg), scale ? scaleHttpMs.engine : 10000,
   );
   let paths;
   const measure = async (name, work) => {
@@ -869,7 +880,7 @@ async function wide() {
     return result;
   };
   const { legs, comparison } = await runWideProbe(search, filters, measure, [leg],
-    expected, scale ? 65536 : undefined);
+    expected, scale ? 65536 : undefined, scale);
   if (scale) {
     legs[leg].paths = paths;
     legs[leg].source = index === 'deces' ? 'original' : 'restored';

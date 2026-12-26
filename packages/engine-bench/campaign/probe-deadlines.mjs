@@ -4,6 +4,13 @@ export const probeAliasMs = 10000;
 export const wideFilterMs = 10000;
 export const wideSearchMs = 24000;
 export const csvBatchMs = 30000;
+export const scaleCsvBatchMs = 60000;
+export const scaleWideFilterMs = 45000;
+export const scaleWideSearchMs = 120000;
+export const scaleBulkMs = 240000;
+export const scaleHttpMs = {
+  snapshot: 300000, restore: 480000, engine: 30000, indexedRead: 120000,
+};
 
 const cacheSnapshotsMs = 2 * (2 * 3000);
 const commonMs = probeLookupMs + probeAliasMs + cacheSnapshotsMs + 2 * phaseAckMs;
@@ -13,9 +20,15 @@ const driverMs = {
 };
 
 const scaleDriverMs = {
-  wide: 180000, csv: 210000,
-  snapshot: 205000, restore: 340000, count: 250000, reopen: 250000, pool: 135000,
-  serve: 205000, terms: 205000, project: 300000,
+  wide: probeLookupMs + 2 * scaleHttpMs.engine + cacheSnapshotsMs + 2 * phaseAckMs +
+    scaleWideFilterMs + scaleWideSearchMs + 10000,
+  csv: commonMs + 22 * scaleCsvBatchMs + 40000,
+  snapshot: scaleHttpMs.snapshot + scaleHttpMs.engine + 2 * phaseAckMs + 5000,
+  restore: scaleHttpMs.restore + 6 * scaleHttpMs.engine + 2 * phaseAckMs + 5000,
+  count: 3 * scaleHttpMs.indexedRead + 5000,
+  reopen: 3 * scaleHttpMs.indexedRead + 5000,
+  pool: scaleHttpMs.indexedRead + 15000,
+  serve: scaleBulkMs + 2 * phaseAckMs + 60000, terms: 240000, project: 1200000,
 };
 
 export function probeDeadlines(mode, scale = false) {

@@ -25,8 +25,8 @@ import {
   resident,
 } from './linux-counters.mjs';
 import { optionalLegs, report, supervise, phaseResult } from './paired-meter.mjs';
-import { probeDeadlines } from './probe-deadlines.mjs';
-import { widePhases } from './wide-probe.mjs';
+import { probeDeadlines, scaleCsvBatchMs, scaleHttpMs } from './probe-deadlines.mjs';
+import { compareWide, runWideProbe, widePhases } from './wide-probe.mjs';
 import { controls } from './f16-projection.mjs';
 import { terminalReader, timeIndex } from './index-clock.mjs';
 import { estimate, floors, limit } from './scale-guard.mjs';
@@ -98,6 +98,46 @@ test('scale watchdog stops a worker and preserves interrupted phase evidence', (
   assert.equal(readFileSync(join(out, 'stop.txt'), 'utf8').trim(), 'slot deadline');
   assert.equal(read(join(out, 'resources.json')).teardown, '1');
   assert.match(readFileSync(join(out, 'resources.md'), 'utf8'), /City count on a wide selection/);
+});
+
+test('scale guard reports a between-ticks floor breach and kills an uncooperative group', (t) => {
+  const dir = scratch(t);
+  const preload = join(dir, 'low-disk.cjs');
+  const tag = 'bench-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  writeFileSync(preload, `
+    require('node:fs').statfsSync = () => ({ bavail: 47499, bsize: 1048576 });
+    require('node:module').syncBuiltinESMExports();
+  `);
+  writeFileSync(join(dir, 'docker'), `#!/usr/bin/env bash
+    set -eu
+    case "$1 $2" in
+      'ps -aq'|'volume ls'|'network ls')
+        for filter in "$@"; do :; done
+        [[ $filter == "label=matchid.rehearsal=$RUN_LABEL" ]]
+        if [[ -f "$BENCH_ROOT/$1" ]]; then echo "fixture-$1"; fi ;;
+      'rm -fv') [[ $3 == fixture-ps ]]; rm "$BENCH_ROOT/ps" ;;
+      'volume rm'|'network rm') [[ $3 == "fixture-$1" ]]; rm "$BENCH_ROOT/$1" ;;
+      *) exit 1 ;;
+    esac
+  `, { mode: 0o700 });
+  const out = join(dir, 'run/paired/evidence');
+  const proc = spawnSync(process.execPath, ['scale-guard.mjs', 'run', dir, 'bash', '-c', `
+    mkdir -p "$BENCH_ROOT/run/paired/evidence" "$BENCH_ROOT/scratch"
+    printf '%s\n' "$RUN_LABEL" > "$BENCH_ROOT/run/paired/evidence/run-label.txt"
+    touch "$BENCH_ROOT"/{ps,volume,network}
+    trap '' TERM
+    node --require "$1" scale-guard.mjs check || test "$?" = 12
+    exec sleep 20
+  `, 'fixture', preload], { cwd, encoding: 'utf8', timeout: 8000,
+    env: { ...process.env, PATH: dir + ':' + process.env.PATH, BENCH_ROOT: dir, RUN_LABEL: tag,
+      PAIR_SCALE_STEP: 'small', PAIR_SCALE_REPEATS: '1',
+      PAIR_SCALE_MAX_MINUTES: '1', PAIR_SCALE_INDEX_ONLY: '0' },
+  });
+  assert.equal(proc.status, 12);
+  assert.equal(readFileSync(join(out, 'stop.txt'), 'utf8').trim(), 'free disk on / below floor');
+  assert.equal(read(join(out, 'resources.json')).stop, 'free disk on / below floor');
+  assert.equal(read(join(out, 'teardown.txt')), 1);
+  assert.throws(() => readFileSync(join(dir, 'scratch')), { code: 'ENOENT' });
 });
 
 test('v2 layouts, kernel units, swap refusal and namespace-hidden PID fallback', async (t) => {
@@ -209,6 +249,15 @@ test('probe deadlines cover all sequential calls and phase acknowledgments', () 
   ]) {
     const { driver, host } = probeDeadlines(mode);
     assert.ok(driver > seconds * 1000);
+    assert.ok(host > driver);
+  }
+  for (const [mode, http] of [
+    ['csv', 22 * scaleCsvBatchMs],
+    ['snapshot', scaleHttpMs.snapshot + scaleHttpMs.engine],
+    ['restore', scaleHttpMs.restore + 6 * scaleHttpMs.engine],
+  ]) {
+    const { driver, host } = probeDeadlines(mode, true);
+    assert.ok(driver > http + 60000);
     assert.ok(host > driver);
   }
 });
@@ -556,9 +605,11 @@ test('scale report keeps every indexing pass and rejects disagreement between co
   assert.equal(load().results.length, 6);
 });
 
-test('scale city rows show dynamic matches, timing, terms parity, and path counters', (t) => {
+test('scale city rows and wide table use live probe comparisons and the exact ES terms count', async (t) => {
   const dir = scratch(t);
   const config = { step: 'small', repeats: 1, indexOnly: false, surch: 'sha256:' + id, surchRevision: 'b'.repeat(40) };
+  const phases = ['wideCity', 'wideCount', 'narrowCity'];
+  let es;
   for (const engine of ['es', 'surch']) {
     const path = join(dir, 'pass-1-' + engine);
     mkdirSync(path);
@@ -567,28 +618,42 @@ test('scale city rows show dynamic matches, timing, terms parity, and path count
     if (engine === 'surch')
       put('serving-identity', { imageId: config.surch, ociRevision: config.surchRevision, containerId: id });
     const roles = ['engine', 'driver'];
-    const legs = {}, windows = {};
-    for (const phase of ['wideCity', 'wideCount', 'narrowCity']) {
-      legs[phase] = {
-        matchingDocuments: phase === 'narrowCity' ? 2048 : 60000,
-        requests: 10, p50Ms: 2, p95Ms: 5, maxMs: 7,
-        ...(phase === 'wideCount' ? { cardinality: engine === 'es' ? 799 : 800 } : { buckets: 800 }),
-        ...(engine === 'surch' && { paths: { paths: 10 } }),
-      };
+    const search = async (body) => JSON.stringify({
+      _shards: { successful: 1, failed: 0 },
+      hits: { total: { relation: 'eq',
+        value: 'DEPARTEMENT_NAISSANCE' in body.query.bool.filter[0].term ? 2048 : 60000 } },
+      aggregations: { probe: body.aggs.probe.cardinality ? { value: engine === 'es' ? 799 : 800 } : { buckets } },
+    });
+    const buckets = Array.from({ length: 800 }, (_, i) => ({ key: 'invented-' + i, doc_count: 1 }));
+    const { legs, comparison } = await runWideProbe(
+      search, { sex: 'fixture', department: 'fixture' },
+      (_, work) => work(), phases, 98321, 65536, true,
+    );
+    const windows = {};
+    for (const phase of phases) {
+      Object.assign(legs[phase], { p50Ms: 2, p95Ms: 5, maxMs: 7 });
+      if (engine === 'surch') legs[phase].paths = { paths: 10 };
       windows[phase] = { wallUs: 1000000, engineMemory: [], samples: [sample(1, roles), sample(2, roles)] };
+    }
+    if (engine === 'es') es = comparison;
+    else {
+      const mismatch = { ...comparison, narrowCity: { ...comparison.narrowCity, matchingDocuments: 2047 } };
+      assert.equal(compareWide(es, mismatch).narrowCity.equalMatchingDocuments, 0);
     }
     put('wide-samples', windows);
     put('wide-probe', {
       legs, failures: {}, cacheHits: { request: 0, query: 0 },
-      differences: engine === 'es' ? {} : Object.fromEntries(['wideCity', 'narrowCity'].map((phase) =>
-        [phase, { missing: 0, extra: 0, changed: 0, equalMatchingDocuments: 1, equalBucketTotals: 1 }])),
+      differences: engine === 'es' ? {} : compareWide(es, comparison),
     });
   }
   assert.equal(scaleReport(dir, config), true);
   const table = readFileSync(join(dir, 'resources.md'), 'utf8');
   assert.match(table, /City statistics on a narrow selection \| 2048, [\d.]+, 5\.000, complete ES terms \| 2048, [\d.]+, 5\.000, agrees with ES terms, 10/);
-  assert.match(table, /City statistics on a wide selection \| 60000, [\d.]+, 5\.000, complete ES terms \| 60000/);
-  assert.match(table, /City count on a wide selection \| 60000, [\d.]+, 5\.000, differs from ES terms count \| 60000, [\d.]+, 5\.000, agrees with ES terms count, 10/);
+  assert.match(table, /City statistics on a wide selection \| 60000, [\d.]+, 5\.000, complete ES terms \| 60000, [\d.]+, 5\.000, agrees with ES terms, 10/);
+  assert.match(table, /City count on a wide selection \| 60000, [\d.]+, 5\.000, ES estimate 799\. Exact ES terms count 800 \| 60000, [\d.]+, 5\.000, surch count 800 agrees with exact ES terms count 800, 10/);
+  assert.match(table, /\| wideCity \| 0 \| 0 \| 0 \| 1 \| 1 \|/);
+  assert.match(table, /wideCount cardinality was 799 on Elasticsearch and 800 on surch\. Equal matching totals = 1/);
+  assert.match(table, /The exact Elasticsearch terms count was 800/);
 });
 
 function addProbes(dir) {

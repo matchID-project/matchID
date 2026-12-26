@@ -106,6 +106,7 @@ export async function download({
   send = fetch,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
   now = () => performance.now(),
+  timeoutMs = 150000,
 }) {
   check(/^https?:\/\/127\.0\.0\.1:\d+\/deces\/api\/v1$/.test(base));
   check(
@@ -115,7 +116,7 @@ export async function download({
       /^deces-[a-z0-9-]+$/.test(index),
   );
   const start = now(),
-    signal = AbortSignal.timeout(150000);
+    signal = AbortSignal.timeout(timeoutMs);
   async function call(path, body) {
     const response = await send(base + '/search/' + path, {
       headers: { Authorization: 'Bearer ' + token },
@@ -131,12 +132,12 @@ export async function download({
   check(
     msg === 'started' && typeof id === 'string' && /^[a-f0-9]{64}$/.test(id),
   );
-  while (now() - start < 150000) {
+  while (now() - start < timeoutMs) {
     await sleep(500);
     const result = await call('json/' + id);
     if (Array.isArray(result)) {
       const wall = now() - start;
-      check(wall <= 150000);
+      check(wall <= timeoutMs);
       batches(await wire(), index);
       return { wall, result, id };
     }

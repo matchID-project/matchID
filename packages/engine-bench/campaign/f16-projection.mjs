@@ -229,8 +229,9 @@ async function streamSource(request, expected, keepValues, names) {
 export function buckets(response, expected, limit = size) {
   check(!response.timed_out && !response._shards?.failed);
   const agg = response.aggregations.termsTest;
+  check(Array.isArray(agg?.buckets));
   check(
-    agg.buckets.length > 0 &&
+    (limit !== size || agg.buckets.length > 0) &&
       agg.buckets.length < limit &&
       (agg.sum_other_doc_count ?? 0) === 0 &&
       (agg.doc_count_error_upper_bound ?? 0) === 0,
@@ -275,8 +276,13 @@ export async function observe(request, side, expected, scale = false) {
   const other = {};
   for (const [i, [key, name]] of Object.entries(controls).entries()) {
     // A missing or truncated auxiliary panel must not discard the main result.
-    const rows = await terms(name).catch(() => null);
-    other[key] = { ...fields[i], rows };
+    let limitation;
+    const rows = await terms(name).catch((error) => {
+      if (scale && ['search bucket limit', 'bucket limit or truncated aggregation'].includes(error.message))
+        limitation = error.message;
+      return null;
+    });
+    other[key] = { ...fields[i], rows, ...(limitation && { limitation }) };
   }
   return { side, source: scale ? source : [...source], actual, models, other };
 }
@@ -349,7 +355,9 @@ export function compare(a, b) {
     const left = es.other[key],
       right = surch.other[key];
     if (!left.rows || !right.rows) {
-      other[key] = { multiple: left.multiple, incomplete: 1, matchesEs: 0 };
+      const limitation = left.limitation ?? right.limitation;
+      other[key] = { multiple: left.multiple, incomplete: 1, matchesEs: 0,
+        ...(limitation && { limitation }) };
       continue;
     }
     const delta = difference(new Map(left.rows), new Map(right.rows));

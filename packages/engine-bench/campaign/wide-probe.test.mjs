@@ -63,6 +63,17 @@ test('scale filters use the indexed count and a bounded city-code fallback', asy
   await assert.rejects(chooseScaleFilter(search, 939999, false));
 });
 
+test('scale refuses a full fallback bucket response even without a truncation flag', async () => {
+  await assert.rejects(chooseScaleFilter(async ({ aggs }) => {
+    const { field, size } = aggs.filter.terms;
+    return reply(969803, {
+      filter: { buckets: field === 'CODE_INSEE_NAISSANCE'
+        ? Array(size).fill(bucket('invented', 1))
+        : [bucket('too-wide', 5000)] },
+    });
+  }, 969803, true), /bucket limit or truncated aggregation/);
+});
+
 test('warms and measures serial alias searches with the same parsed body per leg', async () => {
   const bodies = [];
   let phaseIndex = 0;

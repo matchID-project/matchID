@@ -69,6 +69,7 @@ function buckets(agg, size = bucketSize) {
   check(
     Array.isArray(agg?.buckets) &&
       agg.buckets.length <= size &&
+      (size === bucketSize || agg.buckets.length < size) &&
       (agg.sum_other_doc_count ?? 0) === 0 &&
       (agg.doc_count_error_upper_bound ?? 0) === 0,
     size !== bucketSize ? 'bucket limit or truncated aggregation' : undefined,
@@ -156,7 +157,7 @@ function matches(phase, n, records = docs) {
 
 export async function runWideProbe(
   search, filters, measure = measurePhase, phases = widePhases,
-  records = docs, size = bucketSize,
+  records = docs, size = bucketSize, scale = false,
 ) {
   const legs = {};
   const comparison = {};
@@ -213,9 +214,11 @@ export async function runWideProbe(
         check(!keys.has(id));
         keys.set(id, b.doc_count);
       }
-      comparison[phase] = [...keys];
+      comparison[phase] = scale ? { matchingDocuments, buckets: [...keys] } : [...keys];
       legs[phase].buckets = keys.size;
     }
+    if (scale && phase === 'wideCount')
+      comparison[phase] = { matchingDocuments, cardinality: agg.value };
   }
   return { legs, comparison };
 }
@@ -226,13 +229,20 @@ export function compareWide(es, surch) {
     widePhases
       .filter((p) => es[p] && surch[p])
       .map((phase) => {
-        const left = new Map(es[phase]);
-        const right = new Map(surch[phase]);
+        const e = es[phase], s = surch[phase];
+        const totals = Array.isArray(e) ? {} : {
+          equalMatchingDocuments: Number(e.matchingDocuments === s.matchingDocuments),
+        };
+        if (phase === 'wideCount')
+          return [phase, { es: e.cardinality, surch: s.cardinality, ...totals }];
+        const left = new Map(e.buckets ?? e);
+        const right = new Map(s.buckets ?? s);
         const sum = (keys) =>
           [...keys.values()].reduce((total, n) => total + n, 0);
         return [
           phase,
           {
+            ...totals,
             missing: [...left.keys()].filter((k) => !right.has(k)).length,
             extra: [...right.keys()].filter((k) => !left.has(k)).length,
             changed: [...left].filter(
@@ -339,7 +349,7 @@ export function wideSummary(first, probes, results, partial = false) {
   return { results, differences, cacheHits };
 }
 
-export function wideTable({ results, differences, cacheHits }) {
+export function wideTable({ results, differences, cacheHits, exactCityCount }) {
   const lines = [
     '',
     '## Wide aggregation probe after F16 checks',
@@ -407,6 +417,7 @@ export function wideTable({ results, differences, cacheHits }) {
     lines.push(
       '',
       `wideCount cardinality was ${es} on Elasticsearch and ${surch} on surch. Equal matching totals = ${equalMatchingDocuments}.`,
+      ...(exactCityCount == null ? [] : [`The exact Elasticsearch terms count was ${exactCityCount}.`]),
       '',
     );
   }

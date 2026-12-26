@@ -52,10 +52,21 @@ function serviceUnits(search, phase) {
   };
 }
 
+const unavailableProbe = (detail) => [
+  "search bucket limit", "bucket limit or truncated aggregation",
+  "no shared wide probe filter", "cross-engine F16 baseline unavailable",
+].includes(detail);
+
 function cityExactness(phase, row, esCity, differences) {
   if (phase === "wideCount") {
-    if (esCity?.matchingDocuments !== row.matchingDocuments) return "unknown";
-    return row.cardinality === esCity.buckets ? "agrees with ES terms count" : "differs from ES terms count";
+    const estimate = (row.engine === "es" ? "ES estimate " : "surch count ") + row.cardinality;
+    if (esCity?.matchingDocuments !== row.matchingDocuments ||
+        (row.engine === "surch" && !differences.wideCount?.equalMatchingDocuments))
+      return estimate + ". Exact ES terms count unavailable for this selection";
+    const exact = esCity.buckets;
+    if (row.engine === "es") return estimate + ". Exact ES terms count " + exact;
+    return estimate + (row.cardinality === exact ? " agrees with " : " differs from ") +
+      "exact ES terms count " + exact;
   }
   if (row.engine === "es") return "complete ES terms";
   const comparison = differences[phase];
@@ -95,9 +106,10 @@ export function scaleReport(dir, config, stop) {
           state(pass, engine, phase, status);
           return true;
         }
-        state(pass, engine, phase, status?.startsWith("failed") ? "failed" : "not measured",
-          status === "failed" ? reason(read(path, phase + ".log")) :
-            status ?? stopReason ?? prerequisite);
+        const detail = status === "failed" ? reason(read(path, phase + ".log")) :
+          status ?? stopReason ?? prerequisite;
+        state(pass, engine, phase, status?.startsWith("failed") && !unavailableProbe(detail)
+          ? "failed" : "not measured", detail);
         return false;
       };
       const measured = (mode, phase, part, units, add = {}, wallUs) => {
@@ -167,8 +179,15 @@ export function scaleReport(dir, config, stop) {
       }
       receipt("terms", "restored index and backend required");
       receipt("F16", "restored index and ES reference required");
-      if (load("project")) passes.at(-1).F16 = load("project");
+      const project = load("project");
+      if (project) {
+        passes.at(-1).F16 = project;
+        for (const [panel, value] of Object.entries(project.other ?? {}))
+          if (value.limitation) state(pass, "pair", "F16 " + panel, "not measured", value.limitation);
+      }
       if (load("terms")) passes.at(-1).terms = load("terms");
+      for (const phase of ["probe-start", "probe-end"])
+        if (read(path, phase + ".status")) receipt(phase);
       for (const [mode, phases, rows, caches, diffs] of [
         ["csv", csvPhases, csv, csvCache, csvDiff], ["wide", widePhases, wide, wideCache, wideDiff],
       ]) {
@@ -183,9 +202,10 @@ export function scaleReport(dir, config, stop) {
         for (const phase of phases) {
           const leg = probe?.legs[phase];
           if (!leg) {
-            state(pass, engine, phase, probe?.failures[phase] ? "failed" : "not measured",
-              probe?.reasons?.[phase] ?? stopReason ?? (mode === "csv"
-                ? "restored index and CSV capture required" : "live engine and validated index required"));
+            const detail = probe?.reasons?.[phase] ?? stopReason ?? read(path, "probe-start.status") ?? (mode === "csv"
+                ? "restored index and CSV capture required" : "live engine and validated index required");
+            state(pass, engine, phase, probe?.failures[phase] && !unavailableProbe(detail) ? "failed" : "not measured",
+              detail);
             continue;
           }
           try {
@@ -247,6 +267,8 @@ export function scaleReport(dir, config, stop) {
       fixed(c ? c.maxMemory / 1048576 : null), entry.indexBytes].map((v) => v ?? "—").join(" | ") + " |");
   }
   if (!indexOnly) {
+    document.push("The F16, narrow-filter fallback and wide terms requests use a 65,536-bucket bound. " +
+      "Elasticsearch restore uses zero replicas and disables the query and request caches.");
     document.push("", "## Workload matches", "",
       "Both engines use the same pool selected from the scale index on Elasticsearch. Bulk submits 1,100 CSV rows per job.",
       "",
@@ -261,7 +283,12 @@ export function scaleReport(dir, config, stop) {
         bulk(match("B")), bulk(match("M"))].join(" | ") + " |");
     }
     if (csv.length) document.push(csvTable(csvSummary));
-    if (wide.length) document.push(wideTable({ results: wide, differences: wideDiff, cacheHits: wideCache }));
+    const esCount = wide.find((r) => r.phase === "wideCount" && r.engine === "es");
+    const esCity = wide.find((r) => r.phase === "wideCity" && r.engine === "es");
+    if (wide.length) document.push(wideTable({
+      results: wide, differences: wideDiff, cacheHits: wideCache,
+      exactCityCount: esCount && esCount.matchingDocuments === esCity?.matchingDocuments ? esCity.buckets : null,
+    }));
   }
   document.push("", "## City probes", "",
     "| Probe | Elasticsearch (matches, CPU ms/request, p95 ms, exactness) | surch (matches, CPU ms/request, p95 ms, exactness, search paths) |",

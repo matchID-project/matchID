@@ -179,6 +179,7 @@ since=$(date -u +%FT%TZ)
 mkdir "$OUT/evidence" "$OUT/run"
 printf 'Disposable Docker rehearsal\n' > "$OUT/evidence/runner.log"
 if [[ $profile == scale ]]; then
+  printf '%s\n' "$tag" > "$OUT/evidence/run-label.txt"
   . "$B/scale-input.sh"
   node "$B/scale-guard.mjs" progress pair input
   scale_input "$PAIR_SCALE_STEP" "$PAIR_SCALE_SOURCE" "$SAMPLE/fichier-opposition-deces-261209.csv.gz" "$OUT/input"
@@ -234,7 +235,9 @@ remove_role() {
 BACKEND_TOKEN_KEY=$(openssl rand -hex 32)
 export BACKEND_TOKEN_KEY
 side=both
-ram driver "$api" 0.75 1g --network-alias elasticsearch --network-alias smtp-sink \
+driver_mem=1g
+if [[ $profile == scale ]]; then driver_mem=2g; fi
+ram driver "$api" 0.75 "$driver_mem" --network-alias elasticsearch --network-alias smtp-sink \
   -v "$B/..:/bench:ro" -e BACKEND_TOKEN_KEY -e PAIR_FIRST -e INPUT_ROOT -e PAIR_CSV_PROBE -e "REHEARSAL_PROFILE=$profile"
 wait_for driver 90 test -e /ram/ready
 docker exec "$tag-driver" node -e 'process.exit(Number(parseInt(process.versions.node,10)<18))' ||
@@ -283,8 +286,8 @@ scale_phase() {
 scale_size() {
   docker run --rm --cpus 0.1 --memory 64m --memory-swap 64m --label "$label" \
     --log-driver none --pull=never --network none --user 0:0 --read-only \
-    -v "$data_vol:/data:ro" "$node_img" du -s -B1 /data |
-    awk 'NR==1 && $1~/^[1-9][0-9]*$/ {print $1; ok=1} END {exit !ok}'
+    -v "$data_vol:/data:ro" "$node_img" du -sk /data |
+    awk 'NR==1 && $1~/^[1-9][0-9]*$/ {printf "%.0f\n", $1*1024; ok=1} END {exit !ok}'
 }
 start_backend() {
   ram redis "$cache" 0.25 640m || return 1
@@ -330,8 +333,15 @@ start_engine() {
   wait_for driver 240 node -e 'fetch("http://engine:9200/",{signal:AbortSignal.timeout(1000)}).then(x=>process.exit(+!x.ok),()=>process.exit(1))'
 }
 scale_close_engine() {
+  local vol volumes
   if docker inspect "$tag-engine" >/dev/null 2>&1; then remove_role engine optional; fi
-  if [[ $PAIR_SCALE_INDEX_ONLY == 1 ]]; then remove_volumes; fi
+  if [[ ${1:-} == retain ]]; then return; fi
+  volumes=$(cleanup_docker volume ls -q --filter "label=$label") || exit 1
+  for vol in $volumes; do
+    case "$vol" in
+      "$tag-data-$side"|"$tag-snap-$side") cleanup_docker volume rm "$vol" >/dev/null || exit 1 ;;
+    esac
+  done
 }
 scale_serve() {
   # The canonical pool comes from ES. Snapshot and direct probes can still
@@ -357,10 +367,13 @@ scale_serve() {
   else
     scale_skip 'restored index required' U B M terms F16
   fi
-  if probe_baseline=$(measure probe-start); then
+  if probe_baseline=$(measure probe-start 2>"$evidence/probe-start.log"); then
     if (( restored )); then measure csv "$docs" "$probe_baseline" || :; fi
     measure wide "$docs" "$probe_baseline" || :
-    measure probe-end "$probe_baseline" || :
+    measure probe-end "$probe_baseline" 2>"$evidence/probe-end.log" ||
+      scale_status probe-end 'failed final probe health check'
+  else
+    scale_status probe-start 'failed to read initial engine identity or cgroup counters'
   fi
 }
 start_dataprep() {
@@ -378,11 +391,11 @@ dataprep_check() { docker exec "$tag-dataprep" sh -ec '
   cd /ram/root/matchID/log
   i=0
   until grep -q "end : run.*successfully" *deces_dataprep*; do
-    i=$((i+1)); [ "$i" -le 50 ] || exit 1; sleep 0.1
+    i=$((i+1)); [ "$i" -le "$1" ] || exit 1; sleep 0.1
   done
   ! grep -Eq "Ooops|ConnectionTimeout|BulkIndexError|failed after|HTTP[[:space:]]+429|es_rejected_execution_exception|Too Many Requests|elasticsearch bulk of subchunk .* failed|inserted subchunk .* on [0-9]+(st|nd|rd|th) try" *deces_dataprep* || exit 1
   grep -c "inserted subchunk " *deces_dataprep*
-'; }
+' dataprep-check "${1:-50}"; }
 schedule=("${order[@]}")
 if [[ $profile == scale ]]; then
   for ((i=1; i<PAIR_SCALE_REPEATS; i++)); do schedule+=("${order[@]}"); done
@@ -424,7 +437,7 @@ for side in "${schedule[@]}"; do
     measure ingest "$deadline"
   fi
   if [[ $profile == scale ]]; then
-    if inserted=$(dataprep_check 2>/dev/null) && [[ $inserted =~ ^[1-9][0-9]*$ ]]; then
+    if inserted=$(dataprep_check 150 2>/dev/null) && [[ $inserted =~ ^[1-9][0-9]*$ ]]; then
       printf '%s\n' "$inserted" > "$evidence/subchunks.txt"
     else
       scale_status indexing 'failed dataprep terminal validation (recipe or bulk failure)'
@@ -438,17 +451,21 @@ for side in "${schedule[@]}"; do
       continue
     fi
     docs=$(jq -er '.docs' "$evidence/$side-count.json")
+    guard
     if bytes=$(scale_size); then printf '%s\n' "$bytes" > "$evidence/index-bytes.txt"; fi
-    if [[ -z $pair_docs ]]; then pair_docs=$docs; fi
     if (( docs > input_lines )); then
       scale_status count 'failed indexed-record count exceeds the input line count'
+    elif [[ -z $pair_docs ]]; then
+      pair_docs=$docs
     elif [[ $docs != "$pair_docs" ]]; then
       scale_status count 'failed indexed-record count disagrees with another pass'
     fi
-    if [[ $PAIR_SCALE_INDEX_ONLY == 0 ]]; then
+    if [[ $PAIR_SCALE_INDEX_ONLY == 0 && $(cat "$evidence/count.status") == measured ]]; then
       docker stop --time 30 "$tag-engine" >/dev/null || :
+      scale_close_engine retain
+    else
+      scale_close_engine
     fi
-    scale_close_engine
     continue
   fi
   inserted=$(dataprep_check)
@@ -502,6 +519,7 @@ if [[ $profile == scale && $PAIR_SCALE_INDEX_ONLY == 0 ]]; then
     if [[ $(cat "$OUT/evidence/pass-1-es/count.status" 2>/dev/null || :) != measured ||
           $(cat "$OUT/evidence/pass-1-surch/count.status" 2>/dev/null || :) != measured ]]; then
       scale_skip 'validated, equal counts from both engines required' reopen
+      scale_close_engine
       continue
     fi
     node "$B/scale-guard.mjs" progress "$side" 'pass 1' restart

@@ -34,8 +34,6 @@ root_device=$(findmnt -rn -T / -o MAJ:MIN)
    $(findmnt -rn -T "$docker_root" -o MAJ:MIN) == "$root_device" ]] ||
   pair_error 'scale requires private scratch and Docker data on the root filesystem'
 if (( ! worker )); then
-  # Host admission happens before any staging or data access.
-  node "$B/scale-guard.mjs" admit
   BENCH_ROOT=$(mktemp -d "$base/pair.XXXXXXXX")
   export BENCH_ROOT
   printf "private receipts: %s/run/paired/evidence\n" "$BENCH_ROOT"
@@ -44,6 +42,7 @@ fi
 [[ ${PAIR_SCALE_GUARD_PID:-} == "$PPID" &&
    ${BENCH_ROOT:-} == "$base"/pair.???????? && -O $BENCH_ROOT &&
    $(stat -c %a "$BENCH_ROOT") == 700 ]] || pair_error 'invalid private run directory'
+# Admit inside the supervisor so an existing floor breach gets a stop report.
 node "$B/scale-guard.mjs" admit
 pair_check_image
 export BUNDLE_SRC=${BUNDLE_SRC:-"$main/tmp/worktrees/run-m-fleet-ingest/tmp/run-mm3-prep/bundle-mm3"}
