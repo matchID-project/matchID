@@ -92,6 +92,19 @@ grep -q 'apt-daily-upgrade.timer' "$SCRIPT" && grep -q 'mask' "$SCRIPT" \
   && ok "mises à jour automatiques masquées (R11)" || fail "masquage des mises à jour absent"
 grep -q "trap 'on_error \$LINENO' ERR" "$SCRIPT" && ok "trap ERR vers stop.sh (R11)" || fail "trap ERR absent"
 grep -q 'stop-reason' "$SCRIPT" && ok "raison d'échec inscrite pour stop.sh" || fail "stop-reason absent"
+# Auto-nettoyage d'une relance : état hérité archivé (jamais d'arrêt sec sur
+# réussite, arrêt propre si l'archivage échoue), conteneurs résiduels
+# supprimés par nom explicite seulement.
+grep -q 'results-stale/$RUN_ID-prepass' "$SCRIPT" && grep -q 's5cmd.*sync\|sync \\' "$SCRIPT" \
+  && ok "état hérité archivé sous results-stale/<RUN_ID>-prepass/ (s5cmd sync)" \
+  || fail "archivage results-stale absent"
+grep -q 'archive_stale_prefix' "$SCRIPT" && grep -q 'stale-bucket-state:' "$SCRIPT" \
+  && ok "échec d'archivage → arrêt propre stale-bucket-state (fail-safe)" \
+  || fail "repli après échec d'archivage absent"
+if grep -q 'docker prune' "$SCRIPT"; then fail "docker prune présent (suppression globale interdite)"; else ok "aucun docker prune"; fi
+grep -q 'bench-dataprep-' "$SCRIPT" && grep -q 'engine-bench-ext-' "$SCRIPT" && grep -q 'bench-surch-restored' "$SCRIPT" \
+  && ok "conteneurs résiduels : noms des scripts existants réutilisés" \
+  || fail "noms de conteneurs de campagne absents"
 
 # ---- 3bis. bundle 17 : plugin docker compose installé et exigé -------------
 # Le docker.io d'Ubuntu 24.04 ne porte pas `docker compose` ; run-b.sh l'exige
@@ -100,7 +113,7 @@ grep -q 'stop-reason' "$SCRIPT" && ok "raison d'échec inscrite pour stop.sh" ||
 # nommée) si `docker compose version` échoue après l'installation.
 PK=$W/packages
 mkdir -p "$PK/bin"
-sed -n '/^step_packages() {/,/^}/p' "$SCRIPT" > "$PK/step_packages.sh"
+sed -n '/^cleanup_campaign_containers() {/,/^}/p; /^step_packages() {/,/^}/p' "$SCRIPT" > "$PK/step_packages.sh"
 for f in apt-get apt-mark systemctl service; do
   printf '#!/usr/bin/env bash\nprintf "%%s %%s\\n" "%s" "$*" >> "%s/calls.log"\nexit 0\n' "$f" "$PK" > "$PK/bin/$f"
 done
@@ -132,6 +145,36 @@ pk_run 0; rc_pk0=$?
 [ "$rc_pk0" -eq 9 ] && grep -q 'plugin docker compose absent' "$PK/out-0.txt" \
   && ok "plugin compose absent après apt : arrêt à l'étape packages, cause nommée" \
   || fail "plugin compose absent non détecté (sortie $rc_pk0) : $(tail -2 "$PK/out-0.txt")"
+
+# ---- 3ter. conteneurs résiduels : suppression scopée par nom explicite ----
+# cleanup_campaign_containers est EXTRAITE et exécutée avec un docker factice :
+# seuls les noms de campagne (fixes + préfixes bench-dataprep-/engine-bench-
+# ext-) sont supprimés, un conteneur hors campagne ne l'est jamais.
+if (
+  set -Eeuo pipefail
+  eval "$(awk '/^cleanup_campaign_containers\(\) \{/,/^\}/' "$SCRIPT")"
+  CLOG=$W/containers.log; : > "$CLOG"
+  log() { printf '[log] %s\n' "$*" >> "$CLOG"; }
+  docker() {
+    case "${1:-} ${2:-}" in
+      "ps -a") printf '%s\n' bench-es bench-dataprep-surch-w30 engine-bench-ext-es-proxy poste-dev fairab-surch ;;
+      "rm -f") printf 'rm %s\n' "${3:-}" >> "$CLOG" ;;
+      *) return 0 ;;
+    esac
+  }
+  cleanup_campaign_containers
+  grep -qx 'rm bench-es' "$CLOG" && grep -qx 'rm bench-dataprep-surch-w30' "$CLOG" \
+    && grep -qx 'rm engine-bench-ext-es-proxy' "$CLOG" && grep -qx 'rm fairab-surch' "$CLOG" \
+    && ! grep -q 'poste-dev' "$CLOG"
+  # Docker absent : passage sans erreur.
+  docker() { return 1; }
+  command -v docker >/dev/null 2>&1 || true
+  cleanup_campaign_containers
+) > "$W/containers.out" 2>&1; then
+  ok "conteneurs résiduels : noms de campagne supprimés, hors-campagne intact, docker absent toléré"
+else
+  fail "nettoyage des conteneurs résiduels ($(cat "$W/containers.out"))"
+fi
 
 # ---- 4. stop.sh EXÉCUTÉ (R5, R10, W1-03, W1-09, W1-10) ---------------------
 # La revue reprochait justement à cette recette de LIRE le texte de stop.sh au
@@ -622,6 +665,7 @@ if (
   S3_PREFIX=campaign-v1-m; ALLOW_STALE_BUCKET=0; CURL_CONFIG=/dev/null; RUN_ID=r1
   SEEN=
   log() { :; }; die() { echo "die: $*" >&2; exit 1; }; fail_stop() { echo "stop: $*" >&2; exit 1; }
+  is_hi_role() { return 1; }; load_s3_env() { :; }
   s3_url() { printf '%s\n' "$1"; }
   timeout() { shift; "$@"; }
   curl() {
@@ -630,7 +674,7 @@ if (
     SEEN="$SEEN $url"
     printf '<ListBucketResult>%s</ListBucketResult>\n' "${LISTED:-}" > "$out"
   }
-  eval "$(awk '/^stale_bucket_preflight\(\) \{/,/^\}/' "$SCRIPT")"
+  eval "$(awk '/^stale_s5cmd\(\) \{/,/^\}/; /^archive_stale_prefix\(\) \{/,/^\}/; /^stale_bucket_preflight\(\) \{/,/^\}/' "$SCRIPT")"
   VM_ROLE=j VM_SLOT=m-es M_SNAP_SUBDIR=
   stale_bucket_preflight
   [[ "$SEEN" == *"results/m-es/"* ]] && [[ "$SEEN" != *"snap/"* ]]
@@ -651,6 +695,105 @@ if (
   ok "stale_bucket_preflight uses results/<slot>/ and checks snap/<subdir>/ only for builders"
 else
   fail "stale_bucket_preflight slot check failed ($(cat "$W/stale.log"))"
+fi
+
+# ---- 5bis. état hérité : archive-puis-continue, échec d'archivage arrête --
+# Bucket factice sur disque + faux s5cmd (sync = copie d'arbre hors signaux du
+# passage courant, rm = suppression du fichier). Cas A : l'ancien contenu est
+# archivé sous results-stale/r1-prepass/, les originaux supprimés, les signaux
+# de r1 intacts, et le passage continue. Cas B : copie impossible → arrêt
+# propre stale-bucket-state, originaux conservés.
+if (
+  set -Eeuo pipefail
+  SB=$W/stale-bucket; RUN=$W/stale-run2; mkdir -p "$RUN" "$SB"
+  export SB SB_LOG=$W/stale-s5.log RUN_ID=r1
+  : > "$SB_LOG"
+  cat > "$W/fake-s5cmd" <<'F'
+#!/usr/bin/env bash
+printf 's5cmd %s\n' "$*" >> "$SB_LOG"
+[ "${FAKE_S5_DIE:-0}" = "1" ] && { printf 's5cmd: panne simulée\n' >&2; exit 1; }
+while [ "${1:-}" = --endpoint-url ]; do shift 2; done
+cmd=${1:-}; shift || true
+case "$cmd" in
+  sync)
+    src= dest=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --exclude) shift 2 ;;
+        s3://*) [ -z "$src" ] && src=$1 || dest=$1; shift ;;
+        *) shift ;;
+      esac
+    done
+    sp=${src#s3://bucket/}; sp=${sp%\*}; dp=${dest#s3://bucket/}
+    mkdir -p "$SB/$dp"
+    ( cd "$SB/$sp" && find . -type f ) | while IFS= read -r f; do
+      rel=${f#./}
+      case "$rel" in "signals/$RUN_ID"/*) continue ;; esac
+      mkdir -p "$SB/$dp/$(dirname -- "$rel")"
+      cp "$SB/$sp/$rel" "$SB/$dp/$rel"
+    done
+    ;;
+  rm)
+    for a in "$@"; do
+      case "$a" in s3://*) rm -f "$SB/${a#s3://bucket/}" ;; esac
+    done
+    ;;
+  *) printf 's5cmd factice : commande %s\n' "$cmd" >&2; exit 2 ;;
+esac
+F
+  chmod 755 "$W/fake-s5cmd"
+  export S5CMD_BIN=$W/fake-s5cmd
+  S3_PREFIX=campaign-v1; BENCH_S3_BUCKET=bucket; ALLOW_STALE_BUCKET=0; CURL_CONFIG=/dev/null
+  S3_ENDPOINT=http://127.0.0.1:9; IN=$W/stale-in; TRUSTED=$W/stale-trusted
+  log() { printf '[bootstrap] %s\n' "$*" >> "$W/stale-archive.log"; }
+  die() { echo "die: $*" >&2; exit 1; }
+  fail_stop() { echo "stop: $*" >&2; exit 1; }
+  is_hi_role() { return 1; }; load_s3_env() { :; }
+  s3_url() { printf '%s\n' "$1"; }
+  timeout() { shift; "$@"; }
+  curl() {
+    local url="${@: -1}" out="" prev="" prefix rel
+    while [ $# -gt 0 ]; do [ "$prev" = "-o" ] && out=$1; prev=$1; shift; done
+    prefix=${url#*prefix=}; prefix=${prefix%%&*}
+    { printf '<ListBucketResult>'
+      find "$SB/$prefix" -type f 2>/dev/null | sort | while IFS= read -r f; do
+        rel=${f#"$SB"/}; printf '<Key>%s</Key>' "$rel"
+      done
+      printf '</ListBucketResult>\n'
+    } > "$out"
+  }
+  eval "$(awk '/^stale_s5cmd\(\) \{/,/^\}/; /^archive_stale_prefix\(\) \{/,/^\}/; /^stale_bucket_preflight\(\) \{/,/^\}/' "$SCRIPT")"
+  seed() {
+    rm -rf "$SB"; mkdir -p "$SB/campaign-v1/results/a/signals/r1/journal" "$SB/campaign-v1/results/a/signals/r0"
+    printf 'ancien\n' > "$SB/campaign-v1/results/a/BOOT.json"
+    printf 'courant\n' > "$SB/campaign-v1/results/a/signals/r1/START.json"
+    printf 'courant\n' > "$SB/campaign-v1/results/a/signals/r1/journal/0000-x.log"
+    printf 'autre passe\n' > "$SB/campaign-v1/results/a/signals/r0/START.json"
+  }
+  : > "$W/stale-archive.log"
+  # Cas A : archive puis continue.
+  seed
+  VM_ROLE=a VM_SLOT= stale_bucket_preflight
+  A="$SB/campaign-v1/results-stale/r1-prepass/results/a"
+  [ -s "$A/BOOT.json" ] && [ -s "$A/signals/r0/START.json" ] \
+    && [ ! -e "$A/signals/r1/START.json" ] && [ ! -e "$A/signals/r1/journal/0000-x.log" ] \
+    && [ ! -e "$SB/campaign-v1/results/a/BOOT.json" ] \
+    && [ ! -e "$SB/campaign-v1/results/a/signals/r0/START.json" ] \
+    && [ -s "$SB/campaign-v1/results/a/signals/r1/START.json" ] \
+    && [ -s "$SB/campaign-v1/results/a/signals/r1/journal/0000-x.log" ] \
+    && grep -q 'results-stale/r1-prepass/results/a' "$W/stale-archive.log" \
+    && grep -q 'sync' "$SB_LOG"
+  # Cas B : copie impossible → arrêt propre, originaux conservés.
+  seed; : > "$SB_LOG"
+  rc=0
+  ( export FAKE_S5_DIE=1; VM_ROLE=a VM_SLOT= stale_bucket_preflight ) 2> "$W/stale-die.txt" || rc=$?
+  [ "$rc" -ne 0 ] && grep -q '^stop: stale-bucket-state' "$W/stale-die.txt" \
+    && [ -s "$SB/campaign-v1/results/a/BOOT.json" ] \
+    && [ ! -e "$SB/campaign-v1/results-stale/r1-prepass/results/a/BOOT.json" ]
+) > "$W/stale-archive.out" 2>&1; then
+  ok "état hérité : archivé sous results-stale/<RUN_ID>-prepass/ puis passage continué ; échec d'archivage → arrêt propre"
+else
+  fail "archivage de l'état hérité ($(cat "$W/stale-archive.out" 2>/dev/null | tail -5))"
 fi
 
 if [ "$RC" -eq 0 ]; then

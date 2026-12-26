@@ -111,10 +111,12 @@ if is_hi_role; then STOP_SCRIPT=$TRUSTED/stop.sh; fi
 MANIFEST_SHA256=${MANIFEST_SHA256:-}
 TOOLCHAIN_SHA256=${TOOLCHAIN_SHA256:-}
 ALLOW_UNPINNED=${ALLOW_UNPINNED:-0}
-# Répétition assumée sur un préfixe déjà utilisé (revue W1-06) : par défaut on
-# refuse de démarrer si `results/<role>/` ou `snap/<role>/` porte déjà quelque
-# chose, parce qu'un marqueur ou un snapshot d'une passe antérieure coûterait
-# la VM.
+# Répétition assumée sur un préfixe déjà utilisé (revue W1-06) : par défaut,
+# si `results/<slot>/` ou `snap/<...>/` porte déjà quelque chose, l'ancien
+# contenu est archivé sous `results-stale/<RUN_ID>-prepass/` (copie serveur,
+# suppression des originaux, vérification par listage) avant de continuer ;
+# si l'archivage échoue, on refuse de démarrer comme avant — un marqueur ou
+# un snapshot d'une passe antérieure coûterait la VM.
 ALLOW_STALE_BUCKET=${ALLOW_STALE_BUCKET:-0}
 # Attente du secret S3 livré après le boot (revue R6).
 S3ENV_WAIT_S=${S3ENV_WAIT_S:-900}
@@ -555,6 +557,37 @@ STOP
   mv -Tf "$generated" "$dir/stop.sh"
 }
 
+cleanup_campaign_containers() {
+  # Relance sur une VM réutilisée : un passage précédent a pu laisser des
+  # conteneurs de campagne. On ne supprime que les noms explicites ci-dessous
+  # (conventions de run-a.sh, run-b.sh, run-j.sh et compose.ext.yml) :
+  # jamais de suppression globale, jamais un conteneur hors campagne.
+  # Docker absent ou sans conteneur correspondant : on passe sans erreur.
+  command -v docker >/dev/null 2>&1 || { log "conteneurs résiduels : docker absent, nettoyage sauté"; return 0; }
+  local -a fixes=(bench-es bench-surch bench-surch-restored fairab-es fairab-surch fairab-restore)
+  local -a prefixes=(bench-dataprep- engine-bench-ext-)
+  local names name hit p
+  names=$(docker ps -a --format '{{.Names}}' 2>/dev/null) \
+    || { log "conteneurs résiduels : docker indisponible, nettoyage sauté"; return 0; }
+  [ -n "$names" ] || return 0
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    hit=0
+    for p in "${fixes[@]}"; do [ "$name" = "$p" ] && hit=1; done
+    if [ "$hit" = 0 ]; then
+      for p in "${prefixes[@]}"; do
+        case "$name" in "$p"*) hit=1 ;; esac
+      done
+    fi
+    [ "$hit" = 1 ] || continue
+    if docker rm -f "$name" >/dev/null 2>&1; then
+      log "conteneur résiduel supprimé : $name"
+    else
+      log "AVERTISSEMENT conteneur résiduel non supprimé : $name"
+    fi
+  done <<< "$names"
+}
+
 step_packages() {
   log "paquets : docker.io docker-compose-v2 jq zstd curl"
   export DEBIAN_FRONTEND=noninteractive
@@ -609,6 +642,9 @@ step_packages() {
   # téléchargement : sans plugin, la VM B ne monterait aucune pile backend.
   docker compose version >/dev/null 2>&1 || die "plugin docker compose absent après installation (docker-compose-v2)"
   log "docker compose : $(docker compose version --short 2>/dev/null || echo '?')"
+  # Docker est prêt : une relance sur la même VM nettoie seule les
+  # conteneurs de campagne laissés par le passage précédent.
+  cleanup_campaign_containers
 }
 
 wait_s3env() {
@@ -642,14 +678,85 @@ step_s3env() {
   stale_bucket_preflight
 }
 
+stale_s5cmd() {
+  # s5cmd de l'outillage, imprimé sur stdout seul (les journaux vont sur
+  # stderr). À ce stade (étape s3env) l'étape toolchain n'a pas encore tourné :
+  # si le binaire manque, on la lance maintenant — elle est idempotent, et le
+  # passage normal la sautera ensuite (« outillage déjà présent »).
+  local cand=${S5CMD_BIN:-}
+  if [ -z "$cand" ]; then
+    if is_hi_role; then cand=${TRUSTED:-}/toolchain/bin/s5cmd
+    else cand=${IN:-}/toolchain/bin/s5cmd; fi
+  fi
+  if [ ! -x "$cand" ] && [ -z "${S5CMD_BIN:-}" ]; then
+    log "archivage : s5cmd absent, téléchargement de l'outillage maintenant"
+    step_toolchain >&2 || return 1
+  fi
+  [ -x "$cand" ] || return 1
+  printf '%s\n' "$cand"
+}
+
+archive_stale_prefix() {
+  # Archive l'ancien contenu de $S3_PREFIX/<sub>/ sous
+  # $S3_PREFIX/results-stale/<RUN_ID>-prepass/<sub>/ : copie serveur
+  # (s5cmd sync), suppression des originaux (par clés énumérées par listage,
+  # jamais `signals/<RUN_ID>/` du passage courant), puis vérification par
+  # listage que le préfixe est vide. Retourne 1 sur tout échec : l'appelant
+  # s'arrête alors proprement (fail-safe inchangé). Journal : noms de
+  # préfixes seulement, aucun secret.
+  local sub=$1 s5cmd_bin dest_prefix body keys key tries=0 verified=0
+  dest_prefix="$S3_PREFIX/results-stale/$RUN_ID-prepass/$sub"
+  s5cmd_bin=$(stale_s5cmd) \
+    || { log "archivage en échec : s5cmd introuvable pour $S3_PREFIX/$sub/"; return 1; }
+  load_s3_env
+  log "archivage (copie serveur s5cmd sync) : $S3_PREFIX/$sub/ → $dest_prefix/"
+  timeout 1800 "$s5cmd_bin" --endpoint-url "$S3_ENDPOINT" sync \
+    --exclude "signals/$RUN_ID/*" --exclude "signals/$RUN_ID/**" \
+    --exclude "*/signals/$RUN_ID/*" --exclude "*/signals/$RUN_ID/**" \
+    --exclude "**/signals/$RUN_ID/*" --exclude "**/signals/$RUN_ID/**" \
+    "s3://$BENCH_S3_BUCKET/$S3_PREFIX/$sub/*" "s3://$BENCH_S3_BUCKET/$dest_prefix/" \
+    >/dev/null \
+    || { log "archivage en échec : copie serveur impossible vers $dest_prefix/"; return 1; }
+  log "copie serveur terminée vers $dest_prefix/ : suppression des originaux sous $S3_PREFIX/$sub/"
+  body=$RUN/.ls-stale-archive.xml
+  # Boucle sur listages successifs : un listage plafonne à 1000 clés, la
+  # copie (sync, préfixe entier) les couvre toutes, la suppression suit.
+  while [ "$tries" -lt 10 ]; do
+    tries=$((tries + 1))
+    timeout 120 curl -fsS -K "$CURL_CONFIG" -o "$body" \
+      "$(s3_url "?list-type=2&prefix=$S3_PREFIX/$sub/&max-keys=1000")" \
+      || { rm -f "$body"; log "archivage en échec : listage de $S3_PREFIX/$sub/ impossible"; return 1; }
+    grep -q '<ListBucketResult' "$body" \
+      || { rm -f "$body"; log "archivage en échec : réponse de listage inattendue pour $sub"; return 1; }
+    keys=$(grep -o '<Key>[^<]*</Key>' "$body" | sed 's:^<Key>::; s:</Key>$::' \
+      | grep -vF -- "$S3_PREFIX/$sub/signals/$RUN_ID/") || true
+    if [ -z "$keys" ]; then verified=1; break; fi
+    printf '%s\n' "$keys" | while IFS= read -r key; do
+      timeout 300 "$s5cmd_bin" --endpoint-url "$S3_ENDPOINT" rm \
+        "s3://$BENCH_S3_BUCKET/$key" >/dev/null || exit 1
+    done || { rm -f "$body"; log "archivage en échec : suppression d'un original impossible sous $S3_PREFIX/$sub/"; return 1; }
+  done
+  rm -f "$body"
+  if [ "$verified" != "1" ]; then
+    log "archivage en échec : $S3_PREFIX/$sub/ non vide après suppression des originaux"
+    return 1
+  fi
+  log "archivage vérifié par listage : $S3_PREFIX/$sub/ vide (hors signaux du passage courant)"
+  return 0
+}
+
 stale_bucket_preflight() {
   # Revue W1-06. Une répétition (L1) écrivait dans le MÊME préfixe que la VM :
   # `results/a/DONE.json` d'une passe antérieure faisait conclure à collect.sh
   # que la collecte était finie, et k8s détruisait la VM en pleine mesure. De
   # même `snap/a` déjà peuplé faisait refuser le snapshot nommé `snap`.
   # Chaque passe porte maintenant son identifiant (`RUN_ID`, écrit par l'étape
-  # `layout`) dans ses clés ; ici on refuse de démarrer si la place est déjà
-  # occupée. `ALLOW_STALE_BUCKET=1` sert aux répétitions assumées.
+  # `layout`) dans ses clés ; ici, si la place est déjà occupée, l'ancien
+  # contenu est archivé sous `results-stale/<RUN_ID>-prepass/` puis le passage
+  # continue — une relance nettoie seule son préfixe. Si l'archivage échoue
+  # (erreur S3, ou préfixe non vide après suppression), on refuse de démarrer
+  # comme avant. `ALLOW_STALE_BUCKET=1` garde l'ancien comportement pour les
+  # répétitions assumées : avertissement, ni archivage ni arrêt.
   local role=${VM_ROLE:-} slot=${VM_SLOT:-} res_sub snap_sub body keys
   local -a subs=()
   case "$role" in
@@ -686,7 +793,12 @@ stale_bucket_preflight() {
     if [ -n "$keys" ]; then
       rm -f "$body"
       log "état hérité : $S3_PREFIX/$sub/ n'est pas vide (ex. ${keys%%$'\n'*})"
-      fail_stop "stale-bucket-state: $S3_PREFIX/$sub/ n'est pas vide (passe antérieure ; RUN_ID=$RUN_ID)"
+      log "archivage de l'état hérité vers $S3_PREFIX/results-stale/$RUN_ID-prepass/$sub/ avant de continuer"
+      if ! archive_stale_prefix "$sub"; then
+        fail_stop "stale-bucket-state: $S3_PREFIX/$sub/ n'est pas vide et archivage en échec (passe antérieure ; RUN_ID=$RUN_ID)"
+      fi
+      log "état hérité archivé : $S3_PREFIX/$sub/ vide, copie sous $S3_PREFIX/results-stale/$RUN_ID-prepass/$sub/"
+      continue
     fi
     rm -f "$body"
     log "bucket propre : $S3_PREFIX/$sub/ vide"
@@ -1381,7 +1493,7 @@ dry_run() {
   local -A desc=(
     [layout]='arborescence, TMPDIR et XDG_RUNTIME_DIR'
     [timer]='écriture de stop.sh et armement du minuteur (couche 3, en premier)'
-    [packages]='apt-get (DPkg::Lock::Timeout) docker.io docker-compose-v2 jq zstd curl, mises à jour masquées'
+    [packages]='apt-get (DPkg::Lock::Timeout) docker.io docker-compose-v2 jq zstd curl, mises à jour masquées, conteneurs de campagne résiduels supprimés'
     [s3env]='attente du secret S3 (mode 600) et listage signé du préfixe'
     [toolchain]='téléchargement de toolchain.tar.zst (curl sigv4) et empreinte user-data'
     [inputs]='téléchargement de inputs/ + corpus, empreintes, battement BOOT.json'
