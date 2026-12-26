@@ -85,7 +85,7 @@ function cityExactness(phase, row, esCity, differences) {
 
 export function scaleReport(dir, config, stop) {
   const { step, repeats, indexOnly, surch, surchRevision } = config;
-  const lines = step === "small" ? 100000 : 969803;
+  const lines = { small: 100000, medium: 300000, full: 969803 }[step];
   const results = [], csv = [], wide = [], passes = [], states = [];
   const indexPairs = [];
   const csvDiff = {}, csvDifferenceFields = {}, wideDiff = {};

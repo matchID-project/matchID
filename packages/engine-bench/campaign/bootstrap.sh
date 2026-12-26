@@ -1742,7 +1742,7 @@ if [[ $MODE == rehearse-pair || $MODE == rehearse-monthly || $MODE == rehearse-s
     { log 'paired bootstrap requires one mode and no DOCKER_HOST, VM_SLOT or VM_ROLE'; exit 2; }
   if [[ $MODE == rehearse-scale ]]; then
     [[ $ROOT != /srv/bench && ${BENCH_PROFILE:-scale} == scale && ${PAIR_SCALE_GUARD_PID:-} == "$PPID" &&
-       ${PAIR_SCALE_STEP:-} =~ ^(small|full)$ && -v PAIR_SURCH_IMAGE_ID ]] ||
+       ${PAIR_SCALE_STEP:-} =~ ^(small|medium|full)$ && -v PAIR_SURCH_IMAGE_ID ]] ||
       { log 'scale requires the local kiri entry point and image'; exit 2; }
   elif [[ -v PAIR_SCALE_STEP ]]; then
     log 'scale settings require --rehearse-scale on kiri'

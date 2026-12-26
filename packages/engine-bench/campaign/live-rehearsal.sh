@@ -15,7 +15,7 @@ if [[ $profile == scale ]]; then
   [[ $EUID != 0 && ${DOCKER_CONTEXT:-} == kiri && -z ${DOCKER_HOST:-} &&
      $ROOT != /srv/bench && ${PAIR_SCALE_GUARD_PID:-} == "$PPID" &&
      -v PAIR_SURCH_IMAGE_ID && ${1:---u100} == --u100 &&
-     ${PAIR_SCALE_STEP:-} =~ ^(small|full)$ && ${PAIR_SCALE_INDEX_ONLY:-} =~ ^[01]$ &&
+     ${PAIR_SCALE_STEP:-} =~ ^(small|medium|full)$ && ${PAIR_SCALE_INDEX_ONLY:-} =~ ^[01]$ &&
      ${PAIR_SCALE_REPEATS:-} =~ ^([1-9]|[1-9][0-9])$ &&
      ( $PAIR_SCALE_INDEX_ONLY == 1 || $PAIR_SCALE_REPEATS == 1 ) ]] ||
     pair_error 'invalid workstation scale settings'
@@ -134,12 +134,13 @@ archive "$cache" c5a6c7a3c593cbdd0f6a9614cbf5b21d8728d5a8bfcbef85878ebce3d243468
 filter='deces-1970\.txt\.gz'
 workers=2 engine_cpu=1.5 engine_mem=4g heap=1g dp_cpu=1.5 dp_mem=4g deadline=180
 if [[ $profile == scale ]]; then
-  deadline=600
-  input_lines=100000
+  . "$B/scale-input.sh"
+  input_lines=$(scale_input_lines "$PAIR_SCALE_STEP")
+  # Interpolate the 600 s and 1200 s ingest budgets by input lines, rounding up.
+  line_span=$((969803 - 100000))
+  deadline=$((600 + (600 * (input_lines - 100000) + line_span - 1) / line_span))
   filter='deces-1975\.txt\.gz'
   if [[ $PAIR_SCALE_STEP == full ]]; then
-    deadline=1200
-    input_lines=969803
     filter='deces-(1975|2000)\.txt\.gz'
   fi
 elif [[ $profile == monthly ]]; then
@@ -169,7 +170,6 @@ mkdir "$OUT/evidence" "$OUT/run"
 printf 'Disposable Docker rehearsal\n' > "$OUT/evidence/runner.log"
 if [[ $profile == scale ]]; then
   printf '%s\n' "$tag" > "$OUT/evidence/run-label.txt"
-  . "$B/scale-input.sh"
   node "$B/scale-guard.mjs" progress pair input
   scale_input "$PAIR_SCALE_STEP" "$PAIR_SCALE_SOURCE" "$SAMPLE/fichier-opposition-deces-261209.csv.gz" "$OUT/input"
   rm -- "$SAMPLE/fichier-opposition-deces-261209.csv.gz"

@@ -8,6 +8,13 @@ import { pathToFileURL } from "node:url";
 const MiB = 1048576;
 const GiB = 1024 * MiB;
 export const floors = { disk: 47500 * MiB, memory: 6000000000 };
+// At 100,000 records, ES used 143,626,240 bytes and surch 62,431,232 bytes.
+// Assuming linear growth and index-sized snapshot and restored copies, the ES
+// restore peak at 300,000 is 3 * (3 * 143626240 + 62431232), or 1,411 MiB.
+// Use the full run's rounded 646 MiB staging and input estimate as the medium
+// run-file allowance, including receipts. This leaves about 1,015 MiB for
+// merges and filesystem variation. Revisit after measuring the small peak.
+const mediumDiskReserve = 3 * GiB;
 
 export function capacities() {
   const root = statfsSync("/");
@@ -24,11 +31,11 @@ export function limit(host, reserve = {}) {
 }
 
 export function estimate(step, indexOnly) {
-  if (step !== "small" && step !== "full") throw Error("invalid scale step");
+  if (step !== "small" && step !== "medium" && step !== "full") throw Error("invalid scale step");
   // Include staged archives, private input, merge space, and up to three
   // copies for the serving engine plus the other engine's unopened index.
   return {
-    disk: (step === "small" ? 2 : indexOnly ? 4 : 6) * GiB,
+    disk: step === "medium" ? mediumDiskReserve : (step === "small" ? 2 : indexOnly ? 4 : 6) * GiB,
     memory: 10.5 * GiB,
   };
 }

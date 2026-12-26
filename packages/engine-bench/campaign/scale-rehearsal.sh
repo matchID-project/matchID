@@ -7,8 +7,8 @@ B=$(cd -- "$(dirname -- "$0")" && pwd -P)
 worker=0
 if [[ ${1:-} == --worker ]]; then worker=1; shift; fi
 [[ $# == 4 || $# == 6 ]] &&
-  [[ $1 =~ ^(small|full)$ && $2 == --local-image ]] ||
-  pair_error 'usage: scale-rehearsal.sh small|full --local-image SHA256 REVISION [--index-only REPEATS]'
+  [[ $1 =~ ^(small|medium|full)$ && $2 == --local-image ]] ||
+  pair_error 'usage: scale-rehearsal.sh small|medium|full --local-image SHA256 REVISION [--index-only REPEATS]'
 export PAIR_SCALE_STEP=$1 PAIR_SURCH_IMAGE_ID=$3 PAIR_SURCH_REVISION=$4
 export PAIR_SCALE_REPEATS=1 PAIR_SCALE_INDEX_ONLY=0
 if [[ $# == 6 ]]; then

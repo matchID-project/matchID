@@ -9,6 +9,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -56,7 +57,18 @@ test('scale admission reserves workspace above both continuous floors', () => {
   assert.equal(limit({ ...floors, memory: floors.memory - 1 }), 'host MemAvailable');
   assert.equal(limit(floors, need), 'free disk on / and host MemAvailable');
   assert.equal(limit({ disk: floors.disk + need.disk, memory: floors.memory + need.memory }, need), '');
-  assert.ok(estimate('full', true).disk < need.disk);
+  const MiB = 2 ** 20;
+  assert.equal(floors.disk, 47500 * MiB);
+  assert.equal(estimate('small', false).disk, 2048 * MiB);
+  assert.equal(estimate('small', true).disk, 2048 * MiB);
+  assert.equal(need.disk, 6144 * MiB);
+  assert.equal(estimate('full', true).disk, 4096 * MiB);
+  const medium = estimate('medium', false);
+  assert.deepEqual(estimate('medium', true), medium);
+  assert.ok(medium.disk > estimate('small', false).disk && medium.disk < need.disk);
+  const host = { disk: floors.disk + medium.disk, memory: floors.memory + medium.memory };
+  assert.equal(limit(host, medium), '');
+  assert.equal(limit({ ...host, disk: host.disk - 1 }, medium), 'free disk on /');
 });
 
 test('dataprep source mismatch fails closed before writing the private copy', (t) => {
@@ -81,8 +93,25 @@ test('the scale prefix emits only the requested invented lines and fails on trun
   assert.notEqual(run('2').status, 0);
 });
 
+test('medium stages the first 300,000 full input lines in order with the opposition fixture', (t) => {
+  const source = scratch(t);
+  const dest = join(source, 'medium');
+  const input = 'deces-1975.txt.gz';
+  const opposition = 'opposition.fixture';
+  const lines = Array.from({ length: 300001 }, (_, i) => String(i + 1) + '\n');
+  writeFileSync(join(source, input), execFileSync('gzip', ['-c'], { input: lines.join('') }));
+  writeFileSync(join(source, 'deces-2000.txt.gz'), execFileSync('gzip', ['-c'], { input: 'second file\n' }));
+  writeFileSync(join(source, opposition), 'invented opposition\n');
+  execFileSync('bash', ['-euo', 'pipefail', '-c', '. ./scale-input.sh; scale_input "$@"',
+    'fixture', 'medium', source, join(source, opposition), dest], { cwd });
+  assert.deepEqual(readdirSync(dest).sort(), [input, opposition]);
+  assert.equal(readFileSync(join(dest, opposition), 'utf8'), 'invented opposition\n');
+  const actual = execFileSync('gzip', ['-dc', join(dest, input)], { encoding: 'utf8', maxBuffer: 4 * 2 ** 20 });
+  assert.ok(actual === lines.slice(0, 300000).join(''), 'medium contains the ordered prefix');
+});
+
 test('scale mode refuses VM slots and the monthly profile before staging', () => {
-  const args = ['small', '--local-image', 'sha256:' + id, 'a'.repeat(40)];
+  const args = ['medium', '--local-image', 'sha256:' + id, 'a'.repeat(40)];
   for (const overrides of [{ VM_SLOT: 'paired-sample' }, { BENCH_PROFILE: 'monthly' }]) {
     const proc = spawnSync('bash', ['scale-rehearsal.sh', ...args], {
       cwd, encoding: 'utf8', env: { ...process.env, DOCKER_CONTEXT: 'kiri', ...overrides },
@@ -92,7 +121,7 @@ test('scale mode refuses VM slots and the monthly profile before staging', () =>
   }
   const proc = spawnSync('bash', ['bootstrap.sh', '--rehearse-monthly'], {
     cwd, encoding: 'utf8',
-    env: { ...process.env, PAIR_SCALE_STEP: 'full', BENCH_ROOT: '/srv/bench' },
+    env: { ...process.env, PAIR_SCALE_STEP: 'medium', BENCH_ROOT: '/srv/bench' },
   });
   assert.notEqual(proc.status, 0);
   assert.match(proc.stderr + proc.stdout, /scale settings require/);
@@ -744,6 +773,23 @@ test('scale report keeps every indexing pass and rejects disagreement between co
   assert.equal(load().indexedRecords, null);
   assert.equal(load().results.length, 6);
   assert.equal(load().passes.find((p) => p.pass === 3 && p.engine === 'es').verifiedDocs, null);
+});
+
+test('medium report applies the 300,000-line count bound', (t) => {
+  const dir = scratch(t);
+  const config = { step: 'medium', repeats: 1, indexOnly: true };
+  for (const [engine, docs] of [['es', 300000], ['surch', 300001]]) {
+    const path = join(dir, 'pass-1-' + engine);
+    mkdirSync(path);
+    write(join(path, engine + '-count.json'), { docs });
+    writeFileSync(join(path, 'count.status'), 'measured');
+  }
+  assert.equal(scaleReport(dir, config), true);
+  const report = read(join(dir, 'resources.json'));
+  assert.equal(report.inputLines, 300000);
+  assert.deepEqual(report.passes.map(({ docs }) => docs), [300000, null]);
+  assert.equal(report.indexedRecords, null);
+  assert.match(readFileSync(join(dir, 'resources.md'), 'utf8'), /Scale medium has 300000 input lines/);
 });
 
 test('scale identifier scans detect different losses at equal counts and use recipe rows for shared losses', async () => {
