@@ -160,7 +160,7 @@ async function countIndexed() {
   await json(engine + '/deces/_refresh', null, 'POST');
   phase = 'count';
   const docs = await count();
-  check(scale && mode === 'count' ? Number.isSafeInteger(docs) && docs > 0 : docs === expected,
+  check(scale && mode === 'count' ? Number.isSafeInteger(docs) && docs >= 0 : docs === expected,
     scale ? 'unstable or invalid indexed count' : undefined);
   await stable(docs);
   if (scale && mode === 'count') {
@@ -171,6 +171,7 @@ async function countIndexed() {
       const ids = readFileSync('/ram/expected-uids');
       const coverage = await scanIndexIds((path, body, signal) =>
         json(engine + path, body, 'POST', signal), ids, countSignal);
+      check(await count() === docs, 'unstable or invalid indexed count');
       return { docs, ...coverage, scanElapsedMs: elapsed() };
     } catch (error) {
       if (/^HTTP 429\b/.test(error.message)) throw error;
@@ -526,10 +527,10 @@ async function bulk(data, index, observer, stop) {
   check(
     rows.every(
       (r) =>
-        r.length >= 1 && r.length <= csvCandidateNumber && (r.length === 1 || r.every(Boolean)),
+        r.length >= 1 && r.length <= csvCandidateNumber && (inputs || r.length === 1 || r.every(Boolean)),
     ),
   );
-  const matched = rows.filter((r) => r[0]).length;
+  const matched = rows.filter((r) => r.some(Boolean)).length;
   check(matched > 0 && matched < 1100);
   return {
     rows: rows.length,
@@ -962,40 +963,60 @@ async function csv() {
   const index = await probeEngine();
   const before = await probeSnapshot(index);
   const all = leg === 'csvAll' ? null : readOptional(side + '-csvAll');
+  const scoringWire = scale ? Object.fromEntries(['B', 'M'].map((phase) =>
+    [phase, readOptional(side + '-' + phase + '-wire')])) : null;
   const wire = scale
-    ? [readOptional(side + '-B-wire'), readOptional(side + '-M-wire')].filter(Boolean).flat()
+    ? Object.values(scoringWire).filter(Boolean).flat()
     : read(side + '-csv-wire');
   check(wire.length, 'no CSV capture');
   const { report, comparison } = await probe(engine, side, wire, leg, all, scale);
+  if (scale && leg === 'csvAll') report.scoringLegs = Object.keys(scoringWire)
+    .filter((phase) => scoringWire[phase] && digest(scoringWire[phase]) === comparison.batchHash);
   Object.assign(report, await probeCache(index, before));
   if (reference || leg === 'csvAll') save(side + '-' + leg, comparison);
   if (!reference) {
     const prior = readOptional((side === 'es' ? 'surch' : 'es') + '-' + leg);
     if (prior?.batchHash === comparison.batchHash) {
       if (scale) report.differenceFields = {};
-      report.differences = compareProbe(prior, comparison, report.differenceFields);
+      if (scale && leg === 'csvAll') report.scoreRows = [];
+      report.differences = compareProbe(prior, comparison, report.differenceFields, report.scoreRows);
     } else if (scale) report.comparisonUnavailable = prior ? 'CSV requests differ' : 'CSV reference unavailable';
   }
   return report;
 }
 
 async function csvDecisions(leg, observer, output) {
+  const { backendScorer, inspectCsvRows, compareCsvDecisions, csvReplayIssues, csvReplayLocation } =
+    await import('./scale-csv-decision.mjs');
+  let batches, checkName = 'CSV capture';
   try {
-    const batches = await observer.csv();
+    batches = await observer.csv();
     check(batches?.length === 22);
+    checkName = 'CSV request receipt';
     save(side + '-' + leg + '-wire', batches.map(({ request }) => request));
-    const { backendScorer, inspectCsvRows, compareCsvDecisions } = await import('./scale-csv-decision.mjs');
-    const rows = inspectCsvRows(batches, output, backendScorer());
+    checkName = 'archived scorer setup';
+    let score, setupIssue;
+    try {
+      score = backendScorer();
+    } catch (error) {
+      setupIssue = csvReplayLocation(error);
+      score = () => { throw error; };
+    }
+    checkName = 'CSV scoring replay';
+    const rows = inspectCsvRows(batches, output, score);
+    const diagnostics = { issues: csvReplayIssues(rows), ...(setupIssue && { setupIssue }) };
+    checkName = 'CSV scoring receipt';
     const file = 'es-' + leg + '-csv-decisions';
     if (reference) {
       save(file, rows);
-      return { status: 'reference', unreproduced: rows.rows.filter((row) => !row.reproduced).length };
+      return { status: 'reference', unreproduced: rows.rows.filter((row) => !row.reproduced).length, ...diagnostics };
     }
     const prior = readOptional(file);
-    if (!prior) return { status: 'unavailable', reason: 'Elasticsearch CSV scoring evidence unavailable' };
-    return { status: 'compared', ...compareCsvDecisions(prior, rows) };
-  } catch {
-    return { status: 'unavailable', reason: 'CSV scoring replay unavailable' };
+    if (!prior) return { status: 'unavailable', reason: 'Elasticsearch CSV scoring evidence unavailable', ...diagnostics };
+    return { status: 'compared', ...compareCsvDecisions(prior, rows), ...diagnostics };
+  } catch (error) {
+    return { status: 'unavailable', reason: checkName + ' at ' + csvReplayLocation(error),
+      batches: batches?.length ?? 0, outputRows: output.rows.length };
   }
 }
 

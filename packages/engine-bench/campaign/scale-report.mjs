@@ -215,10 +215,14 @@ export function scaleReport(dir, config, stop) {
             if (decision) csvDecisions[phase][engine] = decision;
             if (!decision || decision.status === "unavailable")
               state(pass, engine, phase + " CSV scoring replay", "not measured",
-                decision?.reason ?? "CSV scoring replay receipt unavailable");
-            else if (decision.unreproduced || decision.sameRequests === false)
+                decision?.reason ? decision.reason + (decision.batches == null ? "" :
+                  " (" + decision.batches + " batches, " + decision.outputRows + " output rows)") :
+                  "CSV scoring replay receipt unavailable");
+            else if (decision.setupIssue || decision.unreproduced || decision.sameRequests === false)
               state(pass, engine, phase + " CSV scoring replay", "failed",
-                decision.unreproduced ? "CSV scoring replay disagreed with backend output" : "CSV requests differ");
+                decision.setupIssue ? "archived scorer setup at " + decision.setupIssue :
+                  decision.unreproduced ? "CSV scoring replay failed for " + decision.unreproduced + " rows" :
+                    "CSV requests differ");
             else state(pass, engine, phase + " CSV scoring replay", "measured");
           }
           const search = serving?.[phase];
@@ -331,6 +335,19 @@ export function scaleReport(dir, config, stop) {
     }
   }
   csvSummary.differenceFields = csvDifferenceFields;
+  const csvAllScoreRows = (csvProbes.surch?.scoreRows ?? []).map((row) => {
+    const matchOnOneSide = {};
+    for (const phase of ["B", "M"]) {
+      const comparison = csvDecisions[phase]?.surch;
+      if (!comparison?.sameRequests || !engines.every((engine) => csvProbes[engine]?.scoringLegs?.includes(phase)))
+        continue;
+      const result = comparison.rows.find(({ ordinal }) => ordinal === row.ordinal);
+      if (result?.changed.includes("match")) matchOnOneSide[phase] = result.selected.es ? "ES" : "surch";
+      else if (comparison.compared === 1100) matchOnOneSide[phase] = "neither side only";
+    }
+    return { ...row, matchOnOneSide };
+  });
+  csvSummary.scoreRows = csvAllScoreRows;
   const surch429 = states.filter((s) => s.engine === "surch" && s.status === "failed" &&
     (s.diagnosis?.httpStatus === 429 || /^(?:failed )?HTTP 429\b/.test(s.reason)))
     .map((s) => ({ ...s, reason: s.reason.replace(/^failed /, "") }));
@@ -401,7 +418,8 @@ export function scaleReport(dir, config, stop) {
     "Each engine is checked against the complete input UID set in batches of 5,000. " +
     "At FULL there are at most 194 keyed lookup batches, with " + scaleIdPageMs / 1000 +
     " s per batch and " + scaleIdScanMs / 1000 + " s total per engine including refresh and stable counts. " +
-    "At FULL the total allows an average of about 2.5 s per batch before refresh and count overhead. " +
+    "Each found document must carry the requested UID. The number found is the intersection with the input. " +
+    "Subtract it from the input and engine totals to count missing and unexpected identifiers. " +
     "Both checks together are capped at " + 2 * scaleIdScanMs / 60000 +
     " min within the run supervisor's slot.", "");
   for (const p of indexPairs) {
@@ -412,7 +430,9 @@ export function scaleReport(dir, config, stop) {
       ". Recipe rows ES " + number(p.expectedRowsByEngine?.es) + ", surch " + number(p.expectedRowsByEngine?.surch) +
       ". Count shortfall ES " + number(p.missingRows?.es) + ", surch " + number(p.missingRows?.surch) +
       ". Expected IDs missing on ES " + number(p.missingIds?.es) +
-      ", surch " + number(p.missingIds?.surch) + ".");
+      ", surch " + number(p.missingIds?.surch) +
+      ". Unexpected IDs on ES " + number(p.unexpectedIds?.es) +
+      ", surch " + number(p.unexpectedIds?.surch) + ".");
   }
   for (const p of passes) {
     const counters = p.engineCounters;
@@ -454,28 +474,43 @@ export function scaleReport(dir, config, stop) {
     const csvFailures = surch429.filter((s) => csvPhases.includes(s.phase));
     if (csv.length || csvFailures.length) document.push(csvTable(csvSummary, csvFailures));
     if (Object.values(csvDecisions).some(({ surch }) => surch?.status === "compared")) {
-      document.push("", "### CSV rows with different backend results", "",
+      document.push("", "### CSV rows with different backend results or shared engine scores", "",
         "Candidate counts cover the returned search page. Gaps are signed hundredths relative to the " +
         "backend pruning threshold. A dash means the gap was unavailable. The decision comes from " +
         "replaying the archived backend scorer on the original candidates after the timed leg.", "",
-        "| Phase | Row ordinal | Backend differences | Search reply differences | Selected ES / surch | Candidates ES / surch / shared | Same candidate members | Same shared order | Shared engine scores changed | Decision | ES gap | surch gap |",
+        "| Phase | Row ordinal | Backend differences | Search reply differences | Selected ES / surch | Candidates ES / surch / shared | Same candidate members | Same shared order | Engine score differences (surch minus ES) | Decision | ES gap | surch gap |",
         "|---|---:|---|---|---|---|---|---|---:|---|---:|---:|");
       for (const [phase, { surch: comparison }] of Object.entries(csvDecisions)) {
         if (comparison?.status !== "compared") continue;
         for (const row of comparison.rows) {
           const { candidates: c, selected, gapHundredths: gap } = row;
-          document.push("| " + [phase, row.ordinal, row.changed.join(", "), row.searchChanged.join(", ") || "none",
-            selected.es + " / " + selected.surch,
+          document.push("| " + [phase, row.ordinal, row.changed.join(", ") || "—", row.searchChanged.join(", ") || "none",
+            (selected.es ?? "—") + " / " + (selected.surch ?? "—"),
             [c.es, c.surch, c.shared].join(" / "), c.sameMembers ? "yes" : "no",
-            c.sameSharedOrder ? "yes" : "no", c.sharedEngineScoresChanged,
+            c.sameSharedOrder ? "yes" : "no", row.engineScoreDeltas?.map((delta) => delta ?? "unknown").join(", ") || "—",
             row.decision.join(", "), gap.es ?? "—", gap.surch ?? "—"].join(" | ") + " |");
         }
       }
       document.push("");
       for (const [phase, { surch: comparison }] of Object.entries(csvDecisions))
         if (comparison?.status === "compared") document.push("- " + phase + " compared " + comparison.compared +
-          " rows. Different backend results for " + comparison.rows.length + ". Scoring replay disagreed with " +
-          comparison.unreproduced + ". Same submitted search requests " + (comparison.sameRequests ? "yes" : "no") + ".");
+          " rows. Different backend results for " + (comparison.backendDifferences ?? comparison.rows.length) +
+          ". Scoring replay failed for " + comparison.unreproduced + ". Same submitted search requests " +
+          (comparison.sameRequests ? "yes" : "no") + "." +
+          (comparison.matched ? " Rows matched on ES " + comparison.matched.es +
+            ", surch " + comparison.matched.surch + "." : ""));
+    }
+    for (const [phase, sides] of Object.entries(csvDecisions)) {
+      for (const [engine, decision] of Object.entries(sides)) {
+        const checks = new Map();
+        for (const { at, reason, ordinal } of decision.issues ?? []) {
+          const key = reason + " at " + at;
+          if (!checks.has(key)) checks.set(key, []);
+          checks.get(key).push(ordinal);
+        }
+        for (const [key, ordinals] of checks) document.push(
+          "- " + phase + " " + engine + " " + key + ". Row ordinals " + ordinals.join(", ") + ".");
+      }
     }
     if (Object.keys(csvDifferenceFields).length) {
       document.push("", "CSV cross-engine differences by field. Each reply can contribute to several counts.", "",
@@ -484,6 +519,14 @@ export function scaleReport(dir, config, stop) {
       for (const [phase, fields] of Object.entries(csvDifferenceFields))
         document.push("| " + [phase, fields.total, fields.relation, fields.members, fields.order,
           fields.scores, fields.sort, fields.representation].join(" | ") + " |");
+    }
+    if (csvAllScoreRows.length) {
+      document.push("", "### Raw CSV probe score differences", "",
+        "| Row ordinal | Engine score differences (surch minus ES) | B matched on one side | M matched on one side |",
+        "|---:|---:|---|---|");
+      for (const { ordinal, deltas, matchOnOneSide } of csvAllScoreRows)
+        document.push("| " + [ordinal, deltas.map((delta) => delta ?? "unknown").join(", "),
+          matchOnOneSide.B ?? "unknown", matchOnOneSide.M ?? "unknown"].join(" | ") + " |");
     }
     const esCount = wide.find((r) => r.phase === "wideCount" && r.engine === "es");
     const esCity = wide.find((r) => r.phase === "wideCity" && r.engine === "es");

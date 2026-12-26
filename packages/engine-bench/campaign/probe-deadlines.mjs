@@ -8,10 +8,9 @@ export const scaleCsvBatchMs = 60000;
 export const scaleWideFilterMs = 45000;
 export const scaleWideSearchMs = 120000;
 export const scaleBulkMs = 240000;
-// At most 194 pages at FULL. Keyed lookups avoid re-sorting the index on
-// each Surch scroll page. The 8-minute budget includes refresh and counts.
-export const scaleIdPageMs = 120000;
-export const scaleIdScanMs = 480000;
+// At most 194 keyed lookup batches at FULL, including time for refresh and counts.
+export const scaleIdPageMs = 15000;
+export const scaleIdScanMs = 180000;
 export const servingCacheTimeouts = [3000, 10000];
 export const scaleHttpMs = {
   snapshot: 300000, restore: 480000, engine: 30000, indexedRead: 120000,

@@ -45,13 +45,15 @@ test('scale CSV counts raw reply differences independently by field', () => {
     baseline,
   ];
   const comparison = (replies) => ({ batchHash: 'invented-wire', fingerprints: { csvAll: replies } });
-  const fields = {};
-  assert.deepEqual(compareProbe(comparison(replies.map(() => baseline)), comparison(replies), fields),
+  const fields = {}, scoreRows = [];
+  assert.deepEqual(compareProbe(comparison(replies.map(() => baseline)), comparison(replies), fields, scoreRows),
     { csvAll: 6 });
   assert.deepEqual(fields, { csvAll: {
     total: 1, relation: 1, members: 1, order: 1, scores: 1, sort: 1, representation: 1,
   } });
   assert.doesNotMatch(JSON.stringify(fields), /invented/);
+  assert.deepEqual(scoreRows, [{ ordinal: 4, deltas: [1.0000001 - 1] }]);
+  assert.doesNotMatch(JSON.stringify(scoreRows), /invented/);
 });
 
 test('zero means an explicit local zero and a nonempty should with no required local clauses', () => {

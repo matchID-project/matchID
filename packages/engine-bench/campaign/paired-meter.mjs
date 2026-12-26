@@ -209,6 +209,8 @@ export async function optionalLegs(expected, measure, checkpoint) {
     if (checkpoint) {
       if (data.cacheCheck) receipt.cacheChecks[phase] = data.cacheCheck;
       Object.assign(receipt.differenceFields, data.differenceFields);
+      if (data.scoringLegs) receipt.scoringLegs = data.scoringLegs;
+      if (data.scoreRows) receipt.scoreRows = data.scoreRows;
       if (data.comparisonUnavailable) receipt.comparisonUnavailable[phase] = data.comparisonUnavailable;
     }
     for (const key of ['query', 'request']) {

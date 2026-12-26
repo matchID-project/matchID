@@ -131,6 +131,8 @@ export async function scanIndexIds(request, expectedIds, signal) {
   const count = expectedIds.length / idWidth;
   check(Number.isSafeInteger(count) && count > 0 && count <= 969803, invalid);
   let missingIds = 0, previous = '';
+  // Probe each distinct input UID once. Both engines resolve _mget by key,
+  // so each bounded batch avoids walking or sorting the full index.
   for (let start = 0; start < count; start += idPageSize) {
     const size = Math.min(idPageSize, count - start);
     const docs = Array.from({ length: size }, (_, index) => {
@@ -160,11 +162,16 @@ export function indexPair(es, surch, input) {
   const counts = Object.fromEntries([es, surch].map(({ side, count }) => [side, count]));
   const expectedRowsByEngine = { es: es.recipe?.expectedRows ?? null, surch: surch.recipe?.expectedRows ?? null };
   const expectedRows = expectedRowsByEngine.es === expectedRowsByEngine.surch ? expectedRowsByEngine.es : null;
-  const validCount = (count) => Number.isSafeInteger(count?.docs) && count.docs > 0;
+  const validCount = (count) => Number.isSafeInteger(count?.docs) && count.docs >= 0;
   const checked = (count) => expectedRecords !== null && count?.checkedIds === expectedRecords &&
-    Number.isSafeInteger(count.missingIds) && count.missingIds >= 0 && count.missingIds <= expectedRecords;
+    validCount(count) && Number.isSafeInteger(count.missingIds) && count.missingIds >= 0 &&
+    count.missingIds <= expectedRecords && expectedRecords - count.missingIds <= count.docs;
   const missingIds = Object.fromEntries(Object.entries(counts).map(([side, count]) =>
     [side, checked(count) ? count.missingIds : null]));
+  // The found keys form the intersection with the input. Subtract it from
+  // each exact engine total to count unexpected documents, including substitutions.
+  const unexpectedIds = Object.fromEntries(Object.entries(counts).map(([side, count]) =>
+    [side, checked(count) ? count.docs - (expectedRecords - count.missingIds) : null]));
   const missingRows = Object.fromEntries(Object.entries(counts).map(([side, count]) =>
     [side, validCount(count) && expectedRecords !== null ? Math.max(0, expectedRecords - count.docs) : null]));
 
@@ -187,7 +194,7 @@ export function indexPair(es, surch, input) {
   const agreement = Object.values(counts).every(checked)
     ? Object.values(counts).every((count) => count.missingIds === 0 && count.docs === expectedRecords)
     : null;
-  return { agreement, expectedRows, expectedRowsByEngine, expectedRecords, missingRows, missingIds,
+  return { agreement, expectedRows, expectedRowsByEngine, expectedRecords, missingRows, missingIds, unexpectedIds,
     failure: failures.join(', ') || null };
 }
 

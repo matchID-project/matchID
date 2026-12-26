@@ -421,8 +421,8 @@ test('probe deadlines cover all sequential calls and phase acknowledgments', () 
     assert.ok(driver > http + 60000);
     assert.ok(host > driver);
   }
-  assert.equal(scaleIdPageMs, 120000);
-  assert.equal(scaleIdScanMs, 480000);
+  assert.equal(scaleIdPageMs, 15000);
+  assert.equal(scaleIdScanMs, 180000);
   const { driver, host } = probeDeadlines('count', true);
   assert.ok(scaleIdScanMs < driver && driver < host);
 });
@@ -869,11 +869,19 @@ test('scale identifier checks accept input duplicates and reject a block lost by
   assert.equal(sharedLoss.expectedRecords, 5);
   assert.deepEqual(sharedLoss.missingRows, { es: 2, surch: 2 });
   assert.deepEqual(sharedLoss.missingIds, { es: 2, surch: 2 });
+  assert.deepEqual(sharedLoss.unexpectedIds, { es: 0, surch: 0 });
   assert.match(sharedLoss.failure, /indexed count differs/);
   assert.doesNotMatch(JSON.stringify(sharedLoss), /Invented|digest/);
 
   const substitute = indexPair(leg('es', 5, complete), leg('surch', 5, incomplete), counts);
   assert.match(substitute.failure, /surch is missing input identifiers/);
+  assert.deepEqual(substitute.unexpectedIds, { es: 0, surch: 2 });
+  const empty = indexPair(leg("es", 5, complete), leg("surch", 0,
+    { checkedIds: 5, missingIds: 5 }), counts);
+  assert.deepEqual(empty.missingIds, { es: 0, surch: 5 });
+  assert.deepEqual(empty.unexpectedIds, { es: 0, surch: 0 });
+  const inconsistent = indexPair(leg("es", 4, complete), leg("surch", 5, complete), counts);
+  assert.equal(inconsistent.agreement, null);
   assert.match(indexPair(leg('es', 6, complete), leg('surch', 6, complete), counts).failure, /indexed count differs/);
   await assert.rejects(scanIndexIds(fake(records), Buffer.from(records[0].repeat(2))), /identifier scan/);
   await assert.rejects(scanIndexIds(async () => ({ docs: [] }), expected), /identifier scan/);
@@ -992,8 +1000,8 @@ test('scale report keeps serving numbers with an unknown cache check and shows f
       ordinal: 42, changed: ['match', 'members'], searchChanged: ['scores'],
       selected: { es: 0, surch: 1 },
       candidates: { es: 2, surch: 2, shared: 2, sameMembers: true, sameSharedOrder: true, sharedEngineScoresChanged: 1 },
-      decision: ['backend threshold'], gapHundredths: { es: -1, surch: 0 },
-    }] },
+      engineScoreDeltas: [0.125], decision: ['backend threshold'], gapHundredths: { es: -1, surch: 0 },
+    }], issues: [{ ordinal: 43, at: 'models/result.js:76', reason: 'scorer execution' }] },
   });
   const refusal = {
     code: 'HTTP', httpStatus: 429, origin: 'engine', errorType: 'circuit_breaking_exception',
@@ -1010,8 +1018,12 @@ test('scale report keeps serving numbers with an unknown cache check and shows f
       paths: null, general: null, topkExactBool: null, fullScanFallback: null,
     } } },
     differences: { csvAll: 1000 }, differenceFields: { csvAll: csvFields },
+    scoreRows: [{ ordinal: 42, deltas: [0.125] }], scoringLegs: ['B'],
     failures: {}, cacheHits: { request: null, query: null },
     cacheChecks: { csvAll: { status: 'unknown', reason: 'after counter parse failure' } },
+  });
+  write(join(es, 'es-csv-probe.json'), {
+    legs: {}, failures: {}, cacheHits: { query: null, request: null }, scoringLegs: ['B'],
   });
   write(join(surch, 'surch-csv-samples.json'), { csvAll: {
     wallUs: 1000000, engineMemory: [], samples: [sample(1, ['engine', 'driver']), sample(2, ['engine', 'driver'])],
@@ -1035,7 +1047,9 @@ test('scale report keeps serving numbers with an unknown cache check and shows f
   for (const phase of ['M', 'csvOther', 'wideCity'])
     assert.ok(report.includes('| surch | ' + phase + ' | Failed (' + refusal.reason + ') |'));
   assert.match(report, /\| surch \| — \| Failed \(HTTP 429 engine circuit_breaking_exception\) \| 501 \/ 1100 \| Failed/);
-  assert.ok(report.includes('| B | 42 | match, members | scores | 0 / 1 | 2 / 2 / 2 | yes | yes | 1 | backend threshold | -1 | 0 |'));
+  assert.ok(report.includes('| B | 42 | match, members | scores | 0 / 1 | 2 / 2 / 2 | yes | yes | 0.125 | backend threshold | -1 | 0 |'));
+  assert.match(report, /scorer execution at models\/result\.js:76\. Row ordinals 43\./);
+  assert.match(report, /\| 42 \| 0\.125 \| surch \| unknown \|/);
   assert.match(report, /teardown \| failed .*containers 0, volumes 1, networks unknown/);
 });
 

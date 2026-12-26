@@ -94,7 +94,7 @@ export function csvReplyFingerprint(total, hits, scale = false) {
     occurrences.set(id, occurrence);
     return [id + ':' + occurrence,
       digest([Object.hasOwn(hit, '_score'), hit._score]),
-      digest([Object.hasOwn(hit, 'sort'), hit.sort])];
+      digest([Object.hasOwn(hit, 'sort'), hit.sort]), hit._score];
   });
   return {
     raw, rows,
@@ -126,6 +126,15 @@ export function csvReplyDifferences(a, b) {
 }
 
 const changedReply = (a, b) => Object.values(csvReplyDifferences(a, b)).some(Boolean);
+
+export function csvEngineScoreDeltas(a, b) {
+  const right = new Map(b.rows.map(([id, hash, , score]) => [id, { hash, score }]));
+  return a.rows.flatMap(([id, hash, , score]) => {
+    const peer = right.get(id);
+    if (!peer || peer.hash === hash) return [];
+    return [Number.isFinite(score) && Number.isFinite(peer.score) ? peer.score - score : null];
+  });
+}
 
 function results(bytes, count, scale) {
   const { responses } = JSON.parse(bytes);
@@ -218,7 +227,7 @@ export async function probe(engine, side, wire, phase, all = null, scale = false
   return { report, comparison: { batchHash, fingerprints } };
 }
 
-export function compareProbe(a, b, fields) {
+export function compareProbe(a, b, fields, scoreRows) {
   check(a.batchHash === b.batchHash);
   return Object.fromEntries(
     csvPhases.filter((p) => a.fingerprints[p] && b.fingerprints[p]).map((p) => {
@@ -232,6 +241,8 @@ export function compareProbe(a, b, fields) {
           const differences = csvReplyDifferences(reply, right[i]);
           if (Object.values(differences).some(Boolean)) changed++;
           for (const field of replyFields) counts[field] += Number(differences[field]);
+          if (scoreRows && p === 'csvAll' && differences.scores)
+            scoreRows.push({ ordinal: i + 1, deltas: csvEngineScoreDeltas(reply, right[i]) });
         }
         fields[p] = counts;
         return [p, changed];
