@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, readFileSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 const MiB = 1048576;
@@ -43,35 +44,50 @@ function receipt(path) {
   catch (error) { if (error.code !== "ENOENT") throw error; }
 }
 
-function cleanupDocker(dir) {
+const cleanupBudgetMs = 30000;
+const cleanupGraceMs = cleanupBudgetMs + 10000;
+
+async function cleanupDocker(dir, recheck = false) {
   const tag = receipt(join(dir, "run-label.txt"));
   const teardown = join(dir, "teardown.txt");
-  if (!tag || receipt(teardown) === "1") return;
+  if (!tag) return true;
+  if (!recheck && receipt(teardown) === "1") return true;
+  const deadline = performance.now() + cleanupBudgetMs;
+  const objects = [
+    ["containers", ["ps", "-aq"], ["rm", "-f"]],
+    ["volumes", ["volume", "ls", "-q"], ["volume", "rm"]],
+    ["networks", ["network", "ls", "-q"], ["network", "rm"]],
+  ];
+  const remaining = Object.fromEntries(objects.map(([kind]) => [kind, null]));
   const docker = (...args) => {
+    const timeout = Math.min(8000, Math.floor(deadline - performance.now()));
+    if (timeout <= 0) return null;
     const result = spawnSync("docker", args, {
-      encoding: "utf8", timeout: 4500, killSignal: "SIGKILL",
+      encoding: "utf8", timeout, killSignal: "SIGKILL",
     });
-    if (result.status !== 0) throw Error("Docker cleanup command failed");
-    return result.stdout.trim().split(/\s+/).filter(Boolean);
+    return result.status === 0 ? result.stdout.trim().split(/\s+/).filter(Boolean) : null;
   };
   let cleaned = false;
-  try {
-    if (!/^bench-[a-f0-9-]{36}$/.test(tag)) throw Error("invalid cleanup label");
+  if (/^bench-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(tag)) {
     const filter = ["--filter", "label=matchid.rehearsal=" + tag];
-    for (const [list, remove] of [
-      [["ps", "-aq"], ["rm", "-fv"]],
-      [["volume", "ls", "-q"], ["volume", "rm"]],
-      [["network", "ls", "-q"], ["network", "rm"]],
-    ]) {
-      const ids = docker(...list, ...filter);
-      if (ids.length) docker(...remove, ...ids);
-      if (docker(...list, ...filter).length) throw Error("Docker objects remain");
+    for (let attempt = 0; attempt < 3 && performance.now() < deadline; attempt++) {
+      for (const [, list, remove] of objects) {
+        const ids = docker(...list, ...filter);
+        if (ids?.length) docker(...remove, "--", ...ids);
+      }
+      // On interruption, allow a Docker create already accepted by the daemon
+      // to settle before trusting even an empty list.
+      if (recheck || attempt > 0) await sleep(Math.max(0, Math.min(1000, deadline - performance.now())));
+      for (const [kind, list] of objects)
+        remaining[kind] = docker(...list, ...filter)?.length ?? null;
+      cleaned = Object.values(remaining).every((count) => count === 0);
+      if (cleaned) break;
     }
-    cleaned = true;
-  } catch (error) {
-    console.error(error.message);
   }
+  if (!cleaned) console.error("could not clear all run-labelled Docker objects");
+  writeFileSync(join(dir, "cleanup.json"), JSON.stringify(remaining) + "\n", { mode: 0o600 });
   writeFileSync(teardown, Number(cleaned) + "\n", { mode: 0o600 });
+  return cleaned;
 }
 
 async function supervise(root, command) {
@@ -91,7 +107,7 @@ async function supervise(root, command) {
     detached: true, stdio: "inherit",
     env: { ...process.env, PAIR_SCALE_GUARD_PID: String(process.pid) },
   });
-  let reason, escalation, escalated;
+  let reason, escalation, escalated, runnerExited;
   const signalGroup = (signal) => {
     if (!child.pid) return false;
     try { return process.kill(-child.pid, signal); }
@@ -100,10 +116,13 @@ async function supervise(root, command) {
   const stop = (why) => {
     if (reason) return;
     reason = why;
-    signalGroup("SIGTERM");
-    escalated = new Promise((resolve) => {
-      escalation = setTimeout(() => { signalGroup("SIGKILL"); resolve(); }, 3000);
-    });
+    if (!runnerExited) {
+      signalGroup("SIGTERM");
+      escalation = setTimeout(() => {
+        signalGroup("SIGKILL");
+        escalated = true;
+      }, cleanupGraceMs);
+    }
     console.error("scale stopped: " + reason);
   };
   const interrupt = () => stop("operator interrupt");
@@ -122,26 +141,30 @@ async function supervise(root, command) {
       stop("host resource check unavailable");
     }
   }, 1000);
-  let code;
   try {
-    [code] = await once(child, "exit");
-    if (escalated && signalGroup(0)) await escalated;
+    let code;
+    try {
+      [code] = await once(child, "exit");
+      runnerExited = true;
+      while (escalation && !escalated && signalGroup(0)) await sleep(100);
+    } finally {
+      clearInterval(timer);
+      clearTimeout(slot);
+      clearTimeout(escalation);
+    }
+    // Keep handling interrupts while final labelled cleanup and reporting run.
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    reason = receipt(marker) || reason;
+    await cleanupDocker(dir, Boolean(reason));
+    if (reason) writeFileSync(join(dir, "stop.txt"), reason + "\n", { mode: 0o600 });
+    for (const path of ["stage", "scratch", "run/paired/input", "scale-stop"])
+      rmSync(join(root, path), { recursive: true, force: true });
+    const { scaleReport } = await import("./scale-report.mjs");
+    const incomplete = scaleReport(dir, config, reason ?? (code === 0 ? null : "runner exited early"));
+    return reason ? 12 : code || (incomplete ? 10 : 0);
   } finally {
-    clearInterval(timer);
-    clearTimeout(slot);
-    clearTimeout(escalation);
     process.off("SIGINT", interrupt).off("SIGTERM", interrupt).off("SIGUSR1", breach);
   }
-  // Private evidence is also generated for an interrupted or refused run.
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  reason = receipt(marker) ?? reason;
-  if (reason) writeFileSync(join(dir, "stop.txt"), reason + "\n", { mode: 0o600 });
-  cleanupDocker(dir);
-  for (const path of ["stage", "scratch", "run/paired/input", "scale-stop"])
-    rmSync(join(root, path), { recursive: true, force: true });
-  const { scaleReport } = await import("./scale-report.mjs");
-  const incomplete = scaleReport(dir, config, reason ?? (code === 0 ? null : "runner exited early"));
-  return reason ? 12 : code || (incomplete ? 10 : 0);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -164,7 +187,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         " MiB, available " + Math.floor(host.memory / MiB) + " MiB" +
         (mode === "admit" ? ", estimated additional " + reserve.disk / MiB +
           " MiB disk and " + reserve.memory / MiB + " MiB memory" : "") + ")");
-    } else if (mode === "run") process.exitCode = await supervise(args[0], args.slice(1));
+    } else if (mode === "cleanup") process.exitCode = Number(!(await cleanupDocker(args[0], args[1] === "interrupted")));
+    else if (mode === "run") process.exitCode = await supervise(args[0], args.slice(1));
     else throw Error("unknown guard mode");
   } catch (error) {
     console.error("scale guard: " + error.message);

@@ -23,10 +23,11 @@ import { observe, redisReader, joinQueues } from './attempts.mjs';
 import { Worker, MessageChannel } from 'node:worker_threads';
 import { once } from 'node:events';
 import { lookup } from 'node:dns/promises';
-import { cacheSnapshot, cacheEvidence } from './timed-search.mjs';
+import { cacheSnapshot, cacheEvidence, servingCacheSnapshot, servingCacheCheck } from './timed-search.mjs';
 import { createSinkServer } from '../smtp-sink.mjs';
 import { check, digest, sha } from './reframe.mjs';
 import { measurePhase, checkSearchLimit } from './phase-client.mjs';
+import { safeDriverReason, phaseLocation } from './phase-diagnosis.mjs';
 import {
   probeAliasMs, probeDeadlines, probeLookupMs, wideFilterMs, wideSearchMs,
   scaleBulkMs, scaleHttpMs, scaleWideFilterMs, scaleWideSearchMs,
@@ -46,22 +47,21 @@ const scale = process.env.REHEARSAL_PROFILE === 'scale';
 const csvProbe = process.env.PAIR_CSV_PROBE === '1';
 const expected = scale ? Number(process.env.REHEARSAL_DOCS) : full ? 29357141 : 27005;
 // Stop the driver even if the host timeout severs docker exec first.
-if (optional || scale)
-  setTimeout(() => optional ? failProbe('deadline', 124) : process.exit(124),
-    probeDeadlines(mode, scale).driver).unref();
+if (optional || scale) {
+  const deadline = new DOMException('probe deadline', 'TimeoutError');
+  setTimeout(() => {
+    if (scale) failScale(deadline, 124);
+    if (optional) failProbe('deadline', 124);
+  }, probeDeadlines(mode, scale).driver).unref();
+}
 const seed = plan(7, process.env.INPUT_ROOT);
 const key = Buffer.from(process.env.BACKEND_TOKEN_KEY, 'hex');
 function failure(e) {
   if (e.message === 'meter missing') return 'meter missing';
   if (/^HTTP \d+$/.test(e.message)) return e.message;
-  if (scale && ['bucket limit or truncated aggregation', 'no eligible narrow filter',
-    'no eligible wide filter', 'no shared query pool', 'no CSV capture',
-    'unstable or invalid indexed count', 'result window limit', 'search bucket limit',
-    'backend rejected search', 'observer rejected an engine response', 'no shared wide probe filter',
-    'incomplete snapshot', 'incomplete restore', 'cross-engine F16 baseline unavailable',
-    'F16 source order or UID validation failed'].includes(e.message))
-    return e.message;
+  if (scale && safeDriverReason(e.message)) return e.message;
   if (e.name === 'TimeoutError') return 'deadline';
+  if (scale && e.cause?.name === 'TimeoutError') return 'deadline';
   if (scale && e.message === 'link deadline') return 'deadline';
   if (e.message === 'invalid evidence') return 'validation';
   const code = e.cause?.code || e.code;
@@ -82,6 +82,10 @@ function failure(e) {
 function failProbe(code, status) {
   const phase = (mode === 'wide' ? widePhases : csvPhases).includes(leg) ? leg : mode;
   writeSync(2, 'optional probe failed ' + phase + ' ' + code + '\n');
+  process.exit(status);
+}
+function failScale(error, status) {
+  writeSync(2, 'scale failure ' + phaseLocation(error) + ' ' + failure(error) + '\n');
   process.exit(status);
 }
 const send = (url, init) =>
@@ -245,6 +249,7 @@ async function wire(index) {
     },
   );
   const fail = () => {
+    if (scale) failScale(Error('observer worker failed'), 1);
     console.error('observer failed');
     process.exit(1);
   };
@@ -372,7 +377,7 @@ async function interactive(data, origin) {
         .catch((e) => {
           failed = true;
           if (scale) requestError ??= e;
-          console.error(
+          if (!scale) console.error(
             'request failed',
             row.route,
             row.form,
@@ -454,6 +459,7 @@ async function bulk(data, index, observer, stop) {
       })),
   });
   const [jobs, chunks] = await stop();
+  if (scale) check(jobs && chunks, 'bulk queue observation unavailable');
   const parent = sha(id);
   joinQueues(
     jobs,
@@ -954,7 +960,10 @@ async function serve() {
   check(!(await json(api + '/search', data.calls[warm.ordinal])).error);
   check((await observer.drain()).filter((x) => x.interactive).length === 1);
   const report = { side, speed, plan: digest(seed), warmup: 1 };
-  report.before = await cacheSnapshot(engine, index, side);
+  const before = scale
+    ? await servingCacheSnapshot(engine, index, side)
+    : await cacheSnapshot(engine, index, side);
+  if (!scale) report.before = before;
   for (const leg of scale ? [process.argv[5]] : ['U', 'B', 'M']) {
     phase = leg;
     if (!scale) console.error(side, leg, 'start');
@@ -977,7 +986,7 @@ async function serve() {
     const overlap = searches.filter((x) =>
       ms.some((m) => m.start < x.end && x.start < m.end),
     ).length;
-    console.error('wire', searches.length, ms.length, overlap);
+    if (!scale) console.error('wire', searches.length, ms.length, overlap);
     check(ms.length === (b ? 22 : 0) && searches.length === (u ? 213 : 0));
     const quarters = Array.from(
       { length: 4 },
@@ -992,10 +1001,19 @@ async function serve() {
       batchesByQuarter: quarters,
     };
     if (leg === 'M') check(overlap > 0);
+    if (scale) {
+      const after = await servingCacheSnapshot(engine, index, side);
+      report.cacheCheck = servingCacheCheck(before, after);
+      check(report.cacheCheck.status !== 'failed', report.cacheCheck.reason);
+    }
     for (const [kind, res] of Object.entries({ unitary: u, bulk: b })) {
       if (!res) continue;
       const { results, ...stats } = res;
       const name = leg + '-' + kind;
+      if (scale && report.cacheCheck.status !== 'verified') {
+        metrics[kind] = stats;
+        continue;
+      }
       if (reference) save(name, results);
       else {
         const baseline = scale ? readOptional(name) : read(name);
@@ -1041,6 +1059,7 @@ async function serve() {
       if (batches?.length === 22) save(side + '-' + leg + '-wire', batches);
     }
   }
+  if (scale) return report;
   report.after = await cacheSnapshot(engine, index, side);
   for (const key of ['request_cache_hits', 'query_cache_hits']) {
     if (side === 'es')
@@ -1051,7 +1070,6 @@ async function serve() {
         if (reading !== null) check(reading === 0);
     }
   }
-  if (scale) return report;
   phase = 'terms';
   report.terms = await termsPanel(observer);
   report.comparison = reference
@@ -1085,6 +1103,7 @@ try {
     );
   process.exit(0);
 } catch (err) {
+  if (scale) failScale(err, err.name === 'TimeoutError' ? 124 : 1);
   if (optional) failProbe(failure(err), err.name === 'TimeoutError' ? 124 : 1);
   console.error(
     'failed',

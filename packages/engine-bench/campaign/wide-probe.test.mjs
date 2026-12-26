@@ -74,6 +74,18 @@ test('scale refuses a full fallback bucket response even without a truncation fl
   }, 969803, true), /bucket limit or truncated aggregation/);
 });
 
+test('scale accepts complete SEXE and department results at their request sizes', async () => {
+  const search = async ({ aggs }) => {
+    const { size, field } = aggs.filter.terms;
+    const count = field === 'SEXE' ? 10000 : 2000;
+    return reply(100000, {
+      filter: { buckets: Array.from({ length: size }, (_, index) => bucket(String(index), index ? 1 : count)) },
+    });
+  };
+  assert.deepEqual(await chooseScaleFilter(search, 100000, false), { SEXE: '0' });
+  assert.deepEqual(await chooseScaleFilter(search, 100000, true), { DEPARTEMENT_NAISSANCE: '0' });
+});
+
 test('warms and measures serial alias searches with the same parsed body per leg', async () => {
   const bodies = [];
   let phaseIndex = 0;

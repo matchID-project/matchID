@@ -65,11 +65,11 @@ function response(bytes, records = docs) {
   return { matchingDocuments: total.value, aggs: r.aggregations };
 }
 
-function buckets(agg, size = bucketSize) {
+function buckets(agg, size = bucketSize, rejectAtCapacity = size !== bucketSize) {
   check(
     Array.isArray(agg?.buckets) &&
       agg.buckets.length <= size &&
-      (size === bucketSize || agg.buckets.length < size) &&
+      (!rejectAtCapacity || agg.buckets.length < size) &&
       (agg.sum_other_doc_count ?? 0) === 0 &&
       (agg.doc_count_error_upper_bound ?? 0) === 0,
     size !== bucketSize ? 'bucket limit or truncated aggregation' : undefined,
@@ -84,7 +84,7 @@ export async function chooseScaleFilter(search, records, isNarrow) {
       aggs: { filter: { terms: { field, size } } },
     }), records);
     check(matchingDocuments === records);
-    const selected = buckets(aggs.filter, size)
+    const selected = buckets(aggs.filter, size, field === code)
       .filter((b) => typeof b.key === 'string' && b.key && eligible(b.doc_count))
       .sort((a, b) => b.doc_count - a.doc_count ||
         Number(a.key > b.key) - Number(a.key < b.key))[0];

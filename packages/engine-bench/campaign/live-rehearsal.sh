@@ -58,7 +58,7 @@ guard() {
   "$storage_probe" "${1:-run}" || pair_error "storage or load guard refused ${1:-run}"
 }
 cleanup_docker() {
-  if [[ $profile == scale ]]; then timeout -k 2s 8s docker "$@"; else docker "$@"; fi
+  if [[ $profile == scale ]]; then timeout --foreground -k 2s 8s docker "$@"; else docker "$@"; fi
 }
 remove_volumes() {
   local volumes vol
@@ -76,10 +76,7 @@ cleanup() {
     cleanup_docker rm -fv "$id" >/dev/null || return 1
   done
   remove_volumes || return 1
-  if [[ $profile == scale ]]; then
-    networks=$(cleanup_docker network ls -q --filter "label=$label") || return 1
-    for id in $networks; do cleanup_docker network rm "$id" >/dev/null || return 1; done
-  elif [[ $net ]]; then
+  if [[ $net ]]; then
     docker network rm "$net" >/dev/null || return 1
     net=
   fi
@@ -89,25 +86,17 @@ cleanup() {
 }
 finish() {
   local status=$?
-  trap - EXIT INT TERM
+  trap - EXIT
   if [[ $profile == scale ]]; then
-    # Retry labelled cleanup if an interrupted Docker command was still settling.
-    local i cleaned=0
-    for i in 1 2 3; do
-      if cleanup; then
-        if (( ! interrupted )); then cleaned=1; break; fi
-        # Recheck after an interrupted Docker create has had time to settle.
-        sleep 1
-        if cleanup; then cleaned=1; break; fi
-      fi
-      sleep 1
-    done
+    # Keep cleanup alive when a stop arrives during the EXIT trap.
+    trap '' INT TERM
+    local settle= cleanup_status=0
+    if (( interrupted )); then settle=interrupted; fi
+    node "$B/scale-guard.mjs" cleanup "$OUT/evidence" "$settle" || cleanup_status=$?
     [[ ! -d $OUT/input ]] || rm -rf -- "$OUT/input"
-    if [[ -d $OUT/evidence ]]; then
-      printf '%s\n' "$cleaned" > "$OUT/evidence/teardown.txt"
-    fi
-    (( cleaned )) || exit 1
+    (( cleanup_status == 0 )) || exit 1
   else
+    trap - INT TERM
     cleanup || exit 1
   fi
   exit "$status"
@@ -263,6 +252,11 @@ projection=off
 if [[ $profile == sample && ${1:---u100} != --terms ]]; then projection=pending; fi
 scale_status() {
   printf '%s\n' "$2" > "$evidence/$1.status"
+  local diagnosis="$evidence/$side-$1-failure.json"
+  if [[ $2 == failed* && ! -s $diagnosis ]]; then
+    jq -n --arg phase "$1" --argjson line "${BASH_LINENO[0]}" --arg code "$2" \
+      '{phase:$phase,file:"live-rehearsal.sh",line:$line,code:$code,reason:$code}' > "$diagnosis"
+  fi
 }
 scale_skip() {
   local reason=$1 phase
@@ -415,7 +409,7 @@ for side in "${schedule[@]}"; do
       continue
     fi
     if ! start_dataprep; then
-      scale_status indexing 'dataprep startup failed'
+      scale_status indexing 'failed dataprep startup'
       if docker inspect "$tag-dataprep" >/dev/null 2>&1; then remove_role dataprep optional; fi
       scale_close_engine
       continue
@@ -452,7 +446,9 @@ for side in "${schedule[@]}"; do
     fi
     docs=$(jq -er '.docs' "$evidence/$side-count.json")
     guard
-    if bytes=$(scale_size); then printf '%s\n' "$bytes" > "$evidence/index-bytes.txt"; fi
+    if docker stop --time 30 "$tag-engine" >/dev/null && bytes=$(scale_size); then
+      printf '%s\n' "$bytes" > "$evidence/index-bytes.txt"
+    fi
     if (( docs > input_lines )); then
       scale_status count 'failed indexed-record count exceeds the input line count'
     elif [[ -z $pair_docs ]]; then
@@ -461,7 +457,6 @@ for side in "${schedule[@]}"; do
       scale_status count 'failed indexed-record count disagrees with another pass'
     fi
     if [[ $PAIR_SCALE_INDEX_ONLY == 0 && $(cat "$evidence/count.status") == measured ]]; then
-      docker stop --time 30 "$tag-engine" >/dev/null || :
       scale_close_engine retain
     else
       scale_close_engine
@@ -529,7 +524,7 @@ if [[ $profile == scale && $PAIR_SCALE_INDEX_ONLY == 0 ]]; then
         scale_serve
       fi
     else
-      scale_status reopen 'engine restart failed'
+      scale_status reopen 'failed engine restart'
     fi
     scale_close_engine
   done

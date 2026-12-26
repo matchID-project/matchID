@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { contrast, csvTable, csvUnits } from "./csv-report.mjs";
 import { csvPhases } from "./csv-probe.mjs";
 import { overhead, phaseResult, roles } from "./paired-meter.mjs";
+import { phaseLocation } from "./phase-diagnosis.mjs";
 import { resourceTable } from "./phase-resources.mjs";
 import { widePhases, wideResult, wideTable, wideUnits } from "./wide-probe.mjs";
 
@@ -86,8 +87,15 @@ export function scaleReport(dir, config, stop) {
   const csvProbes = {};
   const stopReceipt = read(dir, "stop.txt");
   const stopReason = stopReceipt ? [...new Set(stopReceipt.split("\n"))].join(", ") : stop ?? null;
-  const state = (pass, engine, phase, status, reason = "") =>
-    states.push({ pass, engine, phase, status, reason });
+  const state = (pass, engine, phase, status, reason = "", diagnosis) => {
+    if (status === "failed" && !diagnosis) {
+      const source = {};
+      Error.captureStackTrace(source, state);
+      const [file, line] = (phaseLocation(source) ?? "").split(":");
+      diagnosis = { phase, file: file || null, line: Number(line) || null, code: reason, reason };
+    }
+    states.push({ pass, engine, phase, status, reason, ...(diagnosis && { diagnosis }) });
+  };
   for (let pass = 1; pass <= repeats; pass++) {
     for (const engine of engines) {
       const path = join(dir, "pass-" + pass + "-" + engine);
@@ -106,10 +114,11 @@ export function scaleReport(dir, config, stop) {
           state(pass, engine, phase, status);
           return true;
         }
-        const detail = status === "failed" ? reason(read(path, phase + ".log")) :
+        const diagnosis = status?.startsWith("failed") ? load(phase + "-failure") : null;
+        const detail = status === "failed" ? diagnosis?.reason ?? reason(read(path, phase + ".log")) :
           status ?? stopReason ?? prerequisite;
         state(pass, engine, phase, status?.startsWith("failed") && !unavailableProbe(detail)
-          ? "failed" : "not measured", detail);
+          ? "failed" : "not measured", detail, diagnosis);
         return false;
       };
       const measured = (mode, phase, part, units, add = {}, wallUs) => {
@@ -162,7 +171,8 @@ export function scaleReport(dir, config, stop) {
       ]) {
         if (!ok) continue;
         try {
-          const search = load(phase)?.[phase];
+          const serving = load(phase);
+          const search = serving?.[phase];
           const units = mode === "serve" ? serviceUnits(search, phase) : { docs };
           const add = search ? {
             matches: {
@@ -172,6 +182,16 @@ export function scaleReport(dir, config, stop) {
             },
             ...(search.bulk && { jobRowsPerSecond: search.bulk.rows * 1000 / search.bulk.wallMs }),
           } : {};
+          if (mode === "serve") {
+            const cache = serving.cacheCheck;
+            add.cacheCheck = cache?.status === "verified" ? cache : {
+              status: "unknown",
+              reason: cache?.status === "unknown" ? cache.reason : "cache check receipt unavailable",
+            };
+            state(pass, engine, phase + " cache check",
+              add.cacheCheck.status === "verified" ? "measured" : "unknown",
+              add.cacheCheck.reason ?? "verified");
+          }
           results.push(measured(mode, phase, phase, units, add));
         } catch {
           state(pass, engine, phase + " metrics", "failed", "invalid resource evidence");
@@ -196,16 +216,19 @@ export function scaleReport(dir, config, stop) {
           caches[engine] = probe.cacheHits;
           Object.assign(diffs, probe.differences);
           if (mode === "csv") csvProbes[engine] = probe;
-          if (Object.values(probe.cacheHits).some((hits) => hits > 0))
-            state(pass, engine, mode + " probe cache", "failed", "cache hits during the probe");
+          for (const [counter, count] of Object.entries(probe.cacheHits))
+            if (count > 0) state(pass, engine, mode + " probe cache", "failed",
+              "cache hits " + counter + " " + count);
         }
         for (const phase of phases) {
           const leg = probe?.legs[phase];
           if (!leg) {
-            const detail = probe?.reasons?.[phase] ?? stopReason ?? read(path, "probe-start.status") ?? (mode === "csv"
-                ? "restored index and CSV capture required" : "live engine and validated index required");
+            const detail = probe?.reasons?.[phase] ?? (mode === "csv" && !restore && read(path, "restore.status")
+              ? "restored index required"
+              : stopReason ?? read(path, "probe-start.status") ?? (mode === "csv"
+                ? "restored index and CSV capture required" : "live engine and validated index required"));
             state(pass, engine, phase, probe?.failures[phase] && !unavailableProbe(detail) ? "failed" : "not measured",
-              detail);
+              detail, load(phase + "-failure"));
             continue;
           }
           try {
@@ -228,12 +251,18 @@ export function scaleReport(dir, config, stop) {
   if (!agreement) state(null, "pair", "indexed-record agreement", counts.every(Boolean) ? "failed" : "not measured",
     counts.every(Boolean) ? "engine counts differ" : "one or more counts unavailable");
   const teardown = read(dir, "teardown.txt");
-  if (teardown === "0") state(null, "pair", "teardown", "failed", "labelled Docker objects could not all be removed");
+  const cleanup = json(dir, "cleanup");
+  if (teardown === "0") {
+    const remaining = ["containers", "volumes", "networks"].map((kind) =>
+      kind + " " + (cleanup?.[kind] ?? "unknown")).join(", ");
+    state(null, "pair", "teardown", "failed", "Run-labelled Docker objects remain or could not be verified (" + remaining + ")");
+  }
   const csvReference = csvProbes.es ?? csvProbes.surch;
   let csvSummary = { results: csv, differences: csvDiff, cacheHits: csvCache,
     shape: csvReference?.shape, offlineMatch: csvReference?.offlineMatch };
   if (csv.length === 2 * csvPhases.length && engines.every((side) =>
-    csvProbes[side].sameMixed && results.some((r) => r.engine === side && r.phase === "B"))) {
+    csvProbes[side].sameMixed && results.some((r) =>
+      r.engine === side && r.phase === "B" && r.cacheCheck?.status === "verified"))) {
     try {
       csvSummary = contrast("es", csvProbes, csv, results);
     } catch {
@@ -315,7 +344,7 @@ export function scaleReport(dir, config, stop) {
   save(dir, "resources.md", document.join("\n") + "\n");
   save(dir, "resources.json", JSON.stringify({
     profile: "scale", ...config, inputLines: lines, indexedRecords: agreement ? counts[0] : null,
-    stop: stopReason, teardown, passes, results, csv, csvSummary, wide, wideDifferences: wideDiff, states,
+    stop: stopReason, teardown, cleanup, passes, results, csv, csvSummary, wide, wideDifferences: wideDiff, states,
   }) + "\n");
   return Boolean(stopReason || states.some((s) => s.status !== "measured"));
 }

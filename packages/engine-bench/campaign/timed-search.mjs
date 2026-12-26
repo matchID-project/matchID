@@ -1,3 +1,5 @@
+import { servingCacheTimeouts } from './probe-deadlines.mjs';
+
 export function timedSearchUrl(
   url,
   index,
@@ -52,19 +54,28 @@ export async function cacheSnapshot(
   url,
   index,
   engine,
-  { settings = true, profile, lazyProved = false } = {},
+  { settings = true, profile, lazyProved = false, timeoutMs = 3000, unavailable } = {},
 ) {
   const origin = url.replace(/\/$/, '');
   const base = `${origin}/${encodeURIComponent(index)}`;
-  if (engine === 'surch') {
-    let hits = null,
-      absent = false;
+  const get = async (url, read) => {
     try {
-      const response = await fetch(`${origin}/_prometheus_metrics`, {
-        signal: AbortSignal.timeout(3000),
+      const response = await fetch(url, {
+        signal: AbortSignal.timeout(timeoutMs),
         redirect: 'error',
       });
-      const metrics = response.ok ? await response.text() : '';
+      if (response.ok) return await read(response);
+      unavailable?.('HTTP ' + response.status);
+    } catch (error) {
+      unavailable?.(error.name === 'TimeoutError' ? 'timeout' :
+        error instanceof SyntaxError ? 'invalid counter response' : 'counter read failed');
+    }
+    return null;
+  };
+  if (engine === 'surch') {
+    let hits = null, absent = false;
+    const metrics = await get(`${origin}/_prometheus_metrics`, (response) => response.text());
+    if (metrics) {
       const series = metrics
         .split(/\r?\n/)
         .map((x) => x.trim())
@@ -82,8 +93,6 @@ export async function cacheSnapshot(
         // Only the positive control may start from this. No leg counts it as zero.
         else absent = true;
       }
-    } catch {
-      /* Preserve an unavailable scrape. */
     }
     return {
       query_cache_enabled: null,
@@ -93,22 +102,17 @@ export async function cacheSnapshot(
       source: 'process-wide surch_search_cache_hit_total (dedicated engine)',
     };
   }
-  const get = async (path) => {
-    try {
-      const response = await fetch(base + path, {
-        signal: AbortSignal.timeout(3000),
-        redirect: 'error',
-      });
-      return response.ok ? await response.json() : null;
-    } catch {
-      return null;
-    }
-  };
-  const hits = await get('/_stats/query_cache,request_cache');
+  const json = (path) => get(base + path, (response) => response.json());
+  const hits = await json('/_stats/query_cache,request_cache');
   const stats = hits?.indices?.[index]?.total;
+  const shards = hits?._shards;
+  const complete = Number.isSafeInteger(shards?.successful) && shards.successful > 0 &&
+    shards.total === shards.successful && shards.failed === 0;
+  const statCount = (value) =>
+    profile === 'scale' && !complete && value === 0 ? null : hitCount(value);
   const entry =
     settings && engine === 'es'
-      ? (await get('/_settings?flat_settings=true&include_defaults=true'))?.[
+      ? (await json('/_settings?flat_settings=true&include_defaults=true'))?.[
           index
         ]
       : null;
@@ -133,10 +137,45 @@ export async function cacheSnapshot(
         : queryCache === 'true' || queryCache === true
           ? true
           : null,
-    query_cache_hits: hitCount(stats?.query_cache?.hit_count),
-    request_cache_hits: hitCount(stats?.request_cache?.hit_count),
+    query_cache_hits: statCount(stats?.query_cache?.hit_count),
+    request_cache_hits: statCount(stats?.request_cache?.hit_count),
     source: 'index _stats',
   };
+}
+
+const servingCounters = (engine) => engine === 'es' ? ['request', 'query'] : ['request'];
+
+// Scale restore already checks ES cache settings. Serving requires absolute zero
+// hit counts at both boundaries. Never retry away a known hit in a partial read.
+export async function servingCacheSnapshot(url, index, engine, timeouts = servingCacheTimeouts) {
+  const issues = [];
+  let counters;
+  for (const timeoutMs of timeouts) {
+    let issue;
+    const snapshot = await cacheSnapshot(url, index, engine, {
+      settings: false, profile: 'scale', timeoutMs, unavailable: (reason) => { issue = reason; },
+    });
+    counters = Object.fromEntries(servingCounters(engine).map((name) =>
+      [name, snapshot[name + '_cache_hits']]));
+    const values = Object.values(counters);
+    if (values.every((count) => count !== null) || values.some((count) => count > 0)) break;
+    issues.push(issue ?? 'counter missing or invalid');
+  }
+  return { counters, issues };
+}
+
+export function servingCacheCheck(before, after) {
+  for (const [boundary, snapshot] of Object.entries({ before, after })) {
+    for (const [name, count] of Object.entries(snapshot.counters))
+      if (count > 0)
+        return { status: 'failed', reason: `cache hits ${boundary} ${name} ${count}` };
+  }
+  const unknown = Object.entries({ before, after }).filter(([, snapshot]) =>
+    Object.values(snapshot.counters).includes(null));
+  return unknown.length ? {
+    status: 'unknown',
+    reason: unknown.map(([boundary, snapshot]) => boundary + ' ' + snapshot.issues.join(', ')).join(' / '),
+  } : { status: 'verified' };
 }
 
 export function cacheEvidence(engine, before, after) {

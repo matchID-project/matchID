@@ -12,6 +12,7 @@ import {
   probeEngineBaseline, probeEngineFaultReason, resolveRole,
 } from './linux-counters.mjs';
 import { probeDeadlines } from './probe-deadlines.mjs';
+import { driverDiagnosis, phaseLocation } from './phase-diagnosis.mjs';
 import { csvPhases } from './csv-probe.mjs';
 import { csvUnits, contrast, csvTable } from './csv-report.mjs';
 import {
@@ -214,21 +215,36 @@ function replace(dir, file, value) {
   renameSync(dir + '/' + file + '.next.json', dir + '/' + file + '.json');
 }
 
+const meterReasons = [
+  'container state', 'container changed', 'surch image mismatch', 'overlapping windows',
+  'meter missing', 'cgroup lookup', 'counter unavailable', 'process RSS unavailable',
+  'empty process list', 'swap or OOM', 'incomplete measured command', 'boundary skew',
+  'missing resource counter', 'missing wide probe measurement', 'resource sampling gap',
+  'resource counter reset', 'resource summary mismatch', 'resource table mismatch',
+];
+
 function scaleReason(error) {
   return probeEngineFaultReason(error) ?? error.scaleReason ??
     (error.name === 'TimeoutError' ? 'phase deadline exceeded' :
-      'phase validation or resource counter failed');
+      meterReasons.includes(error.message) ? error.message : 'phase validation or resource counter failed');
 }
 
 // Keep a small vocabulary of driver errors. Never save response bodies or
 // stderr from an application or Node crash.
 function driverReason(stderr) {
   if (/JavaScript heap out of memory|Allocation failed -/.test(stderr)) return 'driver heap exhausted';
-  const reason = /(?:^|\n)(?:failed \S+(?: \S+)*? live-rehearsal\.mjs:\d+:\d+ |optional probe failed \w+ )([^\n]+)(?:\n|$)/.exec(stderr)?.[1];
-  if (reason && /^(?:HTTP \d{3}|deadline|validation|result window limit|search bucket limit|bucket limit or truncated aggregation|no eligible (?:narrow|wide) filter|no shared (?:query pool|wide probe filter)|no CSV capture|backend rejected search|observer rejected an engine response|unstable or invalid indexed count|incomplete snapshot|incomplete restore|cross-engine F16 baseline unavailable|F16 source order or UID validation failed)$/.test(reason))
-    return reason;
   if (/^index deadline$/m.test(stderr)) return 'index deadline exceeded';
   if (/^producer PUT failed$/m.test(stderr)) return 'dataprep trigger failed';
+}
+
+function saveDiagnosis(dir, side, phase, error) {
+  const reason = scaleReason(error);
+  const [file, line] = (phaseLocation(error) ?? phaseLocation(new Error()) ?? '').split(':');
+  save(dir, side + '-' + phase + '-failure', {
+    phase, file: file || null, line: Number(line) || null, code: reason,
+    ...error.driverDiagnosis, reason,
+  });
+  return reason;
 }
 
 async function run(dir, tag, side, mode, arg, baseline, servingLeg) {
@@ -291,9 +307,11 @@ async function run(dir, tag, side, mode, arg, baseline, servingLeg) {
       );
     } catch (error) {
       if (scale) {
-        error.scaleReason = driverReason(stderr);
+        error.driverDiagnosis = driverDiagnosis(stderr);
+        error.scaleReason = error.driverDiagnosis?.reason ?? driverReason(stderr);
         try {
-          error.scaleReason = inspectProbeEngineFault(tag, baseline) ?? error.scaleReason;
+          const health = inspectProbeEngineFault(tag, baseline);
+          error.scaleReason = [error.scaleReason, health].filter(Boolean).join(', ') || undefined;
         } catch {
           // Preserve the driver reason if the health read itself fails.
         }
@@ -310,16 +328,21 @@ async function run(dir, tag, side, mode, arg, baseline, servingLeg) {
     } : undefined;
     const { windows, receipt } = await optionalLegs(expected, async (leg) => {
       progress?.(side, dir.split('/').at(-1).replace(/^(pass)-(\d+)-.*$/, '$1 $2'), leg);
-      const result = await measured(leg);
-      const { windows, receipt } = result;
-      const units = mode === 'wide'
-        ? wideUnits(receipt.legs[leg], leg, records, scale ? 65536 : undefined)
-        : csvUnits(receipt, leg, scale);
-      const row = phaseResult(side, leg, windows[leg], roles(mode), units);
-      if (mode === 'wide') wideResult(row, receipt.legs[leg]);
-      for (const hit of Object.values(receipt.cacheHits))
-        check(hit === null || (Number.isSafeInteger(hit) && hit >= 0));
-      return result;
+      try {
+        const result = await measured(leg);
+        const { windows, receipt } = result;
+        const units = mode === 'wide'
+          ? wideUnits(receipt.legs[leg], leg, records, scale ? 65536 : undefined)
+          : csvUnits(receipt, leg, scale);
+        const row = phaseResult(side, leg, windows[leg], roles(mode), units);
+        if (mode === 'wide') wideResult(row, receipt.legs[leg]);
+        for (const hit of Object.values(receipt.cacheHits))
+          check(hit === null || (Number.isSafeInteger(hit) && hit >= 0));
+        return result;
+      } catch (error) {
+        if (scale) saveDiagnosis(dir, side, leg, error);
+        throw error;
+      }
     }, checkpoint);
     if (checkpoint) checkpoint(windows, receipt);
     else {
@@ -328,19 +351,18 @@ async function run(dir, tag, side, mode, arg, baseline, servingLeg) {
     }
     return;
   }
-  let result;
+  const part = mode === 'serve' && scale ? servingLeg : mode;
   try {
-    result = await measured();
+    const { windows, receipt } = await measured();
+    if (mode === 'indexed')
+      receipt.wallMs = load(dir, side + '-clock').wallUs / 1000;
+    save(dir, side + '-' + part + '-samples', windows);
+    save(dir, side + '-' + (scale && mode !== 'ingest' ? part : output[mode]), receipt);
   } catch (error) {
-    if (scale) console.error(scaleReason(error));
+    if (scale) console.error(saveDiagnosis(dir, side,
+      ({ ingest: 'indexing', project: 'F16' })[part] ?? part, error));
     throw error;
   }
-  const { windows, receipt } = result;
-  if (mode === 'indexed')
-    receipt.wallMs = load(dir, side + '-clock').wallUs / 1000;
-  const part = mode === 'serve' && scale ? servingLeg : mode;
-  save(dir, side + '-' + part + '-samples', windows);
-  save(dir, side + '-' + (scale && mode !== 'ingest' ? part : output[mode]), receipt);
 }
 
 export function phaseResult(engine, phase, window, groupNames, units) {
@@ -751,27 +773,7 @@ if (
     else await run(dir, action, ...args);
   } catch (error) {
     // Never forward child output, raw paths or service errors to the log.
-    const safe = [
-      'container state',
-      'container changed',
-      'surch image mismatch',
-      'overlapping windows',
-      'meter missing',
-      'cgroup lookup',
-      'counter unavailable',
-      'process RSS unavailable',
-      'empty process list',
-      'swap or OOM',
-      'incomplete measured command',
-      'boundary skew',
-      'missing resource counter',
-      'missing wide probe measurement',
-      'resource sampling gap',
-      'resource counter reset',
-      'resource summary mismatch',
-      'resource table mismatch',
-    ];
-    const reason = probeEngineFaultReason(error) ?? (safe.includes(error.message)
+    const reason = probeEngineFaultReason(error) ?? (meterReasons.includes(error.message)
       ? error.message
       : ['ENOENT', 'EACCES', 'EPERM', 'EEXIST'].includes(error.code)
         ? error.code

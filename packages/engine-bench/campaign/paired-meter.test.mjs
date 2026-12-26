@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { createServer } from 'node:http';
 import { PassThrough, Writable } from 'node:stream';
 import {
   appendFileSync,
@@ -31,6 +32,8 @@ import { controls } from './f16-projection.mjs';
 import { terminalReader, timeIndex } from './index-clock.mjs';
 import { estimate, floors, limit } from './scale-guard.mjs';
 import { scaleReport } from './scale-report.mjs';
+import { driverDiagnosis, phaseLocation } from './phase-diagnosis.mjs';
+import { servingCacheCheck, servingCacheSnapshot } from './timed-search.mjs';
 
 const cwd = fileURLToPath(new URL('.', import.meta.url));
 function scratch(t) {
@@ -85,11 +88,11 @@ test('scale mode refuses VM slots and the monthly profile before staging', () =>
   assert.match(proc.stderr + proc.stdout, /scale settings require/);
 });
 
-test('scale watchdog stops a worker and preserves interrupted phase evidence', (t) => {
+test('scale watchdog lets a worker finish slow cleanup and preserves interrupted phase evidence', (t) => {
   const dir = scratch(t);
   const proc = spawnSync(process.execPath, ['scale-guard.mjs', 'run', dir, 'bash', '-c',
-    'mkdir -p "$1/run/paired/evidence"; trap \'echo 1 > "$1/run/paired/evidence/teardown.txt"; exit 1\' TERM; sleep 20',
-    'fixture', dir], { cwd, encoding: 'utf8', timeout: 5000,
+    'mkdir -p "$1/run/paired/evidence"; trap \'sleep 3.3; echo 1 > "$1/run/paired/evidence/teardown.txt"; exit 1\' TERM; sleep 20',
+    'fixture', dir], { cwd, encoding: 'utf8', timeout: 10000,
     env: { ...process.env, PAIR_SCALE_STEP: 'small', PAIR_SCALE_REPEATS: '1',
       PAIR_SCALE_MAX_MINUTES: '0.001', PAIR_SCALE_INDEX_ONLY: '0' },
   });
@@ -115,8 +118,17 @@ test('scale guard reports a between-ticks floor breach and kills an uncooperativ
         for filter in "$@"; do :; done
         [[ $filter == "label=matchid.rehearsal=$RUN_LABEL" ]]
         if [[ -f "$BENCH_ROOT/$1" ]]; then echo "fixture-$1"; fi ;;
-      'rm -fv') [[ $3 == fixture-ps ]]; rm "$BENCH_ROOT/ps" ;;
-      'volume rm'|'network rm') [[ $3 == "fixture-$1" ]]; rm "$BENCH_ROOT/$1" ;;
+      'rm -f')
+        [[ $# == 4 && $3 == -- && $4 == fixture-ps ]]
+        if [[ ! -f "$BENCH_ROOT/tried" ]]; then
+          touch "$BENCH_ROOT/tried"
+          sleep 4.7
+          exit 1
+        fi
+        rm "$BENCH_ROOT/ps" ;;
+      'volume rm'|'network rm')
+        [[ $# == 4 && $3 == -- && $4 == "fixture-$1" ]]
+        rm "$BENCH_ROOT/$1" ;;
       *) exit 1 ;;
     esac
   `, { mode: 0o700 });
@@ -124,11 +136,11 @@ test('scale guard reports a between-ticks floor breach and kills an uncooperativ
   const proc = spawnSync(process.execPath, ['scale-guard.mjs', 'run', dir, 'bash', '-c', `
     mkdir -p "$BENCH_ROOT/run/paired/evidence" "$BENCH_ROOT/scratch"
     printf '%s\n' "$RUN_LABEL" > "$BENCH_ROOT/run/paired/evidence/run-label.txt"
-    touch "$BENCH_ROOT"/{ps,volume,network}
-    trap '' TERM
+    touch "$BENCH_ROOT"/{ps,volume,network,another-run}
+    trap ': > "$BENCH_ROOT/scale-stop"; trap "" TERM; exec sleep 90' TERM
     node --require "$1" scale-guard.mjs check || test "$?" = 12
-    exec sleep 20
-  `, 'fixture', preload], { cwd, encoding: 'utf8', timeout: 8000,
+    sleep 90
+  `, 'fixture', preload], { cwd, encoding: 'utf8', timeout: 60000,
     env: { ...process.env, PATH: dir + ':' + process.env.PATH, BENCH_ROOT: dir, RUN_LABEL: tag,
       PAIR_SCALE_STEP: 'small', PAIR_SCALE_REPEATS: '1',
       PAIR_SCALE_MAX_MINUTES: '1', PAIR_SCALE_INDEX_ONLY: '0' },
@@ -137,7 +149,102 @@ test('scale guard reports a between-ticks floor breach and kills an uncooperativ
   assert.equal(readFileSync(join(out, 'stop.txt'), 'utf8').trim(), 'free disk on / below floor');
   assert.equal(read(join(out, 'resources.json')).stop, 'free disk on / below floor');
   assert.equal(read(join(out, 'teardown.txt')), 1);
+  assert.deepEqual(read(join(out, 'cleanup.json')), { containers: 0, volumes: 0, networks: 0 });
+  assert.equal(readFileSync(join(dir, 'another-run'), 'utf8'), '');
   assert.throws(() => readFileSync(join(dir, 'scratch')), { code: 'ENOENT' });
+});
+
+test('scale teardown reports objects still present after the retry limit', (t) => {
+  const dir = scratch(t);
+  const label = 'bench-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  writeFileSync(join(dir, 'run-label.txt'), label + '\n');
+  writeFileSync(join(dir, 'docker'), `#!/usr/bin/env bash
+    set -eu
+    case "$1 $2" in
+      'ps -aq'|'volume ls'|'network ls')
+        for filter in "$@"; do :; done
+        [[ $filter == "label=matchid.rehearsal=$RUN_LABEL" ]]
+        if [[ $1 == volume ]]; then echo stubborn; fi ;;
+      'volume rm')
+        [[ $# == 4 && $3 == -- && $4 == stubborn ]]
+        echo attempt >> "$BENCH_ROOT/attempts"
+        exit 1 ;;
+      *) exit 1 ;;
+    esac
+  `, { mode: 0o700 });
+  const proc = spawnSync(process.execPath, ['scale-guard.mjs', 'cleanup', dir], {
+    cwd, encoding: 'utf8', timeout: 10000,
+    env: { ...process.env, PATH: dir + ':' + process.env.PATH, BENCH_ROOT: dir, RUN_LABEL: label },
+  });
+  assert.equal(proc.status, 1);
+  assert.equal(readFileSync(join(dir, 'attempts'), 'utf8'), 'attempt\nattempt\nattempt\n');
+  assert.equal(read(join(dir, 'teardown.txt')), 0);
+  assert.deepEqual(read(join(dir, 'cleanup.json')), { containers: 0, volumes: 1, networks: 0 });
+});
+
+test('scale serving retries slow counter reads and uses the same verdicts for both engines', async (t) => {
+  const requests = { es: 0, surch: 0 };
+  const server = createServer((req, res) => {
+    const es = req.url === '/fixture/_stats/query_cache,request_cache';
+    assert.ok(es || req.url === '/_prometheus_metrics');
+    const engine = es ? 'es' : 'surch';
+    const call = ++requests[engine];
+    if (call === 1 || call === 4) return;
+    if (call === 5) {
+      res.writeHead(503).end('invented sensitive text');
+      return;
+    }
+    const count = call === 6 ? 2 : 0;
+    if (es) {
+      res.end(JSON.stringify({
+        _shards: { total: call >= 7 ? 2 : 1, successful: 1, failed: call >= 7 ? 1 : 0 },
+        indices: { fixture: { total: {
+          query_cache: { hit_count: 0 }, request_cache: { hit_count: count },
+        } } },
+      }));
+    } else {
+      res.end(call >= 7 ? '# TYPE invented_counter counter\n' : 'surch_search_cache_hit_total ' + count + '\n');
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  });
+  const url = 'http://127.0.0.1:' + server.address().port;
+  await Promise.all(['es', 'surch'].map(async (engine) => {
+    const before = await servingCacheSnapshot(url, 'fixture', engine);
+    assert.deepEqual(before.issues, ['timeout']);
+    assert.equal(requests[engine], 2);
+    const after = await servingCacheSnapshot(url, 'fixture', engine);
+    assert.deepEqual(servingCacheCheck(before, after), { status: 'verified' });
+    const unavailable = await servingCacheSnapshot(url, 'fixture', engine, [150, 1000]);
+    assert.deepEqual(servingCacheCheck(before, unavailable),
+      { status: 'unknown', reason: 'after timeout, HTTP 503' });
+    assert.deepEqual(servingCacheCheck(unavailable, after),
+      { status: 'unknown', reason: 'before timeout, HTTP 503' });
+    const hits = await servingCacheSnapshot(url, 'fixture', engine);
+    assert.deepEqual(servingCacheCheck(unavailable, hits),
+      { status: 'failed', reason: 'cache hits after request 2' });
+    const partial = await servingCacheSnapshot(url, 'fixture', engine);
+    assert.deepEqual(servingCacheCheck(before, partial),
+      { status: 'unknown', reason: 'after counter missing or invalid, counter missing or invalid' });
+  }));
+});
+
+test('failure diagnostics preserve local source and known counter facts only', () => {
+  assert.throws(() => servingCacheCheck({}, {}), (error) => {
+    assert.match(phaseLocation(error), /^timed-search\.mjs:\d+$/);
+    return true;
+  });
+  assert.deepEqual(driverDiagnosis('scale failure live-rehearsal.mjs:1050 cache hits after request 2\n'), {
+    file: 'live-rehearsal.mjs', line: 1050, code: 'cache hits',
+    boundary: 'after', counter: 'request', count: 2, reason: 'cache hits after request 2',
+  });
+  assert.deepEqual(driverDiagnosis('scale failure csv-probe.mjs:22 HTTP 429\n'), {
+    file: 'csv-probe.mjs', line: 22, code: 'HTTP', httpStatus: 429, reason: 'HTTP 429',
+  });
+  assert.equal(driverDiagnosis('scale failure csv-probe.mjs:22 HTTP 429 invented private text\n'), undefined);
 });
 
 test('v2 layouts, kernel units, swap refusal and namespace-hidden PID fallback', async (t) => {
@@ -603,6 +710,44 @@ test('scale report keeps every indexing pass and rejects disagreement between co
   assert.equal(scaleReport(dir, config), true);
   assert.equal(load().indexedRecords, null);
   assert.equal(load().results.length, 6);
+});
+
+test('scale report keeps serving numbers with an unknown cache check and shows failure reasons', (t) => {
+  const dir = scratch(t);
+  const config = { step: 'small', repeats: 1, indexOnly: false, surch: 'sha256:' + id, surchRevision: 'b'.repeat(40) };
+  const es = join(dir, 'pass-1-es');
+  mkdirSync(es);
+  for (const phase of ['U', 'B']) writeFileSync(join(es, phase + '.status'), 'measured');
+  for (const phase of ['M', 'restore', 'probe-start']) writeFileSync(join(es, phase + '.status'), 'failed');
+  write(join(es, 'es-M-failure.json'), {
+    phase: 'M', file: 'live-rehearsal.mjs', line: 1020, code: 'cache hits',
+    boundary: 'after', counter: 'query', count: 2, reason: 'cache hits after query 2',
+  });
+  const unitary = { requests: 466, cursorsClosed: 151, matchedSearches: 211 };
+  const bulk = { rows: 1100, batches: 22, matched: 500, wallMs: 2000 };
+  write(join(es, 'es-U.json'), {
+    U: { unitary, searches: 213, identifiers: 21 },
+    cacheCheck: { status: 'unknown', reason: 'before timeout, HTTP 503' },
+  });
+  write(join(es, 'es-B.json'), { B: { bulk }, cacheCheck: { status: 'verified' } });
+  for (const phase of ['U', 'B']) {
+    const roles = ['engine', 'backend', 'redis', 'driver'];
+    write(join(es, 'es-' + phase + '-samples.json'), {
+      [phase]: { wallUs: 1000000, engineMemory: [], samples: [sample(1, roles), sample(2, roles)] },
+    });
+  }
+  writeFileSync(join(dir, 'teardown.txt'), '0\n');
+  write(join(dir, 'cleanup.json'), { containers: 0, volumes: 1, networks: null });
+  assert.equal(scaleReport(dir, config), true);
+  const { results, states } = read(join(dir, 'resources.json'));
+  assert.deepEqual(results.map(({ phase, wallSeconds, cacheCheck }) => [phase, wallSeconds, cacheCheck.status]),
+    [['U', 1, 'unknown'], ['B', 1, 'verified']]);
+  assert.equal(states.find((s) => s.phase === 'M' && s.engine === 'es').diagnosis.count, 2);
+  const report = readFileSync(join(dir, 'resources.md'), 'utf8');
+  assert.match(report, /U cache check \| unknown \| before timeout, HTTP 503/);
+  assert.match(report, /M \| failed \| cache hits after query 2/);
+  assert.match(report, /csvAll \| not measured \| restored index required/);
+  assert.match(report, /teardown \| failed .*containers 0, volumes 1, networks unknown/);
 });
 
 test('scale city rows and wide table use live probe comparisons and the exact ES terms count', async (t) => {
