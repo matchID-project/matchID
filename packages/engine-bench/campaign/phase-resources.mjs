@@ -118,7 +118,7 @@ export function rates(seconds, units, cpuSeconds) {
 
 const fixed = (x) => (x == null ? '—' : x.toFixed(3));
 const mib = (x) => fixed(x / 1048576);
-export function resourceTable(rows) {
+export function resourceTable(rows, failures = []) {
   const table = [
     '## Engine resources and completed work',
     '',
@@ -169,6 +169,10 @@ export function resourceTable(rows) {
         ].join(' | ') +
         ' |',
     );
+  }
+  for (const { engine, phase, pass, reason } of failures) {
+    const label = pass ? phase + ' (pass ' + pass + ')' : phase;
+    table.push('| ' + [engine, label, 'Failed (' + reason + ')', ...Array(12).fill('—')].join(' | ') + ' |');
   }
   table.push(
     '',

@@ -225,9 +225,16 @@ BACKEND_TOKEN_KEY=$(openssl rand -hex 32)
 export BACKEND_TOKEN_KEY
 side=both
 driver_mem=1g
-if [[ $profile == scale ]]; then driver_mem=2g; fi
+driver_refs=()
+if [[ $profile == scale ]]; then
+  driver_mem=2g
+  if [[ $PAIR_CSV_PROBE == 1 ]]; then
+    driver_refs=(-v "$BENCH_REFS_DIR/communes.json:/refs/communes.json:ro" -e COMMUNES_JSON=/refs/communes.json)
+  fi
+fi
 ram driver "$api" 0.75 "$driver_mem" --network-alias elasticsearch --network-alias smtp-sink \
-  -v "$B/..:/bench:ro" -e BACKEND_TOKEN_KEY -e PAIR_FIRST -e INPUT_ROOT -e PAIR_CSV_PROBE -e "REHEARSAL_PROFILE=$profile"
+  -v "$B/..:/bench:ro" -e BACKEND_TOKEN_KEY -e PAIR_FIRST -e INPUT_ROOT -e PAIR_CSV_PROBE -e "REHEARSAL_PROFILE=$profile" \
+  "${driver_refs[@]}"
 wait_for driver 90 test -e /ram/ready
 docker exec "$tag-driver" node -e 'process.exit(Number(parseInt(process.versions.node,10)<18))' ||
   pair_error 'driver and producer image requires Node 18+'
@@ -371,9 +378,9 @@ scale_serve() {
   fi
 }
 start_dataprep() {
-  local -a tz=()
+  local -a scale_env=()
   # Dataprep logs naive local timestamps. The scale scanner reads them as UTC.
-  if [[ $profile == scale ]]; then tz=(-e TZ=UTC); fi
+  if [[ $profile == scale ]]; then scale_env=(-e TZ=UTC -e REHEARSAL_PROFILE=scale); fi
   ram dataprep "$dp" "$dp_cpu" "$dp_mem" -v "$B/../../deces-dataprep/projects/deces-dataprep:/project:ro" \
     -v "$B/..:/bench:ro" \
     -v "$SAMPLE:/ram/root/run/bench-input:ro" -e BACKEND_PORT=8081 -e NO_AUTH=True -e ES_HOST=engine \
@@ -381,8 +388,13 @@ start_dataprep() {
     -e CHUNK_SIZE=75000 -e RECIPE_THREADS=32 -e RECIPE_QUEUE=34 -e DATAGOUV_CONNECTOR=upload \
     -e "FILES_TO_PROCESS=$filter" -e DATAPREP_PROJECT_NAME=deces-dataprep \
     -e STORAGE_ACCESS_KEY=unused -e STORAGE_SECRET_KEY=unused -e STORAGE_BUCKET=unused \
-    -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 "${tz[@]}" || return 1
-  wait_for dataprep 90 test -d /ram/root/matchID/log
+    -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 "${scale_env[@]}" || return 1
+  if [[ $profile == scale ]]; then
+    wait_for dataprep 90 test -f /ram/dataprep-ready || return 1
+    docker exec "$tag-dataprep" cat /ram/dataprep-patch.json > "$evidence/$side-dataprep-patch.json"
+  else
+    wait_for dataprep 90 test -d /ram/root/matchID/log
+  fi
 }
 dataprep_check() { docker exec "$tag-dataprep" sh -ec '
   cd /ram/root/matchID/log
@@ -449,7 +461,9 @@ for side in "${schedule[@]}"; do
     fi
     scale_index_counters after
     remove_role dataprep optional
-    if [[ $validation_error && $wait_ms != 0 ]]; then scale_status indexing "$validation_error"; fi
+    if [[ $validation_error && ( $wait_ms != 0 || $validation_error == 'failed HTTP 429 '* ) ]]; then
+      scale_status indexing "$validation_error"
+    fi
     if [[ $wait_ms == 0 ]]; then
       scale_close_engine
       continue

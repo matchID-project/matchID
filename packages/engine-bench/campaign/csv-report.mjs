@@ -96,7 +96,7 @@ export function contrast(first, probes, results, base, partial = false) {
   };
 }
 
-export function csvTable(probe) {
+export function csvTable(probe, failures = []) {
   const {
     shape,
     offlineMatch,
@@ -162,6 +162,8 @@ export function csvTable(probe) {
         ' |',
     );
   }
+  for (const { engine, phase, reason } of failures)
+    lines.push('| ' + [engine, phase, 'Failed (' + reason + ')', ...Array(13).fill('—')].join(' | ') + ' |');
   lines.push(
     '',
     'Peak is sampled memory.current. Missing path or fallback series are unknown. General does not establish how many records were read.',

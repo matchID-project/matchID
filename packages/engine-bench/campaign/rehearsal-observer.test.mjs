@@ -52,3 +52,21 @@ test('engine and backend 429 evidence retains only the status and approved error
   assert.equal(backend.errorType, 'backend_job_limit');
   assert.equal(httpErrorType('{"error":{"type":"invented_private_value"}}', 'engine'), 'unclassified');
 });
+
+test('a 429 msearch item retains a nested breaker type under HTTP 200', () => {
+  const sequence = 2;
+  const emit = (event) => receive({ sequence, ...event }, httpErrorType);
+  emit({ kind: 'start', operation: '_msearch' });
+  emit({ kind: 'input', data: Buffer.from('{}\n{}\n') });
+  emit({ kind: 'response', status: 200 });
+  emit({ kind: 'output', data: Buffer.from(JSON.stringify({ responses: [{
+    status: 429,
+    error: { type: 'search_phase_execution_exception', failed_shards: [{
+      reason: { type: 'circuit_breaking_exception', reason: 'invented sensitive text' },
+    }] },
+  }] })) });
+  const observed = emit({ kind: 'end' });
+  assert.equal(observed.errorType, 'circuit_breaking_exception');
+  assert.equal(observed.results[0].status, 429);
+  assert.doesNotMatch(JSON.stringify(observed), /invented sensitive text/);
+});

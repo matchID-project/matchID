@@ -1,4 +1,5 @@
 import { servingCacheTimeouts } from './probe-deadlines.mjs';
+import { httpErrorType } from './phase-diagnosis.mjs';
 
 export function timedSearchUrl(
   url,
@@ -65,8 +66,13 @@ export async function cacheSnapshot(
         redirect: 'error',
       });
       if (response.ok) return await read(response);
+      if (profile === 'scale' && response.status === 429) {
+        const type = httpErrorType(await response.text().catch(() => ''), 'engine');
+        throw Error('HTTP 429 engine ' + type);
+      }
       unavailable?.('HTTP ' + response.status);
     } catch (error) {
+      if (profile === 'scale' && /^HTTP 429\b/.test(error.message)) throw error;
       unavailable?.(error.name === 'TimeoutError' ? 'timeout' :
         error instanceof SyntaxError ? profile === 'scale' ? 'counter parse failure' : 'invalid counter response' :
         'counter read failed');

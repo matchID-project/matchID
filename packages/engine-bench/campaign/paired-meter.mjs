@@ -251,6 +251,7 @@ function meterReason(error) {
 }
 
 function scaleReason(error) {
+  if (error.driverDiagnosis?.httpStatus === 429) return error.scaleReason ?? error.driverDiagnosis.reason;
   return probeEngineFaultReason(error) ?? error.scaleReason ?? meterReason(error);
 }
 

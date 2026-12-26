@@ -47,9 +47,9 @@ export function wideSearch(engine, deadline, send = fetch, serial = 0, requestMs
       signal: AbortSignal.timeout(Math.min(requestMs, remaining)),
     });
     if (requestMs > 10000 && !response.ok) {
-      const text = await response.text();
-      if (response.status === 429) throw Error('HTTP 429 engine ' + httpErrorType(text, 'engine'));
-      checkSearchLimit(text);
+      if (response.status === 429)
+        throw Error('HTTP 429 engine ' + httpErrorType(await response.text().catch(() => ''), 'engine'));
+      checkSearchLimit(await response.text());
     }
     check(response.ok, 'HTTP ' + response.status);
     return Buffer.from(await response.arrayBuffer());
@@ -354,7 +354,7 @@ export function wideSummary(first, probes, results, partial = false) {
   return { results, differences, cacheHits };
 }
 
-export function wideTable({ results, differences, cacheHits, exactCityCount }) {
+export function wideTable({ results, differences, cacheHits, exactCityCount }, failures = []) {
   const lines = [
     '',
     '## Wide aggregation probe after F16 checks',
@@ -394,6 +394,8 @@ export function wideTable({ results, differences, cacheHits, exactCityCount }) {
         ' |',
     );
   }
+  for (const { engine, phase, reason } of failures)
+    lines.push('| ' + [engine, phase, 'Failed (' + reason + ')', ...Array(11).fill('—')].join(' | ') + ' |');
   lines.push(
     '',
     'Missing and extra are relative to Elasticsearch. Equal totals use 1 for equal and 0 for different. Bucket totals sum the counts of returned buckets.',

@@ -24,16 +24,17 @@ function wire({ port, index, engine, csvProbe, csvBatches = 44, scale = false })
     new URL(engine),
     (e) => {
       try {
-        const event = receive(e, scale ? httpErrorType : undefined);
+        const event = receive(e, scale ? httpErrorType : undefined, scale && csvProbe);
         if (e.kind === 'start')
           open.set(e.sequence, { op: e.operation, start: e.time });
         const r = open.get(e.sequence);
         if (e.kind === 'response') {
           r.status = e.status;
-          if (scale && r.status === 429) engine429 = 'unclassified';
+          if (scale && r.status === 429) engine429 ??= 'unclassified';
         }
         if (e.kind === 'end') {
-          if (event.errorType) engine429 = event.errorType;
+          if (event.errorType && (!engine429 || engine429 === 'unclassified' ||
+            event.errorType === 'circuit_breaking_exception')) engine429 = event.errorType;
           r.end = e.time;
           if (r.status !== 200 || event.failed)
             console.error('wire status', r.op, r.status);
@@ -56,7 +57,7 @@ function wire({ port, index, engine, csvProbe, csvBatches = 44, scale = false })
                 check(
                   batches.length < csvBatches && event.request.length === 2 * count,
                 );
-                batches.push(event.request);
+                batches.push(scale ? { request: event.request, replies: event.results } : event.request);
               }
             }
             if (r.op === '_search') {

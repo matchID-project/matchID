@@ -12,7 +12,8 @@ const patterns = {
   connectionTimeout: /ConnectionTimeout/,
   bulkIndexError: /BulkIndexError/,
   failedAfter: /failed after/,
-  http429: /HTTP\s+429/,
+  http429: /HTTP\s+429|TransportError\(429\b/,
+  circuitBreaker: /\bcircuit_breaking_exception\b/,
   rejectedExecution: /es_rejected_execution_exception/,
   tooManyRequests: /Too Many Requests/,
   failedSubchunk: /elasticsearch bulk of subchunk .* (?:failed|aborted)/,
@@ -23,10 +24,6 @@ const prefix = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?) - .*? - chunk (\d+)\
 const success = / - end : run.*successfully/;
 const input = / : run_chunk - proceed (\d+) rows from deces_src with recipe deces_dataprep$/;
 const output = / : write - wrote (\d+) to deces_index after recipe deces_dataprep$/;
-
-// One retry was observed per real small pass. Allow one additional
-// isolated retry, but reject any subchunk that needs the 16 s backoff.
-export const retryLimit = 2;
 
 export async function scanDataprep(dir, startedAtMs) {
   const counts = Object.fromEntries(Object.keys(patterns).map((name) => [name, 0]));
@@ -82,6 +79,7 @@ export async function scanDataprep(dir, startedAtMs) {
   // of helpers.bulk. Require coverage of every input chunk before using it.
   const sum = (map) => [...map.values()].reduce((total, rows) => total + rows, 0);
   receipt.inputRows = sum(inputs);
+  receipt.chunks = inputs.size;
   receipt.outputRows = receipt.terminalSuccess === 1 && !repeatedFrame &&
     inputs.size > 0 && inputs.size === outputs.size &&
     Array.from({ length: inputs.size }, (_, chunk) => inputs.has(chunk) && outputs.has(chunk)).every(Boolean)
@@ -99,14 +97,15 @@ export async function scanDataprep(dir, startedAtMs) {
 
 export function indexingFailure(receipt, inputLines) {
   if (!receipt?.files) return 'failed dataprep log evidence unavailable';
+  if (receipt.counts.circuitBreaker || receipt.counts.http429)
+    return 'failed HTTP 429 engine ' + (receipt.counts.circuitBreaker ? 'circuit_breaking_exception' : 'unclassified');
   const flagged = Object.entries(receipt.counts)
     .filter(([, count]) => count > 0).map(([pattern, count]) => pattern + ' ' + count);
   if (flagged.length) return 'failed dataprep log validation (' + flagged.join(', ') + ')';
   if (!receipt.terminalSuccess) return 'failed dataprep terminal success marker missing';
   if (!receipt.subchunks) return 'failed dataprep inserted no subchunks';
-  if (receipt.retries > retryLimit || receipt.retryPositions.some((item) => item.retries !== 1))
-    return 'failed dataprep retry budget exceeded (' + receipt.retries + ' retries, limit ' +
-      retryLimit + ' per pass and one per subchunk)';
+  if (receipt.retries > 0 || receipt.retriedSubchunks > 0)
+    return 'failed dataprep retry budget exceeded (' + receipt.retries + ' retries, limit 0)';
   if (receipt.inputRows !== inputLines || receipt.outputRows == null)
     return 'failed recipe row evidence incomplete';
   if (!receipt.completeAcknowledgements) return 'failed dataprep subchunk acknowledgements disagree with recipe rows';
@@ -126,6 +125,7 @@ async function logReceipt(dir, startedAtMs, waitMs, inputLines) {
 }
 
 const idWidth = 12;
+const idPageSize = 5000;
 
 export async function scanIndexIds(request, docs, { baseline, baselineDigest, retain = false } = {}) {
   const invalid = 'incomplete or invalid indexed identifier scan';
@@ -139,12 +139,12 @@ export async function scanIndexIds(request, docs, { baseline, baselineDigest, re
       const res = cursor
         ? await request('/_search/scroll', { scroll: '60s', scroll_id: cursor })
         : await request('/deces/_search?scroll=60s&request_cache=false', {
-            size: 1000, sort: ['UID'], query: { match_all: {} }, _source: ['UID'],
+            size: idPageSize, sort: ['UID'], query: { match_all: {} }, _source: ['UID'],
           });
       if (res._scroll_id) cursor = res._scroll_id;
       const hits = res.hits?.hits;
       check(!res.timed_out && !res.terminated_early && !res._shards?.failed &&
-        Array.isArray(hits) && hits.length > 0 && hits.length <= 1000 &&
+        Array.isArray(hits) && hits.length > 0 && hits.length <= idPageSize &&
         scanned + hits.length <= docs, invalid);
       const page = Buffer.allocUnsafe(hits.length * idWidth);
       for (const [i, hit] of hits.entries()) {
@@ -211,6 +211,7 @@ export function indexPair(first, second) {
   if (![es, surch].every(validCount)) failures.push('indexed count unavailable');
   if (expectedRows !== null && [es, surch].some((engine) => validCount(engine) && engine.count.docs !== expectedRows))
     failures.push('indexed count differs from recipe output rows (missing records or duplicate input UIDs)');
+  if ([es, surch].some((engine) => engine?.recipe?.retries > 0)) failures.push('dataprep retried');
   if ([es, surch].some((engine) => !engine?.indexed)) failures.push('indexing evidence failed');
   return { agreement, expectedRows, expectedRowsByEngine: { es: esRows, surch: surchRows },
     expectedRecords: agreement && !failures.length ? expectedRows : null,

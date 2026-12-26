@@ -9,17 +9,18 @@ const limit = 16 * 1024 ** 2;
 let retained = 0;
 // Cancelled calls whose last events may still be in flight. Oldest leaves first.
 const cancelled = new Set();
-function project(r) {
+function project(r, captureCsv) {
   return {
     status: r.status,
     failed: Boolean(r.error || r.timed_out || r._shards?.failed),
     shards: r._shards?.successful,
     total: r.hits?.total,
-    hits: r.hits?.hits?.map(({ _index, _id, _score, sort }) => ({
+    hits: r.hits?.hits?.map(({ _index, _id, _score, sort, _source }) => ({
       _index,
       _id,
       _score,
       sort,
+      ...(captureCsv && { _source }),
     })),
     buckets: Object.entries(r.aggregations ?? {}).map(([name, a]) => ({
       name,
@@ -29,7 +30,7 @@ function project(r) {
     })),
   };
 }
-export function receive(event, classifyError) {
+export function receive(event, classifyError, captureCsv = false) {
   const { sequence, kind } = event;
   if (kind === 'start') {
     check(streams.size < 128 && !streams.has(sequence));
@@ -95,7 +96,16 @@ export function receive(event, classifyError) {
             : body
               ? JSON.parse(body)
               : null;
-        event.results = (response.responses ?? [response]).map(project);
+        const replies = response.responses ?? [response];
+        if (classifyError) {
+          for (const reply of replies) {
+            if (reply.status !== 429) continue;
+            const type = classifyError(JSON.stringify(reply), 'engine');
+            if (!event.errorType || event.errorType === 'unclassified' || type === 'circuit_breaking_exception')
+              event.errorType = type;
+          }
+        }
+        event.results = replies.map((r) => project(r, captureCsv && stream.operation === '_msearch'));
       } catch {
         return { ...event, failed: true };
       }

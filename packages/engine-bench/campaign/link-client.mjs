@@ -3,6 +3,7 @@ import { check } from './reframe.mjs';
 import { business } from './comparison.mjs';
 const base64 = (x) => Buffer.from(JSON.stringify(x)).toString('base64url');
 const user = 'bench@example.invalid';
+export const csvCandidateNumber = 3;
 export function issue(key, now = Math.floor(Date.now() / 1000)) {
   check(key.length >= 32);
   const body =
@@ -86,7 +87,7 @@ export function upload(rows) {
   const body = new FormData();
   body.append('file', new Blob([content], { type: 'text/csv' }), 'bench.csv');
   body.append('chunkSize', '50');
-  body.append('candidateNumber', '3');
+  body.append('candidateNumber', String(csvCandidateNumber));
   return body;
 }
 export async function link(options) {

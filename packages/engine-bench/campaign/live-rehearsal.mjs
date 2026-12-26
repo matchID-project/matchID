@@ -18,7 +18,7 @@ import {
 } from './wide-probe.mjs';
 import { plan, seal, materialize } from './u100-plan.mjs';
 import { api as requestShape } from './contracts.mjs';
-import { issue, download } from './link-client.mjs';
+import { csvCandidateNumber, issue, download } from './link-client.mjs';
 import { observe, redisReader, joinQueues } from './attempts.mjs';
 import { Worker, MessageChannel } from 'node:worker_threads';
 import { once } from 'node:events';
@@ -121,13 +121,12 @@ const json = async (url, body, method = body ? 'POST' : 'GET') => {
   });
   // Classify known limits locally. The response can contain request values.
   if (scale && !res.ok) {
-    const text = await res.text();
     if (res.status === 429) {
       const direct = url.startsWith(engine + '/');
-      const type = httpErrorType(text, direct ? 'engine' : 'backend');
+      const type = httpErrorType(await res.text().catch(() => ''), direct ? 'engine' : 'backend');
       throw Error('HTTP 429 ' + (direct ? 'engine' : type === 'backend_job_limit' ? 'backend' : 'unknown') + ' ' + type);
     }
-    checkSearchLimit(text);
+    checkSearchLimit(await res.text());
   }
   check(res.ok, 'HTTP ' + res.status);
   return res.json();
@@ -140,7 +139,8 @@ async function ready(url) {
   for (let i = 0; i < (scale ? 25 : 80); i++) {
     try {
       return await json(url);
-    } catch {
+    } catch (error) {
+      if (scale && /^HTTP 429\b/.test(error.message)) throw error;
       await sleep(750);
     }
   }
@@ -182,6 +182,7 @@ async function countIndexed() {
       }
       return { docs, comparison, scanElapsedMs: elapsed() };
     } catch (error) {
+      if (/^HTTP 429\b/.test(error.message)) throw error;
       return { docs, scanFailure: failure(error), scanElapsedMs: elapsed() };
     } finally {
       if (baseline) {
@@ -483,13 +484,21 @@ async function arm() {
 }
 async function bulk(data, index, observer, stop) {
   const loopback = 'http://127.0.0.1:8080/deces/api/v1';
+  const sendBulk = (url, init) => send(api + url.slice(loopback.length), init);
   const { result, wall, id } = await download({
     base: loopback,
     token: issue(key.toString('hex')),
     index,
     rows: data.csv,
     ...(scale && { timeoutMs: scaleBulkMs }),
-    send: (url, init) => send(api + url.slice(loopback.length), init),
+    send: scale ? async (url, init) => {
+      const response = await sendBulk(url, init);
+      if (response.status === 429) {
+        const type = httpErrorType(await response.text().catch(() => ''), 'backend');
+        throw Error('HTTP 429 ' + (type === 'backend_job_limit' ? 'backend' : 'unknown') + ' ' + type);
+      }
+      return response;
+    } : sendBulk,
     wire: async () =>
       (await observer.batches()).map((r, batch) => ({
         ...r,
@@ -510,6 +519,7 @@ async function bulk(data, index, observer, stop) {
   );
   check(result[0]?.metadata?.header?.includes('ordinal'));
   const rows = Array.from({ length: 1100 }, () => []);
+  const inputs = scale && csvProbe ? Array(rows.length) : null;
   for (const item of result.slice(1)) {
     const n = item.metadata.sourceLineNumber;
     check(
@@ -524,12 +534,13 @@ async function bulk(data, index, observer, stop) {
           item.id.length &&
           Number.isFinite(item.score),
       );
+    if (inputs && !rows[n - 1].length) inputs[n - 1] = item.metadata.source;
     rows[n - 1].push(item.id == null ? null : [item.id, item.score]);
   }
   check(
     rows.every(
       (r) =>
-        r.length >= 1 && r.length <= 3 && (r.length === 1 || r.every(Boolean)),
+        r.length >= 1 && r.length <= csvCandidateNumber && (r.length === 1 || r.every(Boolean)),
     ),
   );
   const matched = rows.filter((r) => r[0]).length;
@@ -539,6 +550,7 @@ async function bulk(data, index, observer, stop) {
     matched,
     wallMs: Math.round(wall),
     batches: chunks.length / 2,
+    ...(inputs && { csvOutput: { inputs, rows, mapping: result[0].metadata.mapping } }),
     results: rows.map((row) => ({
       order: digest(row.map((x) => x?.[0])),
       scores: digest(row),
@@ -552,25 +564,11 @@ async function termsPanel(observer) {
   for (let ordinal = 0; ordinal < 6; ordinal++) {
     const body = requestShape('F16', ordinal);
     const field = body.aggs[0];
-    let buckets;
-    try {
-      const response = await json(api + '/agg', body);
-      check(!response.error && Array.isArray(response.response?.aggregations));
-      buckets = response.response.aggregations;
-      const attempts = await observer.drain();
-      check(attempts.filter((x) => x.op === '_search').length === 1);
-    } catch (error) {
-      if (scale) {
-        const diagnosis = await observer.http429().catch(() => null);
-        if (diagnosis?.engine) {
-          const apiStatus = /^HTTP ([1-5]\d{2})\b/.exec(error.message)?.[1];
-          throw Error('HTTP 429 engine ' + diagnosis.engine + (apiStatus ? ' via HTTP ' + apiStatus : ''));
-        }
-        if (diagnosis?.complete && /^HTTP 429 unknown /.test(error.message))
-          throw Error(error.message.replace('unknown', 'backend'));
-      }
-      throw error;
-    }
+    const response = await json(api + '/agg', body);
+    check(!response.error && Array.isArray(response.response?.aggregations));
+    const buckets = response.response.aggregations;
+    const attempts = await observer.drain();
+    check(attempts.filter((x) => x.op === '_search').length === 1);
     const keys = new Map();
     let ordered = true;
     for (const [i, b] of buckets.entries()) {
@@ -995,6 +993,26 @@ async function csv() {
   return report;
 }
 
+async function csvDecisions(leg, observer, output) {
+  try {
+    const batches = await observer.csv();
+    check(batches?.length === 22);
+    save(side + '-' + leg + '-wire', batches.map(({ request }) => request));
+    const { backendScorer, inspectCsvRows, compareCsvDecisions } = await import('./scale-csv-decision.mjs');
+    const rows = inspectCsvRows(batches, output, backendScorer());
+    const file = 'es-' + leg + '-csv-decisions';
+    if (reference) {
+      save(file, rows);
+      return { status: 'reference', unreproduced: rows.rows.filter((row) => !row.reproduced).length };
+    }
+    const prior = readOptional(file);
+    if (!prior) return { status: 'unavailable', reason: 'Elasticsearch CSV scoring evidence unavailable' };
+    return { status: 'compared', ...compareCsvDecisions(prior, rows) };
+  } catch {
+    return { status: 'unavailable', reason: 'CSV scoring replay unavailable' };
+  }
+}
+
 async function serve() {
   // Docker's network aliases are stable for this engine lifetime. Resolve
   // once outside all legs, again after each engine and backend replacement.
@@ -1006,6 +1024,23 @@ async function serve() {
   const index = 'deces-rehearsal';
   check(Object.keys(await json(engine + '/_alias/deces')).join() === index);
   const observer = await wire(index);
+  try {
+    return await serveBackend(index, observer);
+  } catch (error) {
+    if (scale) {
+      const diagnosis = await observer.http429().catch(() => null);
+      if (diagnosis?.engine) {
+        const status = /^HTTP ([1-5]\d{2})\b/.exec(error.message)?.[1];
+        throw Error('HTTP 429 engine ' + diagnosis.engine + (status ? ' via HTTP ' + status : ''));
+      }
+      if (diagnosis?.complete && /^HTTP 429 unknown /.test(error.message))
+        throw Error(error.message.replace('unknown', 'backend'));
+    }
+    throw error;
+  }
+}
+
+async function serveBackend(index, observer) {
   createSinkServer().listen();
   phase = 'backend';
   const v = await ready(api + '/version');
@@ -1077,7 +1112,8 @@ async function serve() {
     }
     for (const [kind, res] of Object.entries({ unitary: u, bulk: b })) {
       if (!res) continue;
-      const { results, ...stats } = res;
+      const { results, csvOutput, ...stats } = res;
+      if (csvOutput) report.csvDecisions = await csvDecisions(leg, observer, csvOutput);
       const name = leg + '-' + kind;
       if (scale && report.cacheCheck.status !== 'verified') {
         metrics[kind] = stats;
@@ -1123,10 +1159,6 @@ async function serve() {
     }
     report[leg] = metrics;
     if (!scale) console.error('completed', leg, JSON.stringify(metrics));
-    if (scale && csvProbe && b) {
-      const batches = await observer.csv();
-      if (batches?.length === 22) save(side + '-' + leg + '-wire', batches);
-    }
   }
   if (scale) return report;
   report.after = await cacheSnapshot(engine, index, side);

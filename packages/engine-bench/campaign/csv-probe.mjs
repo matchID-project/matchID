@@ -131,8 +131,8 @@ function results(bytes, count, scale) {
   const { responses } = JSON.parse(bytes);
   check(responses.length === count);
   return responses.map((r) => {
-    if (r.timed_out === true) throw new DOMException('probe deadline', 'TimeoutError');
     if (scale && r.status === 429) throw Error('HTTP 429 engine ' + httpErrorType(JSON.stringify(r), 'engine'));
+    if (r.timed_out === true) throw new DOMException('probe deadline', 'TimeoutError');
     if (scale && r.error) checkSearchLimit(JSON.stringify(r.error));
     check(
       !r.error &&
@@ -185,9 +185,8 @@ export async function probe(engine, side, wire, phase, all = null, scale = false
         signal: AbortSignal.timeout(scale ? scaleCsvBatchMs : csvBatchMs),
       });
       if (scale && !r.ok) {
-        const text = await r.text();
-        if (r.status === 429) throw Error('HTTP 429 engine ' + httpErrorType(text, 'engine'));
-        checkSearchLimit(text);
+        if (r.status === 429) throw Error('HTTP 429 engine ' + httpErrorType(await r.text().catch(() => ''), 'engine'));
+        checkSearchLimit(await r.text());
       }
       check(r.ok, 'HTTP ' + r.status);
       out.push(Buffer.from(await r.arrayBuffer()));

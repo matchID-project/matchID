@@ -40,8 +40,17 @@ export function httpErrorType(text, origin) {
     const { error, msg } = JSON.parse(text);
     if (origin === 'backend' && /^There is already \d+ running or waiting jobs$/.test(msg))
       return 'backend_job_limit';
-    const type = [error?.type, error?.root_cause?.[0]?.type, error]
-      .find((value) => value !== 'backend_job_limit' && errorTypes.has(value));
+    const pending = [error];
+    let type;
+    for (const part of pending) {
+      const value = part?.type ?? part;
+      if (value === 'circuit_breaking_exception') return value;
+      if (!type && value !== 'backend_job_limit' && errorTypes.has(value)) type = value;
+      if (part?.caused_by) pending.push(part.caused_by);
+      if (Array.isArray(part?.root_cause)) pending.push(...part.root_cause);
+      if (Array.isArray(part?.failed_shards))
+        for (const shard of part.failed_shards) if (shard?.reason) pending.push(shard.reason);
+    }
     if (type) return type;
   } catch {
     // The response can be empty or use a non-JSON error format.

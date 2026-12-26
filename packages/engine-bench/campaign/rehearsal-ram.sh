@@ -17,6 +17,12 @@ export TMPDIR=/run/scratch
 case "$1" in
   driver) touch /ram/ready; exec sleep 12600 ;;
   dataprep)
+    if [ "${REHEARSAL_PROFILE:-}" = scale ]; then
+      node --input-type=module -e '
+        import { patchDataprep } from "/bench/campaign/scale-dataprep-patch.mjs";
+        console.log(JSON.stringify(patchDataprep("matchID/code/recipes.py")));
+      ' > /ram/dataprep-patch.json
+    fi
     mkdir -p matchID/log matchID/projects
     cp -r /project matchID/projects/deces-dataprep
     test -d run/bench-input
@@ -28,6 +34,7 @@ connectors:
     chunk: !ENV ${CHUNK_SIZE}
 YAML
     export LANG=C.UTF-8 BACKEND_DEBUG=False BACKEND_RELOAD=False APP=matchID
+    if [ "${REHEARSAL_PROFILE:-}" = scale ]; then touch /ram/dataprep-ready; fi
     exec chroot . /bin/sh -c 'cd /matchID && exec ./code/api.py'
     ;;
   redis)
