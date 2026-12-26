@@ -90,13 +90,6 @@ function sameMembers(a, b) {
 }
 
 function selectionDecision(es, surch, left, right, selectedEs, selectedSurch, orderChanged) {
-  if (selectedEs.size === 0 || selectedSurch.size === 0) {
-    const rejected = selectedEs.size === 0 ? left : right;
-    if (!rejected.size) return ['no candidates'];
-    return [[...rejected.values()].some((candidate) => candidate.beforePenalty !== undefined)
-      ? 'backend threshold' : 'engine score gate'];
-  }
-
   const decisions = new Set();
   for (const [accepted, peer] of [[selectedEs, right], [selectedSurch, left]]) {
     for (const id of accepted.keys()) {
@@ -108,7 +101,7 @@ function selectionDecision(es, surch, left, right, selectedEs, selectedSurch, or
   }
   if (orderChanged) {
     // Compare ranks only where both candidates passed both backends' filters.
-    // Stable sorting preserves engine order when the backend scores tie.
+    // The pinned score.js sorts stably before applying penalties and pruning again.
     const ids = [...new Set([...selectedEs.keys(), ...selectedSurch.keys()])];
     const rank = (row, selected) => {
       const ordered = [...selected.keys()];

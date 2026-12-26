@@ -45,6 +45,7 @@ let api = 'http://backend:8080/deces/api/v1';
 const full = process.env.REHEARSAL_PROFILE === 'monthly';
 const scale = process.env.REHEARSAL_PROFILE === 'scale';
 const csvProbe = process.env.PAIR_CSV_PROBE === '1';
+const countSignal = scale && mode === 'count' ? AbortSignal.timeout(scaleIdScanMs) : undefined;
 const expected = scale ? Number(process.env.REHEARSAL_DOCS) : full ? 29357141 : 27005;
 // Stop the driver even if the host timeout severs docker exec first.
 if (optional || scale) {
@@ -97,7 +98,7 @@ const send = (url, init) =>
     // No retries, including on a reset at an idle keepalive boundary.
     headers: { ...init?.headers, connection: 'close' },
   });
-const json = async (url, body, method = body ? 'POST' : 'GET') => {
+const json = async (url, body, method = body ? 'POST' : 'GET', signal) => {
   const res = await send(url, {
     method,
     ...(scale && url.includes('?wait_for_completion=true') && (mode === 'snapshot' || mode === 'restore') && {
@@ -105,7 +106,9 @@ const json = async (url, body, method = body ? 'POST' : 'GET') => {
     }),
     ...(scale && url.startsWith(engine) && ['count', 'reopen', 'pool'].includes(mode) &&
       !url.includes('/_search') && {
-      signal: AbortSignal.timeout(scaleHttpMs.indexedRead),
+      signal: countSignal
+        ? AbortSignal.any([countSignal, AbortSignal.timeout(scaleHttpMs.indexedRead)])
+        : AbortSignal.timeout(scaleHttpMs.indexedRead),
     }),
     ...(full &&
       url.startsWith(engine) &&
@@ -114,6 +117,7 @@ const json = async (url, body, method = body ? 'POST' : 'GET') => {
           url.includes('/_snapshot/') ? 900000 : 120000,
         ),
       }),
+    ...(signal && { signal }),
     ...(body && {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
@@ -160,35 +164,17 @@ async function countIndexed() {
     scale ? 'unstable or invalid indexed count' : undefined);
   await stable(docs);
   if (scale && mode === 'count') {
-    const context = /^(\d+)-(first|second)$/.exec(speed);
-    check(context);
-    const [, pass, leg] = context;
-    const retain = leg === 'first';
-    const meta = retain ? null : readOptional('index-uids-meta');
-    const baseline = meta?.pass === pass && meta.side !== side
-      ? readFileSync('/ram/index-uids') : undefined;
     const started = performance.now();
     const elapsed = () => Math.round(performance.now() - started);
     try {
       const { scanIndexIds } = await import('./scale-index-validation.mjs');
-      const { ids, digest, comparison } = await scanIndexIds((path, body, method) => {
-        if (method !== 'DELETE' && elapsed() >= scaleIdScanMs)
-          throw new DOMException('indexed identifier scan deadline', 'TimeoutError');
-        return json(engine + path, body, method);
-      }, docs, { baseline, baselineDigest: meta?.digest, retain });
-      if (retain) {
-        writeFileSync('/ram/index-uids', ids, { mode: 0o600 });
-        save('index-uids-meta', { pass, side, digest });
-      }
-      return { docs, comparison, scanElapsedMs: elapsed() };
+      const ids = readFileSync('/ram/expected-uids');
+      const coverage = await scanIndexIds((path, body, signal) =>
+        json(engine + path, body, 'POST', signal), ids, countSignal);
+      return { docs, ...coverage, scanElapsedMs: elapsed() };
     } catch (error) {
       if (/^HTTP 429\b/.test(error.message)) throw error;
       return { docs, scanFailure: failure(error), scanElapsedMs: elapsed() };
-    } finally {
-      if (baseline) {
-        unlinkSync('/ram/index-uids-meta');
-        unlinkSync('/ram/index-uids');
-      }
     }
   }
   return { docs };

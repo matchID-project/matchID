@@ -26,7 +26,7 @@ elif [[ $1 == scale ]]; then
   opposition=fichier-opposition-deces-261209.csv.gz
   (cd "$SAMPLE" && grep -F "  $opposition" "$B/rehearsal-input.sha256" | sha256sum -c --strict --status) ||
     { echo 'opposition checksum mismatch' >&2; exit 1; }
-  payload+=(packages/engine-bench/campaign/{scale-input.sh,scale-guard.mjs,scale-index-validation.mjs,scale-dataprep-patch.mjs,scale-csv-decision.mjs})
+  payload+=(packages/engine-bench/campaign/{scale-input.sh,scale-input-count.mjs,scale-guard.mjs,scale-index-validation.mjs,scale-dataprep-patch.mjs,scale-csv-decision.mjs})
   inputs=(-C "$SAMPLE" "$opposition")
 else
   # The full monthly objects are staged separately by the owner in stage/input.

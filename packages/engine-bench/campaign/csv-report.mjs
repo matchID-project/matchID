@@ -163,7 +163,7 @@ export function csvTable(probe, failures = []) {
     );
   }
   for (const { engine, phase, reason } of failures)
-    lines.push('| ' + [engine, phase, 'Failed (' + reason + ')', ...Array(13).fill('—')].join(' | ') + ' |');
+    lines.push('| ' + [engine, phase, 'Failed (' + reason + ')', ...Array(14).fill('—')].join(' | ') + ' |');
   lines.push(
     '',
     'Peak is sampled memory.current. Missing path or fallback series are unknown. General does not establish how many records were read.',

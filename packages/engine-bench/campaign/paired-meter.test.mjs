@@ -15,6 +15,7 @@ import {
 } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { consumption, rates } from './phase-resources.mjs';
 import {
   capture,
@@ -27,13 +28,14 @@ import {
   resident,
 } from './linux-counters.mjs';
 import { optionalLegs, report, supervise, phaseResult } from './paired-meter.mjs';
-import { probeDeadlines, scaleCsvBatchMs, scaleHttpMs } from './probe-deadlines.mjs';
+import { probeDeadlines, scaleCsvBatchMs, scaleHttpMs, scaleIdPageMs, scaleIdScanMs } from './probe-deadlines.mjs';
 import { compareWide, runWideProbe, widePhases } from './wide-probe.mjs';
 import { controls } from './f16-projection.mjs';
 import { terminalReader, timeIndex } from './index-clock.mjs';
 import { estimate, floors, limit } from './scale-guard.mjs';
 import { scaleReport } from './scale-report.mjs';
 import { indexPair, indexingFailure, scanDataprep, scanIndexIds } from './scale-index-validation.mjs';
+import { configureExpectedRecipe, countRawInput, countRecipeRows } from './scale-input-count.mjs';
 import { patchDataprep } from './scale-dataprep-patch.mjs';
 import { driverDiagnosis, driverFailure, meterCause, phaseLocation } from './phase-diagnosis.mjs';
 import { servingCacheCheck, servingCacheSnapshot } from './timed-search.mjs';
@@ -419,6 +421,10 @@ test('probe deadlines cover all sequential calls and phase acknowledgments', () 
     assert.ok(driver > http + 60000);
     assert.ok(host > driver);
   }
+  assert.equal(scaleIdPageMs, 120000);
+  assert.equal(scaleIdScanMs, 480000);
+  const { driver, host } = probeDeadlines('count', true);
+  assert.ok(scaleIdScanMs < driver && driver < host);
 });
 
 test('terminal poll consumes incremental bytes, new files, split marker and an outstanding PUT', async (t) => {
@@ -731,11 +737,15 @@ function paired(t, profile = 'sample') {
 test('scale report keeps every indexing pass and rejects disagreement between counts', (t) => {
   const dir = scratch(t);
   const config = { step: 'full', repeats: 3, indexOnly: true, surch: 'sha256:' + id, surchRevision: 'b'.repeat(40) };
+  const input = { inputRows: 969803, rawExtraCopies: 16469, additionalUidCopies: 1, oppositionExcludedUids: 12,
+    eligibleRows: 969791, expectedRecords: 953321 };
+  write(join(dir, 'scale-input.json'), input);
+  const count = { docs: 953321, checkedIds: 953321, missingIds: 0 };
+  const recipe = { expectedRows: 969791, retries: 0 };
   for (let pass = 1; pass <= 3; pass++) {
     write(join(dir, 'pass-' + pass + '-pair.json'), indexPair(
-      { side: 'es', indexed: true, recipe: { expectedRows: 953321 }, count: { docs: 953321 } },
-      { side: 'surch', indexed: true, recipe: { expectedRows: 953321 }, count: { docs: 953321,
-        comparison: { agreement: true, missingFromBaseline: 0, missingFromCurrent: 0 } } },
+      { side: 'es', indexed: true, recipe, count },
+      { side: 'surch', indexed: true, recipe, count }, input,
     ));
     for (const engine of ['es', 'surch']) {
       const path = join(dir, 'pass-' + pass + '-' + engine);
@@ -747,7 +757,7 @@ test('scale report keeps every indexing pass and rejects disagreement between co
         retryWaitUpperSeconds: 4, retryPositions: [] });
       put('dataprep-patch', { originalSha256: id, patchedSha256: 'b'.repeat(64) });
       writeFileSync(join(path, 'index-bytes.txt'), String(pass * 1000));
-      put('count', { docs: 953321 });
+      put('count', count);
       put('clock', { wallUs: 990000, lastNegativeUs: 980000, pollCpuUs: 20, pollReadUs: 40 });
       const roles = ['engine', 'dataprep', 'driver'];
       put('ingest-samples', {
@@ -764,6 +774,8 @@ test('scale report keeps every indexing pass and rejects disagreement between co
   ]);
   const table = readFileSync(join(dir, 'resources.md'), 'utf8');
   assert.match(table, /indexing pass 3/);
+  assert.match(table, /969803 input lines.*\nExtra copies of identical raw lines 16469.*Expected distinct records 953321/);
+  assert.match(table, /Distinct records\/s/);
   assert.match(table, /\| 2 \| surch \| 953321 \| .* \| 13 \| 1910 \| 0 \| 0 \| 0.990 \| — \|/);
   assert.match(table, /Scale patched the private dataprep/);
   assert.ok(table.includes(id + ' → ' + 'b'.repeat(64)));
@@ -792,46 +804,95 @@ test('medium report applies the 300,000-line count bound', (t) => {
   assert.match(readFileSync(join(dir, 'resources.md'), 'utf8'), /Scale medium has 300000 input lines/);
 });
 
-test('scale identifier scans detect different losses at equal counts and use recipe rows for shared losses', async () => {
+test('scale input accounting counts raw extra copies, UID collapse and opposition', async (t) => {
+  const dir = scratch(t);
+  writeFileSync(join(dir, 'deces-1975.txt.gz'), gzipSync(Buffer.from('INVENTÉ\nINVENTÉ\nEXCLU\n', 'latin1')));
+  writeFileSync(join(dir, 'deces-2000.txt.gz'), gzipSync(Buffer.from('INVENTE \nAUTRE', 'latin1')));
+  const raw = await countRawInput(dir);
+  assert.deepEqual(raw, { inputRows: 5, rawExtraCopies: 1 });
+  const output = join(dir, 'private.csv');
+  writeFileSync(output, "b'Invented0000';\nb'Invented0000';\nb'Invented0000';\nb'Invented0001';1\nb'Invented0002';\n");
+  const { counts, ids } = await countRecipeRows(output, raw, 5);
+  assert.deepEqual(counts, { ...raw, additionalUidCopies: 1, oppositionExcludedUids: 1,
+    eligibleRows: 4, expectedRecords: 2 });
+  assert.equal(ids, 'Invented0000Invented0002');
+  await assert.rejects(countRecipeRows(output, raw, 6));
+});
+
+test('the scale count recipe reuses the configured parser, UID generation and opposition join', (t) => {
+  const dir = scratch(t);
+  const project = join(cwd, '../../deces-dataprep/projects/deces-dataprep');
+  const file = join('recipes', 'deces_dataprep.yml');
+  mkdirSync(join(dir, 'recipes'));
+  const original = readFileSync(join(project, file), 'utf8');
+  writeFileSync(join(dir, file), original);
+  configureExpectedRecipe(dir);
+  const copy = readFileSync(join(dir, 'recipes', 'scale_expected.yml'), 'utf8');
+  assert.match(copy, /input: deces_src/);
+  assert.match(copy, /names: \[UID, OPPOSITION_RGPD\]/);
+  const start = '    steps:\n';
+  const cutoff = '      #####';
+  assert.equal(copy.split(start)[1].split(cutoff)[0], original.split(start)[1].split(cutoff)[0]);
+  assert.doesNotMatch(copy, /dataset: deces_index|dataset: french_citycodes/);
+});
+
+test('scale identifier checks accept input duplicates and reject a block lost by both engines', async (t) => {
+  const dir = scratch(t);
   const records = Array.from({ length: 5 }, (_, i) => 'Invented' + String(i).padStart(4, '0'));
-  const fake = (uids, size, methods) => {
-    let offset = 0;
-    return async (path, body, method) => {
-      methods?.push(method ?? path);
-      if (method === 'DELETE') {
-        assert.deepEqual(body, { scroll_id: ['invented-scroll'] });
-        return {};
-      }
-      if (offset) assert.equal(path, '/_search/scroll');
-      else assert.deepEqual(body._source, ['UID']);
-      const hits = uids.slice(offset, offset + size).map((_id) => ({ _id, _source: { UID: _id } }));
-      offset += size;
-      return { _scroll_id: 'invented-scroll', _shards: { failed: 0 }, hits: { hits } };
-    };
+  writeFileSync(join(dir, 'deces-1975.txt.gz'), gzipSync('A\nA\nB\nC\nD\nE\n'));
+  const raw = await countRawInput(dir);
+  const output = join(dir, 'private.csv');
+  writeFileSync(output, [records[0], ...records].map((uid) => "b'" + uid + "';\n").join(''));
+  const { counts, ids } = await countRecipeRows(output, raw, 6);
+  const expected = Buffer.from(ids);
+  const fake = (uids) => async (path, body, signal) => {
+    assert.equal(path, '/deces/_mget');
+    assert.ok(signal instanceof AbortSignal);
+    return { docs: body.docs.map(({ _id, _source }) => {
+      assert.deepEqual(_source, ['UID']);
+      return uids.includes(_id) ? { _id, found: true, _source: { UID: _id } } : { _id, found: false };
+    }) };
   };
-  const baseline = await scanIndexIds(fake(records.slice(0, 4), 2), 4, { retain: true });
-  assert.equal(baseline.ids.byteLength, 48);
-  const recipe = { expectedRows: 5 };
-  const side = (side, count) => ({ side, count, recipe, indexed: true });
-  const es = side('es', { docs: 4 });
-  const peer = { baseline: baseline.ids, baselineDigest: baseline.digest };
-  const different = await scanIndexIds(fake(records.slice(1), 3), 4, peer);
-  const mismatched = indexPair(es, side('surch', { docs: 4, comparison: different.comparison }));
-  assert.equal(mismatched.agreement, false);
-  assert.deepEqual(mismatched.missingIdsVsPeer, { es: 1, surch: 1 });
-  assert.deepEqual(mismatched.missingRows, { es: 1, surch: 1 });
-  assert.match(mismatched.failure, /identifier sets disagree/);
-  const same = await scanIndexIds(fake(records.slice(0, 4), 1), 4, peer);
-  const sharedLoss = indexPair(es, side('surch', { docs: 4, comparison: same.comparison }));
-  assert.equal(sharedLoss.agreement, true);
-  assert.equal(sharedLoss.expectedRows, 5);
-  assert.equal(sharedLoss.expectedRecords, null);
+  const leg = (side, docs, coverage) => ({
+    side, indexed: true, recipe: { expectedRows: 6, retries: 0 }, count: { docs, ...coverage },
+  });
+  const complete = await scanIndexIds(fake(records), expected);
+  const accepted = indexPair(leg('es', 5, complete), leg('surch', 5, complete), counts);
+  assert.equal(accepted.failure, null);
+  assert.equal(accepted.expectedRecords, 5);
+  assert.equal(indexPair(leg('es', 5, complete), leg('surch', 5, complete)).agreement, null);
+
+  const incomplete = await scanIndexIds(fake(records.slice(2)), expected);
+  const sharedLoss = indexPair(leg('es', 3, incomplete), leg('surch', 3, incomplete), counts);
+  assert.equal(sharedLoss.agreement, false);
+  assert.equal(sharedLoss.expectedRows, 6);
+  assert.equal(sharedLoss.expectedRecords, 5);
+  assert.deepEqual(sharedLoss.missingRows, { es: 2, surch: 2 });
+  assert.deepEqual(sharedLoss.missingIds, { es: 2, surch: 2 });
   assert.match(sharedLoss.failure, /indexed count differs/);
-  assert.doesNotMatch(JSON.stringify(sharedLoss), /Invented|invented-scroll|digest/);
-  const methods = [];
-  await assert.rejects(scanIndexIds(fake([records[0], records[0]], 1, methods), 2), /identifier scan/);
-  assert.equal(methods.at(-1), 'DELETE');
-  await assert.rejects(scanIndexIds(fake(records.slice(0, 2), 2), 3), /identifier scan/);
+  assert.doesNotMatch(JSON.stringify(sharedLoss), /Invented|digest/);
+
+  const substitute = indexPair(leg('es', 5, complete), leg('surch', 5, incomplete), counts);
+  assert.match(substitute.failure, /surch is missing input identifiers/);
+  assert.match(indexPair(leg('es', 6, complete), leg('surch', 6, complete), counts).failure, /indexed count differs/);
+  await assert.rejects(scanIndexIds(fake(records), Buffer.from(records[0].repeat(2))), /identifier scan/);
+  await assert.rejects(scanIndexIds(async () => ({ docs: [] }), expected), /identifier scan/);
+  await assert.rejects(scanIndexIds(fake(records), expected, AbortSignal.abort()), { name: 'AbortError' });
+});
+
+test('full-sized UID coverage uses 194 bounded lookup pages', async () => {
+  const size = 969803;
+  const expected = Buffer.alloc(size * 12);
+  for (let i = 0; i < size; i++) expected.write('Invent' + String(i).padStart(6, '0'), i * 12);
+  let pages = 0;
+  const coverage = await scanIndexIds(async (path, { docs }, signal) => {
+    assert.equal(path, '/deces/_mget');
+    assert.equal(signal.aborted, false);
+    assert.equal(docs.length, ++pages < 194 ? 5000 : 4803);
+    return { docs: docs.map(({ _id }) => ({ _id, found: true, _source: { UID: _id } })) };
+  }, expected, AbortSignal.timeout(scaleIdScanMs));
+  assert.equal(pages, 194);
+  assert.deepEqual(coverage, { checkedIds: size, missingIds: 0 });
 });
 
 test('scale dataprep scan counts successful retries and retains only value-free failure evidence', async (t) => {

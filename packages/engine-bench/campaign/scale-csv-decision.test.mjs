@@ -51,6 +51,34 @@ test('CSV diagnostics report membership, threshold margins and tie decisions by 
   assert.doesNotMatch(JSON.stringify(receipt), /invented|[0-9a-f]{64}|0\.31|0\.29/);
 });
 
+test('a selected UID missing from an empty or unrelated peer reply is a membership difference', () => {
+  const row = (selected, candidates) => ({ selected, candidates, reproduced: true });
+  const rejected = { batchHash: 'fixture', rows: [
+    row([], []), row([], [['unrelated', { beforePenalty: 0.2, eligible: false }]]),
+  ] };
+  const matched = { batchHash: 'fixture', rows: Array.from({ length: 2 }, () =>
+    row([['selected', 0.6]], [['selected', { beforePenalty: 0.6, afterPenalty: 0.6, eligible: true }]])),
+  };
+  for (const [es, surch] of [[rejected, matched], [matched, rejected]]) {
+    assert.deepEqual(compareCsvDecisions(es, surch).rows.map(({ decision }) => decision),
+      [['candidate membership'], ['candidate membership']]);
+  }
+});
+
+test('equal scores after penalties do not make a pre-penalty rank change a tie', () => {
+  const row = (first, second) => ({
+    selected: [[first, 0.5], [second, 0.5]],
+    candidates: [
+      [first, { beforePenalty: 0.8, afterPenalty: 0.5, eligible: true }],
+      [second, { beforePenalty: 0.7, afterPenalty: 0.5, eligible: true }],
+    ],
+    reproduced: true,
+  });
+  const es = { rows: [row('first', 'second')] };
+  const surch = { rows: [row('second', 'first')] };
+  assert.deepEqual(compareCsvDecisions(es, surch).rows[0].decision, ['backend score order']);
+});
+
 test('CSV diagnostic with a mismatched scoring replay makes the row gap unavailable', () => {
   const base = { batchHash: 'fixture', rows: [{ selected: [], candidates: [], reproduced: false, gap: -1 }] };
   const peer = {

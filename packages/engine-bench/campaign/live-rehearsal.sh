@@ -174,6 +174,9 @@ if [[ $profile == scale ]]; then
   scale_input "$PAIR_SCALE_STEP" "$PAIR_SCALE_SOURCE" "$SAMPLE/fichier-opposition-deces-261209.csv.gz" "$OUT/input"
   rm -- "$SAMPLE/fichier-opposition-deces-261209.csv.gz"
   SAMPLE=$OUT/input
+  timeout 60 node "$B/scale-input-count.mjs" raw "$SAMPLE" > "$OUT/evidence/scale-input-raw.json"
+  jq -e --argjson rows "$input_lines" '.inputRows == $rows' "$OUT/evidence/scale-input-raw.json" >/dev/null ||
+    pair_error 'scale input row count differs from the selected size'
   INPUT_ROOT=$(cd "$SAMPLE" && sha256sum -- *.gz | sha256sum | cut -d' ' -f1)
 else
   INPUT_ROOT=$(sha256sum "$manifest" | cut -d' ' -f1)
@@ -260,7 +263,7 @@ if [[ $profile == sample && ${1:---u100} != --terms ]]; then projection=pending;
 scale_status() {
   printf '%s\n' "$2" > "$evidence/$1.status"
   local diagnosis="$evidence/$side-$1-failure.json"
-  if [[ $2 == failed* && ! -s $diagnosis ]]; then
+  if [[ $2 == failed* && ( ! -s $diagnosis || $2 == 'failed HTTP 429 '* ) ]]; then
     jq -n --arg phase "$1" --argjson line "${BASH_LINENO[0]}" --arg code "$2" \
       '{phase:$phase,file:"live-rehearsal.sh",line:$line,code:$code,reason:$code}' > "$diagnosis"
   fi
@@ -415,6 +418,15 @@ scale_dataprep_evidence() {
   timeout 25 docker exec "$tag-dataprep" node /bench/campaign/scale-index-validation.mjs \
     scan /ram/root/matchID/log "$start" "$wait_ms" "$input_lines" > "$evidence/$side-dataprep.json" 2>/dev/null
 }
+scale_expected_input() {
+  local raw
+  raw=$(cat "$OUT/evidence/scale-input-raw.json") || return 1
+  timeout 220 docker exec "$tag-dataprep" node /bench/campaign/scale-input-count.mjs +    expected "$raw" > "$OUT/evidence/scale-input.json" || return 1
+  # Transfer the private UID set directly between the two tmpfs mounts.
+  timeout 15 docker exec "$tag-dataprep" cat /ram/expected-uids |
+    timeout 15 docker exec -i "$tag-driver" sh -ec 'umask 077; cat > /ram/expected-uids' || return 1
+  docker exec "$tag-dataprep" rm /ram/expected-uids
+}
 schedule=("${order[@]}")
 if [[ $profile == scale ]]; then
   for ((i=1; i<PAIR_SCALE_REPEATS; i++)); do
@@ -441,6 +453,13 @@ for side in "${schedule[@]}"; do
       if docker inspect "$tag-dataprep" >/dev/null 2>&1; then remove_role dataprep optional; fi
       scale_close_engine
       continue
+    fi
+    if [[ ! -s $OUT/evidence/scale-input.json ]]; then
+      node "$B/scale-guard.mjs" progress pair 'expected identifiers'
+      if ! scale_expected_input; then
+        scale_status indexing 'not measured because input validation failed'
+        exit 1
+      fi
     fi
   else
     start_engine 0
@@ -473,9 +492,7 @@ for side in "${schedule[@]}"; do
     measure ingest "$deadline"
   fi
   if [[ $profile == scale ]]; then
-    position=first
-    if (( leg_index % 2 == 0 )); then position=second; fi
-    if ! scale_phase count count "$pass-$position"; then
+    if ! scale_phase count count; then
       scale_close_engine
       continue
     fi
@@ -540,11 +557,11 @@ for side in "${schedule[@]}"; do
   remove_volumes
 done
 if [[ $profile == scale ]]; then
+  docker exec "$tag-driver" rm -f /ram/expected-uids
   for ((pass=1; pass<=PAIR_SCALE_REPEATS; pass++)); do
     pair_file="$OUT/evidence/pass-$pass-pair.json"
-    first=${order[(pass - 1) % 2]}
     reason='identifier validation receipt unavailable'
-    if node "$B/scale-index-validation.mjs" pair "$OUT/evidence" "$pass" "$first" > "$pair_file"; then
+    if node "$B/scale-index-validation.mjs" pair "$OUT/evidence" "$pass" > "$pair_file"; then
       reason=$(jq -r '.failure // empty' "$pair_file")
     fi
     if [[ $reason ]]; then

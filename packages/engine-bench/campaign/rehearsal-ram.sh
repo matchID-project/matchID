@@ -34,7 +34,10 @@ connectors:
     chunk: !ENV ${CHUNK_SIZE}
 YAML
     export LANG=C.UTF-8 BACKEND_DEBUG=False BACKEND_RELOAD=False APP=matchID
-    if [ "${REHEARSAL_PROFILE:-}" = scale ]; then touch /ram/dataprep-ready; fi
+    if [ "${REHEARSAL_PROFILE:-}" = scale ]; then
+      node /bench/campaign/scale-input-count.mjs configure matchID/projects/deces-dataprep
+      touch /ram/dataprep-ready
+    fi
     exec chroot . /bin/sh -c 'cd /matchID && exec ./code/api.py'
     ;;
   redis)

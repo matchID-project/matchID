@@ -1,10 +1,10 @@
 import { createReadStream, readdirSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { check } from './reframe.mjs';
+import { scaleIdPageMs } from './probe-deadlines.mjs';
 
 const patterns = {
   recipeError: /Ooops/,
@@ -22,10 +22,9 @@ const patterns = {
 const inserted = / : \w+ - inserted subchunk (\d+), (\d+) lines to \S+(?: on (\d+)(?:st|nd|rd|th) try)?$/;
 const prefix = /^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?) - .*? - chunk (\d+)\b/;
 const success = / - end : run.*successfully/;
-const input = / : run_chunk - proceed (\d+) rows from deces_src with recipe deces_dataprep$/;
-const output = / : write - wrote (\d+) to deces_index after recipe deces_dataprep$/;
-
-export async function scanDataprep(dir, startedAtMs) {
+export async function scanDataprep(dir, startedAtMs, { recipe = 'deces_dataprep', dataset = 'deces_index' } = {}) {
+  const input = new RegExp(' : run_chunk - proceed (\\d+) rows from deces_src with recipe ' + recipe + '$');
+  const output = new RegExp(' : write - wrote (\\d+) to ' + dataset + ' after recipe ' + recipe + '$');
   const counts = Object.fromEntries(Object.keys(patterns).map((name) => [name, 0]));
   const inputs = new Map(), outputs = new Map(), subchunks = new Map();
   let repeatedFrame = false, repeatedAck = false;
@@ -40,7 +39,7 @@ export async function scanDataprep(dir, startedAtMs) {
     counts, retryPositions: [],
   };
   for (const file of readdirSync(dir).sort()) {
-    if (!file.endsWith('.log') || !file.includes('deces_dataprep')) continue;
+    if (!file.endsWith('.log') || !file.includes(recipe)) continue;
     receipt.files++;
     const lines = createInterface({ input: createReadStream(join(dir, file)), crlfDelay: Infinity });
     let lineNumber = 0;
@@ -127,100 +126,73 @@ async function logReceipt(dir, startedAtMs, waitMs, inputLines) {
 const idWidth = 12;
 const idPageSize = 5000;
 
-export async function scanIndexIds(request, docs, { baseline, baselineDigest, retain = false } = {}) {
+export async function scanIndexIds(request, expectedIds, signal) {
   const invalid = 'incomplete or invalid indexed identifier scan';
-  check(Number.isSafeInteger(docs) && docs > 0 && docs <= 969803, invalid);
-  check(!baseline || (baseline.length % idWidth === 0 && /^[0-9a-f]{64}$/.test(baselineDigest)), invalid);
-  const hash = createHash('sha256');
-  const ids = retain ? Buffer.allocUnsafe(docs * idWidth) : null;
-  let cursor, previous = '', scanned = 0, matched = 0, offset = 0, failure;
-  try {
-    while (scanned < docs) {
-      const res = cursor
-        ? await request('/_search/scroll', { scroll: '60s', scroll_id: cursor })
-        : await request('/deces/_search?scroll=60s&request_cache=false', {
-            size: idPageSize, sort: ['UID'], query: { match_all: {} }, _source: ['UID'],
-          });
-      if (res._scroll_id) cursor = res._scroll_id;
-      const hits = res.hits?.hits;
-      check(!res.timed_out && !res.terminated_early && !res._shards?.failed &&
-        Array.isArray(hits) && hits.length > 0 && hits.length <= idPageSize &&
-        scanned + hits.length <= docs, invalid);
-      const page = Buffer.allocUnsafe(hits.length * idWidth);
-      for (const [i, hit] of hits.entries()) {
-        const uid = hit._id;
-        check(typeof uid === 'string' && /^[A-Za-z0-9_-]{12}$/.test(uid) &&
-          hit._source?.UID === uid && uid > previous, invalid);
-        previous = uid;
-        page.write(uid, i * idWidth, idWidth, 'ascii');
-        if (!baseline) continue;
-        let peer;
-        while (offset < baseline.length &&
-          (peer = baseline.toString('ascii', offset, offset + idWidth)) < uid)
-          offset += idWidth;
-        if (peer === uid) matched++;
-      }
-      hash.update(page);
-      ids?.set(page, scanned * idWidth);
-      scanned += hits.length;
-      check(scanned === docs || cursor, invalid);
-    }
-  } catch (error) {
-    failure = error;
-    throw error;
-  } finally {
-    if (cursor) {
-      try {
-        await request('/_search/scroll', { scroll_id: [cursor] }, 'DELETE');
-      } catch (error) {
-        if (!failure) throw error;
-      }
+  const count = expectedIds.length / idWidth;
+  check(Number.isSafeInteger(count) && count > 0 && count <= 969803, invalid);
+  let missingIds = 0, previous = '';
+  for (let start = 0; start < count; start += idPageSize) {
+    const size = Math.min(idPageSize, count - start);
+    const docs = Array.from({ length: size }, (_, index) => {
+      const offset = (start + index) * idWidth;
+      const uid = expectedIds.toString('latin1', offset, offset + idWidth);
+      check(/^[A-Za-z0-9_-]{12}$/.test(uid) && uid > previous, invalid);
+      previous = uid;
+      return { _id: uid, _source: ['UID'] };
+    });
+    const page = AbortSignal.timeout(scaleIdPageMs);
+    const requestSignal = signal ? AbortSignal.any([page, signal]) : page;
+    requestSignal.throwIfAborted();
+    const response = await request('/deces/_mget', { docs }, requestSignal);
+    requestSignal.throwIfAborted();
+    check(Array.isArray(response.docs) && response.docs.length === size, invalid);
+    for (const [i, doc] of response.docs.entries()) {
+      check(doc._id === docs[i]._id && !doc.error &&
+        (doc.found === false || (doc.found === true && doc._source?.UID === doc._id)), invalid);
+      if (!doc.found) missingIds++;
     }
   }
-  const digest = hash.digest('hex');
-  if (!baseline) return { ids, digest, comparison: null };
-  const missingFromBaseline = docs - matched;
-  const missingFromCurrent = baseline.length / idWidth - matched;
-  const agreement = digest === baselineDigest;
-  check(agreement === (missingFromBaseline === 0 && missingFromCurrent === 0), invalid);
-  return { digest, comparison: { agreement, missingFromBaseline, missingFromCurrent } };
+  return { checkedIds: count, missingIds };
 }
 
-export function indexPair(first, second) {
-  const comparison = second?.count?.comparison;
-  const es = first?.side === 'es' ? first : second;
-  const surch = first?.side === 'surch' ? first : second;
-  const esRows = es?.recipe?.expectedRows ?? null, surchRows = surch?.recipe?.expectedRows ?? null;
-  const expectedRows = esRows !== null && surchRows !== null
-    ? esRows === surchRows ? esRows : null
-    : esRows ?? surchRows;
-  const validCount = (engine) => Number.isSafeInteger(engine?.count?.docs) && engine.count.docs > 0;
-  const shortfall = (engine) => validCount(engine) && expectedRows !== null
-    ? Math.max(0, expectedRows - engine.count.docs) : null;
-  const agreement = comparison?.agreement ?? null;
-  const bySide = (side) => comparison?.[first?.side === side ? 'missingFromBaseline' : 'missingFromCurrent'] ?? null;
-  const missingIdsVsPeer = { es: bySide('es'), surch: bySide('surch') };
-  const missingRows = { es: shortfall(es), surch: shortfall(surch) };
+export function indexPair(es, surch, input) {
+  const expectedRecords = input?.expectedRecords ?? null;
+  const counts = Object.fromEntries([es, surch].map(({ side, count }) => [side, count]));
+  const expectedRowsByEngine = { es: es.recipe?.expectedRows ?? null, surch: surch.recipe?.expectedRows ?? null };
+  const expectedRows = expectedRowsByEngine.es === expectedRowsByEngine.surch ? expectedRowsByEngine.es : null;
+  const validCount = (count) => Number.isSafeInteger(count?.docs) && count.docs > 0;
+  const checked = (count) => expectedRecords !== null && count?.checkedIds === expectedRecords &&
+    Number.isSafeInteger(count.missingIds) && count.missingIds >= 0 && count.missingIds <= expectedRecords;
+  const missingIds = Object.fromEntries(Object.entries(counts).map(([side, count]) =>
+    [side, checked(count) ? count.missingIds : null]));
+  const missingRows = Object.fromEntries(Object.entries(counts).map(([side, count]) =>
+    [side, validCount(count) && expectedRecords !== null ? Math.max(0, expectedRecords - count.docs) : null]));
+
   const failures = [];
-  if (agreement !== true) failures.push(agreement === false
-    ? 'indexed identifier sets disagree' : 'indexed identifier agreement unavailable');
-  for (const engine of [es, surch])
-    if (engine?.count?.scanFailure) failures.push(engine.side + ' scan ' + engine.count.scanFailure);
-  if (esRows === null || surchRows === null) failures.push('recipe row count unavailable');
-  else if (esRows !== surchRows) failures.push('recipe row counts disagree');
-  if (![es, surch].every(validCount)) failures.push('indexed count unavailable');
-  if (expectedRows !== null && [es, surch].some((engine) => validCount(engine) && engine.count.docs !== expectedRows))
-    failures.push('indexed count differs from recipe output rows (missing records or duplicate input UIDs)');
-  if ([es, surch].some((engine) => engine?.recipe?.retries > 0)) failures.push('dataprep retried');
-  if ([es, surch].some((engine) => !engine?.indexed)) failures.push('indexing evidence failed');
-  return { agreement, expectedRows, expectedRowsByEngine: { es: esRows, surch: surchRows },
-    expectedRecords: agreement && !failures.length ? expectedRows : null,
-    missingRows, missingIdsVsPeer,
+  if (!Number.isSafeInteger(expectedRecords) || expectedRecords <= 0)
+    failures.push('input distinct record count unavailable');
+  if (Object.values(expectedRowsByEngine).includes(null)) failures.push('recipe row count unavailable');
+  else if (expectedRows === null) failures.push('recipe row counts disagree');
+  else if (input && expectedRows < input.eligibleRows) failures.push('recipe row count below eligible input rows');
+  if (![es, surch].every((engine) => engine.indexed && engine.recipe?.retries === 0))
+    failures.push('indexing evidence failed or dataprep retried');
+  for (const [side, count] of Object.entries(counts)) {
+    if (count?.scanFailure) failures.push(side + ' scan ' + count.scanFailure);
+    if (!validCount(count)) failures.push(side + ' indexed count unavailable');
+    else if (expectedRecords !== null && count.docs !== expectedRecords)
+      failures.push(side + ' indexed count differs from expected distinct records');
+    if (!checked(count)) failures.push(side + ' input identifier coverage unavailable');
+    else if (count.missingIds !== 0) failures.push(side + ' is missing input identifiers');
+  }
+  const agreement = Object.values(counts).every(checked)
+    ? Object.values(counts).every((count) => count.missingIds === 0 && count.docs === expectedRecords)
+    : null;
+  return { agreement, expectedRows, expectedRowsByEngine, expectedRecords, missingRows, missingIds,
     failure: failures.join(', ') || null };
 }
 
-export function pairReceipt(dir, pass, firstSide) {
-  check(/^[1-9]\d?$/.test(pass) && ['es', 'surch'].includes(firstSide));
+export function pairReceipt(dir, pass) {
+  check(/^[1-9]\d?$/.test(pass));
   const read = (file) => {
     try {
       return readFileSync(join(dir, file), 'utf8').trim();
@@ -243,7 +215,7 @@ export function pairReceipt(dir, pass, firstSide) {
       recipe: readJson(prefix + side + '-dataprep.json'),
       count: readJson(prefix + side + '-count.json') };
   };
-  return indexPair(evidence(firstSide), evidence(firstSide === 'es' ? 'surch' : 'es'));
+  return indexPair(evidence('es'), evidence('surch'), readJson('scale-input.json'));
 }
 
 async function engineCounters(side) {
@@ -279,7 +251,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     if (!['scan', 'counters', 'pair'].includes(mode)) throw Error('invalid evidence mode');
     const receipt = mode === 'scan' ? await logReceipt(arg, Number(start), Number(wait), Number(lines)) :
-      mode === 'pair' ? pairReceipt(arg, start, wait) : await engineCounters(arg);
+      mode === 'pair' ? pairReceipt(arg, start) : await engineCounters(arg);
     console.log(JSON.stringify(receipt));
   } catch {
     console.error('dataprep log evidence unavailable');

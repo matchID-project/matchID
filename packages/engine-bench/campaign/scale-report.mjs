@@ -5,6 +5,7 @@ import { csvPhases } from "./csv-probe.mjs";
 import { overhead, phaseResult, roles } from "./paired-meter.mjs";
 import { phaseLocation } from "./phase-diagnosis.mjs";
 import { pairReceipt } from "./scale-index-validation.mjs";
+import { scaleIdPageMs, scaleIdScanMs } from "./probe-deadlines.mjs";
 import { resourceTable } from "./phase-resources.mjs";
 import { widePhases, wideResult, wideTable, wideUnits } from "./wide-probe.mjs";
 
@@ -86,6 +87,8 @@ function cityExactness(phase, row, esCity, differences) {
 export function scaleReport(dir, config, stop) {
   const { step, repeats, indexOnly, surch, surchRevision } = config;
   const lines = { small: 100000, medium: 300000, full: 969803 }[step];
+  const input = json(dir, "scale-input");
+  const raw = input ?? json(dir, "scale-input-raw");
   const results = [], csv = [], wide = [], passes = [], states = [];
   const indexPairs = [];
   const csvDiff = {}, csvDifferenceFields = {}, wideDiff = {};
@@ -112,7 +115,7 @@ export function scaleReport(dir, config, stop) {
     const savedPair = json(dir, "pass-" + pass + "-pair");
     // A stop can arrive after a scan completes and before the runner compares
     // the receipts. Preserve any evidence written up to that point.
-    const pair = savedPair ?? pairReceipt(dir, pass, engines[(pass - 1) % 2]);
+    const pair = savedPair ?? pairReceipt(dir, pass);
     indexPairs.push({ pass, ...pair });
     if (pair.agreement !== true || pair.failure)
       state(pass, "pair", "indexed identifier validation", savedPair || pair.agreement !== null ? "failed" : "not measured",
@@ -335,8 +338,13 @@ export function scaleReport(dir, config, stop) {
   const document = [
     "surch local and unpublished image ID " + surch + " revision " + surchRevision,
     "",
-    "Scale " + step + " has " + lines + " input lines. " +
-      (agreement ? "All passes agreed on " + counts[0] + " indexed records." : "Indexed-record agreement is unconfirmed."),
+    "Scale " + step + " has " + (raw?.inputRows ?? lines) + " input lines.",
+    "Extra copies of identical raw lines " + (raw?.rawExtraCopies ?? "unknown") +
+      ". Additional copies collapsed by parsing, normalization or the truncated UID hash " +
+      (input?.additionalUidCopies ?? "unknown") + ". UIDs excluded by opposition " +
+      (input?.oppositionExcludedUids ?? "unknown") + ". Expected distinct records " +
+      (input?.expectedRecords ?? "unknown") + ".",
+    agreement ? "All passes agreed on " + counts[0] + " indexed records." : "Indexed-record coverage is unconfirmed.",
     ...(stopReason ? ["", "The run stopped (" + stopReason + ")."] : []),
     "",
   ];
@@ -366,11 +374,12 @@ export function scaleReport(dir, config, stop) {
     .map((s) => ({ ...s, pass: repeats > 1 ? s.pass : null }))),
     overhead(scoped([...results, ...csv, ...wide])));
   document.push("## Indexing passes", "",
+    "Both engines use verified distinct indexed records as the numerator for indexing rates.", "",
     "The recipe bounds the requested sleep below 4 s on the first retry " +
       "and below 16 s on the second. Actual sleep and wall time without it are unknown for retried passes. " +
       "Subchunks run in parallel, so some or all of a sleep may overlap other work. " +
       "A small rate gap on a pass with a retry is insufficient to distinguish engine performance.", "",
-    "| Pass | Engine | Verified indexed records | Records/s | Wall s | Input chunks | Inserted subchunks | Retries on inserted subchunks | Requested retry sleep bound (s) | Wall s without retry sleep | Cause | CPU s | Throttled s | Throttled periods | Peak MiB | Index bytes on disk |",
+    "| Pass | Engine | Indexed records | Distinct records/s | Wall s | Input chunks | Inserted subchunks | Retries on inserted subchunks | Requested retry sleep bound (s) | Wall s without retry sleep | Cause | CPU s | Throttled s | Throttled periods | Peak MiB | Index bytes on disk |",
     "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|");
   for (const entry of passes) {
     const r = results.find((row) => row.phase === "indexing" && row.pass === entry.pass && row.engine === entry.engine);
@@ -379,24 +388,31 @@ export function scaleReport(dir, config, stop) {
     const sleepBound = retry && !retry.failure ?
       retry.retries ? "0 to <" + retry.retryWaitUpperSeconds : "0" : "unknown";
     const causes = [...new Set(retry?.retryPositions?.map((item) => item.cause))].join(", ");
-    document.push("| " + [entry.pass, entry.engine, entry.verifiedDocs, fixed(r?.perSecond.docs), fixed(entry.wallSeconds),
+    document.push("| " + [entry.pass, entry.engine, entry.docs, fixed(r?.perSecond.docs), fixed(entry.wallSeconds),
       retry?.chunks, entry.subchunks, retry?.retries, sleepBound, entry.wallWithoutRetryWaitSeconds == null ?
         "unknown" : fixed(entry.wallWithoutRetryWaitSeconds), retry?.retries === 0 ? "—" : causes || "unknown",
       fixed(c?.cpuSeconds), fixed(c?.throttledSeconds), c?.throttledPeriods,
       fixed(c ? c.maxMemory / 1048576 : null), entry.indexBytes].map((v) => v ?? "—").join(" | ") + " |");
   }
   document.push("", "### Indexing diagnostics", "");
-  document.push("Recipe row counts come from the prepared frames independently of bulk acknowledgements. " +
-    "A row shortfall can also come from duplicate UIDs.", "");
+  document.push("The private input count uses the recipe's fixed-width parser, Unicode normalization, " +
+    "UID generation and opposition join. The raw duplicate count compares bytes. " +
+    "The additional collapse count includes any collisions in the 72-bit UID.", "",
+    "Each engine is checked against the complete input UID set in batches of 5,000. " +
+    "At FULL there are at most 194 keyed lookup batches, with " + scaleIdPageMs / 1000 +
+    " s per batch and " + scaleIdScanMs / 1000 + " s total per engine including refresh and stable counts. " +
+    "At FULL the total allows an average of about 2.5 s per batch before refresh and count overhead. " +
+    "Both checks together are capped at " + 2 * scaleIdScanMs / 60000 +
+    " min within the run supervisor's slot.", "");
   for (const p of indexPairs) {
     const number = (value) => value ?? "unknown";
-    document.push("- Pass " + p.pass + ". Identifier agreement " +
-      (p.agreement === true ? "yes" : p.agreement === false ? "no" : "unknown") +
+    document.push("- Pass " + p.pass + ". Expected identifier coverage " +
+      (p.agreement === true ? "complete" : p.agreement === false ? "incomplete" : "unknown") +
       ". Expected distinct records " + number(p.expectedRecords) +
       ". Recipe rows ES " + number(p.expectedRowsByEngine?.es) + ", surch " + number(p.expectedRowsByEngine?.surch) +
-      ". Row shortfall ES " + number(p.missingRows?.es) + ", surch " + number(p.missingRows?.surch) +
-      ". IDs missing relative to peer ES " + number(p.missingIdsVsPeer?.es) +
-      ", surch " + number(p.missingIdsVsPeer?.surch) + ".");
+      ". Count shortfall ES " + number(p.missingRows?.es) + ", surch " + number(p.missingRows?.surch) +
+      ". Expected IDs missing on ES " + number(p.missingIds?.es) +
+      ", surch " + number(p.missingIds?.surch) + ".");
   }
   for (const p of passes) {
     const counters = p.engineCounters;
@@ -502,7 +518,8 @@ export function scaleReport(dir, config, stop) {
       (s.diagnosis?.file ? " [" + s.diagnosis.file + ":" + s.diagnosis.line + "]" : "")].join(" | ") + " |");
   save(dir, "resources.md", document.join("\n") + "\n");
   save(dir, "resources.json", JSON.stringify({
-    profile: "scale", ...config, inputLines: lines, indexedRecords: agreement ? counts[0] : null,
+    profile: "scale", ...config, inputLines: raw?.inputRows ?? lines, input: input ?? raw,
+    indexedRecords: agreement ? counts[0] : null,
     stop: stopReason, teardown, cleanup, indexPairs, passes, results, csv, csvSummary, csvDecisions, wide, wideDifferences: wideDiff, states,
   }) + "\n");
   return Boolean(stopReason || states.some((s) => s.status !== "measured"));

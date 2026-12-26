@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { check } from './reframe.mjs';
 import { measurePhase } from './phase-client.mjs';
 
-export function terminalReader(dir) {
+export function terminalReader(dir, recipe = 'deces_dataprep') {
   const seen = new Map(),
     buf = Buffer.alloc(65536);
   const marker = 'end of all';
@@ -19,7 +19,7 @@ export function terminalReader(dir) {
     poll() {
       if (terminal) return true;
       for (const file of readdirSync(dir)) {
-        if (!file.includes('deces_dataprep')) continue;
+        if (!file.includes(recipe)) continue;
         const fd = openSync(dir + '/' + file, 'r');
         try {
           const { size, ino } = fstatSync(fd);
@@ -110,7 +110,9 @@ export async function timeIndex(
 
 async function run() {
   const deadline = Number(process.argv[2]);
-  check([180, 600, 1200, 2700].includes(deadline));
+  check(process.env.REHEARSAL_PROFILE === 'scale'
+    ? Number.isInteger(deadline) && deadline >= 600 && deadline <= 1200
+    : [180, 600, 1200, 2700].includes(deadline));
   const api = 'http://127.0.0.1:8081/matchID/api/v0';
   let c;
   for (let i = 0; i < 80; i++) {
