@@ -8,6 +8,9 @@ import { pathToFileURL } from "node:url";
 const MiB = 1048576;
 const GiB = 1024 * MiB;
 export const floors = { disk: 47500 * MiB, memory: 6000000000 };
+// Conductor decision 2026-12-27 (swarm-approved): local small trial only;
+// medium/full, rented machines and production keep the 47,500 MiB floor.
+const smallDiskFloor = 44032 * MiB;
 // At 100,000 records, ES used 143,626,240 bytes and surch 62,431,232 bytes.
 // Assuming linear growth and index-sized snapshot and restored copies, the ES
 // restore peak at 300,000 is 3 * (3 * 143626240 + 62431232), or 1,411 MiB.
@@ -26,9 +29,10 @@ export function capacities() {
   return { disk: root.bavail * root.bsize, memory: Number(memory[1]) * 1024 };
 }
 
-export function limit(host, reserve = {}) {
+export function limit(host, reserve = {}, step) {
+  const diskFloor = step === "small" ? smallDiskFloor : floors.disk;
   return Object.keys(floors)
-    .filter((key) => !(host[key] >= floors[key] + (reserve[key] ?? 0)))
+    .filter((key) => !(host[key] >= (key === "disk" ? diskFloor : floors[key]) + (reserve[key] ?? 0)))
     .map((key) => key === "disk" ? "free disk on /" : "host MemAvailable")
     .join(" and ");
 }
@@ -147,7 +151,7 @@ async function supervise(root, command) {
   const timer = setInterval(() => {
     try {
       breach();
-      const hit = limit(capacities());
+      const hit = limit(capacities(), {}, config.step);
       if (hit) stop(hit + " below floor");
     } catch {
       stop("host resource check unavailable");
@@ -189,11 +193,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       console.log(cap + "g");
     } else if (mode === "check" || mode === "admit") {
       const host = capacities();
+      const step = process.env.PAIR_SCALE_STEP;
       const reserve = mode === "admit"
-        ? estimate(process.env.PAIR_SCALE_STEP, process.env.PAIR_SCALE_INDEX_ONLY === "1")
+        ? estimate(step, process.env.PAIR_SCALE_INDEX_ONLY === "1")
         : {};
-      const hit = limit(host, reserve);
-      const breached = limit(host);
+      const hit = limit(host, reserve, step);
+      const breached = limit(host, {}, step);
       if (breached) {
         process.exitCode = 12;
         writeFileSync(join(process.env.BENCH_ROOT, "scale-stop"), breached + " below floor\n", { mode: 0o600 });

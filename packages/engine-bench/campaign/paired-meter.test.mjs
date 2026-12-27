@@ -179,7 +179,7 @@ test('scale guard reports a between-ticks floor breach and kills an uncooperativ
   const preload = join(dir, 'low-disk.cjs');
   const tag = 'bench-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
   writeFileSync(preload, `
-    require('node:fs').statfsSync = () => ({ bavail: 47499, bsize: 1048576 });
+    require('node:fs').statfsSync = () => ({ bavail: 44031, bsize: 1048576 });
     require('node:module').syncBuiltinESMExports();
   `);
   writeFileSync(join(dir, 'docker'), `#!/usr/bin/env bash
