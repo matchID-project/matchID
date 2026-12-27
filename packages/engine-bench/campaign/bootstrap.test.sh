@@ -101,6 +101,16 @@ grep -q 'results-stale/$RUN_ID-prepass' "$SCRIPT" && grep -q 's5cmd.*sync\|sync 
 grep -q 'archive_stale_prefix' "$SCRIPT" && grep -q 'stale-bucket-state:' "$SCRIPT" \
   && ok "échec d'archivage → arrêt propre stale-bucket-state (fail-safe)" \
   || fail "repli après échec d'archivage absent"
+# Correctif archivage 27/12 (relecture croisée) : lecteur strict commun
+# préflight+vérification, comparaison clé+taille AVANT suppression, rejet
+# explicite du slot m-build-w30, variable allow-stale retirée.
+grep -q 's3_list_strict "$S3_PREFIX/$sub/"' "$SCRIPT" && grep -q 's3_list_strict "$dest_prefix/"' "$SCRIPT" \
+  && ok "archivage : listages stricts source et destination comparés clé+taille avant suppression" \
+  || fail "vérification clé+taille de la copie absente"
+grep -q 'ALLOW_STALE''_BUCKET' "$SCRIPT" && fail "variable allow-stale encore présente dans bootstrap.sh" \
+  || ok "variable allow-stale retirée (définitions et lectures)"
+grep -q 'm-build-w30' "$SCRIPT" && ok "slot m-build-w30 : archivage explicitement refusé" \
+  || fail "refus d'archivage du slot m-build-w30 absent"
 if grep -q 'docker prune' "$SCRIPT"; then fail "docker prune présent (suppression globale interdite)"; else ok "aucun docker prune"; fi
 grep -q 'bench-dataprep-' "$SCRIPT" && grep -q 'engine-bench-ext-' "$SCRIPT" && grep -q 'bench-surch-restored' "$SCRIPT" \
   && ok "conteneurs résiduels : noms des scripts existants réutilisés" \
@@ -511,7 +521,7 @@ l_exp=$(grep -n 'export BENCH_ROOT=$ROOT BENCH_IN=$IN BENCH_OUT=$OUT BENCH_RUN=$
 l_set=$(grep -n 'setsid bash "$runner"' "$W/step_run.txt" | cut -d: -f1 | head -1)
 [ -n "$l_exp" ] && [ -n "$l_set" ] && [ "$l_exp" -lt "$l_set" ] \
   && ok "runner lancé avec BENCH_ROOT/IN/OUT/RUN exportés (sinon /srv/bench hors racine par défaut)" || fail "step_run : chemins non exportés avant setsid"
-grep -q 'S3_PREFIX/results/\$sub/\$marker.json' "$SCRIPT" && grep -q 'prefix=$S3_PREFIX/$sub/' "$SCRIPT" \
+grep -q 'S3_PREFIX/results/\$sub/\$marker.json' "$SCRIPT" && grep -q 's3_list_strict "$S3_PREFIX/$sub/"' "$SCRIPT" \
   && ok "battement et état hérité lus sous S3_PREFIX (jamais sous la base)" || fail "résultats hors S3_PREFIX"
 
 # ---- Run M Fleet tests (lot 4: VM_SLOT, skip corpus, VM_ENGINE_FILTER) ----
@@ -662,7 +672,7 @@ fi
 if (
   set -Eeuo pipefail
   RUN="$W/stale-run"; mkdir -p "$RUN"
-  S3_PREFIX=campaign-v1-m; ALLOW_STALE_BUCKET=0; CURL_CONFIG=/dev/null; RUN_ID=r1
+  S3_PREFIX=campaign-v1-m; CURL_CONFIG=/dev/null; RUN_ID=r1
   SEEN=
   log() { :; }; die() { echo "die: $*" >&2; exit 1; }; fail_stop() { echo "stop: $*" >&2; exit 1; }
   is_hi_role() { return 1; }; load_s3_env() { :; }
@@ -677,7 +687,7 @@ if (
     if [[ -n ${RAW_PAGE:-} ]]; then printf '%s' "$RAW_PAGE" > "$out"; return; fi
     printf '<ListBucketResult><KeyCount>%s</KeyCount><IsTruncated>false</IsTruncated>%s</ListBucketResult>\n' "$n" "${LISTED:-}" > "$out"
   }
-  eval "$(awk '/^stale_s5cmd\(\) \{/,/^\}/; /^archive_stale_prefix\(\) \{/,/^\}/; /^stale_bucket_preflight\(\) \{/,/^\}/' "$SCRIPT")"
+  eval "$(awk '/^s3_list_strict\(\) \{/,/^\}/; /^stale_s5cmd\(\) \{/,/^\}/; /^archive_stale_prefix\(\) \{/,/^\}/; /^stale_bucket_preflight\(\) \{/,/^\}/' "$SCRIPT")"
   VM_ROLE=j VM_SLOT=m-es M_SNAP_SUBDIR=m-es M_ROLE_MODE=serve
   stale_bucket_preflight
   [[ "$SEEN" == *"results/m-es/"* ]] && [[ "$SEEN" != *"snap/"* ]]
@@ -688,10 +698,10 @@ if (
   # Signaux de la sentinelle : ceux de cette passe (r1) sont admis, ceux d'une
   # autre, ou tout autre objet, restent un état hérité.
   M_SNAP_SUBDIR= S=campaign-v1-m/results/m-build-es
-  LISTED="<Contents><Key>$S/signals/r1/START.json</Key></Contents><Contents><Key>$S/signals/r1/journal/0000-20261225T144429Z.log</Key></Contents>"
+  LISTED="<Contents><Key>$S/signals/r1/START.json</Key><Size>8</Size></Contents><Contents><Key>$S/signals/r1/journal/0000-20261225T144429Z.log</Key><Size>8</Size></Contents>"
   stale_bucket_preflight
   for autre in signals/r0/START.json signals/r1/fake signals/r1/journal/x.log BOOT.json zzz; do
-    if (LISTED="$LISTED<Contents><Key>$S/$autre</Key></Contents>"; stale_bucket_preflight) 2> "$W/stale-autre.txt"; then exit 1; fi
+    if (LISTED="$LISTED<Contents><Key>$S/$autre</Key><Size>1</Size></Contents>"; stale_bucket_preflight) 2> "$W/stale-autre.txt"; then exit 1; fi
     grep -q "^stop: stale-bucket-state" "$W/stale-autre.txt" || exit 1
   done
   for bad in '' '<KeyCount>1</KeyCount>' '<KeyCount>0</KeyCount><Contents/>' \
@@ -756,7 +766,7 @@ esac
 F
   chmod 755 "$W/fake-s5cmd"
   export S5CMD_BIN=$W/fake-s5cmd
-  S3_PREFIX=campaign-v1; BENCH_S3_BUCKET=bucket; ALLOW_STALE_BUCKET=0; CURL_CONFIG=/dev/null
+  S3_PREFIX=campaign-v1; BENCH_S3_BUCKET=bucket; CURL_CONFIG=/dev/null
   S3_ENDPOINT=http://127.0.0.1:9; IN=$W/stale-in; TRUSTED=$W/stale-trusted
   log() { printf '[bootstrap] %s\n' "$*" >> "$W/stale-archive.log"; }
   die() { echo "die: $*" >&2; exit 1; }
@@ -770,11 +780,11 @@ F
     prefix=${url#*prefix=}; prefix=${prefix%%&*}
     local body_list="" n=0
     while IFS= read -r f; do
-      rel=${f#"$SB"/}; body_list+="<Contents><Key>$rel</Key></Contents>"; n=$((n + 1))
+      rel=${f#"$SB"/}; body_list+="<Contents><Key>$rel</Key><Size>$(stat -c %s "$f")</Size></Contents>"; n=$((n + 1))
     done < <(find "$SB/$prefix" -type f 2>/dev/null | sort)
     printf '<ListBucketResult><KeyCount>%s</KeyCount><IsTruncated>false</IsTruncated>%s</ListBucketResult>\n' "$n" "$body_list" > "$out"
   }
-  eval "$(awk '/^stale_s5cmd\(\) \{/,/^\}/; /^archive_stale_prefix\(\) \{/,/^\}/; /^stale_bucket_preflight\(\) \{/,/^\}/' "$SCRIPT")"
+  eval "$(awk '/^s3_list_strict\(\) \{/,/^\}/; /^stale_s5cmd\(\) \{/,/^\}/; /^archive_stale_prefix\(\) \{/,/^\}/; /^stale_bucket_preflight\(\) \{/,/^\}/' "$SCRIPT")"
   seed() {
     rm -rf "$SB"; mkdir -p "$SB/campaign-v1/results/a/signals/r1/journal" "$SB/campaign-v1/results/a/signals/r0"
     printf 'ancien\n' > "$SB/campaign-v1/results/a/BOOT.json"
@@ -807,6 +817,162 @@ F
 else
   fail "archivage de l'état hérité ($(cat "$W/stale-archive.out" 2>/dev/null | tail -5))"
 fi
+
+# ---- 5ter. correctif archivage 27/12 : copie relue avant suppression -----
+# Cas reproduits par la relecture croisée Matchid Claude : a1 sync exit 0
+# sans rien copier, a2 copie partielle ou taille différente, b objet anormal
+# signals/<RUN_ID>/DONE.json conservé puis relisting strict, c réponse de
+# listage tronquée, e slot m-build-w30 jamais archivé. Bucket factice sur
+# disque, faux s5cmd à modes (noop/partial/sixediff/normal).
+(
+  set -Eeuo pipefail
+  SB=$W/stale2-bucket; RUN=$W/stale2-run; mkdir -p "$RUN" "$SB"
+  export SB SB_LOG=$W/stale2-s5.log RUN_ID=r1
+  : > "$W/stale2-results.txt"
+  verdict() {
+    if [ "$1" = ok ]; then printf 'ok %s\n' "$2" >> "$W/stale2-results.txt"
+    else printf 'ECHEC %s rc=%s\n' "$2" "${3:-?}" >> "$W/stale2-results.txt"; fi
+  }
+  cat > "$W/fake-s5cmd2" <<'F'
+#!/usr/bin/env bash
+printf 's5cmd %s\n' "$*" >> "$SB_LOG"
+while [ "${1:-}" = --endpoint-url ]; do shift 2; done
+cmd=${1:-}; shift || true
+case "$cmd" in
+  sync)
+    src= dest=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --exclude) shift 2 ;;
+        s3://*) [ -z "$src" ] && src=$1 || dest=$1; shift ;;
+        *) shift ;;
+      esac
+    done
+    sp=${src#s3://bucket/}; sp=${sp%\*}; dp=${dest#s3://bucket/}
+    [ "${FAKE_SYNC_MODE:-normal}" = noop ] && exit 0
+    mkdir -p "$SB/$dp"
+    ( cd "$SB/$sp" && find . -type f ) | while IFS= read -r f; do
+      rel=${f#./}
+      case "$rel" in "signals/$RUN_ID"/*) continue ;; esac
+      if [ "${FAKE_SYNC_MODE:-normal}" = partial ]; then
+        case "$rel" in *BOOT*) ;; *) continue ;; esac
+      fi
+      mkdir -p "$SB/$dp/$(dirname -- "$rel")"
+      cp "$SB/$sp/$rel" "$SB/$dp/$rel"
+      if [ "${FAKE_SYNC_MODE:-normal}" = sixediff ] && [ "$rel" = autre.json ]; then
+        printf 'X' >> "$SB/$dp/$rel"
+      fi
+    done
+    ;;
+  rm)
+    for a in "$@"; do
+      case "$a" in s3://*) rm -f "$SB/${a#s3://bucket/}" ;; esac
+    done
+    ;;
+  *) printf 's5cmd factice : commande %s\n' "$cmd" >&2; exit 2 ;;
+esac
+F
+  chmod 755 "$W/fake-s5cmd2"
+  export S5CMD_BIN=$W/fake-s5cmd2
+  S3_PREFIX=campaign-v1; BENCH_S3_BUCKET=bucket; CURL_CONFIG=/dev/null
+  S3_ENDPOINT=http://127.0.0.1:9; IN=$W/stale2-in; TRUSTED=$W/stale2-trusted
+  log() { printf '[bootstrap] %s\n' "$*" >> "$W/stale2-archive.log"; }
+  die() { echo "die: $*" >&2; exit 1; }
+  fail_stop() { echo "stop: $*" >&2; exit 1; }
+  is_hi_role() { return 1; }; load_s3_env() { :; }
+  s3_url() { printf '%s\n' "$1"; }
+  timeout() { shift; "$@"; }
+  curl() {
+    local url="${@: -1}" out="" prev="" prefix rel
+    while [ $# -gt 0 ]; do [ "$prev" = "-o" ] && out=$1; prev=$1; shift; done
+    if [ "${RAW_TRUNC:-0}" = "1" ]; then printf '<ListBucketResult>' > "$out"; return 0; fi
+    prefix=${url#*prefix=}; prefix=${prefix%%&*}
+    local body_list="" n=0
+    while IFS= read -r f; do
+      rel=${f#"$SB"/}; body_list+="<Contents><Key>$rel</Key><Size>$(stat -c %s "$f")</Size></Contents>"; n=$((n + 1))
+    done < <(find "$SB/$prefix" -type f 2>/dev/null | sort)
+    printf '<ListBucketResult><KeyCount>%s</KeyCount><IsTruncated>false</IsTruncated>%s</ListBucketResult>\n' "$n" "$body_list" > "$out"
+  }
+  eval "$(awk '/^s3_list_strict\(\) \{/,/^\}/; /^stale_s5cmd\(\) \{/,/^\}/; /^archive_stale_prefix\(\) \{/,/^\}/; /^stale_bucket_preflight\(\) \{/,/^\}/' "$SCRIPT")"
+  A="$SB/campaign-v1/results/a"; D="$SB/campaign-v1/results-stale/r1-prepass/results/a"
+  # a1 : sync exit 0 sans rien copier → fail_stop, originaux intacts, aucun
+  # journal « archivé » (avant correctif : originaux supprimés, journal menti).
+  rm -rf "$SB"; mkdir -p "$A/signals/r1"
+  printf 'ancien\n' > "$A/BOOT.json"; printf 'courant\n' > "$A/signals/r1/START.json"
+  : > "$W/stale2-archive.log"; : > "$SB_LOG"
+  rc=0; ( export FAKE_SYNC_MODE=noop; VM_ROLE=a VM_SLOT= stale_bucket_preflight ) 2> "$W/stale2-a1.err" || rc=$?
+  if [ "$rc" -ne 0 ] && grep -q '^stop: stale-bucket-state' "$W/stale2-a1.err" \
+     && [ -s "$A/BOOT.json" ] && [ -s "$A/signals/r1/START.json" ] \
+     && ! grep -q 'archivé' "$W/stale2-archive.log" && ! grep -q 'bucket propre' "$W/stale2-archive.log"; then
+    verdict ok a1
+  else verdict ECHEC a1 "$rc"; fi
+  # a2 (taille) : copie d'une clé de taille différente → aucune suppression.
+  rm -rf "$SB"; mkdir -p "$A"
+  printf 'ancien\n' > "$A/BOOT.json"; printf 'autre\n' > "$A/autre.json"
+  : > "$W/stale2-archive.log"; : > "$SB_LOG"
+  rc=0; ( export FAKE_SYNC_MODE=sixediff; VM_ROLE=a VM_SLOT= stale_bucket_preflight ) 2> "$W/stale2-a2s.err" || rc=$?
+  if [ "$rc" -ne 0 ] && grep -q '^stop: stale-bucket-state' "$W/stale2-a2s.err" \
+     && [ -s "$A/BOOT.json" ] && [ -s "$A/autre.json" ] \
+     && ! grep -q 'archivé' "$W/stale2-archive.log"; then
+    verdict ok a2s
+  else verdict ECHEC a2s "$rc"; fi
+  # a2 (partielle) : une clé absente de la copie → aucune suppression, même
+  # de la clé pourtant bien copiée (vérification complète avant suppression).
+  rm -rf "$SB"; mkdir -p "$A"
+  printf 'ancien\n' > "$A/BOOT.json"; printf 'autre\n' > "$A/autre.json"
+  : > "$W/stale2-archive.log"; : > "$SB_LOG"
+  rc=0; ( export FAKE_SYNC_MODE=partial; VM_ROLE=a VM_SLOT= stale_bucket_preflight ) 2> "$W/stale2-a2p.err" || rc=$?
+  if [ "$rc" -ne 0 ] && grep -q '^stop: stale-bucket-state' "$W/stale2-a2p.err" \
+     && [ -s "$A/BOOT.json" ] && [ -s "$A/autre.json" ] \
+     && ! grep -q 'archivé' "$W/stale2-archive.log"; then
+    verdict ok a2p
+  else verdict ECHEC a2p "$rc"; fi
+  # b : DONE.json sous signals/<RUN_ID>/ — exclu de copie/suppression par
+  # l'archivage, puis le relisting strict le refuse : fail_stop, objet préservé.
+  rm -rf "$SB"; mkdir -p "$A/signals/r1"
+  printf 'ancien\n' > "$A/BOOT.json"
+  printf 'courant\n' > "$A/signals/r1/START.json"; printf 'anormal\n' > "$A/signals/r1/DONE.json"
+  : > "$W/stale2-archive.log"; : > "$SB_LOG"
+  rc=0; ( export FAKE_SYNC_MODE=normal; VM_ROLE=a VM_SLOT= stale_bucket_preflight ) 2> "$W/stale2-b.err" || rc=$?
+  if [ "$rc" -ne 0 ] && grep -q '^stop: stale-bucket-state' "$W/stale2-b.err" \
+     && [ -s "$A/signals/r1/DONE.json" ] && [ -s "$A/signals/r1/START.json" ] \
+     && [ ! -e "$A/BOOT.json" ] && [ -s "$D/BOOT.json" ]; then
+    verdict ok b
+  else verdict ECHEC b "$rc"; fi
+  # c : réponse de listage tronquée (<ListBucketResult> seul) → échec bruyant,
+  # jamais « bucket propre » ni « vérifié ».
+  rm -rf "$SB"; mkdir -p "$A"; printf 'ancien\n' > "$A/BOOT.json"
+  : > "$W/stale2-archive.log"; : > "$SB_LOG"
+  rc=0; ( export RAW_TRUNC=1; VM_ROLE=a VM_SLOT= stale_bucket_preflight ) 2> "$W/stale2-c.err" || rc=$?
+  if [ "$rc" -ne 0 ] && grep -q 'malformed listing' "$W/stale2-c.err" \
+     && ! grep -q 'bucket propre' "$W/stale2-archive.log" && ! grep -q 'vérifié' "$W/stale2-archive.log"; then
+    verdict ok c
+  else verdict ECHEC c "$rc"; fi
+  # e : slot m-build-w30 jamais archivé — refus avant tout sync/suppression.
+  W30="$SB/campaign-v1/results/m-build-w30"
+  rm -rf "$SB"; mkdir -p "$W30"; printf 'ancien\n' > "$W30/BOOT.json"
+  : > "$W/stale2-archive.log"; : > "$SB_LOG"
+  rc=0; ( export FAKE_SYNC_MODE=normal; VM_ROLE=j VM_SLOT=m-build-w30 M_SNAP_SUBDIR= M_ROLE_MODE=serve stale_bucket_preflight ) 2> "$W/stale2-e.err" || rc=$?
+  if [ "$rc" -ne 0 ] && grep -q '^stop: stale-bucket-state' "$W/stale2-e.err" && grep -q 'm-build-w30' "$W/stale2-e.err" \
+     && ! grep -q 'sync' "$SB_LOG" && [ -s "$W30/BOOT.json" ] \
+     && [ ! -e "$SB/campaign-v1/results-stale/r1-prepass/results/m-build-w30/BOOT.json" ]; then
+    verdict ok e
+  else verdict ECHEC e "$rc"; fi
+) > "$W/stale2.out" 2>&1
+for cas in a1 a2s a2p b c e; do
+  if grep -qx "ok $cas" "$W/stale2-results.txt" 2>/dev/null; then
+    case "$cas" in
+      a1) ok "archivage a1 : sync sans copie (exit 0) → arrêt, originaux intacts, aucun « archivé »" ;;
+      a2s) ok "archivage a2 : taille différente à la copie → aucune suppression non vérifiée" ;;
+      a2p) ok "archivage a2 : copie partielle → aucune suppression non vérifiée" ;;
+      b) ok "archivage b : DONE.json dans signals/<RUN_ID>/ → relisting strict arrête, objet préservé" ;;
+      c) ok "archivage c : listage tronqué → échec bruyant, jamais « vérifié vide »" ;;
+      e) ok "archivage e : slot m-build-w30 jamais archivé (refus avant sync)" ;;
+    esac
+  else
+    fail "archivage 27/12 cas $cas ($(grep "^ECHEC $cas" "$W/stale2-results.txt" 2>/dev/null); $(tail -2 "$W/stale2.out"))"
+  fi
+done
 
 if [ "$RC" -eq 0 ]; then
   printf 'PASS bootstrap.test.sh (%s)\n' "$W"

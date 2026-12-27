@@ -125,10 +125,10 @@ ALLOW_UNPINNED=${ALLOW_UNPINNED:-0}
 # Répétition assumée sur un préfixe déjà utilisé (revue W1-06) : par défaut,
 # si `results/<slot>/` ou `snap/<...>/` porte déjà quelque chose, l'ancien
 # contenu est archivé sous `results-stale/<RUN_ID>-prepass/` (copie serveur,
-# suppression des originaux, vérification par listage) avant de continuer ;
-# si l'archivage échoue, on refuse de démarrer comme avant — un marqueur ou
-# un snapshot d'une passe antérieure coûterait la VM.
-ALLOW_STALE_BUCKET=${ALLOW_STALE_BUCKET:-0}
+# vérification intégrale clé+taille des deux côtés, puis seulement
+# suppression des originaux vérifiés) avant de continuer ; si l'archivage
+# échoue, on refuse de démarrer comme avant — un marqueur ou un snapshot
+# d'une passe antérieure coûterait la VM.
 # Attente du secret S3 livré après le boot (revue R6).
 S3ENV_WAIT_S=${S3ENV_WAIT_S:-900}
 S3ENV_POLL_S=${S3ENV_POLL_S:-15}
@@ -728,16 +728,115 @@ stale_s5cmd() {
   printf '%s\n' "$cand"
 }
 
+s3_list_strict() {
+  # Listage intégral d'un préfixe (ListObjectsV2 paginé, jeton suivi jusqu'à
+  # IsTruncated=false, sans borne de pages) : une ligne « taille<TAB>clé »
+  # par objet sur stdout. Lecteur strict COMMUN au préflight hérité et à la
+  # vérification d'archivage : chaque page doit être complète et cohérente
+  # (KeyCount == nombre de Contents, taille numérique par objet,
+  # IsTruncated/jeton cohérents, jeton jamais répété, page ≤ 8 Mio).
+  # Tout écart → retour 1 sans sortie exploitable : une réponse coupée
+  # échoue bruyamment, jamais conclue « vide ». Les journaux ne contiennent
+  # que le préfixe, jamais les clés ni les jetons.
+  local prefix=$1 token='' page body=$RUN/.ls-strict.xml
+  local -A seen_tokens=()
+  local -a lines=()
+  while :; do
+    local query="?list-type=2&prefix=$prefix&max-keys=1000"
+    [[ -n $token ]] && query+="&continuation-token=$token"
+    timeout 120 curl -fsS -K "$CURL_CONFIG" -o "$body" \
+      "$(s3_url "$query")" \
+      || { rm -f "$body"; log "listage strict de $prefix impossible (endpoint, clé ou bucket)"; return 1; }
+    # Parse a complete page, including XML entities in opaque tokens. Any
+    # invalid shape or count fails closed.
+    page=$(perl -MXML::Parser - "$body" 2>/dev/null <<'PAGE'
+    use strict;
+    use warnings;
+    use Encode qw(encode_utf8);
+    my (@stack, @objs, %meta, $root, $text, $key, $size);
+    die if -s $ARGV[0] > 8388608;
+    XML::Parser->new(Handlers => {
+      Doctype => sub { die }, ExternEnt => sub { die },
+      Start => sub {
+        my ($p, $tag) = @_;
+        if (!@stack) { die unless $tag eq 'ListBucketResult'; $root = 1 }
+        elsif ($tag =~ /^(KeyCount|IsTruncated|NextContinuationToken|Contents)$/) {
+          die unless @stack == 1;
+          if ($tag eq 'Contents') { undef $key; undef $size }
+        } elsif ($tag eq 'Key') {
+          die unless @stack == 2 && $stack[-1] eq 'Contents' && !defined $key;
+        } elsif ($tag eq 'Size') {
+          die unless @stack == 2 && $stack[-1] eq 'Contents' && !defined $size;
+        }
+        die if @stack && $stack[-1] =~ /^(Key|Size|IsTruncated|KeyCount|NextContinuationToken)$/;
+        push @stack, $tag; $text = '';
+      },
+      Char => sub { $text .= $_[1] },
+      End => sub {
+        my $tag = pop @stack;
+        if ($tag eq 'Key') { $key = $text }
+        if ($tag eq 'Size') { $size = $text }
+        if ($tag eq 'Contents') {
+          die unless defined $key && length $key && $key !~ /[\x00-\x1f]/;
+          die unless defined $size && $size =~ /^[0-9]+$/;
+          push @objs, "$size\t$key";
+        }
+        if ($tag =~ /^(KeyCount|IsTruncated|NextContinuationToken)$/) {
+          die if exists $meta{$tag};
+          $meta{$tag} = $text;
+        }
+      },
+    })->parsefile($ARGV[0]);
+    die unless $root && defined $meta{KeyCount} && $meta{KeyCount} eq scalar @objs && @objs <= 1000;
+    my $more = $meta{IsTruncated} // '';
+    my $next = $meta{NextContinuationToken} // '';
+    die unless ($more eq 'false' && !length $next) || ($more eq 'true' && length $next);
+    # Encode the opaque token before crossing the line-oriented shell boundary.
+    $next = encode_utf8($next);
+    $next =~ s/([^A-Za-z0-9_.~-])/sprintf("%%%02X", ord($1))/ge;
+    print "token=$next\n";
+    print "$_\n" for @objs;
+PAGE
+    ) || { rm -f "$body"; log "listage strict de $prefix : page incomplète ou malformée (requires libxml-parser-perl)"; return 1; }
+    rm -f "$body"
+    lines=()
+    mapfile -t lines <<< "$page"
+    token=${lines[0]#token=}
+    if (( ${#lines[@]} > 1 )); then printf '%s\n' "${lines[@]:1}"; fi
+    [[ -n $token ]] || break
+    # Use the encoded form in both the signed URL and the associative array.
+    if [[ -n ${seen_tokens[$token]:-} ]]; then
+      log "listage strict de $prefix : pagination invalide (jeton répété)"
+      return 1
+    fi
+    seen_tokens[$token]=1
+  done
+  return 0
+}
+
 archive_stale_prefix() {
   # Archive l'ancien contenu de $S3_PREFIX/<sub>/ sous
-  # $S3_PREFIX/results-stale/<RUN_ID>-prepass/<sub>/ : copie serveur
-  # (s5cmd sync), suppression des originaux (par clés énumérées par listage,
-  # jamais `signals/<RUN_ID>/` du passage courant), puis vérification par
-  # listage que le préfixe est vide. Retourne 1 sur tout échec : l'appelant
-  # s'arrête alors proprement (fail-safe inchangé). Journal : noms de
-  # préfixes seulement, aucun secret.
-  local sub=$1 s5cmd_bin dest_prefix body keys key tries=0 verified=0
+  # $S3_PREFIX/results-stale/<RUN_ID>-prepass/<sub>/ (relecture croisée du
+  # 27/12, règle swarm : un original n'est jamais supprimé avant que sa
+  # copie ait été relue et que son empreinte — ici clé+taille — corresponde).
+  # Copie serveur (s5cmd sync), puis listage intégral STRICT des deux côtés
+  # et comparaison clé+taille : seuls les originaux présents des deux côtés
+  # avec la même taille sont supprimés. Tout écart (clé absente de la copie,
+  # taille différente, clé apparue après la copie donc non vérifiée) →
+  # retour 1 SANS aucune suppression non vérifiée. Les signaux du passage
+  # courant (`signals/<RUN_ID>/`) ne sont ni copiés ni supprimés. Le slot
+  # m-build-w30 n'est jamais archivé : refus avant tout sync/suppression.
+  # Retourne 1 sur tout échec : l'appelant s'arrête alors proprement
+  # (fail-safe inchangé). Journal : noms de préfixes seulement, aucun secret.
+  local sub=$1 s5cmd_bin dest_prefix src_list dst_list
+  local key size rel dkey
+  local -A dst_sizes=()
+  local -a verified_keys=()
   dest_prefix="$S3_PREFIX/results-stale/$RUN_ID-prepass/$sub"
+  if [ "${VM_SLOT:-}" = "m-build-w30" ] || [ "$sub" = "results/m-build-w30" ]; then
+    log "archivage refusé : le slot m-build-w30 n'est jamais archivé ($S3_PREFIX/$sub/ toujours en place)"
+    return 1
+  fi
   s5cmd_bin=$(stale_s5cmd) \
     || { log "archivage en échec : s5cmd introuvable pour $S3_PREFIX/$sub/"; return 1; }
   load_s3_env
@@ -749,31 +848,37 @@ archive_stale_prefix() {
     "s3://$BENCH_S3_BUCKET/$S3_PREFIX/$sub/*" "s3://$BENCH_S3_BUCKET/$dest_prefix/" \
     >/dev/null \
     || { log "archivage en échec : copie serveur impossible vers $dest_prefix/"; return 1; }
-  log "copie serveur terminée vers $dest_prefix/ : suppression des originaux sous $S3_PREFIX/$sub/"
-  body=$RUN/.ls-stale-archive.xml
-  # Boucle sur listages successifs : un listage plafonne à 1000 clés, la
-  # copie (sync, préfixe entier) les couvre toutes, la suppression suit.
-  while [ "$tries" -lt 10 ]; do
-    tries=$((tries + 1))
-    timeout 120 curl -fsS -K "$CURL_CONFIG" -o "$body" \
-      "$(s3_url "?list-type=2&prefix=$S3_PREFIX/$sub/&max-keys=1000")" \
-      || { rm -f "$body"; log "archivage en échec : listage de $S3_PREFIX/$sub/ impossible"; return 1; }
-    grep -q '<ListBucketResult' "$body" \
-      || { rm -f "$body"; log "archivage en échec : réponse de listage inattendue pour $sub"; return 1; }
-    keys=$(grep -o '<Key>[^<]*</Key>' "$body" | sed 's:^<Key>::; s:</Key>$::' \
-      | grep -vF -- "$S3_PREFIX/$sub/signals/$RUN_ID/") || true
-    if [ -z "$keys" ]; then verified=1; break; fi
-    printf '%s\n' "$keys" | while IFS= read -r key; do
-      timeout 300 "$s5cmd_bin" --endpoint-url "$S3_ENDPOINT" rm \
-        "s3://$BENCH_S3_BUCKET/$key" >/dev/null || exit 1
-    done || { rm -f "$body"; log "archivage en échec : suppression d'un original impossible sous $S3_PREFIX/$sub/"; return 1; }
+  src_list=$(s3_list_strict "$S3_PREFIX/$sub/") \
+    || { log "archivage en échec : listage strict de la source $S3_PREFIX/$sub/ impossible — originaux conservés"; return 1; }
+  dst_list=$(s3_list_strict "$dest_prefix/") \
+    || { log "archivage en échec : listage strict de la destination $dest_prefix/ impossible — originaux conservés"; return 1; }
+  while IFS=$'\t' read -r size key; do
+    [ -n "$key" ] || continue
+    dst_sizes["$key"]=$size
+  done <<< "$dst_list"
+  while IFS=$'\t' read -r size key; do
+    [ -n "$key" ] || continue
+    case "$key" in "$S3_PREFIX/$sub/signals/$RUN_ID/"*) continue ;; esac
+    rel=${key#"$S3_PREFIX/$sub/"}
+    dkey="$dest_prefix/$rel"
+    if [[ -z ${dst_sizes[$dkey]+x} ]]; then
+      log "archivage en échec : $key absent de la copie $dest_prefix/ — originaux conservés, aucune suppression"
+      return 1
+    fi
+    if [[ ${dst_sizes[$dkey]} != "$size" ]]; then
+      log "archivage en échec : taille différente pour $key (source $size, copie ${dst_sizes[$dkey]}) — originaux conservés, aucune suppression"
+      return 1
+    fi
+    verified_keys+=("$key")
+  done <<< "$src_list"
+  log "copie vérifiée clé+taille vers $dest_prefix/ : suppression des seuls originaux vérifiés sous $S3_PREFIX/$sub/"
+  local k
+  for k in "${verified_keys[@]}"; do
+    timeout 300 "$s5cmd_bin" --endpoint-url "$S3_ENDPOINT" rm \
+      "s3://$BENCH_S3_BUCKET/$k" >/dev/null \
+      || { log "archivage en échec : suppression d'un original vérifié impossible ($k)"; return 1; }
   done
-  rm -f "$body"
-  if [ "$verified" != "1" ]; then
-    log "archivage en échec : $S3_PREFIX/$sub/ non vide après suppression des originaux"
-    return 1
-  fi
-  log "archivage vérifié par listage : $S3_PREFIX/$sub/ vide (hors signaux du passage courant)"
+  log "archivage vérifié par listage strict : originaux vérifiés supprimés sous $S3_PREFIX/$sub/, copie sous $dest_prefix/"
   return 0
 }
 
@@ -790,7 +895,7 @@ stale_bucket_preflight() {
   # comme avant. Les listages sont obligatoires et validés page par page ;
   # seuls les deux objets de sentinelle de cette passe (START.json et le
   # journal horodaté) sont admis comme signaux courants.
-  local role=${VM_ROLE:-} slot=${VM_SLOT:-} res_sub snap_sub body
+  local role=${VM_ROLE:-} slot=${VM_SLOT:-} res_sub snap_sub
   local -a subs=()
   case "$role" in
     a|b|c|d|e|g|h|i|j) ;;
@@ -809,104 +914,57 @@ stale_bucket_preflight() {
     res_sub=$role
     subs=("results/$res_sub" "snap/$role")
   fi
-  # All listings are mandatory.
+  # All listings are mandatory and go through the common strict reader
+  # (s3_list_strict). After a successful archive+deletion, the SAME prefix
+  # is listed once more under the same admission rules: anything left that
+  # is not admitted stops the run (stale-bucket-state) — the archive pass
+  # must never skip this check, and « archivé » is only logged once the
+  # re-listing confirms the prefix is clean.
   local sub
   for sub in "${subs[@]}"; do
-    local token='' query
-    local -A listed_tokens=()
+    local archive_done=0 listed key size suffix own="$S3_PREFIX/$sub/signals/${RUN_ID:-}/"
     while :; do
-    body=$RUN/.ls-stale.xml
-    query="?list-type=2&prefix=$S3_PREFIX/$sub/&max-keys=1000"
-    if [[ -n $token ]]; then
-      query+="&continuation-token=$token"
-    fi
-    timeout 120 curl -fsS -K "$CURL_CONFIG" -o "$body" \
-      "$(s3_url "$query")" \
-      || die "listage de $S3_PREFIX/$sub/ impossible (endpoint, clé ou bucket)"
-    # Parse a complete page, including XML entities in opaque tokens. Any
-    # invalid shape or count fails closed. Never log XML, object keys or tokens.
-    local page key suffix own="$S3_PREFIX/$sub/signals/${RUN_ID:-}/"
-    local -a listed
-    page=$(perl -MXML::Parser - "$body" 2>/dev/null <<'PAGE'
-    use strict;
-    use warnings;
-    use Encode qw(encode_utf8);
-    my (@stack, @keys, %meta, $root, $text, $key);
-    die if -s $ARGV[0] > 8388608;
-    XML::Parser->new(Handlers => {
-      Doctype => sub { die }, ExternEnt => sub { die },
-      Start => sub {
-        my ($p, $tag) = @_;
-        if (!@stack) { die unless $tag eq 'ListBucketResult'; $root = 1 }
-        elsif ($tag =~ /^(KeyCount|IsTruncated|NextContinuationToken|Contents)$/) {
-          die unless @stack == 1;
-          undef $key if $tag eq 'Contents';
-        } elsif ($tag eq 'Key') {
-          die unless @stack == 2 && $stack[-1] eq 'Contents' && !defined $key;
-        }
-        die if @stack && $stack[-1] =~ /^(Key|IsTruncated|KeyCount|NextContinuationToken)$/;
-        push @stack, $tag; $text = '';
-      },
-      Char => sub { $text .= $_[1] },
-      End => sub {
-        my $tag = pop @stack;
-        if ($tag eq 'Key') { $key = $text }
-        if ($tag eq 'Contents') {
-          die unless defined $key && length $key && $key !~ /[\x00-\x1f]/;
-          push @keys, $key;
-        }
-        if ($tag =~ /^(KeyCount|IsTruncated|NextContinuationToken)$/) {
-          die if exists $meta{$tag};
-          $meta{$tag} = $text;
-        }
-      },
-    })->parsefile($ARGV[0]);
-    die unless $root && defined $meta{KeyCount} && $meta{KeyCount} eq scalar @keys && @keys <= 1000;
-    my $more = $meta{IsTruncated} // '';
-    my $next = $meta{NextContinuationToken} // '';
-    die unless ($more eq 'false' && !length $next) || ($more eq 'true' && length $next);
-    # Encode the opaque token before crossing the line-oriented shell boundary.
-    $next = encode_utf8($next);
-    $next =~ s/([^A-Za-z0-9_.~-])/sprintf("%%%02X", ord($1))/ge;
-    print join("\n", "token=$next", @keys);
-PAGE
-    ) || die "incomplete or malformed listing for $sub (requires libxml-parser-perl)"
-    mapfile -t listed <<< "$page"
-    token=${listed[0]#token=}
-    local stale_found=0
-    for key in "${listed[@]:1}"; do
-      # Only the two exact objects written by this boot's sentinel are allowed.
-      if [[ $sub == "results/$res_sub" && -n ${RUN_ID:-} && $key == "$own"* ]]; then
-        suffix=${key#"$own"}
-        if [[ $suffix == START.json || $suffix =~ ^journal/[0-9]{4}-[0-9]{8}T[0-9]{6}Z\.log$ ]]; then continue; fi
+      listed=$(s3_list_strict "$S3_PREFIX/$sub/") \
+        || die "incomplete or malformed listing for $sub (strict listing failed)"
+      local stale_found=0
+      while IFS=$'\t' read -r size key; do
+        [ -n "$key" ] || continue
+        # Only the two exact objects written by this boot's sentinel are allowed.
+        if [[ $sub == "results/$res_sub" && -n ${RUN_ID:-} && $key == "$own"* ]]; then
+          suffix=${key#"$own"}
+          if [[ $suffix == START.json || $suffix =~ ^journal/[0-9]{4}-[0-9]{8}T[0-9]{6}Z\.log$ ]]; then continue; fi
+        fi
+        stale_found=1; break
+      done <<< "$listed"
+      if [[ $stale_found == 0 ]]; then
+        if [[ $archive_done == 1 ]]; then
+          log "état hérité archivé : $S3_PREFIX/$sub/ vide au relisting strict, copie sous $S3_PREFIX/results-stale/$RUN_ID-prepass/$sub/"
+        fi
+        log "bucket propre : $S3_PREFIX/$sub/ vide"
+        break
       fi
-      stale_found=1; break
-    done
-    if [[ $stale_found == 1 ]]; then
-      rm -f "$body"
       log "état hérité : $S3_PREFIX/$sub/ n'est pas vide"
       # --check-output est en lecture seule (NO_STOP, RUN_ID vide) : aucun
-      # archivage, refus sec comme avant. Sur une vraie passe, l'ancien
-      # contenu est archivé sous results-stale/<RUN_ID>-prepass/ (copie
-      # serveur, signaux du passage courant exclus, vérification par
-      # listage) puis le passage continué ; échec d'archivage → arrêt propre.
-      if [[ ${NO_STOP:-0} == 1 || -z ${RUN_ID:-} ]]; then
+      # archivage, refus sec comme avant. Idem au second passage : un reste
+      # non admis après archivage arrête le passage. Sur une vraie passe,
+      # l'ancien contenu est archivé sous results-stale/<RUN_ID>-prepass/
+      # (copie serveur, signaux du passage courant exclus, vérification
+      # clé+taille des deux côtés avant toute suppression) puis le MÊME
+      # préfixe est relisté strictement une fois ; échec → arrêt propre.
+      # Le slot m-build-w30 n'est jamais archivé : refus explicite avant
+      # tout sync/suppression (ses résultats ne bougent jamais sur relance).
+      if [[ ${NO_STOP:-0} == 1 || -z ${RUN_ID:-} || $archive_done == 1 ]]; then
         fail_stop "stale-bucket-state: $S3_PREFIX/$sub/ n'est pas vide (passe antérieure ; RUN_ID=$RUN_ID)"
+      fi
+      if [[ ${VM_SLOT:-} == m-build-w30 ]]; then
+        fail_stop "stale-bucket-state: $S3_PREFIX/$sub/ n'est pas vide et slot m-build-w30 jamais archivé (refus explicite ; RUN_ID=$RUN_ID)"
       fi
       log "archivage de l'état hérité vers $S3_PREFIX/results-stale/$RUN_ID-prepass/$sub/ avant de continuer"
       if ! archive_stale_prefix "$sub"; then
         fail_stop "stale-bucket-state: $S3_PREFIX/$sub/ n'est pas vide et archivage en échec (passe antérieure ; RUN_ID=$RUN_ID)"
       fi
-      log "état hérité archivé : $S3_PREFIX/$sub/ vide, copie sous $S3_PREFIX/results-stale/$RUN_ID-prepass/$sub/"
-      continue 2
-    fi
-    [[ -n $token ]] || break
-    # Use the encoded form in both the signed URL and the associative array.
-    [[ -z ${listed_tokens[$token]:-} ]] || die "pagination invalide"
-    listed_tokens[$token]=1
+      archive_done=1
     done
-    rm -f "$body"
-    log "bucket propre : $S3_PREFIX/$sub/ vide"
   done
 }
 
