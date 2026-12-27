@@ -1,4 +1,189 @@
 {
+  "reframe": {
+    "version": "reframe-1",
+    "docs": 29357141,
+    "files": 224,
+    "bytes": 1222304503,
+    "zone": "fr-par-2",
+    "roles": {
+      "builder": [
+        "PRO2-L",
+        50,
+        150,
+        20,
+        20,
+        20
+      ],
+      "replacement": [
+        "PRO2-L",
+        50,
+        150
+      ],
+      "serve": [
+        "BASIC3-X4C-16G",
+        20,
+        100,
+        100
+      ],
+      "driver": [
+        "BASIC3-X2C-8G",
+        20
+      ]
+    },
+    "limits": {
+      "engine": [
+        3.5,
+        10240
+      ],
+      "backend": [
+        1.5,
+        2048
+      ],
+      "proxy": [
+        0.25,
+        256
+      ],
+      "redis": [
+        0.1,
+        512
+      ],
+      "heapMiB": 3072,
+      "workers": [
+        6,
+        3
+      ],
+      "anonymous": 1000000
+    },
+    "routes": {
+      "POST": 165,
+      "GET": 48,
+      "id": 21,
+      "agg": 11,
+      "version": 221,
+      "HEAD": 0
+    },
+    "searches": 213,
+    "origins": 151,
+    "continuations": 10,
+    "csv": [
+      22,
+      50
+    ],
+    "forms": [
+      "F1",
+      "F2",
+      "F3",
+      "F4",
+      "F5",
+      "F6",
+      "F7",
+      "F8",
+      "F9",
+      "F10",
+      "F11",
+      "F12",
+      "F13",
+      "F14",
+      "F15",
+      "F16",
+      "F17",
+      "F18"
+    ],
+    "rates": [
+      0.89454,
+      0.11845,
+      0.059225,
+      0.00013,
+      0.005,
+      0.01606
+    ],
+    "ceiling": 7,
+    "builds": {
+      "S-A": [
+        300,
+        1,
+        8,
+        30
+      ],
+      "S-B": [
+        330,
+        8,
+        30,
+        1
+      ],
+      "S-C": [
+        360,
+        30,
+        1,
+        8
+      ],
+      "E-new": [
+        315
+      ]
+    },
+    "scale": {
+      "1": 660,
+      "8": 300,
+      "30": 240
+    },
+    "clock": {
+      "samples": 32,
+      "age": 300,
+      "ppm": 500
+    },
+    "handoff": [
+      1470,
+      1530
+    ],
+    "block": {
+      "warm": 30,
+      "U": 110,
+      "B": 150,
+      "M": 150,
+      "panel": 130,
+      "barrier": 20,
+      "spare": 20
+    },
+    "PASS": {
+      "seconds": 3600,
+      "cost": [
+        3.24,
+        3.24
+      ],
+      "serve": {
+        "boot": 300,
+        "restoreE": 660,
+        "E": 690,
+        "switchS": 90,
+        "restoreS": 360,
+        "S": 690,
+        "switchProof": 90,
+        "reopen": 120,
+        "proof": 240,
+        "seal": 210,
+        "reap": 150
+      }
+    },
+    "FAIL": {
+      "seconds": 4620,
+      "cost": [
+        4.23,
+        4.39
+      ],
+      "serve": {
+        "boot": 300,
+        "wait": 1230,
+        "restoreS": 360,
+        "S": 690,
+        "switchE": 90,
+        "restoreE": 660,
+        "E": 690,
+        "proof": 240,
+        "seal": 210,
+        "reap": 150
+      }
+    }
+  },
   "schema": "bench.criteres.v2",
   "source": "campaign-v1/addendum-owner-criteria.md (ratification owner du 2026-12-05, supersède plan §0 où ils diffèrent) + global-campaign-v1-review.md R1, R2, R12, R20",
   "ratification": {

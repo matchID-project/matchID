@@ -232,6 +232,9 @@ function summarizeEngineRecords(records) {
         ? Math.round((rec.cpuUsecDelta / 1e6) * 10000) / 10000
         : null;
       const rows = rec.bulkItems ?? 0;
+      const separate = Object.hasOwn(rec, 'cgroupPhasePeakBytes');
+      const perSecond = count => count > 0 && rec.wallMs > 0 && !rec.errors && !rec.timeouts && !rec.scrollMissing
+        ? count * 1000 / rec.wallMs : null;
       const rowsPerCpuSec = rows > 0 && cpuSeconds !== null && cpuSeconds > 0
         ? Math.round((rows / cpuSeconds) * 1000) / 1000
         : null;
@@ -240,9 +243,18 @@ function summarizeEngineRecords(records) {
         wallMs: rec.wallMs ?? null,
         wallS: rec.wallMs !== null && rec.wallMs !== undefined ? Math.round((rec.wallMs / 1000) * 1000) / 1000 : null,
         cpuSeconds,
+        meanCores: cpuSeconds !== null && rec.counterMs > 0 ? rec.cpuUsecDelta / 1000 / rec.counterMs : null,
+        throttledSeconds: Number.isFinite(rec.throttledUsecDelta) ? rec.throttledUsecDelta / 1e6 : null,
+        rowsPerSecond: perSecond(rows),
+        requestsPerSecond: perSecond(rec.interactiveRequests),
         stealPct: rec.stealPct ?? null,
-        rssPeakBytes: rec.rssPeakBytes ?? null,
-        rssFinalBytes: rec.rssFinalBytes ?? null,
+        cgroupPhasePeakBytes: rec.cgroupPhasePeakBytes ?? null,
+        cgroupLifetimePeakBytes: rec.cgroupLifetimePeakBytes ?? null,
+        // Archived "rss" fields were memory.current and an ambiguous maximum.
+        cgroupFinalBytes: (separate ? rec.cgroupFinalBytes : rec.rssFinalBytes) ?? null,
+        legacyMemoryMaxBytes: separate ? null : rec.rssPeakBytes ?? null,
+        rssPeakBytes: separate ? rec.rssPeakBytes ?? null : null,
+        rssFinalBytes: separate ? rec.rssFinalBytes ?? null : null,
         rssAnonFinalBytes: rec.rssAnonFinalBytes ?? null,
         oomCount: rec.oomKillDelta ?? 0,
         oomKillDelta: rec.oomKillDelta ?? null,
@@ -793,6 +805,8 @@ function evaluateGates({
       if (stats.rssFinalBytes !== null && stats.rssPeakBytes !== null && stats.rssFinalBytes > stats.rssPeakBytes) {
         g4Issues.push({ engine: label, workload: wl, reason: 'rss_final_gt_peak', rssFinalBytes: stats.rssFinalBytes, rssPeakBytes: stats.rssPeakBytes });
       }
+      const max = stats.cgroupPhasePeakBytes ?? stats.legacyMemoryMaxBytes;
+      if (max != null && stats.cgroupFinalBytes > max) g4Issues.push({ engine: label, workload: wl, reason: 'memory_final_gt_peak' });
     }
   }
   const g4 = {
@@ -1874,9 +1888,17 @@ export function renderMarkdown(summary) {
   for (const [engine, workloads] of Object.entries(summary.engines)) {
     lines.push(`### ${engine}`);
     lines.push('');
+    lines.push('| Workload | Mean cores | Throttled s | Cgroup end MiB | Phase max MiB | Lifetime peak MiB | Interactive req/s | Bulk rows/s |');
+    lines.push('|---|---:|---:|---:|---:|---:|---:|---:|');
+    const fixed = x => x == null ? '-' : x.toFixed(3);
+    const mib = (b) => (b === null || b === undefined ? '-' : (b / (1024 * 1024)).toFixed(1));
+    for (const [wl, s] of Object.entries(workloads)) {
+      lines.push('| ' + [wl, fixed(s.meanCores), fixed(s.throttledSeconds), mib(s.cgroupFinalBytes),
+        mib(s.cgroupPhasePeakBytes), mib(s.cgroupLifetimePeakBytes), fixed(s.requestsPerSecond), fixed(s.rowsPerSecond)].join(' | ') + ' |');
+    }
+    lines.push('');
     lines.push('| Workload | Wall (s) | CPU (s) | steal % | Rows/CPU-s | Bulk p50/p95/p99 (ms) | RSS peak/final (MiB) | Scroll peak | OOM (cgroup) | dmesg OOM (info) | Restarts |');
     lines.push('|----------|----------|---------|---------|------------|-----------------------|----------------------|-------------|--------------|------------------|----------|');
-    const mib = (b) => (b === null || b === undefined ? '-' : (b / (1024 * 1024)).toFixed(1));
     for (const [wl, s] of Object.entries(workloads)) {
       const bb = s.bulkBatchLatencyMs ? `${s.bulkBatchLatencyMs.p50}/${s.bulkBatchLatencyMs.p95}/${s.bulkBatchLatencyMs.p99}` : '-';
       lines.push(`| ${wl} | ${s.wallS ?? '-'} | ${s.cpuSeconds ?? '-'} | ${s.stealPct ?? '-'} | ${s.rowsPerCpuSec ?? '-'} | ${bb} | ${mib(s.rssPeakBytes)}/${mib(s.rssFinalBytes)} | ${s.scrollContextsPeak ?? 0} | ${s.oomCount ?? 0} | ${s.dmesgOomDelta ?? '-'} | ${s.restarts ?? '-'} |`);
@@ -1979,6 +2001,7 @@ function parseCli(argv) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.env.BENCH_PROFILE === "reframe") process.exit((await import("./decision.mjs")).report(...process.argv.slice(2, 4)));
   try {
     const cli = parseCli(process.argv.slice(2));
     const esRecords = await readNdjson(cli.es);
@@ -2021,4 +2044,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.stderr.write(`replay-report: ${formatCliError(err)}\n`);
     process.exitCode = 1;
   }
+}
+
+export async function reframeDecision(evidence) {
+  return (await import('./decision.mjs')).decision(evidence);
 }

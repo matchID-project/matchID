@@ -47,6 +47,10 @@
 # pas dans les fonctions (tout le déroulé y vit), et `die` sortait sans
 # emballer. Une seule sortie désormais : le trap EXIT passe par
 # `finalize PARTIAL` si rien n'a été finalisé (die, commande ratée, signal).
+if [[ ${BENCH_PROFILE:-} == reframe && ${1:-} =~ ^--(restore-body|restore|readback|reopen)$ ]]; then
+  exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/native-restore.mjs" "$@"
+fi
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then exit 2; fi
 set -Eeuo pipefail
 export LC_ALL=C
 # W1-05 : cloud-init ne pose pas HOME ; `set -u` le rend fatal à la première lecture.
@@ -439,6 +443,12 @@ cleanup() {
 }
 
 # ---- préflight -------------------------------------------------------------
+builder_leftovers() {
+  local live
+  live=$(docker ps --format '{{.Names}}') || return 1
+  awk '/^(bench-|engine-bench-ext-|fairab-)/' <<< "$live"
+}
+
 preflight() {
   log "préflight"
   if [ "$DRY" = "1" ]; then
@@ -542,7 +552,13 @@ preflight() {
   # Rien d'une autre session ne doit tourner : deux moteurs mesurés par deux
   # clients, ou deux piles externes du même côté, fausseraient tout.
   local leftovers
-  leftovers=$(docker ps -a --format '{{.Names}}' | grep -E "^($ES_NAME|$SURCH_NAME|$RESTORED_NAME|engine-bench-ext-)" || true)
+  if [[ $is_run_m == 1 && ${M_ROLE_MODE:-} == build ]]; then
+    # Builders have private UUID names. A stopped container is inert. A live
+    # benchmark still invalidates the measurement, even under a legacy name.
+    leftovers=$(builder_leftovers) || die "inventaire Docker indisponible"
+  else
+    leftovers=$(docker ps -a --format '{{.Names}}' | grep -E "^($ES_NAME|$SURCH_NAME|$RESTORED_NAME|engine-bench-ext-)" || true)
+  fi
   [ -z "$leftovers" ] || die "conteneurs déjà présents : $(echo "$leftovers" | tr '\n' ' ')"
   if [ "$LOCAL" = "1" ]; then
     # L3 : ≥ 45 GB libres (plan §2) et assez de mémoire pour deux moteurs de

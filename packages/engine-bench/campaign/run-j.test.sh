@@ -502,7 +502,7 @@ DF
       if [ "$PF_BASE_IMG" != __UNSET__ ]; then SURCH_BASELINE_IMAGE=$PF_BASE_IMG; else unset SURCH_BASELINE_IMAGE || true; fi
       ES_NAME=bench-es SURCH_NAME=bench-surch RESTORED_NAME=bench-surch-restored
       phase() { :; }; log() { printf "%s\n" "$*" >&2; }; die() { printf "DIE: %s\n" "$*" >&2; exit 1; }
-      eval "$(sed -n "/^preflight()/,/^}/p" "$1/run-b.sh")"
+      eval "$(sed -n "/^builder_leftovers()/,/^}/p; /^preflight()/,/^}/p" "$1/run-b.sh")"
       preflight
     ' _ "$B" "$in_dir" "$W/pf-out" "$W/pf-run"
   }

@@ -415,4 +415,7 @@ function main() {
   process.on('SIGINT', shutdown);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  if (process.env.BENCH_PROFILE === "reframe") (await import("./campaign/attempts.mjs")).listen(UPSTREAM, PORT);
+  else main();
+}

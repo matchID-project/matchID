@@ -31,6 +31,7 @@
 # seuls les conteneurs, volumes et réseau bench-* / engine-bench-ext-* créés
 # ici sont retirés à la fin.
 set -uo pipefail
+export LC_ALL=C
 
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 . "$B/host-guard.sh" || exit 2

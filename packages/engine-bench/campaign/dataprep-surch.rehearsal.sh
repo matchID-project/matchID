@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+  exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/rehearse.mjs" --data-path "$@"
+fi
 # dataprep-surch.rehearsal.sh — ready-to-run kiri rehearsal for a candidate surch
 # image against the REAL matchID deces_dataprep recipe on tmp/dataprep-sample/.
 #

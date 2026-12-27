@@ -80,7 +80,15 @@
 #   bundle/inputs/toolchain/      node 22, tsx empaqueté, s5cmd + wrappers
 # Le corpus (2,09 Go) n'est pas copié dans le bundle : il est poussé tel quel
 # depuis son emplacement d'origine, et vérifié par son empreinte.
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+  if [[ ${1:-} == --wave ]]; then exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/wave.mjs" "$@"; fi
+  if [[ ${1:-} == --schedule ]]; then exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/wave.mjs"; fi
+  if [[ ${1:---assemble} == --assemble ]]; then exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/release-tree.mjs" "$@"; fi
+  if [[ ${1:-} == --inventory ]]; then shift; exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/release-tree.mjs" "$@"; fi
+  exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/phase-gate.mjs" "$@"
+fi
 set -euo pipefail
+export LC_ALL=C
 
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 MATCHID_SRC=$(cd -- "$B/../../.." && pwd)
@@ -504,6 +512,15 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
             [[ "$M_BASE_LABEL" =~ ^[A-Za-z0-9._\ +-]{1,40}$ ]] \
               || die "M_BASE_LABEL must match ^[A-Za-z0-9._ +-]{1,40}$ (got '$M_BASE_LABEL')"
           fi
+          # Bare indexing families get a fresh result namespace. An explicit
+          # suffix pins a prepared handoff and still requires --check-output.
+          # Allocate once per bundle, before generating the manifest, slots,
+          # upload list and collector. Keep the frozen inputs at their old key.
+          if [[ $mi_prefix =~ ^campaign-v1-m(i|lb|lc|m3)$ ]]; then
+            mi_prefix+="-$(date -u +%Y%m%dt%H%M%Sz)-$(cat /proc/sys/kernel/random/uuid)"
+            log "Run M: fresh S3_PREFIX=$mi_prefix"
+          fi
+          M_DATAPREP_INPUT_PREFIX=${M_DATAPREP_INPUT_PREFIX:-campaign-v1-m/dataprep-input}
           S3_PREFIX=$mi_prefix
           M_BUILDERS_ONLY=1
           # One-variable candidate switch: pass M_CAND_DIGEST + M_CAND_COMMIT (OCI revision)
@@ -1989,6 +2006,7 @@ write_m_fleet_user_data() {
       printf '# Aucune valeur de secret ici : /etc/bench/s3.env est livré séparément (mode 600).\n'
       printf 'export VM_ROLE=j\n'
       printf 'export VM_SLOT=%s\n' "$slot"
+      printf 'export VM_DISK_GB=%s\n' "$disk_gb"
       printf 'export VM_NEEDS_CORPUS_ZST=%s\n' "$needs_corpus"
       printf 'export VM_ENGINE_FILTER=%s\n' "$engine_filter"
       printf 'export MANIFEST_SHA256=%s\n' "$manifest_sha"

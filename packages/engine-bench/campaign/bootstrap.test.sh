@@ -279,8 +279,8 @@ done
 
 # stop-vm.sh : le même stop.sh, dont le chemin de preuve (en dur) est réécrit
 # vers un cloud-id de recette. Le vrai stop.sh, lui, sert aux cas de refus.
-sed "s#< /run/cloud-init/cloud-id;#< $W/cloud-id;#" "$HELPERS/stop.sh" > "$HELPERS/stop-vm.sh"
-grep -qF "< $W/cloud-id;" "$HELPERS/stop-vm.sh" || fail "chemin de preuve introuvable dans stop.sh"
+sed "s#< /run/cloud-init/cloud-id#< $W/cloud-id#" "$HELPERS/stop.sh" > "$HELPERS/stop-vm.sh"
+grep -qF "< $W/cloud-id" "$HELPERS/stop-vm.sh" || fail "chemin de preuve introuvable dans stop.sh"
 printf 'scaleway\n' > "$W/cloud-id"
 
 # --- 4a. rôle valide sur VM louée : trois objets poussés, puis extinction ---
@@ -672,24 +672,37 @@ if (
     local url="${@: -1}" out=""
     while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out=$2; shift; done
     SEEN="$SEEN $url"
-    printf '<ListBucketResult>%s</ListBucketResult>\n' "${LISTED:-}" > "$out"
+    local n
+    n=$(grep -o '<Key>' <<< "${LISTED:-}" | wc -l) || n=0
+    if [[ -n ${RAW_PAGE:-} ]]; then printf '%s' "$RAW_PAGE" > "$out"; return; fi
+    printf '<ListBucketResult><KeyCount>%s</KeyCount><IsTruncated>false</IsTruncated>%s</ListBucketResult>\n' "$n" "${LISTED:-}" > "$out"
   }
   eval "$(awk '/^stale_s5cmd\(\) \{/,/^\}/; /^archive_stale_prefix\(\) \{/,/^\}/; /^stale_bucket_preflight\(\) \{/,/^\}/' "$SCRIPT")"
-  VM_ROLE=j VM_SLOT=m-es M_SNAP_SUBDIR=
+  VM_ROLE=j VM_SLOT=m-es M_SNAP_SUBDIR=m-es M_ROLE_MODE=serve
   stale_bucket_preflight
   [[ "$SEEN" == *"results/m-es/"* ]] && [[ "$SEEN" != *"snap/"* ]]
   SEEN=
-  VM_ROLE=j VM_SLOT=m-build-es M_SNAP_SUBDIR=m-es
+  VM_ROLE=j VM_SLOT=m-build-es M_SNAP_SUBDIR=m-es M_ROLE_MODE=build
   stale_bucket_preflight
   [[ "$SEEN" == *"results/m-build-es/"* ]] && [[ "$SEEN" == *"snap/m-es/"* ]]
   # Signaux de la sentinelle : ceux de cette passe (r1) sont admis, ceux d'une
   # autre, ou tout autre objet, restent un état hérité.
   M_SNAP_SUBDIR= S=campaign-v1-m/results/m-build-es
-  LISTED="<Key>$S/signals/r1/START.json</Key><Key>$S/signals/r1/journal/0000-x.log</Key>"
+  LISTED="<Contents><Key>$S/signals/r1/START.json</Key></Contents><Contents><Key>$S/signals/r1/journal/0000-20261225T144429Z.log</Key></Contents>"
   stale_bucket_preflight
-  for autre in signals/r0/START.json BOOT.json zzz; do
-    ! (LISTED="$LISTED<Key>$S/$autre</Key>"; stale_bucket_preflight) 2> "$W/stale-autre.txt"
-    grep -q "^stop: stale-bucket-state" "$W/stale-autre.txt"
+  for autre in signals/r0/START.json signals/r1/fake signals/r1/journal/x.log BOOT.json zzz; do
+    if (LISTED="$LISTED<Contents><Key>$S/$autre</Key></Contents>"; stale_bucket_preflight) 2> "$W/stale-autre.txt"; then exit 1; fi
+    grep -q "^stop: stale-bucket-state" "$W/stale-autre.txt" || exit 1
+  done
+  for bad in '' '<KeyCount>1</KeyCount>' '<KeyCount>0</KeyCount><Contents/>' \
+      '<KeyCount>0</KeyCount><KeyCount>0</KeyCount>' '<KeyCount>0</KeyCount><bad>' \
+      '<KeyCount>0</KeyCount><IsTruncated>true</IsTruncated>'; do
+    if (RAW_PAGE="<ListBucketResult>$bad<IsTruncated>false</IsTruncated></ListBucketResult>"; stale_bucket_preflight) 2>"$W/bad"; then exit 1; fi
+    grep -q 'malformed listing' "$W/bad" || exit 1
+  done
+  for more in '' '<NextContinuationToken>repeat</NextContinuationToken>'; do
+    if (RAW_PAGE="<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>true</IsTruncated>$more</ListBucketResult>"; stale_bucket_preflight) 2>"$W/bad"; then exit 1; fi
+    grep -Eq 'malformed listing|pagination invalide' "$W/bad" || exit 1
   done
 ) > "$W/stale.log" 2>&1; then
   ok "stale_bucket_preflight uses results/<slot>/ and checks snap/<subdir>/ only for builders"
@@ -755,19 +768,18 @@ F
     local url="${@: -1}" out="" prev="" prefix rel
     while [ $# -gt 0 ]; do [ "$prev" = "-o" ] && out=$1; prev=$1; shift; done
     prefix=${url#*prefix=}; prefix=${prefix%%&*}
-    { printf '<ListBucketResult>'
-      find "$SB/$prefix" -type f 2>/dev/null | sort | while IFS= read -r f; do
-        rel=${f#"$SB"/}; printf '<Key>%s</Key>' "$rel"
-      done
-      printf '</ListBucketResult>\n'
-    } > "$out"
+    local body_list="" n=0
+    while IFS= read -r f; do
+      rel=${f#"$SB"/}; body_list+="<Contents><Key>$rel</Key></Contents>"; n=$((n + 1))
+    done < <(find "$SB/$prefix" -type f 2>/dev/null | sort)
+    printf '<ListBucketResult><KeyCount>%s</KeyCount><IsTruncated>false</IsTruncated>%s</ListBucketResult>\n' "$n" "$body_list" > "$out"
   }
   eval "$(awk '/^stale_s5cmd\(\) \{/,/^\}/; /^archive_stale_prefix\(\) \{/,/^\}/; /^stale_bucket_preflight\(\) \{/,/^\}/' "$SCRIPT")"
   seed() {
     rm -rf "$SB"; mkdir -p "$SB/campaign-v1/results/a/signals/r1/journal" "$SB/campaign-v1/results/a/signals/r0"
     printf 'ancien\n' > "$SB/campaign-v1/results/a/BOOT.json"
     printf 'courant\n' > "$SB/campaign-v1/results/a/signals/r1/START.json"
-    printf 'courant\n' > "$SB/campaign-v1/results/a/signals/r1/journal/0000-x.log"
+    printf 'courant\n' > "$SB/campaign-v1/results/a/signals/r1/journal/0000-20261225T144429Z.log"
     printf 'autre passe\n' > "$SB/campaign-v1/results/a/signals/r0/START.json"
   }
   : > "$W/stale-archive.log"
@@ -776,11 +788,11 @@ F
   VM_ROLE=a VM_SLOT= stale_bucket_preflight
   A="$SB/campaign-v1/results-stale/r1-prepass/results/a"
   [ -s "$A/BOOT.json" ] && [ -s "$A/signals/r0/START.json" ] \
-    && [ ! -e "$A/signals/r1/START.json" ] && [ ! -e "$A/signals/r1/journal/0000-x.log" ] \
+    && [ ! -e "$A/signals/r1/START.json" ] && [ ! -e "$A/signals/r1/journal/0000-20261225T144429Z.log" ] \
     && [ ! -e "$SB/campaign-v1/results/a/BOOT.json" ] \
     && [ ! -e "$SB/campaign-v1/results/a/signals/r0/START.json" ] \
     && [ -s "$SB/campaign-v1/results/a/signals/r1/START.json" ] \
-    && [ -s "$SB/campaign-v1/results/a/signals/r1/journal/0000-x.log" ] \
+    && [ -s "$SB/campaign-v1/results/a/signals/r1/journal/0000-20261225T144429Z.log" ] \
     && grep -q 'results-stale/r1-prepass/results/a' "$W/stale-archive.log" \
     && grep -q 'sync' "$SB_LOG"
   # Cas B : copie impossible → arrêt propre, originaux conservés.

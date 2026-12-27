@@ -247,31 +247,87 @@ async function readCgroupNumber(dir, file, pattern) {
       const m = pattern.exec(text);
       return m ? Number(m[1]) : null;
     }
-    const n = Number(text.trim());
-    return Number.isFinite(n) ? n : null;
+    return /^\d+$/.test(text.trim()) ? Number(text.trim()) : null;
   } catch {
     return null;
   }
+}
+
+// Process RSS is separate from the cgroup charge, which includes file cache.
+// Legacy replay can also run offline without a visible PID namespace.
+async function readGroupRss(dir, retry = true) {
+  if (!dir) return null;
+  try {
+    const pids = (await readFile(join(dir, 'cgroup.procs'), 'utf8')).trim().split(/\s+/);
+    if (!pids.every(p => /^[1-9]\d*$/.test(p))) return null;
+    let rss = 0;
+    for (const pid of pids) {
+      const status = await readFile('/proc/' + pid + '/status', 'utf8');
+      const value = /^VmRSS:\s+(\d+)\s+kB$/m.exec(status);
+      if (!value) return null;
+      rss += Number(value[1]) * 1024;
+    }
+    return rss;
+  } catch (error) {
+    if (retry && error.code === 'ENOENT') return readGroupRss(dir, false);
+    return null;
+  }
+}
+
+// Schedule the next read only after this one completes. Join any in-flight
+// read before using the maxima or starting another workload.
+export function pollReplay(read, interval = 500) {
+  let timer, pending, stopped = false, failed = false;
+  function schedule() {
+    timer = setTimeout(() => {
+      pending = Promise.resolve().then(read).then(() => {
+        if (!stopped) schedule();
+      }, () => { failed = true; });
+    }, interval);
+    timer.unref();
+  }
+  schedule();
+  return async () => {
+    stopped = true;
+    clearTimeout(timer);
+    await pending;
+    if (failed) throw new Error('incomplete replay memory sample');
+  };
+}
+
+export function replayDelta(before, after) {
+  if (before === null && after === null) return null; // offline without a container
+  if (!Number.isSafeInteger(before) || !Number.isSafeInteger(after) || before < 0 || after < before)
+    throw new Error('invalid or reset replay counter');
+  return after - before;
 }
 
 async function readCgroupSnapshot(dir) {
   if (!dir) {
     return {
       cpuUsec: null,
+      throttledUsec: null,
+      rss: null,
       memCurrent: null,
       memPeak: null,
       memAnon: null,
       oomKill: null,
     };
   }
-  const [cpuUsec, memCurrent, memPeak, memAnon, oomKill] = await Promise.all([
+  const at = performance.now();
+  const [cpuUsec, memCurrent, memPeak, memAnon, oomKill, throttledUsec, rss] = await Promise.all([
     readCgroupNumber(dir, 'cpu.stat', /^usage_usec (\d+)$/m),
     readCgroupNumber(dir, 'memory.current', null),
     readCgroupNumber(dir, 'memory.peak', null),
     readCgroupNumber(dir, 'memory.stat', /^anon (\d+)$/m),
     readCgroupNumber(dir, 'memory.events', /^oom_kill (\d+)$/m),
+    readCgroupNumber(dir, 'cpu.stat', /^throttled_usec (\d+)$/m),
+    readGroupRss(dir),
   ]);
-  return { cpuUsec, memCurrent, memPeak, memAnon, oomKill };
+  if (![cpuUsec, memCurrent, memPeak, memAnon, oomKill, throttledUsec, rss]
+    .every(n => Number.isSafeInteger(n) && n >= 0) || !memCurrent || !memPeak || !rss)
+    throw new Error('incomplete replay cgroup snapshot');
+  return { at, cpuUsec, memCurrent, memPeak, memAnon, oomKill, throttledUsec, rss };
 }
 
 function readContainerRestarts(container) {
@@ -888,6 +944,7 @@ export async function runReplay({
   abbaPass = null,
   procStatPath = '/proc/stat',
 }) {
+  if (container && !cgroupDir) throw new Error('container replay requires cgroup counters');
   const absPack = resolve(packDir);
   const absOut = resolve(outFile);
   if (!Array.isArray(workloads) || workloads.length === 0) {
@@ -967,25 +1024,32 @@ export async function runReplay({
     ws.write(JSON.stringify(rec) + '\n');
   };
 
+  let stopPoll;
   try {
     const workloadSummaries = [];
     for (const workload of workloads) {
       const scrollMapper = createScrollMapper(SCROLL_KEEPALIVE);
-      const beforeCg = await readCgroupSnapshot(cgroupDir);
       const beforeRestarts = readContainerRestarts(container);
       const beforeDmesgOom = readDmesgOomCount();
       const beforeSteal = readProcStatSteal(procStatPath);
 
-      let sampledMemPeak = beforeCg.memPeak ?? beforeCg.memCurrent ?? null;
-      const pollTimer = cgroupDir
-        ? setInterval(async () => {
-            const cur = await readCgroupNumber(cgroupDir, 'memory.current', null);
-            if (cur !== null && (sampledMemPeak === null || cur > sampledMemPeak)) {
-              sampledMemPeak = cur;
-            }
-          }, 500)
+      const beforeCg = await readCgroupSnapshot(cgroupDir);
+      let sampledMemPeak = beforeCg.memCurrent;
+      let rssPeakBytes = beforeCg.rss;
+      const observe = (cur, rss) => {
+        if (cgroupDir && (!Number.isSafeInteger(cur) || cur <= 0 || !Number.isSafeInteger(rss) || rss <= 0))
+          throw new Error('incomplete replay memory sample');
+        if (cur !== null) sampledMemPeak = Math.max(cur, sampledMemPeak ?? 0);
+        if (rss !== null) rssPeakBytes = Math.max(rss, rssPeakBytes ?? 0);
+      };
+      stopPoll = cgroupDir
+        ? pollReplay(async () => {
+            observe(...await Promise.all([
+              readCgroupNumber(cgroupDir, 'memory.current', null),
+              readGroupRss(cgroupDir),
+            ]));
+          })
         : null;
-      pollTimer?.unref?.();
 
       const originPerf = performance.now();
       let bulkRes = { requests: 0, items: 0, errors: 0, timeouts: 0, cutoffPages: 0, cutoffUnclassifiable: 0 };
@@ -1059,20 +1123,23 @@ export async function runReplay({
 
       // Snapshot cgroup/CPU/memory/restart/steal counters BEFORE scroll cleanup
       // so DELETE /_search/scroll work is excluded from workload CPU and wall time.
-      if (pollTimer) clearInterval(pollTimer);
-      const afterCg = await readCgroupSnapshot(cgroupDir);
-      const afterRestarts = readContainerRestarts(container);
-      const afterDmesgOom = readDmesgOomCount();
-      const afterSteal = readProcStatSteal(procStatPath);
-
-      await cleanupScrollContexts(url, scrollMapper, timeoutMs);
-
-      const cpuUsecDelta = beforeCg.cpuUsec !== null && afterCg.cpuUsec !== null
-        ? Math.max(0, afterCg.cpuUsec - beforeCg.cpuUsec)
-        : null;
-      const oomKillDelta = beforeCg.oomKill !== null && afterCg.oomKill !== null
-        ? Math.max(0, afterCg.oomKill - beforeCg.oomKill)
-        : null;
+      let afterCg, afterRestarts, afterDmesgOom, afterSteal;
+      try {
+        const stop = stopPoll;
+        stopPoll = null;
+        await stop?.();
+        afterCg = await readCgroupSnapshot(cgroupDir);
+        observe(afterCg.memCurrent, afterCg.rss);
+        afterRestarts = readContainerRestarts(container);
+        afterDmesgOom = readDmesgOomCount();
+        afterSteal = readProcStatSteal(procStatPath);
+      } finally {
+        await cleanupScrollContexts(url, scrollMapper, timeoutMs);
+      }
+      const cpuUsecDelta = replayDelta(beforeCg.cpuUsec, afterCg.cpuUsec);
+      const throttledUsecDelta = replayDelta(beforeCg.throttledUsec, afterCg.throttledUsec);
+      const oomKillDelta = replayDelta(beforeCg.oomKill, afterCg.oomKill);
+      replayDelta(beforeCg.memPeak, afterCg.memPeak);
       const dmesgOomDelta = beforeDmesgOom !== null && afterDmesgOom !== null
         ? Math.max(0, afterDmesgOom - beforeDmesgOom)
         : null;
@@ -1081,24 +1148,21 @@ export async function runReplay({
         : null;
       const stealPct = stealPctBetween(beforeSteal, afterSteal);
 
-      let rssPeakBytes = afterCg.memPeak ?? sampledMemPeak ?? afterCg.memCurrent ?? null;
-      if (sampledMemPeak !== null && (rssPeakBytes === null || sampledMemPeak > rssPeakBytes)) {
-        rssPeakBytes = sampledMemPeak;
-      }
-      const rssFinalBytes = afterCg.memCurrent ?? null;
-      if (rssFinalBytes !== null && rssPeakBytes !== null && rssFinalBytes > rssPeakBytes) {
-        rssPeakBytes = rssFinalBytes;
-      }
-
       const wlMeta = {
         type: 'workload_meta',
         engine,
         workload,
         wallMs,
         cpuUsecDelta,
+        throttledUsecDelta,
+        counterMs: cgroupDir ? afterCg.at - beforeCg.at : null,
+        measured: Boolean(cgroupDir),
         stealPct,
+        cgroupPhasePeakBytes: sampledMemPeak,
+        cgroupLifetimePeakBytes: afterCg.memPeak,
+        cgroupFinalBytes: afterCg.memCurrent,
         rssPeakBytes,
-        rssFinalBytes,
+        rssFinalBytes: afterCg.rss,
         rssAnonFinalBytes: afterCg.memAnon ?? null,
         oomKillDelta,
         dmesgOomDelta,
@@ -1125,7 +1189,8 @@ export async function runReplay({
     }
     return { ok: true, engine, workloads: workloadSummaries };
   } finally {
-    await new Promise((res) => ws.end(res));
+    try { await stopPoll?.(); }
+    finally { await new Promise((res) => ws.end(res)); }
   }
 }
 
@@ -1197,6 +1262,43 @@ function parseCli(argv) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.env.BENCH_PROFILE === "reframe") {
+    const { preflight } = await import("./phase-gate.mjs");
+    try {
+      const forms = preflight();
+      if (process.argv[2] === '--verify') console.log(JSON.stringify(forms));
+      else {
+        if (process.argv[2] !== '--block') throw Error();
+        const args = process.argv.slice(3);
+        const [out] = args.splice(-1);
+        // --block [ADAPTER-ARG] --out DIR
+        if (args.pop() !== '--out' || !out || args.length > 1) throw Error();
+        const { reserve, persist } = await import('./load-window.mjs');
+        const { context } = await import('./release-adapter.mjs');
+        const { cacheSnapshot } = await import('./timed-search.mjs');
+        const { redisReader } = await import('./attempts.mjs');
+        const { io, receipt, release } = await context('block', args[0]);
+        if (
+          !forms.every((f) => release.work.includes(f)) ||
+          io.index !== release.restore.index ||
+          !/^deces-[a-z0-9-]+$/.test(io.index) ||
+          !['es', 'surch'].includes(io.engine) ||
+          release.restore.engine !== (io.engine === 'es' ? 'ES' : 'surch')
+        ) throw Error();
+        io.redis = (queue) => redisReader(io.client(queue));
+        io.cache = () => cacheSnapshot(io.url, io.index, io.engine, {
+          profile: 'reframe',
+          lazyProved: receipt.cache.some((r) => r.engine === 'surch' && r.control),
+        });
+        reserve(out);
+        persist(out, io.engine, release, await runReframe(io, io.plan, receipt, release));
+        console.log(JSON.stringify({ status: 'complete' }));
+      }
+    } catch {
+      process.exit(2);
+    }
+    process.exit(0);
+  }
   try {
     const cli = parseCli(process.argv.slice(2));
     const res = await runReplay(cli);
@@ -1216,4 +1318,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.stderr.write(`replay-run: ${formatCliError(err)}\n`);
     process.exitCode = 1;
   }
+}
+
+export async function runReframe(...args) {
+  const { block } = await import('./load-window.mjs');
+  return block(...args);
 }

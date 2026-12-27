@@ -41,6 +41,7 @@
 # Codes de sortie : 0 collecte faite ; 1 échec générique ; 3 aucun marqueur
 # avant l'échéance (l'ordre NONE est alors écrit) ; 4 listage S3 refusé
 # (identifiants, bucket, endpoint) — et dans ce cas AUCUN ordre n'est écrit.
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/handoff.mjs" collect "$@"; fi
 set -uo pipefail
 
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)

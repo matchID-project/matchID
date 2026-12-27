@@ -10,6 +10,11 @@
 #
 # Privacy: the replay key is read strictly from --key-file (mode 600), streamed over SSH stdin,
 # never echoed to stdout/stderr/logs, and never passed in argv.
+if [[ ${BENCH_PROFILE:-} == reframe ]]; then
+  if [[ ${1:-} == --wave ]]; then exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/wave.mjs" "$@"; fi
+  if [[ ${1:-} == --schedule ]]; then exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/wave.mjs"; fi
+  exec "${REFRAME_NODE:-/usr/bin/node}" "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/phase-gate.mjs" "$@"
+fi
 set -Eeuo pipefail
 export LC_ALL=C
 

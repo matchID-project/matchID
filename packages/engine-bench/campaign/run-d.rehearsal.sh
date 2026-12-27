@@ -28,6 +28,7 @@
 # ici sont retirés à la fin. Répertoire de travail à supprimer après usage
 # (il contient l'échantillon des requêtes réelles).
 set -uo pipefail
+export LC_ALL=C
 
 B=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 . "$B/host-guard.sh" || exit 2

@@ -1044,6 +1044,33 @@ m_top "$W2/bundle-m-badfilter.sh" "$W2/bundle-m-badfilter" "$M_PREV" M_BUILD_SLO
   && ok "filtre surch-w30 (run mm3) : préparation refusée, slot m-build-w30 nommé" \
   || fail "filtre surch-w30 non détecté ($(tail -2 "$W2/run-m-badfilter.log"))"
 
+# Exercise the actual writers with the existing fixture archives, including
+# their hashes, generated dry run, image guard and final rename.
+check_rendered_w30() {
+  local dst=$W2/bundle-mm3-rendered p user sha
+  m_top "$W2/bundle-m-test.sh" "$dst" "$M_PREV" S3_PREFIX=campaign-v1-mm3 \
+    M_BUILD_SLOTS=m-build-w30 M_CAND_DIGEST="$M_CAND_DIGEST" M_BASE_DIGEST="$M_BASE_DIGEST" \
+    > "$W2/render-mm3.log" 2>&1 || return 1
+  p=$(jq -er '.runM.s3Prefix' "$dst/manifest.json") || return 1
+  [[ $p =~ ^campaign-v1-mm3-[0-9]{8}t[0-9]{6}z-[0-9a-f-]{36}$ ]] || return 1
+  user=$dst/user-data-m-build-w30.sh
+  sha=$(sha256sum "$user" | cut -d' ' -f1) || return 1
+  jq -e --arg p "$p" '.reuse.s3Layers.prefix==$p and .runM.dataprepInputPrefix=="campaign-v1-m/dataprep-input"' "$dst/manifest.json" >/dev/null &&
+    grep -Fxq "export MANIFEST_SHA256=$(sha256sum "$dst/manifest.json" | cut -d' ' -f1)" "$user" &&
+    grep -Fxq "export S3_PREFIX=$p" "$user" &&
+    grep -Fxq 'export VM_DISK_GB=150' "$user" &&
+    grep -Fxq 'export M_DATAPREP_INPUT_PREFIX=campaign-v1-m/dataprep-input' "$user" &&
+    jq -e --arg p "$p" '.prefix==$p' "$dst/collector-m.json" >/dev/null &&
+    jq -e --arg p "$p" --arg sha "$sha" '.prefix==$p and (.slots|length)==1 and
+      (.slots[0] | .slot=="m-build-w30" and .disk_gb==150 and .user_data_sha256==$sha)' \
+      "$dst/collector-m-fleet.json" >/dev/null
+}
+if check_rendered_w30; then
+  ok "w30 final manifest, user-data, disk size, stable inputs and collectors agree"
+else
+  fail "w30 rendered bundle mismatch (render-mm3.log)"
+fi
+
 # ---- PREP-LOTB: M_BUILD_SLOTS + one-variable candidate switch --------------
 log "PREP-LOTB: M_BUILD_SLOTS & one-variable candidate switch"
 if (
@@ -1159,6 +1186,18 @@ if (
   ! (RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mm3 M_CAND_DIGEST="sha256:$(printf 'a%.0s' {1..64})" M_CAND_COMMIT="short" BUNDLE="$W2/mm3-bad" \
         timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/mm3-bad.log" 2>&1)
   grep -q 'M_CAND_COMMIT must be a 40-hex OCI revision commit' "$W2/mm3-bad.log"
+  # Prefix allocation runs before candidate validation and never contacts S3.
+  fresh=$(sed -n 's/.*fresh S3_PREFIX=//p' "$W2/mm3-bad.log")
+  [[ $fresh =~ ^campaign-v1-mm3-[0-9]{8}t[0-9]{6}z-[0-9a-f-]{36}$ ]] || exit 1
+  RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mm3 M_CAND_DIGEST="sha256:$(printf 'a%.0s' {1..64})" M_CAND_COMMIT=short BUNDLE="$W2/mm3-again" \
+    timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/mm3-again.log" 2>&1 || true
+  second=$(sed -n 's/.*fresh S3_PREFIX=//p' "$W2/mm3-again.log")
+  [[ -n $second && $second != "$fresh" ]] || exit 1
+  for item in mi:lotb-nc mlb:lotb-mlb mlc:mlc-base-nc; do
+    grep -Eq "fresh S3_PREFIX=campaign-v1-${item%:*}-[0-9]{8}t[0-9]{6}z-[0-9a-f-]{36}$" \
+      "$W2/${item#*:}.log" || exit 1
+  done
+  if grep -q 'fresh S3_PREFIX' "$W2/lotb-sh.log"; then exit 1; fi
 ) > "$W2/mm3-slots.log" 2>&1; then
   ok "PREP-M3: m-build-w1/w8/w30 slots, writer configs, per-slot timeout budget, no-baseline check, and campaign-v1-mm3 prefix"
 else

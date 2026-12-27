@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FUZZY_COUNT, G_COUNT, NESTED_COUNT, PARITY_COUNT, inputs, request } from './h-legs.mjs';
-import { cacheEvidence, cacheReady, cacheSnapshot, searchResult, timedSearchUrl } from './timed-search.mjs';
+import { legacyEvidence as cacheEvidence, legacyReady as cacheReady, legacySnapshot as cacheSnapshot, searchResult, timedSearchUrl } from './timed-search.mjs';
 
 const DEFAULT_SIZE = 10;
 const SCORE_EPS = 1e-9;
