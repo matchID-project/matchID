@@ -1694,12 +1694,14 @@ m_dataprep_build_series_json() {
       }'
 }
 
-# Evaluate dataprep builder verdict (bulk_ok / FAIL reasons / data_loss_docs / count_match).
+# Evaluate dataprep builder verdict (bulk_ok / FAIL reasons / dedup_docs informatif / count_match).
+# inserted_lines - docs_visibles sont les réécritures dédupliquées par _id prévues au design :
+# rapportées en champ informatif dedup_docs (borné >= 0), jamais une raison d'échec.
 # Usage: m_dataprep_eval_bulk_verdict <dp_completed> <item_err> <failed_subchunks> <docs> <inserted_lines> <eff_expected> [timed_out]
 m_dataprep_eval_bulk_verdict() {
   local dp_completed=${1:-false} item_err=${2:-0} failed_subchunks=${3:-0}
   local docs=${4:-null} inserted_lines=${5:-0} eff_expected=${6:-null} timed_out=${7:-false}
-  local data_loss_docs=null data_loss_pct=null dp_count_ok=true count_match=null bulk_ok=true verdict=PASS
+  local data_loss_docs=null data_loss_pct=null dedup_docs=null dp_count_ok=true count_match=null bulk_ok=true verdict=PASS
   local -a reasons=()
 
   [[ "$item_err" =~ ^[0-9]+$ ]] || item_err=0
@@ -1708,6 +1710,7 @@ m_dataprep_eval_bulk_verdict() {
 
   if [[ "$docs" =~ ^[0-9]+$ ]]; then
     data_loss_docs=$(( inserted_lines - docs ))
+    if [ "$data_loss_docs" -gt 0 ]; then dedup_docs=$data_loss_docs; else dedup_docs=0; fi
     if [ "$inserted_lines" -gt 0 ]; then
       data_loss_pct=$(awk -v loss="$data_loss_docs" -v ins="$inserted_lines" 'BEGIN{printf "%.4f", (loss / ins) * 100}')
     fi
@@ -1746,12 +1749,10 @@ m_dataprep_eval_bulk_verdict() {
   if [ "$failed_subchunks" -gt 0 ]; then
     reasons+=("failed_subchunks:${failed_subchunks}")
   fi
-  if [ "$data_loss_docs" != null ] && [ "$inserted_lines" -gt 0 ] && [ "$data_loss_docs" -ne 0 ]; then
-    if [ "$data_loss_docs" -gt 0 ]; then
-      reasons+=("data_loss_docs:${data_loss_docs}")
-    else
-      reasons+=("data_loss_docs_negative:${data_loss_docs}")
-    fi
+  # dedup_docs (inserted_lines - docs_visibles, borné >= 0) est informatif : jamais une raison.
+  # Seule l'anomalie inverse (docs_visibles > inserted_lines) reste une raison d'échec.
+  if [ "$data_loss_docs" != null ] && [ "$inserted_lines" -gt 0 ] && [ "$data_loss_docs" -lt 0 ]; then
+    reasons+=("data_loss_docs_negative:${data_loss_docs}")
   fi
 
   local reasons_json='[]'
@@ -1766,11 +1767,12 @@ m_dataprep_eval_bulk_verdict() {
     --arg verdict "$verdict" \
     --argjson data_loss_docs "$data_loss_docs" \
     --argjson data_loss_pct "$data_loss_pct" \
+    --argjson dedup_docs "$dedup_docs" \
     --argjson dp_count_ok "$dp_count_ok" \
     --argjson count_match "$count_match" \
     --argjson fail_reasons "$reasons_json" \
     '{bulk_ok:$bulk_ok, verdict:$verdict, data_loss_docs:$data_loss_docs,
-      data_loss_pct:$data_loss_pct, dp_count_ok:$dp_count_ok,
+      data_loss_pct:$data_loss_pct, dedup_docs:$dedup_docs, dp_count_ok:$dp_count_ok,
       count_match:$count_match, fail_reasons:$fail_reasons}'
 }
 
@@ -2603,7 +2605,7 @@ m_build_one_engine() {
   local bulk_file bulk_ok=false bulk_verdict=FAIL bulk_fail_reasons_json='[]'
   local docs=null docs_s=null wall_s=null refresh_s=null flush_s=null item_err=null hard_fail=null errs=null
   local http_429_count=null retried_chunks=null failed_subchunks=null inserted_chunks=null inserted_lines=null
-  local data_loss_docs=null data_loss_pct=null recipe_log_wall_s=null sync_wall_s=null
+  local data_loss_docs=null data_loss_pct=null dedup_docs=null recipe_log_wall_s=null sync_wall_s=null
   local ooops_count=null connection_timeouts=null segment_count=null
   local peak_rss_bytes=null fits_10gi_pod=null count_match=null eff_expected=null
   local snap_wall_s=null snap_bytes=null img_tag
@@ -2777,14 +2779,18 @@ m_build_one_engine() {
       eff_expected=$EXPECT_COUNT
     fi
     # Dataprep lot-B gate: require completion, 0 item_errors, 0 failed_subchunks,
-    # data_loss_docs == 0 (when inserted_lines > 0), docs > 0, and exact _count == expected
-    # when M_EXPECTED_DOCS / M_DATAPREP_EXPECT_COUNT / explicit EXPECT_COUNT is provided.
+    # docs > 0, and exact _count == expected when M_EXPECTED_DOCS / M_DATAPREP_EXPECT_COUNT /
+    # explicit EXPECT_COUNT is provided. inserted_lines - docs_visibles (réécritures
+    # dédupliquées par _id) est rapporté en dedup_docs informatif (borné >= 0), jamais une
+    # raison d'échec ; seule l'anomalie inverse (docs_visibles > inserted_lines) reste
+    # data_loss_docs_negative.
     local dp_verdict_json
     dp_verdict_json=$(m_dataprep_eval_bulk_verdict "$dp_completed" "${item_err:-0}" "${failed_subchunks:-0}" "$docs" "${inserted_lines:-0}" "${eff_expected:-null}" "$dp_timed_out")
     bulk_ok=$(jq -r '.bulk_ok' <<< "$dp_verdict_json")
     bulk_verdict=$(jq -r '.verdict' <<< "$dp_verdict_json")
     data_loss_docs=$(jq -c '.data_loss_docs' <<< "$dp_verdict_json")
     data_loss_pct=$(jq -c '.data_loss_pct' <<< "$dp_verdict_json")
+    dedup_docs=$(jq -c '.dedup_docs' <<< "$dp_verdict_json")
     count_match=$(jq -c '.count_match' <<< "$dp_verdict_json")
     bulk_fail_reasons_json=$(jq -c '.fail_reasons' <<< "$dp_verdict_json")
     if [ "$bulk_ok" != true ]; then
@@ -2822,6 +2828,7 @@ m_build_one_engine() {
       --argjson failed_subchunks "${failed_subchunks:-0}" \
       --argjson data_loss_docs "$data_loss_docs" \
       --argjson data_loss_pct "$data_loss_pct" \
+      --argjson dedup_docs "$dedup_docs" \
       --argjson ooops_count "${ooops_count:-0}" \
       --argjson connection_timeouts "${connection_timeouts:-0}" \
       --argjson segment_count "$segment_count" \
@@ -2853,7 +2860,7 @@ m_build_one_engine() {
         inserted_chunks:$inserted_chunks, inserted_lines:$inserted_lines,
         http_429_count:$http_429_count, retried_chunks:$retried_chunks,
         failed_subchunks:$failed_subchunks, data_loss_docs:$data_loss_docs,
-        data_loss_pct:$data_loss_pct, ooops_count:$ooops_count,
+        data_loss_pct:$data_loss_pct, dedup_docs:$dedup_docs, ooops_count:$ooops_count,
         connection_timeouts:$connection_timeouts, segment_count:$segment_count,
         count_match:$count_match,
         backend_memory_peak_bytes:$backend_memory_peak_bytes,
@@ -3087,14 +3094,14 @@ m_build_one_engine() {
     --argjson bulk_ok "$bulk_ok" --arg verdict "$bulk_verdict" \
     --argjson bulk_fail_reasons "$bulk_fail_reasons_json" \
     --argjson expected "${eff_expected:-null}" --argjson count_match "${count_match:-null}" \
-    --argjson data_loss_docs "${data_loss_docs:-null}" --argjson failed_subchunks "${failed_subchunks:-null}" \
+    --argjson data_loss_docs "${data_loss_docs:-null}" --argjson dedup_docs "${dedup_docs:-null}" --argjson failed_subchunks "${failed_subchunks:-null}" \
     --arg at "$(date -u +%FT%TZ)" \
     --slurpfile idx "$OUT/indexing-$label.json" \
     '{schema:"campaign-v1/snap-manifest-part", prefix:$prefix, slot:$slot, engine:$engine,
       display_label:(if $display_label == "" then null else $display_label end),
       snap_subdir:$snap_subdir, snap_name:$snap_name, base_path:$base_path,
       image:$image, docs:$docs, expected:$expected, count_match:$count_match,
-      data_loss_docs:$data_loss_docs, failed_subchunks:$failed_subchunks,
+      data_loss_docs:$data_loss_docs, dedup_docs:$dedup_docs, failed_subchunks:$failed_subchunks,
       bytes:$bytes, snapshot_wall_s:$snap_wall_s,
       ok:$ok, bulk_ok:$bulk_ok, verdict:$verdict, bulk_fail_reasons:$bulk_fail_reasons,
       at:$at, indexing:$idx[0]}' > "$part_file"

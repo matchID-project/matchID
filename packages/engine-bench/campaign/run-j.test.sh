@@ -1738,27 +1738,37 @@ if (
 
   # Clean pass matching expected unique count with 0 loss and 0 failed subchunks
   v=$(m_dataprep_eval_bulk_verdict true 0 0 29357141 29357141 29357141)
-  jq -e '.bulk_ok == true and .verdict == "PASS" and .data_loss_docs == 0 and .count_match == true and (.fail_reasons | length == 0)' <<< "$v" >/dev/null
+  jq -e '.bulk_ok == true and .verdict == "PASS" and .data_loss_docs == 0 and .dedup_docs == 0 and .count_match == true and (.fail_reasons | length == 0)' <<< "$v" >/dev/null
 
   # Clean pass when no expected count is provided
   v=$(m_dataprep_eval_bulk_verdict true 0 0 27005 27005 null)
-  jq -e '.bulk_ok == true and .verdict == "PASS" and .data_loss_docs == 0 and .count_match == null' <<< "$v" >/dev/null
+  jq -e '.bulk_ok == true and .verdict == "PASS" and .data_loss_docs == 0 and .dedup_docs == 0 and .count_match == null' <<< "$v" >/dev/null
 
-  # Positive data_loss_docs must FAIL even when completed=true, item_err=0, failed_subchunks=0, count_match=true
-  v=$(m_dataprep_eval_bulk_verdict true 0 0 29357141 29357200 29357141)
-  jq -e '.bulk_ok == false and .verdict == "FAIL" and .data_loss_docs == 59 and (.fail_reasons | index("data_loss_docs:59") != null)' <<< "$v" >/dev/null
+  # Cas (a) épinglé (essai loué 28/12) : inserted > visibles = réécritures dédupliquées par _id
+  # prévues au design ; visibles == attendus, compteurs à 0 → bulk_ok true, dedup_docs rapporté
+  # > 0, aucune raison data_loss (data_loss_docs reste présent au reçu pour compatibilité).
+  v=$(m_dataprep_eval_bulk_verdict true 0 0 29357141 29516953 29357141)
+  jq -e '.bulk_ok == true and .verdict == "PASS" and .dedup_docs == 159812 and .data_loss_docs == 159812 and .count_match == true and (.fail_reasons | length == 0)' <<< "$v" >/dev/null
 
-  # Negative data_loss_docs (_count > inserted_lines) must FAIL
+  # Negative data_loss_docs (_count > inserted_lines) must FAIL; dedup_docs borné >= 0
   v=$(m_dataprep_eval_bulk_verdict true 0 0 29357200 29357141 null)
-  jq -e '.bulk_ok == false and .verdict == "FAIL" and .data_loss_docs == -59 and (.fail_reasons | index("data_loss_docs_negative:-59") != null)' <<< "$v" >/dev/null
+  jq -e '.bulk_ok == false and .verdict == "FAIL" and .data_loss_docs == -59 and .dedup_docs == 0 and (.fail_reasons | index("data_loss_docs_negative:-59") != null)' <<< "$v" >/dev/null
 
   # failed_subchunks > 0 must FAIL
   v=$(m_dataprep_eval_bulk_verdict true 0 2 29357141 29357141 29357141)
   jq -e '.bulk_ok == false and .verdict == "FAIL" and (.fail_reasons | index("failed_subchunks:2") != null)' <<< "$v" >/dev/null
 
+  # Cas (c) épinglé : failed_subchunks > 0 → FAIL même avec dedup présent, sans raison data_loss
+  v=$(m_dataprep_eval_bulk_verdict true 0 2 29357141 29516953 29357141)
+  jq -e '.bulk_ok == false and .verdict == "FAIL" and (.fail_reasons | index("failed_subchunks:2") != null) and (.fail_reasons | map(select(startswith("data_loss_docs"))) | length == 0)' <<< "$v" >/dev/null
+
   # docs != M_EXPECTED_DOCS must FAIL
   v=$(m_dataprep_eval_bulk_verdict true 0 0 29357140 29357140 29357141)
   jq -e '.bulk_ok == false and .verdict == "FAIL" and .count_match == false and (.fail_reasons | index("count_mismatch:29357140!=29357141") != null)' <<< "$v" >/dev/null
+
+  # Cas (b) épinglé : visibles < attendus → FAIL, raison de compte conservée, dedup jamais une raison
+  v=$(m_dataprep_eval_bulk_verdict true 0 0 29357140 29516953 29357141)
+  jq -e '.bulk_ok == false and .verdict == "FAIL" and (.fail_reasons | index("count_mismatch:29357140!=29357141") != null) and (.fail_reasons | map(select(startswith("data_loss_docs"))) | length == 0)' <<< "$v" >/dev/null
 
   # dataprep_incomplete, item_errors, docs_invalid must all FAIL
   v=$(m_dataprep_eval_bulk_verdict false 3 0 0 100 100)
@@ -1767,7 +1777,7 @@ if (
   grep -q 'M_EXPECTED_DOCS' "$B/run-j.sh"
   grep -q 'bulk_fail_reasons' "$B/run-j.sh"
 ) > "$W/m5verdict.log" 2>&1; then
-  ok "M5verdict: m_dataprep_eval_bulk_verdict gates bulk_ok/verdict on data_loss_docs, failed_subchunks, and M_EXPECTED_DOCS"
+  ok "M5verdict: m_dataprep_eval_bulk_verdict — dedup_docs informatif borné >= 0 jamais en fail_reasons, data_loss_docs positif retiré des raisons, failed_subchunks/compte/incomplet conservés"
 else
   fail "M5verdict: m_dataprep_eval_bulk_verdict failed ($(cat "$W/m5verdict.log" 2>/dev/null || true))"
 fi
