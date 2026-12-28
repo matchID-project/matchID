@@ -262,6 +262,9 @@ m_build_slot_timeout_s() {
     m-build-w1) v=${M_DATAPREP_TIMEOUT_S_W1:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
     m-build-w8) v=${M_DATAPREP_TIMEOUT_S_W8:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
     m-build-w30) v=${M_DATAPREP_TIMEOUT_S_W30:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
+    rh-a473fd2-w1) v=${M_DATAPREP_TIMEOUT_S_W1:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
+    rh-a473fd2-w8) v=${M_DATAPREP_TIMEOUT_S_W8:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
+    rh-a473fd2-w30) v=${M_DATAPREP_TIMEOUT_S_W30:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
     *) v=${M_DATAPREP_TIMEOUT_S:-$default_s} ;;
   esac
   printf '%s\n' "$v"
@@ -275,6 +278,9 @@ m_build_slot_dataprep_config() {
     m-build-w1)  printf '1|3|5|M3 1w|%s\n' "$(m_build_slot_timeout_s m-build-w1 2700)" ;;
     m-build-w8)  printf '8|10|12|M3 8w|%s\n' "$(m_build_slot_timeout_s m-build-w8 2700)" ;;
     m-build-w30) printf '30|32|34|M3 30w|%s\n' "$(m_build_slot_timeout_s m-build-w30 2700)" ;;
+    rh-a473fd2-w1)  printf '1|3|5|RH 1w|%s\n' "$(m_build_slot_timeout_s rh-a473fd2-w1 2700)" ;;
+    rh-a473fd2-w8)  printf '8|10|12|RH 8w|%s\n' "$(m_build_slot_timeout_s rh-a473fd2-w8 2700)" ;;
+    rh-a473fd2-w30) printf '30|32|34|RH 30w|%s\n' "$(m_build_slot_timeout_s rh-a473fd2-w30 2700)" ;;
     *) printf '%s|%s|%s||%s\n' \
          "${M_DATAPREP_ES_THREADS:-30}" "${M_DATAPREP_RECIPE_THREADS:-32}" \
          "${M_DATAPREP_RECIPE_QUEUE:-34}" "${M_DATAPREP_TIMEOUT_S:-}" ;;
@@ -370,8 +376,8 @@ m_validate_build_slots() {
   local -a parsed=()
   for s in ${raw//,/ }; do
     case "$s" in
-      m-build-es|m-build-cand|m-build-base|m-build-w1|m-build-w8|m-build-w30) ;;
-      *) die "Run M fleet: invalid builder slot '$s' in M_BUILD_SLOTS='$raw' (allowed: m-build-es,m-build-cand,m-build-base,m-build-w1,m-build-w8,m-build-w30)" ;;
+      m-build-es|m-build-cand|m-build-base|m-build-w1|m-build-w8|m-build-w30|rh-a473fd2-w1|rh-a473fd2-w8|rh-a473fd2-w30) ;;
+      *) die "Run M fleet: invalid builder slot '$s' in M_BUILD_SLOTS='$raw' (allowed: m-build-es,m-build-cand,m-build-base,m-build-w1,m-build-w8,m-build-w30,rh-a473fd2-w1,rh-a473fd2-w8,rh-a473fd2-w30)" ;;
     esac
     case "$seen" in
       *",$s,"*) die "Run M fleet: duplicate builder slot '$s' in M_BUILD_SLOTS='$raw'" ;;
@@ -427,6 +433,18 @@ m_fleet_slot_specs() {
   fi
   if m_build_slot_enabled m-build-w30; then
     printf 'm-build-w30|0|PRO2-L|150|build|surch-w30|m-surch-%s-w30|1|surch-candidate|ingest|0||%s\n' "$cand_short" "$RUN_MAX_BUILD_M"
+  fi
+  # Slots rh-* : même variante d'écriture surch-w<N> que les m-build-w<N>
+  # correspondants (dispatch run-j.sh), mais nom de slot neuf, label RH <N>w
+  # (m_build_slot_dataprep_config) et snap neuf rh-surch-a473fd2-w<N>.
+  if m_build_slot_enabled rh-a473fd2-w1; then
+    printf 'rh-a473fd2-w1|0|PRO2-L|150|build|surch-w1|rh-surch-a473fd2-w1|1|surch-candidate|ingest|0||%s\n' "$RUN_MAX_BUILD_M"
+  fi
+  if m_build_slot_enabled rh-a473fd2-w8; then
+    printf 'rh-a473fd2-w8|0|PRO2-L|150|build|surch-w8|rh-surch-a473fd2-w8|1|surch-candidate|ingest|0||%s\n' "$RUN_MAX_BUILD_M"
+  fi
+  if m_build_slot_enabled rh-a473fd2-w30; then
+    printf 'rh-a473fd2-w30|0|PRO2-L|150|build|surch-w30|rh-surch-a473fd2-w30|1|surch-candidate|ingest|0||%s\n' "$RUN_MAX_BUILD_M"
   fi
   if [ "${M_BUILDERS_ONLY:-0}" != 1 ]; then
     cat <<EOF
