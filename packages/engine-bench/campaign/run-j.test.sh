@@ -1813,6 +1813,109 @@ else
   fail "M5verdict: m_dataprep_eval_bulk_verdict failed ($(cat "$W/m5verdict.log" 2>/dev/null || true))"
 fi
 
+# M5vd: point d'arrêt « visible ET durable » (arbitrage swarm 28/12 15:53:30Z) —
+# arithmétique visible_durable_s = wall_s + barrier_wall_s épinglée, settings_at_start
+# brut capturé au lancement de la passe des deux côtés (fixtures ES/surch), barrière
+# dataprep chronométrée d'UN SEUL timer (br0→br1, du premier appel de barrière à la
+# réception du _count final) jamais additionnée depuis refresh_s/flush_s.
+# NOTE harnais : dans un subshell de condition « if ( set -e; … ) », bash ignore -e
+# (bashfaq/105, vérifié bash 5.3.9) — ce bloc accumule donc explicitement les échecs
+# dans $fails et termine par [ "$fails" -eq 0 ] pour que le if rougisse honnêtement.
+if (
+  set -Eeuo pipefail
+  fails=0
+  t() { if "$@"; then :; else fails=$((fails + 1)); printf 'ECHEC M5vd: %s\n' "$*" >&2; fi; }
+  t_absent() { if "$@"; then fails=$((fails + 1)); printf 'ECHEC M5vd (motif attendu absent): %s\n' "$*" >&2; fi; }
+  eval "$(awk '/^m_visible_durable_s\(\) \{/,/^\}/' "$B/run-j.sh")"
+  eval "$(awk '/^m_read_index_settings_raw\(\) \{/,/^\}/' "$B/run-j.sh")"
+  log() { :; }
+
+  # Arithmétique épinglée : wall_s + barrier_wall_s (3 décimales) ; null si l'un des
+  # deux manca — jamais de valeur inventée.
+  t [ "$(m_visible_durable_s 508.703 21.986)" = "530.689" ]
+  t [ "$(m_visible_durable_s 100 0.5)" = "100.500" ]
+  t [ "$(m_visible_durable_s null 21.986)" = "null" ]
+  t [ "$(m_visible_durable_s 508.703 null)" = "null" ]
+
+  # settings_at_start : réponse BRUTE du GET _settings consignée telle quelle des deux
+  # côtés (fixtures) — ES : corps complet sans filtrage (creation_date survit) ;
+  # surch : null tel quel (404, corps vide, JSON invalide).
+  mkdir -p "$W/vd-bin"
+  cat > "$W/vd-bin/curl" <<'EOF'
+#!/usr/bin/env bash
+# stub curl (fixtures M5vd) : corps fixture puis code HTTP en dernière ligne,
+# comme `curl -sS -w '\n%{http_code}'`.
+printf '%s\n' "${STUB_BODY:-}"
+printf '%s\n' "${STUB_CODE:-200}"
+EOF
+  chmod +x "$W/vd-bin/curl"
+  es_raw=$(STUB_BODY='{"deces_index":{"settings":{"index":{"refresh_interval":"30s","number_of_replicas":"0","creation_date":"1735689600000","translog.durability":"request"}}}}' STUB_CODE=200 PATH="$W/vd-bin:$PATH" m_read_index_settings_raw "http://127.0.0.1:9200" deces_index)
+  t jq -e '.deces_index.settings.index.creation_date == "1735689600000" and .deces_index.settings.index["translog.durability"] == "request" and .deces_index.settings.index.refresh_interval == "30s"' <<< "$es_raw"
+  t [ "$(STUB_BODY='' STUB_CODE=404 PATH="$W/vd-bin:$PATH" m_read_index_settings_raw "http://127.0.0.1:9200" deces_index)" = "null" ]
+  t [ "$(STUB_BODY='' STUB_CODE=200 PATH="$W/vd-bin:$PATH" m_read_index_settings_raw "http://127.0.0.1:9200" deces_index)" = "null" ]
+  t [ "$(STUB_BODY='not json' STUB_CODE=200 PATH="$W/vd-bin:$PATH" m_read_index_settings_raw "http://127.0.0.1:9200" deces_index)" = "null" ]
+
+  # Structure « un seul timer » épinglée par lecture : br0 avant le premier appel de
+  # barrière (_refresh), _flush ES après (ordre inchangé), _count final puis br1 ;
+  # barrier_wall_s mesuré de br1-br0, jamais additionné depuis refresh_s/flush_s
+  # (mesurés séparément comme aujourd'hui, publiés à côté).
+  br0_line=$(grep -n 'br0=$(now_ms)' "$B/run-j.sh" | head -1 | cut -d: -f1)
+  rf_line=$(grep -n 'rf0=$(now_ms)' "$B/run-j.sh" | head -1 | cut -d: -f1)
+  refresh_line=$(grep -n 'XPOST "$engine_url/$INDEX/_refresh"' "$B/run-j.sh" | head -1 | cut -d: -f1)
+  flush_line=$(grep -n 'XPOST "$engine_url/$INDEX/_flush"' "$B/run-j.sh" | head -1 | cut -d: -f1)
+  count_line=$(grep -n 'docs=$(count_of "$engine_url" "$INDEX"' "$B/run-j.sh" | head -1 | cut -d: -f1)
+  br1_line=$(grep -n 'br1=$(now_ms)' "$B/run-j.sh" | head -1 | cut -d: -f1)
+  vd_line=$(grep -n 'visible_durable_s=$(m_visible_durable_s' "$B/run-j.sh" | head -1 | cut -d: -f1)
+  t [ -n "$br0_line" ]
+  t [ -n "$rf_line" ]
+  t [ -n "$refresh_line" ]
+  t [ -n "$flush_line" ]
+  t [ -n "$count_line" ]
+  t [ -n "$br1_line" ]
+  t [ -n "$vd_line" ]
+  t [ "$br0_line" -le "$rf_line" ]
+  t [ "$rf_line" -lt "$refresh_line" ]
+  t [ "$refresh_line" -lt "$flush_line" ]
+  t [ "$flush_line" -lt "$count_line" ]
+  t [ "$count_line" -lt "$br1_line" ]
+  t [ "$br1_line" -lt "$vd_line" ]
+  t grep -q 'barrier_wall_s=$(awk -v d="$(( br1 - br0 ))"' "$B/run-j.sh"
+  t_absent grep -E 'barrier_wall_s=.*(refresh_s|flush_s)' "$B/run-j.sh"
+  t grep -q 'refresh_s=$(awk -v d="$(( rf1 - rf0 ))"' "$B/run-j.sh"
+  t grep -q 'flush_s=$(awk -v d="$(( fl1 - fl0 ))"' "$B/run-j.sh"
+  # visible_durable_s publié seulement avec le compte post-barrière lisible : la gate
+  # « if [ "$docs" != null ] » doit se trouver ENTRE le _count final et l'assignation
+  # (le même motif existe ailleurs dans run-j.sh — d'où ce pin borné par lignes).
+  gate_line=$(grep -n 'if \[ "$docs" != null \]; then' "$B/run-j.sh" | awk -F: -v c="$count_line" -v v="$vd_line" '$1 > c && $1 < v { print $1; exit }')
+  t [ -n "$gate_line" ]
+
+  # settings_at_start capturé AU LANCEMENT de la passe (avant m_dataprep_run).
+  settings_line=$(grep -n 'settings_at_start_json=$(m_read_index_settings_raw' "$B/run-j.sh" | head -1 | cut -d: -f1)
+  run_line=$(grep -n 'm_dataprep_run "$label"' "$B/run-j.sh" | head -1 | cut -d: -f1)
+  t [ -n "$settings_line" ]
+  t [ -n "$run_line" ]
+  t [ "$settings_line" -lt "$run_line" ]
+
+  # Champs publiés (miroir du plumbing dedup_docs 0.1) : dp_meta → indexing-<label>.json
+  # via la fusion + $dp, et snap-manifest-part.
+  t grep -q -- '--argjson barrier_wall_s "$barrier_wall_s"' "$B/run-j.sh"
+  t grep -q -- '--argjson visible_durable_s "$visible_durable_s"' "$B/run-j.sh"
+  t grep -q -- '--argjson settings_at_start "$settings_at_start_json"' "$B/run-j.sh"
+  t grep -q 'barrier_wall_s:$barrier_wall_s' "$B/run-j.sh"
+  t grep -q 'visible_durable_s:$visible_durable_s' "$B/run-j.sh"
+  t grep -q 'settings_at_start:$settings_at_start' "$B/run-j.sh"
+  t grep -q -- '--argjson barrier_wall_s "${barrier_wall_s:-null}"' "$B/run-j.sh"
+  t grep -q -- '--argjson visible_durable_s "${visible_durable_s:-null}"' "$B/run-j.sh"
+  t grep -q -- '--argjson settings_at_start "${settings_at_start_json:-null}"' "$B/run-j.sh"
+  t grep -q '+ $dp + $cg' "$B/run-j.sh"
+
+  [ "$fails" -eq 0 ]
+) > "$W/m5vd.log" 2>&1; then
+  ok "M5vd: visible ET durable — visible_durable_s = wall_s + barrier_wall_s (un seul timer br0→br1 autour barrière + _count final, jamais refresh_s+flush_s), settings_at_start brut au lancement des deux côtés, champs publiés dp_meta → indexing + snap-manifest-part"
+else
+  fail "M5vd: visible-durable check failed ($(cat "$W/m5vd.log" 2>/dev/null || true))"
+fi
+
 if (
   set -Eeuo pipefail
   eval "$(awk '

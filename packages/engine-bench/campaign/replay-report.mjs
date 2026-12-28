@@ -1247,7 +1247,7 @@ function sanitizeIndexingEntry(raw) {
   const pickNum = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
   const pickStr = (v) => (typeof v === 'string' ? v : null);
   const pickBool = (v) => (typeof v === 'boolean' ? v : null);
-  return {
+  const entry = {
     slot: pickStr(raw.slot),
     engine: pickStr(raw.engine),
     display_label: pickStr(raw.display_label),
@@ -1259,6 +1259,8 @@ function sanitizeIndexingEntry(raw) {
     docs: pickNum(raw.docs),
     expected: pickNum(raw.expected),
     wall_s: pickNum(raw.wall_s),
+    barrier_wall_s: pickNum(raw.barrier_wall_s),
+    visible_durable_s: pickNum(raw.visible_durable_s),
     wall_scope: pickStr(raw.wall_scope),
     recipe_log_wall_s: pickNum(raw.recipe_log_wall_s),
     sync_wall_s: pickNum(raw.sync_wall_s),
@@ -1338,10 +1340,27 @@ function sanitizeIndexingEntry(raw) {
     restored_settings: sanitizeIndexSettings(raw.restored_settings),
     observed_settings: sanitizeIndexSettings(raw.observed_settings),
     settings_source: pickStr(raw.settings_source),
+    // Réponse BRUTE du GET _settings au lancement de la passe (arbitrage swarm 28/12,
+    // point 3) — pass-through tel quel (objet ou null), sans filtrage de champs.
+    settings_at_start: raw.settings_at_start !== null && typeof raw.settings_at_start === 'object' ? raw.settings_at_start : null,
     recipe_index_settings_sha256: pickStr(raw.recipe_index_settings_sha256),
     oom_kill: pickNum(raw.oom_kill),
     docker_oom_killed: pickBool(raw.docker_oom_killed),
   };
+  // Temps principal comparé (arbitrage swarm 28/12 15:53:30Z) : visible_durable_s
+  // quand le reçu le porte (dataprep post-barrière) ; repli EXPLICITE sur wall_s
+  // (ancien calcul) sinon — scope publié, jamais de valeur inventée.
+  if (typeof entry.visible_durable_s === 'number') {
+    entry.main_time_s = entry.visible_durable_s;
+    entry.main_time_scope = 'visible_durable_s';
+  } else if (typeof entry.wall_s === 'number') {
+    entry.main_time_s = entry.wall_s;
+    entry.main_time_scope = 'wall_s_legacy_fallback';
+  } else {
+    entry.main_time_s = null;
+    entry.main_time_scope = null;
+  }
+  return entry;
 }
 
 function pctDelta(cand, base) {
@@ -1363,6 +1382,8 @@ export function buildIndexingSummary(indexingRecords) {
   const cand = byEngine['surch-candidate'] ?? null;
   const base = byEngine['surch-baseline'] ?? null;
   const g5Delta = cand && base ? {
+    main_time_s_pct: pctDelta(cand.main_time_s, base.main_time_s),
+    main_time_scope: cand.main_time_scope === base.main_time_scope ? cand.main_time_scope : 'mixed',
     wall_s_pct: pctDelta(cand.wall_s, base.wall_s),
     docs_per_s_pct: pctDelta(cand.docs_per_s, base.docs_per_s),
     cpu_s_per_doc_pct: pctDelta(cand.cpu_s_per_doc, base.cpu_s_per_doc),
@@ -1772,7 +1793,7 @@ export function renderMarkdown(summary) {
     lines.push('## Indexing (report only — AMEND2 PRO2-L builders)');
     lines.push('');
     lines.push(`> ${summary.indexing.note}`);
-    lines.push('> Scope: in dataprep mode, `wall_s` and both `engine_cpu_s` and `backend_cpu_s` cover `[recipe PUT /run, poll_end]` (excluding S3 pre-sync, container boot, `_refresh`, and `_flush`). `recipe_log_wall_s` records the backend log timestamp span; `Fits 10Gi` applies to engine peak RSS only (builders are uncapped). Periodic `_count` probes during ingest are capped at 60 s minimum interval (max 1 probe/min) and may add minor read load on the engine under test (especially disk-backed surch postings).');
+    lines.push('> Scope: in dataprep mode, `wall_s` and both `engine_cpu_s` and `backend_cpu_s` cover `[recipe PUT /run, poll_end]` (excluding S3 pre-sync, container boot, `_refresh`, and `_flush`). Since the 28/12 swarm arbitration, the principal compared time is `visible_durable_s` = `wall_s` + `barrier_wall_s`, where `barrier_wall_s` is measured by a single continuous timer from the first barrier call (`_refresh` then `_flush` on ES, `_refresh` on surch) to the reception of the final post-barrier `_count`; `refresh_s`/`flush_s` remain measured separately and published alongside. Receipts without `visible_durable_s` (older runs) fall back explicitly to `wall_s`, marked as such. `recipe_log_wall_s` records the backend log timestamp span; `Fits 10Gi` applies to engine peak RSS only (builders are uncapped). Periodic `_count` probes during ingest are capped at 60 s minimum interval (max 1 probe/min) and may add minor read load on the engine under test (especially disk-backed surch postings).');
     if (summary.indexing.doc_count_consistent !== null && summary.indexing.doc_count_consistent !== undefined) {
       const countsStr = Object.entries(summary.indexing.doc_counts ?? {})
         .map(([k, v]) => `${summary.indexing.engines[k]?.display_label || k}=${v}`)
@@ -1781,8 +1802,8 @@ export function renderMarkdown(summary) {
     }
     lines.push('');
     const mib = (b) => (b === null || b === undefined ? '-' : (b / (1024 * 1024)).toFixed(1));
-    lines.push('| Engine | Docs | Wall (s) | docs/s | CPU-s/doc | Peak RSS (MiB) | Backend RSS (MiB) | Backend CPU (s) | Index Disk (MiB) | Snap Wall (s) | Snap Size (MiB) | Errors |');
-    lines.push('|--------|------|----------|--------|-----------|----------------|-------------------|-----------------|------------------|---------------|-----------------|--------|');
+    lines.push('| Engine | Docs | Vis+durable (s) | Wall (s) | docs/s | CPU-s/doc | Peak RSS (MiB) | Backend RSS (MiB) | Backend CPU (s) | Index Disk (MiB) | Snap Wall (s) | Snap Size (MiB) | Errors |');
+    lines.push('|--------|------|-----------------|----------|--------|-----------|----------------|-------------------|-----------------|------------------|---------------|-----------------|--------|');
     for (const [eng, s] of Object.entries(summary.indexing.engines)) {
       const engRss = s.rss_peak_bytes !== null ? mib(s.rss_peak_bytes) : (s.memory_peak_readable === false ? `unreadable (${s.memory_peak_error ?? 'err'})` : '-');
       const beRss = s.backend_memory_peak_bytes !== null
@@ -1791,15 +1812,19 @@ export function renderMarkdown(summary) {
           ? `${mib(s.backend_docker_mem_peak_bytes)} (docker)`
           : (s.backend_memory_peak_readable === false ? `unreadable (${s.backend_memory_peak_error ?? 'err'})` : '-'));
       const engDisplay = s.display_label || eng;
-      lines.push(`| ${engDisplay} | ${s.docs ?? '-'} | ${s.wall_s ?? '-'} | ${s.docs_per_s ?? '-'} | ${s.cpu_s_per_doc ?? '-'} | ${engRss} | ${beRss} | ${s.backend_cpu_s ?? '-'} | ${mib(s.index_disk_bytes)} | ${s.snapshot_wall_s ?? '-'} | ${mib(s.snapshot_bytes)} | ${s.errors ?? '-'} |`);
+      const mainCell = s.main_time_s === null || s.main_time_s === undefined ? '-' : `${s.main_time_s}${s.main_time_scope === 'wall_s_legacy_fallback' ? ' †' : ''}`;
+      lines.push(`| ${engDisplay} | ${s.docs ?? '-'} | ${mainCell} | ${s.wall_s ?? '-'} | ${s.docs_per_s ?? '-'} | ${s.cpu_s_per_doc ?? '-'} | ${engRss} | ${beRss} | ${s.backend_cpu_s ?? '-'} | ${mib(s.index_disk_bytes)} | ${s.snapshot_wall_s ?? '-'} | ${mib(s.snapshot_bytes)} | ${s.errors ?? '-'} |`);
+    }
+    if (Object.values(summary.indexing.engines).some((s) => s.main_time_scope === 'wall_s_legacy_fallback')) {
+      lines.push('> † repli explicite sur `wall_s` (ancien reçu sans `visible_durable_s`) — ancien calcul, affiché comme tel, aucune valeur inventée.');
     }
     lines.push('');
     const hasLoaderMeta = Object.values(summary.indexing.engines).some(
       (s) => s.build_method !== null || s.workers !== null || s.concurrency !== null || s.docs_per_request !== null || s.container_memory !== null,
     );
     if (hasLoaderMeta) {
-      lines.push('| Engine | Method / Config | Verdict | CPUs | Memory | Heap | Refresh (s) | Flush (s) | Segments | 429 | Timeouts | Subchunks (ins/retry/fail) | Data Loss (lines-_count) | Fits 10Gi (engine) | Settings Source | Load Settings | Restored Settings |');
-      lines.push('|--------|-----------------|---------|------|--------|------|-------------|-----------|----------|-----|----------|----------------------------|--------------------------|--------------------|-----------------|---------------|-------------------|');
+      lines.push('| Engine | Method / Config | Verdict | CPUs | Memory | Heap | Refresh (s) | Flush (s) | Barrier (s) | Segments | 429 | Timeouts | Subchunks (ins/retry/fail) | Data Loss (lines-_count) | Fits 10Gi (engine) | Settings Source | Load Settings | Restored Settings |');
+      lines.push('|--------|-----------------|---------|------|--------|------|-------------|-----------|-------------|----------|-----|----------|----------------------------|--------------------------|--------------------|-----------------|---------------|-------------------|');
       for (const [eng, s] of Object.entries(summary.indexing.engines)) {
         const loader = s.build_method === 'dataprep'
           ? `dataprep (ES_THREADS=${s.es_threads ?? '-'}, RECIPE=${s.recipe_threads ?? '-'}/${s.recipe_queue ?? '-'}, CHUNK=${s.chunk_size ?? '-'}, ES_CHUNK=${s.es_chunk ?? '-'})`
@@ -1819,7 +1844,7 @@ export function renderMarkdown(summary) {
           ? (s.verdict === 'PASS' ? 'PASS' : `FAIL${s.bulk_fail_reasons?.length ? ` (${s.bulk_fail_reasons.join(',')})` : ''}`)
           : '-';
         const engDisplay = s.display_label || eng;
-        lines.push(`| ${engDisplay} | ${loader} | ${verdictStr} | ${s.container_cpus ?? '-'} | ${s.container_memory ?? '-'} | ${s.es_heap ?? '-'} | ${s.refresh_s ?? '-'} | ${s.flush_s ?? '-'} | ${s.segment_count ?? '-'} | ${s.http_429_count ?? '-'} | ${s.connection_timeouts ?? '-'} | ${subchunks} | ${dataLoss} | ${fits} | ${s.settings_source ?? '-'} | \`${loadS}\` | \`${restS}\` |`);
+        lines.push(`| ${engDisplay} | ${loader} | ${verdictStr} | ${s.container_cpus ?? '-'} | ${s.container_memory ?? '-'} | ${s.es_heap ?? '-'} | ${s.refresh_s ?? '-'} | ${s.flush_s ?? '-'} | ${s.barrier_wall_s ?? '-'} | ${s.segment_count ?? '-'} | ${s.http_429_count ?? '-'} | ${s.connection_timeouts ?? '-'} | ${subchunks} | ${dataLoss} | ${fits} | ${s.settings_source ?? '-'} | \`${loadS}\` | \`${restS}\` |`);
       }
       lines.push('');
     }

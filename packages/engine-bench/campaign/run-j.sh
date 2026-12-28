@@ -2061,6 +2061,41 @@ m_read_index_settings() {
   printf '%s\n' "$out"
 }
 
+# Arbitrage swarm 28/12 15:53:30Z (point d'arrêt « visible ET durable ») : arithmétique
+# épinglée du temps principal — visible_durable_s = wall_s + barrier_wall_s. wall_s
+# garde sa définition actuelle (trigger→poll_end) ; la durée de barrière est mesurée
+# d'un seul timer (premier appel de barrière → réception du _count final inclus).
+# null si l'un des deux manca : jamais de valeur inventée.
+m_visible_durable_s() {
+  local wall_s=$1 barrier_wall_s=$2
+  if [[ "$wall_s" =~ ^[0-9]+(\.[0-9]+)?$ ]] && [[ "$barrier_wall_s" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    awk -v w="$wall_s" -v b="$barrier_wall_s" 'BEGIN{printf "%.3f", w + b}'
+  else
+    printf 'null\n'
+  fi
+}
+
+# Arbitrage swarm 28/12 15:53:30Z (point 3) : réponse BRUTE du GET _settings pour
+# settings_at_start (équivalent « bulk GET settings »), consignée telle quelle dans le
+# reçu — y compris null/vide ; aucun filtrage de champs, aucune valeur inventée.
+m_read_index_settings_raw() {
+  local url=$1 index=$2 resp code body
+  resp=$(timeout 60 curl -sS -w '\n%{http_code}' "$url/$index/_settings" 2>/dev/null || true)
+  code=$(printf '%s\n' "$resp" | tail -n 1)
+  body=$(printf '%s\n' "$resp" | sed '$d')
+  if [[ ! "$code" =~ ^2[0-9][0-9]$ ]] || [ -z "$body" ]; then
+    log "WARNING: GET $url/$index/_settings (raw) returned HTTP ${code:-err}; recording null settings_at_start"
+    printf 'null\n'
+    return 0
+  fi
+  if ! jq -e . >/dev/null 2>&1 <<< "$body"; then
+    log "WARNING: GET $url/$index/_settings (raw) returned unparseable JSON; recording null settings_at_start"
+    printf 'null\n'
+    return 0
+  fi
+  jq -c . <<< "$body"
+}
+
 m_dataprep_parse_log() {
   local log_file=$1 out_json=$2 wall_s=${3:-null}
   local inserted_chunks=0 inserted_lines=0 retried_chunks=0 failed_subchunks=0 ooops_count=0
@@ -2626,6 +2661,7 @@ m_build_one_engine() {
   local peak_rss_ok=true peak_rss_failures_json='[]' surch_logs_file=null
   local bulk_file bulk_ok=false bulk_verdict=FAIL bulk_fail_reasons_json='[]'
   local docs=null docs_s=null wall_s=null refresh_s=null flush_s=null item_err=null hard_fail=null errs=null
+  local barrier_wall_s=null visible_durable_s=null settings_at_start_json=null
   local http_429_count=null retried_chunks=null failed_subchunks=null inserted_chunks=null inserted_lines=null
   local data_loss_docs=null data_loss_pct=null dedup_docs=null recipe_log_wall_s=null sync_wall_s=null
   local ooops_count=null connection_timeouts=null segment_count=null
@@ -2729,6 +2765,12 @@ m_build_one_engine() {
     cpu_scope=recipe_run_engine_only
     settings_source=engine_readback
     local dp_file="$OUT/dataprep-$label.json"
+    # Arbitrage swarm 28/12 (15:53:30Z) point 3 : réglages effectifs capturés au
+    # lancement de la passe dataprep comparée — réponse BRUTE du GET _settings
+    # consignée telle quelle dans le reçu (champ settings_at_start), y compris null
+    # si le moteur ne rend rien (ex. index pas encore créé sur volume frais) ;
+    # aucune valeur inventée.
+    settings_at_start_json=$(m_read_index_settings_raw "$engine_url" "$INDEX")
     m_dataprep_run "$label" "$name" "$engine_url" "$dp_file"
     wall_s=$(jq -c '.wall_s // null' "$dp_file" 2>/dev/null || echo null)
     recipe_log_wall_s=$(jq -c '.recipe_log_wall_s // null' "$dp_file" 2>/dev/null || echo null)
@@ -2776,8 +2818,17 @@ m_build_one_engine() {
     # Read actual index settings from the engine (never assume recipe YAML or hardcode values).
     observed_settings_json=$(m_read_index_settings "$engine_url" "$INDEX")
 
-    # Measure _refresh and _flush separately from dataprep bulk wall time.
-    local rf0 rf1 fl0 fl1
+    # Barrière « visible ET durable » (arbitrage swarm 28/12 15:53:30Z) : UN SEUL timer
+    # continu br0→br1, démarré avant le premier appel de barrière et arrêté à la
+    # réception du _count final. La durée de barrière est ainsi mesurée d'un seul
+    # tenant, jamais additionnée depuis refresh_s/flush_s — ceux-ci restent mesurés
+    # séparément comme aujourd'hui et publiés à côté. ES : _refresh puis _flush
+    # (ordre inchangé) ; surch : _refresh seul. Le compte décisif est lu APRÈS la
+    # barrière ; le temps visible+durable n'est publié qu'avec ce compte post-barrière
+    # lisible (le verdict existant tranche via count_mismatch si ≠ attendu — aucun
+    # second verdict créé ici).
+    local br0 br1 rf0 rf1 fl0 fl1
+    br0=$(now_ms)
     rf0=$(now_ms)
     timeout 300 curl -sS -o /dev/null -XPOST "$engine_url/$INDEX/_refresh" || log "WARNING: $label _refresh returned non-zero"
     rf1=$(now_ms)
@@ -2791,7 +2842,12 @@ m_build_one_engine() {
     fi
 
     docs=$(count_of "$engine_url" "$INDEX" || echo null)
+    br1=$(now_ms)
     [[ "$docs" =~ ^[0-9]+$ ]] || docs=null
+    barrier_wall_s=$(awk -v d="$(( br1 - br0 ))" 'BEGIN{printf "%.3f", d / 1000}')
+    if [ "$docs" != null ]; then
+      visible_durable_s=$(m_visible_durable_s "$wall_s" "$barrier_wall_s")
+    fi
     record_count "$kind" "build-$label" "$engine_url" "$INDEX"
     if [ "$kind" = es ]; then
       segment_count=$(m_dataprep_segment_count "$engine_url" "$INDEX")
@@ -2834,6 +2890,9 @@ m_build_one_engine() {
       --argjson es_chunk "$M_EFF_DP_ES_CHUNK" \
       --argjson es_max_tries "$M_EFF_DP_ES_MAX_TRIES" \
       --argjson flush_s "$flush_s" \
+      --argjson barrier_wall_s "$barrier_wall_s" \
+      --argjson visible_durable_s "$visible_durable_s" \
+      --argjson settings_at_start "$settings_at_start_json" \
       --argjson recipe_log_wall_s "$recipe_log_wall_s" \
       --argjson sync_wall_s "$sync_wall_s" \
       --argjson timed_out "$dp_timed_out" \
@@ -2871,7 +2930,8 @@ m_build_one_engine() {
         dataprep_bucket:$dataprep_bucket, dataprep_recipe:$dataprep_recipe, chunk_size:$chunk_size,
         es_threads:$es_threads, recipe_threads:$recipe_threads,
         recipe_queue:$recipe_queue, es_chunk:$es_chunk, es_max_tries:$es_max_tries,
-        flush_s:$flush_s, recipe_log_wall_s:$recipe_log_wall_s, sync_wall_s:$sync_wall_s,
+        flush_s:$flush_s, barrier_wall_s:$barrier_wall_s, visible_durable_s:$visible_durable_s,
+        settings_at_start:$settings_at_start, recipe_log_wall_s:$recipe_log_wall_s, sync_wall_s:$sync_wall_s,
         timed_out:$timed_out,
         cap_elapsed_s:$cap_elapsed_s,
         docs_at_cap:$docs_at_cap,
@@ -3117,6 +3177,8 @@ m_build_one_engine() {
     --argjson bulk_fail_reasons "$bulk_fail_reasons_json" \
     --argjson expected "${eff_expected:-null}" --argjson count_match "${count_match:-null}" \
     --argjson data_loss_docs "${data_loss_docs:-null}" --argjson dedup_docs "${dedup_docs:-null}" --argjson failed_subchunks "${failed_subchunks:-null}" \
+    --argjson barrier_wall_s "${barrier_wall_s:-null}" --argjson visible_durable_s "${visible_durable_s:-null}" \
+    --argjson settings_at_start "${settings_at_start_json:-null}" \
     --arg at "$(date -u +%FT%TZ)" \
     --slurpfile idx "$OUT/indexing-$label.json" \
     '{schema:"campaign-v1/snap-manifest-part", prefix:$prefix, slot:$slot, engine:$engine,
@@ -3124,6 +3186,7 @@ m_build_one_engine() {
       snap_subdir:$snap_subdir, snap_name:$snap_name, base_path:$base_path,
       image:$image, docs:$docs, expected:$expected, count_match:$count_match,
       data_loss_docs:$data_loss_docs, dedup_docs:$dedup_docs, failed_subchunks:$failed_subchunks,
+      barrier_wall_s:$barrier_wall_s, visible_durable_s:$visible_durable_s, settings_at_start:$settings_at_start,
       bytes:$bytes, snapshot_wall_s:$snap_wall_s,
       ok:$ok, bulk_ok:$bulk_ok, verdict:$verdict, bulk_fail_reasons:$bulk_fail_reasons,
       at:$at, indexing:$idx[0]}' > "$part_file"

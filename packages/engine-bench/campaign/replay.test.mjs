@@ -2476,6 +2476,99 @@ test('buildIndexingSummary and renderMarkdown use display_label (lot C / lot B) 
   assert.equal(md.includes('surch-candidate vs surch-baseline'), false);
 });
 
+test('visible_durable_s (arbitrage swarm 28/12) : temps principal comparé, repli explicite wall_s marqué, settings_at_start présent des deux côtés', async () => {
+  const { assertNoForbiddenFields, buildIndexingSummary, renderMarkdown } = await import('./replay-report.mjs');
+
+  const esSettingsRaw = {
+    deces_index: {
+      settings: {
+        index: {
+          refresh_interval: '30s',
+          number_of_replicas: '0',
+          creation_date: '1735689600000',
+          provided_name: 'deces_index',
+          'translog.durability': 'request',
+        },
+      },
+    },
+  };
+
+  // Reçus dataprep nouveau format : visible_durable_s publié (contrat producteur
+  // épinglé sur les fixtures : visible_durable_s = wall_s + barrier_wall_s).
+  const mkNew = (engine, wall_s, barrier_wall_s, settings_at_start) => ({
+    schema: 'campaign-v1/indexing', slot: `m-build-${engine}`, engine,
+    docs: 29357141, expected: 29357141, ok: true, bulk_ok: true, verdict: 'PASS',
+    build_method: 'dataprep',
+    wall_s, wall_scope: 'recipe_trigger_to_poll_end',
+    barrier_wall_s,
+    visible_durable_s: Math.round((wall_s + barrier_wall_s) * 1000) / 1000,
+    refresh_s: 20.986, flush_s: engine === 'es' ? 1.5 : null,
+    settings_at_start,
+  });
+  const es = mkNew('es', 700.25, 42.5, esSettingsRaw);
+  const cand = mkNew('surch-candidate', 508.703, 21.986, null); // surch rend null : consigné tel quel
+  const base = mkNew('surch-baseline', 600.5, 30.25, null);
+
+  const idx = buildIndexingSummary([es, cand, base]);
+  // Temps principal comparé = visible_durable_s (ni wall_s, ni refresh_s+flush_s).
+  assert.equal(idx.engines['surch-candidate'].main_time_s, 530.689);
+  assert.equal(idx.engines['surch-candidate'].main_time_scope, 'visible_durable_s');
+  assert.equal(idx.engines.es.main_time_s, 742.75);
+  // wall_s / refresh_s / flush_s / barrier_wall_s restent publiés à côté.
+  assert.equal(idx.engines['surch-candidate'].wall_s, 508.703);
+  assert.equal(idx.engines['surch-candidate'].refresh_s, 20.986);
+  assert.equal(idx.engines['surch-candidate'].barrier_wall_s, 21.986);
+  // Contrat arithmétique producteur épinglé sur les fixtures.
+  assert.equal(cand.visible_durable_s, Math.round((cand.wall_s + cand.barrier_wall_s) * 1000) / 1000);
+  // settings_at_start présent des DEUX côtés : objet brut non filtré côté ES
+  // (creation_date survit), null côté surch — champ présent, valeur telle quelle.
+  assert.deepEqual(idx.engines.es.settings_at_start, esSettingsRaw);
+  assert.ok('settings_at_start' in idx.engines['surch-candidate']);
+  assert.equal(idx.engines['surch-candidate'].settings_at_start, null);
+  // Comparaison candidate vs baseline sur le temps principal ; ancien wall_s_pct conservé.
+  assert.equal(idx.candidateVsBaselineDeltaPct.main_time_scope, 'visible_durable_s');
+  assert.equal(idx.candidateVsBaselineDeltaPct.main_time_s_pct, Math.round(((530.689 - 630.75) / 630.75) * 10000) / 100);
+  assert.equal(typeof idx.candidateVsBaselineDeltaPct.wall_s_pct, 'number');
+  // Le rapport prend la valeur PUBLIÉE telle quelle : il ne recalcule pas, n'invente pas.
+  const inconsistent = buildIndexingSummary([{ ...cand, visible_durable_s: 999 }]);
+  assert.equal(inconsistent.engines['surch-candidate'].main_time_s, 999);
+  // Le pass-through brut ne heurte pas la garde anti-champs interdits.
+  assertNoForbiddenFields(idx);
+
+  // ANCIENS reçus (sans visible_durable_s) : repli EXPLICITE sur wall_s, marqué comme tel.
+  const oldCand = { schema: 'campaign-v1/indexing', slot: 'm-build-cand', engine: 'surch-candidate', docs: 29357141, wall_s: 508.703, docs_per_s: 57732, ok: true, bulk_ok: true, verdict: 'PASS' };
+  const oldBase = { schema: 'campaign-v1/indexing', slot: 'm-build-base', engine: 'surch-baseline', docs: 29357141, wall_s: 600.5, docs_per_s: 48895, ok: true, bulk_ok: true, verdict: 'PASS' };
+  const oldIdx = buildIndexingSummary([oldCand, oldBase]);
+  assert.equal(oldIdx.engines['surch-candidate'].main_time_s, 508.703);
+  assert.equal(oldIdx.engines['surch-candidate'].main_time_scope, 'wall_s_legacy_fallback');
+  assert.equal(oldIdx.engines['surch-candidate'].visible_durable_s, null); // aucune valeur inventée
+  assert.equal(oldIdx.candidateVsBaselineDeltaPct.main_time_scope, 'wall_s_legacy_fallback');
+
+  // Affichage markdown.
+  const mkSummary = (indexing) => ({
+    schema: 'campaign-v1/replay-report', generatedAt: '2026-12-28T00:00:00Z', mode: 'fleet',
+    workloads: ['warmup'], engines: {},
+    gates: {
+      G1: { status: 'pass', ratio: 1 },
+      G2: { status: 'pass', checked: 0, notApplicable: 0, failures: [] },
+      G3: { status: 'pass', identical: 0, tieOrder: 0, setGap: 0, totalGap: 0, statusGap: 0, incomplete: 0 },
+      G4: { status: 'pass', issues: [], note: 'clean' },
+      G5: { status: 'skipped', reason: 'test' },
+    },
+    parity: { candidateVsEs: { byWorkload: {} } },
+    indexing,
+  });
+  const mdNew = renderMarkdown(mkSummary(idx));
+  assert.match(mdNew, /Vis\+durable \(s\)/);
+  assert.match(mdNew, /\| 530\.689 \| 508\.703 \|/); // temps principal puis wall_s à côté
+  assert.match(mdNew, /Barrier \(s\)/);
+  assert.match(mdNew, /\| 21\.986 \|/);
+  assert.equal(mdNew.includes('†'), false); // pas de repli sur des reçus nouveau format
+  const mdOld = renderMarkdown(mkSummary(oldIdx));
+  assert.match(mdOld, /508\.703 †/); // repli explicitement marqué dans la cellule
+  assert.match(mdOld, /repli explicite sur `wall_s`/); // note de bas de table
+});
+
 test('buildIndexingSummary and renderMarkdown compute 5M-doc bands anchored at first real sample, identical-band M3 ratios, cores p50/p95, and peak anon', async () => {
   const { buildIndexingSummary, computeIngestBands, computeRateOverDocRange, renderMarkdown } = await import('./replay-report.mjs');
 
