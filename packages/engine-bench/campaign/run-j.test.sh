@@ -1037,7 +1037,7 @@ for spec in "m-build-es|es|m-es|heap=62000m" "m-build-cand|surch-candidate|m-sur
   IFS='|' read -r slot eng sub expected_heap <<< "$spec"
   if ! BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m-$slot" BENCH_RUN="$W/run-m-$slot" \
        M_HOST_CPUS=32 M_HOST_MEM_MIB=128000 \
-       RUN_J_VARIANT=m M_SLOT="$slot" VM_SLOT="$slot" M_ROLE_MODE=build M_ENGINE="$eng" M_SNAP_SUBDIR="$sub" \
+       RUN_J_VARIANT=m M_SLOT="$slot" VM_SLOT="$slot" M_ROLE_MODE=build M_ENGINE="$eng" M_SNAP_SUBDIR="$sub" M_EXPECTED_DOCS=29357141 \
        bash "$B/run-j.sh" --dry-run > "$W/dry-$slot.log" 2>&1; then
     m5a_ok=0; break
   fi
@@ -1735,6 +1735,7 @@ fi
 if (
   set -Eeuo pipefail
   eval "$(awk '/^m_dataprep_eval_bulk_verdict\(\) \{/,/^\}/' "$B/run-j.sh")"
+  eval "$(awk '/^m_dataprep_resolve_expected\(\) \{/,/^\}/' "$B/run-j.sh")"
 
   # Clean pass matching expected unique count with 0 loss and 0 failed subchunks
   v=$(m_dataprep_eval_bulk_verdict true 0 0 29357141 29357141 29357141)
@@ -1770,14 +1771,31 @@ if (
   v=$(m_dataprep_eval_bulk_verdict true 0 0 29357140 29516953 29357141)
   jq -e '.bulk_ok == false and .verdict == "FAIL" and (.fail_reasons | index("count_mismatch:29357140!=29357141") != null) and (.fail_reasons | map(select(startswith("data_loss_docs"))) | length == 0)' <<< "$v" >/dev/null
 
+  # Gate-0.2 épinglé : item_errors > 0 avec visibles == attendus -> FAIL raison item_errors
+  v=$(m_dataprep_eval_bulk_verdict true 3 0 29357141 29516953 29357141)
+  jq -e '.bulk_ok == false and .verdict == "FAIL" and (.fail_reasons | index("item_errors:3") != null) and (.fail_reasons | map(select(startswith("data_loss_docs"))) | length == 0)' <<< "$v" >/dev/null
+
   # dataprep_incomplete, item_errors, docs_invalid must all FAIL
   v=$(m_dataprep_eval_bulk_verdict false 3 0 0 100 100)
   jq -e '.bulk_ok == false and .verdict == "FAIL" and (.fail_reasons | index("dataprep_incomplete") != null and index("item_errors:3") != null and index("docs_invalid") != null)' <<< "$v" >/dev/null
 
+  # Gate-0.2 épinglé (A) : M_EXPECTED_DOCS obligatoire — refus sans valeur effective
+  # (ni M_EXPECTED_DOCS, ni replis) et si invalide ; résolution et replis dans l'ordre.
+  ! ( unset M_EXPECTED_DOCS M_DATAPREP_EXPECT_COUNT EXPECT_COUNT; EXPECT_COUNT_EXPLICIT=0; m_dataprep_resolve_expected >/dev/null 2>&1 )
+  ! ( M_EXPECTED_DOCS=0; unset M_DATAPREP_EXPECT_COUNT EXPECT_COUNT; EXPECT_COUNT_EXPLICIT=0; m_dataprep_resolve_expected >/dev/null 2>&1 )
+  [ "$( ( M_EXPECTED_DOCS=29357141; unset M_DATAPREP_EXPECT_COUNT EXPECT_COUNT; EXPECT_COUNT_EXPLICIT=0; m_dataprep_resolve_expected ) )" = 29357141 ]
+  [ "$( ( unset M_EXPECTED_DOCS EXPECT_COUNT; M_DATAPREP_EXPECT_COUNT=29357141; EXPECT_COUNT_EXPLICIT=0; m_dataprep_resolve_expected ) )" = 29357141 ]
+  [ "$( ( unset M_EXPECTED_DOCS M_DATAPREP_EXPECT_COUNT; EXPECT_COUNT=29357141; EXPECT_COUNT_EXPLICIT=1; m_dataprep_resolve_expected ) )" = 29357141 ]
+  [ "$( ( M_EXPECTED_DOCS=111; M_DATAPREP_EXPECT_COUNT=222; EXPECT_COUNT=333; EXPECT_COUNT_EXPLICIT=1; m_dataprep_resolve_expected ) )" = 111 ]
+  grep -q 'M_EXPECTED_DOCS is required for dataprep' "$B/run-j.sh"
+  resolve_line=$(grep -n 'eff_expected=$(m_dataprep_resolve_expected)' "$B/run-j.sh" | head -1 | cut -d: -f1)
+  run_line=$(grep -n 'm_dataprep_run "$label"' "$B/run-j.sh" | head -1 | cut -d: -f1)
+  [ -n "$resolve_line" ] && [ -n "$run_line" ] && [ "$resolve_line" -lt "$run_line" ]
+
   grep -q 'M_EXPECTED_DOCS' "$B/run-j.sh"
   grep -q 'bulk_fail_reasons' "$B/run-j.sh"
 ) > "$W/m5verdict.log" 2>&1; then
-  ok "M5verdict: m_dataprep_eval_bulk_verdict — dedup_docs informatif borné >= 0 jamais en fail_reasons, data_loss_docs positif retiré des raisons, failed_subchunks/compte/incomplet conservés"
+  ok "M5verdict: m_dataprep_eval_bulk_verdict — dedup_docs informatif borné >= 0 jamais en fail_reasons, data_loss_docs positif retiré des raisons, failed_subchunks/compte/item_errors/incomplet conservés ; gate-0.2 M_EXPECTED_DOCS requis avant lancement dataprep"
 else
   fail "M5verdict: m_dataprep_eval_bulk_verdict failed ($(cat "$W/m5verdict.log" 2>/dev/null || true))"
 fi

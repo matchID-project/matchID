@@ -1694,6 +1694,28 @@ m_dataprep_build_series_json() {
       }'
 }
 
+# Resolve the effective expected doc count for a dataprep build (gate-0.2).
+# Priority mirrors the former post-dataprep eff_expected block: M_EXPECTED_DOCS,
+# then M_DATAPREP_EXPECT_COUNT, then an explicit EXPECT_COUNT. Prints the value
+# on success; returns 1 (printing nothing) when no usable value is configured.
+# The caller dies citing M_EXPECTED_DOCS before any dataprep launch.
+m_dataprep_resolve_expected() {
+  if [ -n "${M_EXPECTED_DOCS:-}" ]; then
+    [[ "$M_EXPECTED_DOCS" =~ ^[1-9][0-9]*$ ]] || return 1
+    printf '%s\n' "$M_EXPECTED_DOCS"
+    return 0
+  fi
+  if [[ "${M_DATAPREP_EXPECT_COUNT:-}" =~ ^[0-9]+$ ]] && [ "$M_DATAPREP_EXPECT_COUNT" -gt 0 ]; then
+    printf '%s\n' "$M_DATAPREP_EXPECT_COUNT"
+    return 0
+  fi
+  if [ "${EXPECT_COUNT_EXPLICIT:-0}" = 1 ] && [[ "${EXPECT_COUNT:-}" =~ ^[0-9]+$ ]] && [ "$EXPECT_COUNT" -gt 0 ]; then
+    printf '%s\n' "$EXPECT_COUNT"
+    return 0
+  fi
+  return 1
+}
+
 # Evaluate dataprep builder verdict (bulk_ok / FAIL reasons / dedup_docs informatif / count_match).
 # inserted_lines - docs_visibles sont les réécritures dédupliquées par _id prévues au design :
 # rapportées en champ informatif dedup_docs (borné >= 0), jamais une raison d'échec.
@@ -2616,6 +2638,14 @@ m_build_one_engine() {
   local dp_meta_json='{}'
 
   m_compute_build_resources
+  if [ "$M_EFF_BUILD_METHOD" = dataprep ]; then
+    # Gate-0.2 (arbitrage swarm) : sur une passe comparée, M_EXPECTED_DOCS est
+    # obligatoire. La valeur effective (M_EXPECTED_DOCS, replis
+    # M_DATAPREP_EXPECT_COUNT / EXPECT_COUNT explicite) est résolue et exigée
+    # AVANT tout lancement moteur/dataprep ; sans elle on refuse de partir.
+    eff_expected=$(m_dataprep_resolve_expected) \
+      || die "build-$label: M_EXPECTED_DOCS is required for dataprep builds on a compared pass (no effective expected count configured: set M_EXPECTED_DOCS=29357141, or M_DATAPREP_EXPECT_COUNT, or an explicit EXPECT_COUNT); refusing to launch dataprep"
+  fi
   if [ "$kind" = es ]; then
     eff_load_settings=$M_EFF_ES_LOAD_SETTINGS
     eff_restore_settings=$M_EFF_ES_RESTORE_SETTINGS
@@ -2769,18 +2799,10 @@ m_build_one_engine() {
     if [ "$docs" != null ] && [ "$wall_s" != null ] && awk -v w="$wall_s" 'BEGIN{exit !(w > 0)}'; then
       docs_s=$(awk -v n="$docs" -v w="$wall_s" 'BEGIN{printf "%.1f", n / w}')
     fi
-    if [ -n "${M_EXPECTED_DOCS:-}" ]; then
-      [[ "$M_EXPECTED_DOCS" =~ ^[1-9][0-9]*$ ]] \
-        || die "M_EXPECTED_DOCS must be a positive integer (got '$M_EXPECTED_DOCS')"
-      eff_expected=$M_EXPECTED_DOCS
-    elif [[ "${M_DATAPREP_EXPECT_COUNT:-}" =~ ^[0-9]+$ ]] && [ "$M_DATAPREP_EXPECT_COUNT" -gt 0 ]; then
-      eff_expected=$M_DATAPREP_EXPECT_COUNT
-    elif [ "$EXPECT_COUNT_EXPLICIT" = 1 ] && [[ "${EXPECT_COUNT:-}" =~ ^[0-9]+$ ]] && [ "$EXPECT_COUNT" -gt 0 ]; then
-      eff_expected=$EXPECT_COUNT
-    fi
+    # eff_expected a été résolu et exigé avant le lancement du dataprep (gate-0.2,
+    # m_dataprep_resolve_expected) : il est toujours défini sur cette branche.
     # Dataprep lot-B gate: require completion, 0 item_errors, 0 failed_subchunks,
-    # docs > 0, and exact _count == expected when M_EXPECTED_DOCS / M_DATAPREP_EXPECT_COUNT /
-    # explicit EXPECT_COUNT is provided. inserted_lines - docs_visibles (réécritures
+    # docs > 0, and exact _count == expected. inserted_lines - docs_visibles (réécritures
     # dédupliquées par _id) est rapporté en dedup_docs informatif (borné >= 0), jamais une
     # raison d'échec ; seule l'anomalie inverse (docs_visibles > inserted_lines) reste
     # data_loss_docs_negative.

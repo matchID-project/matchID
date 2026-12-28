@@ -545,6 +545,26 @@ else
   fail "cas 10b6 : supervise-m.sh M3 slots ($(cat "$W/sup0-b6.log" 2>/dev/null || true))"
 fi
 
+# 10b7. supervise-m.sh Stage 0 projette http_429_count / ooops_count / connection_timeouts
+# au niveau builders[] pour ES et surch (gate-0.2 B), compteurs non nuls des deux côtés.
+# Forme réelle des parts : les trois compteurs vivent dans indexing (dp_meta), pas au top level.
+FS10B7="$W/fake-s3-s0-counters"
+mkdir -p "$FS10B7/results" "$FS10B7/sync" "$FS10B7/snap/parts" "$W/sup0-b7"
+make_slot_done "$FS10B7" m-build-es DONE
+make_slot_done "$FS10B7" m-build-cand DONE
+jq -nc '{schema:"campaign-v1/snap-manifest-part", prefix:"campaign-v1-mb7", slot:"m-build-es", engine:"es", snap_subdir:"m-es", snap_name:"snap-m-es", base_path:"campaign-v1-mb7/snap/m-es", image:"img-es", docs:29357141, expected:29357141, count_match:true, data_loss_docs:159812, dedup_docs:159812, failed_subchunks:0, bytes:2, snapshot_wall_s:0.2, ok:true, bulk_ok:true, verdict:"PASS", bulk_fail_reasons:[], indexing:{engine:"es", docs:29357141, expected:29357141, http_429_count:11, ooops_count:2, connection_timeouts:1, failed_subchunks:0, data_loss_docs:159812, dedup_docs:159812, ok:true, bulk_ok:true, verdict:"PASS", bulk_fail_reasons:[], wall_s:100.0, docs_per_s:100}}' \
+  > "$FS10B7/snap/parts/m-build-es.json"
+jq -nc '{schema:"campaign-v1/snap-manifest-part", prefix:"campaign-v1-mb7", slot:"m-build-cand", engine:"surch-candidate", snap_subdir:"m-surch-x", snap_name:"snap-m-surch-x", base_path:"campaign-v1-mb7/snap/m-surch-x", image:"img-cand", docs:29357141, expected:29357141, count_match:true, data_loss_docs:159812, dedup_docs:159812, failed_subchunks:0, bytes:2, snapshot_wall_s:0.2, ok:true, bulk_ok:true, verdict:"PASS", bulk_fail_reasons:[], indexing:{engine:"surch-candidate", docs:29357141, expected:29357141, http_429_count:23, ooops_count:7, connection_timeouts:4, failed_subchunks:0, data_loss_docs:159812, dedup_docs:159812, ok:true, bulk_ok:true, verdict:"PASS", bulk_fail_reasons:[], wall_s:90.0, docs_per_s:100}}' \
+  > "$FS10B7/snap/parts/m-build-cand.json"
+if bash "$B/supervise-m.sh" --stage=0 --build-slots=m-build-es,m-build-cand --prefix=campaign-v1-mb7 --source "local:$FS10B7" --out "$W/sup0-b7" \
+   --since "2026-12-20T11:00:00Z" --poll-s=0 --max-wait-s=10 > "$W/sup0-b7.log" 2>&1 \
+   && jq -e '(.builders[] | select(.slot=="m-build-es") | .http_429_count == 11 and .ooops_count == 2 and .connection_timeouts == 1)
+         and (.builders[] | select(.slot=="m-build-cand") | .http_429_count == 23 and .ooops_count == 7 and .connection_timeouts == 4)' "$FS10B7/snap/snap-manifest.json" >/dev/null; then
+  ok "cas 10b7 : supervise-m.sh stage 0 projette les compteurs 429/ooops/timeouts builders[] pour ES et surch"
+else
+  fail "cas 10b7 : supervise-m.sh compteurs builders[] ($(cat "$W/sup0-b7.log" 2>/dev/null || true))"
+fi
+
 # 10c. supervise-m.sh Stage 1: parallel SSH key push via stdin + atomic rename + READY->GO + local report + batched destroy order
 FS10C="$W/fake-s3-s1"
 mkdir -p "$FS10C/results" "$FS10C/sync" "$W/drops" "$W/sup1"
