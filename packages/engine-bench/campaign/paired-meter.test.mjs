@@ -395,6 +395,66 @@ test('engine error receipt conserves the full body and the failing search identi
   assert.match(live, /'engine error ' \+ JSON\.stringify\(detail\)/);
 });
 
+test('scale meter persists the full engine error receipt in failure.json beyond the stderr tail window', async (t) => {
+  const { captureDriverStderr, saveDiagnosis } = await import('./paired-meter.mjs');
+  const { driverEngineError } = await import('./phase-diagnosis.mjs');
+  assert.equal(typeof captureDriverStderr, 'function', 'meter captures driver stderr');
+  assert.equal(typeof saveDiagnosis, 'function', 'meter saves a diagnosis');
+  assert.equal(typeof driverEngineError, 'function', 'diagnosis parses an engine error receipt');
+  const syntheticText =
+    'SYNTHETIC-ENGINE-ERROR-START ' + 'x'.repeat(9000) + ' SYNTHETIC-ENGINE-ERROR-END';
+  const detail = {
+    engineErrorText: syntheticText,
+    searchIdentity: { phase: 'F16 API terms', ordinal: 4242, field: 'COMMUNE_NAISSANCE.raw' },
+  };
+  const canonical = 'scale failure live-rehearsal.mjs:650 HTTP 429 engine too_many_requests_exception\n';
+  const engineLine = 'engine error ' + JSON.stringify(detail) + '\n';
+  assert.ok(engineLine.length > 8192, 'synthetic engine line exceeds the 8192 tail window');
+  const pilot = (echo) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e',
+      `import { writeSync } from 'node:fs';
+       writeSync(2, ${JSON.stringify(canonical)});
+       writeSync(2, ${JSON.stringify(engineLine)});
+       process.exit(1);`],
+    { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    const captured = captureDriverStderr(child, echo);
+    child.once('error', reject);
+    child.once('close', (code) => {
+      captured.flush();
+      resolve({ code, captured });
+    });
+  });
+  // Scale path: driver stderr in a pipe, nothing echoed to the meter stderr.
+  const { code, captured } = await pilot(false);
+  assert.equal(code, 1);
+  assert.doesNotMatch(captured.tail(), /scale failure/, 'canonical line pushed out of the tail');
+  assert.doesNotMatch(captured.tail(), /SYNTHETIC-ENGINE-ERROR-START/, 'engine text start lost from the tail');
+  assert.deepEqual(captured.engineError(), detail);
+  assert.deepEqual(driverEngineError(engineLine), detail);
+  assert.equal(driverEngineError('engine error not json\n'), undefined);
+  const error = Error('incomplete measured command');
+  error.driverDiagnosis = driverDiagnosis(captured.failureText());
+  error.driverEngineError = captured.engineError();
+  const dir = scratch(t);
+  saveDiagnosis(dir, 'es', 'M', error);
+  const failure = read(join(dir, 'es-M-failure.json'));
+  assert.equal(failure.code, 'HTTP');
+  assert.equal(failure.httpStatus, 429);
+  assert.equal(failure.reason, 'HTTP 429 engine too_many_requests_exception');
+  assert.deepEqual(failure.engineError, detail);
+  assert.equal(failure.engineError.searchIdentity.ordinal, 4242);
+  assert.equal(failure.engineError.searchIdentity.field, 'COMMUNE_NAISSANCE.raw');
+  assert.ok(failure.engineError.engineErrorText.includes('SYNTHETIC-ENGINE-ERROR-START'));
+  assert.ok(failure.engineError.engineErrorText.endsWith('SYNTHETIC-ENGINE-ERROR-END'));
+  // Non-scale path: piped capture echoes every chunk to the meter stderr,
+  // so the caller $phase.log redirect keeps both driver lines.
+  const echoed = [];
+  const second = await pilot((chunk) => echoed.push(String(chunk)));
+  assert.equal(second.code, 1);
+  assert.equal(echoed.join(''), canonical + engineLine);
+  assert.deepEqual(second.captured.engineError(), detail);
+});
+
 test('failure diagnostics preserve local source and known counter facts only', () => {
   assert.throws(() => servingCacheCheck({}, {}), (error) => {
     assert.match(phaseLocation(error), /^timed-search\.mjs:\d+$/);

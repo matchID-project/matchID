@@ -12,7 +12,7 @@ import {
   probeEngineBaseline, probeEngineFaultReason, resolveRole, roleMemory, roleMemoryFaults,
 } from './linux-counters.mjs';
 import { probeDeadlines } from './probe-deadlines.mjs';
-import { driverDiagnosis, meterCause, phaseLocation } from './phase-diagnosis.mjs';
+import { driverDiagnosis, driverEngineError, meterCause, phaseLocation } from './phase-diagnosis.mjs';
 import { csvPhases } from './csv-probe.mjs';
 import { csvUnits, contrast, csvTable } from './csv-report.mjs';
 import {
@@ -266,14 +266,59 @@ function scaleReason(error) {
 }
 
 // Keep a small vocabulary of driver errors. Never save response bodies or
-// stderr from an application or Node crash.
+// stderr from an application or Node crash in failure.json — except the
+// driver's own `engine error {...}` receipt line, whose full
+// engineErrorText and search identity are persisted in the rehearsal
+// evidence failure.json (scale). In the non-scale profile the capture
+// echoes driver stderr to the meter stderr instead, so the caller's
+// $phase.log redirect keeps the line exactly as inherit did.
 function driverReason(stderr) {
   if (/JavaScript heap out of memory|Allocation failed -/.test(stderr)) return 'driver heap exhausted';
   if (/^index deadline$/m.test(stderr)) return 'index deadline exceeded';
   if (/^producer PUT failed$/m.test(stderr)) return 'dataprep trigger failed';
 }
 
-function saveDiagnosis(dir, side, phase, error) {
+// Capture driver stderr line by line before any truncation: the rolling
+// 8192-char tail feeds the small-vocabulary reasons, while the first
+// canonical `scale failure ...` line and the last valid `engine error
+// {...}` receipt are kept whole, however long they are. When `echo` is
+// true (non-scale), every chunk is also written to the meter stderr,
+// preserving the old inherit behaviour for $phase.log callers; a
+// function `echo` receives each raw chunk instead.
+export function captureDriverStderr(child, echo = false) {
+  let tail = '', pending = '', failureLine, detail;
+  const onLine = (text) => {
+    if (!failureLine && text.startsWith('scale failure ')) failureLine = text;
+    detail = driverEngineError(text) ?? detail;
+  };
+  const flush = () => {
+    if (!pending) return;
+    onLine(pending.endsWith('\r') ? pending.slice(0, -1) : pending);
+    pending = '';
+  };
+  child.stderr?.on('data', (data) => {
+    if (typeof echo === 'function') echo(data);
+    else if (echo) process.stderr.write(data);
+    const text = String(data);
+    tail = (tail + text).slice(-8192);
+    pending += text;
+    let index;
+    while ((index = pending.indexOf('\n')) >= 0) {
+      const line = pending.slice(0, index);
+      onLine(line.endsWith('\r') ? line.slice(0, -1) : line);
+      pending = pending.slice(index + 1);
+    }
+  });
+  child.stderr?.on('end', flush);
+  return {
+    flush,
+    tail: () => tail,
+    failureText: () => (failureLine ? failureLine + '\n' : tail),
+    engineError: () => detail,
+  };
+}
+
+export function saveDiagnosis(dir, side, phase, error) {
   const memoryFault = memoryFaultReason(error.roleMemory);
   const reason = memoryFault || scaleReason(error);
   const [file, line] = (phaseLocation(error) ?? phaseLocation(new Error()) ?? '').split(':');
@@ -281,6 +326,7 @@ function saveDiagnosis(dir, side, phase, error) {
   save(dir, side + '-' + phase + '-failure', {
     phase, file: file || null, line: Number(line) || null, code: reason,
     ...error.driverDiagnosis, reason,
+    ...(error.driverEngineError && { engineError: error.driverEngineError }),
     ...(error.roleMemory && { roleMemory: error.roleMemory, memoryFault: Boolean(memoryFault) }),
     ...((!error.driverDiagnosis || cause.code || cause.operation) && { meterCause: cause }),
   });
@@ -384,10 +430,12 @@ async function run(dir, tag, side, mode, arg, baseline, servingLeg) {
           ];
     const env = records === undefined ? [] : ['-e', 'REHEARSAL_DOCS=' + records];
     const child = spawn('docker', ['exec', '-i', ...env, ...program], {
-      stdio: ['pipe', 'pipe', scale ? 'pipe' : 'inherit'],
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
-    let stderr = '';
-    child.stderr?.on('data', (data) => { stderr = (stderr + data).slice(-8192); });
+    // Scale: pipe only, the engine receipt survives in failure.json.
+    // Non-scale: pipe plus echo to the meter stderr, as inherit did, so
+    // the caller's $phase.log redirect keeps the driver lines.
+    const captured = captureDriverStderr(child, !scale);
     let result;
     try {
       result = await supervise(
@@ -401,8 +449,10 @@ async function run(dir, tag, side, mode, arg, baseline, servingLeg) {
       );
     } catch (error) {
       if (scale) {
-        error.driverDiagnosis = driverDiagnosis(stderr);
-        error.scaleReason = error.driverDiagnosis?.reason ?? driverReason(stderr);
+        captured.flush();
+        error.driverDiagnosis = driverDiagnosis(captured.failureText());
+        error.driverEngineError = captured.engineError();
+        error.scaleReason = error.driverDiagnosis?.reason ?? driverReason(captured.tail());
         try {
           const health = inspectProbeEngineFault(tag, baseline);
           if (health) error.scaleReason = [error.scaleReason ?? meterReason(error), health].join(', ');

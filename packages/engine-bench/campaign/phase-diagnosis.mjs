@@ -1,5 +1,7 @@
-// A scale receipt may contain only a local source location and an approved
-// reason. Never copy exception messages, stack frames or Docker stderr into it.
+// A scale receipt may contain only a local source location, an approved
+// reason, and the driver's own `engine error {...}` receipt detail (full
+// engineErrorText plus search identity) when the meter captured it.
+// Never copy other exception messages, stack frames or Docker stderr into it.
 export function phaseLocation(error) {
   const frames = error?.stack?.split('\n').slice(1) ?? [];
   return frames.filter((frame) => !/^\s+at check \(/.test(frame))
@@ -84,6 +86,42 @@ export function driverDiagnosis(stderr) {
     return { ...location, code: 'HTTP', httpStatus: Number(http[1]), reason };
   if (driverReasons.has(reason))
     return { ...location, code: reason, reason };
+}
+
+const engineIdentityKeys = ['phase', 'ordinal', 'field', 'route', 'form', 'endpoint', 'index', 'size'];
+
+// Parse the driver's `engine error {JSON}` receipt lines. Only the full
+// engineErrorText and the allowlisted search identity keys survive; the
+// last valid receipt in the text wins. Malformed lines yield undefined.
+export function driverEngineError(text) {
+  let detail;
+  for (const rawLine of String(text).split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    const match = /^engine error (\{.*\})$/.exec(line);
+    if (!match) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(match[1]);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    const candidate = {};
+    if (typeof parsed.engineErrorText === 'string' && parsed.engineErrorText)
+      candidate.engineErrorText = parsed.engineErrorText;
+    const identity = parsed.searchIdentity;
+    if (identity && typeof identity === 'object' && !Array.isArray(identity)) {
+      const picked = {};
+      for (const key of engineIdentityKeys) {
+        const value = identity[key];
+        if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean')
+          picked[key] = value;
+      }
+      if (Object.keys(picked).length) candidate.searchIdentity = picked;
+    }
+    if (Object.keys(candidate).length) detail = candidate;
+  }
+  return detail;
 }
 
 const hostCodes = new Set([
