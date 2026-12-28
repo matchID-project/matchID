@@ -32,7 +32,10 @@
 //   squeeze-es.json, squeeze-surch.json   {floor_mib, steps[{cap_mib, status}], stopped_by} — P3 (plancher
 //                                 encadré, F3) et informatif (I4) ; l'ancien {paliers[{mib, ok}]} reste lu
 //
-// Sortie : 0 = GO, 1 = NO-GO, 3 = INCONCLUSIVE, 2 = erreur d'usage.
+// Sorties nominaux (T1) : EXIT_GO = 0 (GO), EXIT_NO_GO = 1 (NO-GO, verdict
+// non conforme), EXIT_READ_PARSE = 2 (usage, lecture/parse/écriture),
+// EXIT_INCONCLUSIVE = 3 (INCONCLUSIVE). Un échec inattendu de lecture ou
+// d'écriture sort en 2, jamais en 1 : 1 est réservé au verdict rendu.
 // Une porte non mesurée reste OPEN et compte comme telle ; elle n'est jamais
 // présentée comme un accord.
 
@@ -53,6 +56,40 @@ const SANS_OBJET = 'SANS_OBJET';
 // Rapporté, jamais décisif : l'owner du 05/12 ne veut pas qu'un OOM d'ingestion
 // — qui tourne sous le cap de service — pèse sur la cible d'indexation.
 const RAPPORTE = 'RAPPORTE';
+
+/** Codes de sortie nominaux (T1) — voir l'en-tête. */
+export const EXIT_GO = 0;
+export const EXIT_NO_GO = 1;
+export const EXIT_READ_PARSE = 2;
+export const EXIT_INCONCLUSIVE = 3;
+
+/**
+ * NDJSON strict (T1) : chaque ligne non vide doit être un objet JSON, sinon
+ * erreur localisée `fichier:ligne N`. Le contenu de la ligne n'est jamais
+ * repris dans le message.
+ */
+export function parseNdjsonStrict(texte, fichier) {
+  const objets = [];
+  String(texte).split('\n').forEach((ligne, index) => {
+    if (!ligne.trim()) return;
+    let objet;
+    try {
+      objet = JSON.parse(ligne);
+    } catch {
+      throw new Error(`${fichier}: ligne ${index + 1} illisible`);
+    }
+    if (!objet || typeof objet !== 'object' || Array.isArray(objet)) {
+      throw new Error(`${fichier}: ligne ${index + 1} illisible (objet attendu)`);
+    }
+    objets.push(objet);
+  });
+  return objets;
+}
+
+/** Vocabulaire cache fermé (T3) : le mot nu est interdit dans le verdict. */
+export function contientColdNu(texte) {
+  return /\bcold\b/i.test(String(texte ?? ''));
+}
 
 /** Sous-contrôle : `statut` parmi PASS, FAIL, OPEN, NON_MESURE, SANS_OBJET, RAPPORTE. */
 const sous = (nom, statut, champs = {}) => ({ nom, statut, ...champs });
@@ -336,9 +373,12 @@ export function controleComptes(counts) {
   if (!counts || !Array.isArray(counts.checks) || counts.checks.length === 0) {
     return sous('counts', OPEN, { preuve: 'counts.json absent' });
   }
-  const estNombre = (valeurBrute) => typeof valeurBrute === 'number' && Number.isFinite(valeurBrute);
-  const incomplets = counts.checks.filter((releve) => !estNombre(releve?.count) || !estNombre(releve?.expected));
-  const mauvais = counts.checks.filter((releve) => estNombre(releve?.count) && estNombre(releve?.expected) && releve.count !== releve.expected);
+  // _count exact (T1) : un compte est un entier sûr positif ou nul. Un flottant
+  // (1,5), un négatif ou une chaîne numérique ne prouvent rien : OPEN, jamais
+  // une égalité approchée ni un PASS sur deux nombres non entiers égaux.
+  const estCompteExact = (valeurBrute) => Number.isSafeInteger(valeurBrute) && valeurBrute >= 0;
+  const incomplets = counts.checks.filter((releve) => !estCompteExact(releve?.count) || !estCompteExact(releve?.expected));
+  const mauvais = counts.checks.filter((releve) => estCompteExact(releve?.count) && estCompteExact(releve?.expected) && releve.count !== releve.expected);
   if (mauvais.length > 0) {
     return sous('counts', FAIL, {
       preuve: `counts.json (${counts.checks.length} relevés)`,
@@ -398,6 +438,54 @@ export function controleImageGelee(image) {
     return sous('image_frozen', PASS, { valeur, preuve });
   }
   return sous('image_frozen', OPEN, { valeur, preuve, raison: 'identité, révision ou propreté des conteneurs non relevée' });
+}
+
+/**
+ * G0 `image_digests` (T1) — vérification des digests d'images RAPPORTÉS dans
+ * `surch-image.json`, pas seulement des booléens du runner (`image_frozen`) :
+ * forme `sha256:<64 hex>` de chaque digest présent (sentinelle producteur
+ * « absent » écartée comme non rapportée), cohérence du suffixe de
+ * `pinned.ref` avec `pinned.digest`, et cohérence des booléens d'identité
+ * revendiqués (`id_or_repo_digest_matches_pin`, `id_matches_archive_config`)
+ * avec les chaînes rapportées. Aucun digest rapporté : OPEN.
+ */
+export function controleDigestsImages(image) {
+  if (!image) return sous('image_digests', OPEN, { preuve: 'surch-image.json absent' });
+  const rapporte = (valeurBrute) =>
+    (typeof valeurBrute === 'string' && valeurBrute.trim() !== '' && valeurBrute.trim() !== 'absent' ? valeurBrute.trim() : null);
+  const pinned = rapporte(image.pinned?.digest);
+  const imageId = rapporte(image.image_id);
+  const configDigest = rapporte(image.pinned?.archive_config_digest);
+  const repoDigests = (Array.isArray(image.repo_digests) ? image.repo_digests : []).map(rapporte).filter(Boolean);
+  const valeur = {
+    pinned: pinned ? `${pinned.slice(0, 19)}…` : null,
+    image_id: imageId ? `${imageId.slice(0, 19)}…` : null,
+    archive_config_digest: configDigest ? `${configDigest.slice(0, 19)}…` : null,
+    repo_digests: repoDigests.length,
+  };
+  const preuve = 'surch-image.json';
+  const presents = [pinned, imageId, configDigest, ...repoDigests.map((d) => d.split('@').pop())].filter(Boolean);
+  if (presents.length === 0) {
+    return sous('image_digests', OPEN, { valeur, preuve, raison: 'aucun digest d’image rapporté (pinned, image_id, repo_digests)' });
+  }
+  const forme = /^sha256:[0-9a-f]{64}$/;
+  const raisons = [];
+  const malformes = [...new Set(presents.filter((digest) => !forme.test(digest)))];
+  if (malformes.length > 0) raisons.push(`digest(s) malformé(s) : ${malformes.join(', ')}`);
+  const refDigest = rapporte(image.pinned?.ref)?.match(/@([^\s]+)$/)?.[1] ?? null;
+  if (refDigest && pinned && refDigest !== pinned) {
+    raisons.push('pinned.ref ne se termine pas par pinned.digest');
+  }
+  const identite = image.identity || {};
+  if (identite.id_or_repo_digest_matches_pin === true && pinned && imageId && imageId !== pinned &&
+      !repoDigests.some((digest) => digest.endsWith(`@${pinned}`))) {
+    raisons.push('id_or_repo_digest_matches_pin affirmé mais image_id et repo_digests ne portent pas pinned.digest');
+  }
+  if (identite.id_matches_archive_config === true && configDigest && imageId && imageId !== configDigest) {
+    raisons.push('id_matches_archive_config affirmé mais image_id ≠ pinned.archive_config_digest');
+  }
+  if (raisons.length > 0) return sous('image_digests', FAIL, { valeur, preuve, raison: raisons.join(' ; ') });
+  return sous('image_digests', PASS, { valeur, preuve });
 }
 
 /**
@@ -475,6 +563,57 @@ const controleSwap = (nom, { valeurs, preuve }, seuil) =>
     : sous(nom, valeurs.every((valeurBrute) => valeurBrute === seuil) ? PASS : FAIL, { valeur: valeurs, seuil, preuve });
 
 /**
+ * Entrées `caps.json` (relecture cgroup directe par les runners, pack.sh)
+ * des conteneurs d'une clé moteur (`criteres.conteneurs[cle]`), comme
+ * `swapsDe`. Valeurs brutes conservées (« max », « unknown » compris).
+ */
+export function capsJsonDe(execution, criteres, cle) {
+  const caps = rapport(execution, 'caps.json');
+  const noms = new Set(criteres.conteneurs?.[cle] || [cle]);
+  return (Array.isArray(caps?.containers) ? caps.containers : [])
+    .filter((entree) => noms.has(String(entree?.container ?? '')));
+}
+
+const capsLisible = (valeurBrute) => {
+  if (valeurBrute === null || valeurBrute === undefined) return null;
+  const texte = String(valeurBrute).trim();
+  return texte === '' || texte === 'unknown' ? null : texte;
+};
+
+/**
+ * Confrontation des plafonds relus dans `caps.json` aux critères G0 (T1) :
+ * `memory.max` et `cpuset.cpus.effective` par conteneur du moteur, plus le
+ * quota `cpu.max` quand il est numérique (« max » = pas de quota, le cpuset
+ * porte la limite). Sans entrée lisible : `null` (aucun contrôle émis, le
+ * sampler reste la preuve). Un quota ou un cap différent : FAIL.
+ */
+export function controleCapsJson(execution, criteres, cle) {
+  const entrees = capsJsonDe(execution, criteres, cle);
+  if (entrees.length === 0) return null;
+  const maxima = capsLus(entrees.map((entree) => capsLisible(entree.memory_max)).filter(Boolean));
+  const cpusets = [...new Set(entrees.map((entree) => capsLisible(entree.cpuset_cpus_effective)).filter(Boolean))].sort();
+  const quotas = entrees.map((entree) => capsLisible(entree.cpu_max)).filter(Boolean);
+  const quotaCpus = quotas.map((quota) => {
+    const [declare, periode] = quota.split(/\s+/);
+    if (declare === 'max') return null;
+    const q = Number(declare);
+    const p = Number(periode);
+    return Number.isFinite(q) && Number.isFinite(p) && p > 0 ? q / p : 'illisible';
+  }).filter((valeurBrute) => valeurBrute !== null);
+  if (maxima.length === 0 && cpusets.length === 0 && quotaCpus.length === 0) return null;
+  const conforme =
+    maxima.every((valeurBrute) => valeurBrute === criteres.g0.memory_max_bytes) &&
+    cpusets.every((cpuset) => compterCpus(cpuset) === criteres.g0.cpus) &&
+    quotaCpus.every((valeurBrute) => valeurBrute === criteres.g0.cpus);
+  return sous(`caps_${cle}_json`, conforme ? PASS : FAIL, {
+    valeur: { memory_max: maxima, cpuset_cpus_effective: cpusets, cpu_max: quotas },
+    seuil: { memory_max_bytes: criteres.g0.memory_max_bytes, cpus: criteres.g0.cpus },
+    preuve: `caps.json (${entrees.map((entree) => entree.container).join(', ')})`,
+    raison: conforme ? undefined : 'plafond(s) relu(s) dans caps.json différents des critères G0',
+  });
+}
+
+/**
  * analysis-d (F-a) : palier de RÉFÉRENCE d'une échelle P3 — phase
  * `ref-<moteur>-<mib>` (run-d.sh, `from: "reference"` dans squeeze-<moteur>.json).
  * Il tourne par construction à un cap AU-DESSUS du cap de service (10240 MiB sur
@@ -505,17 +644,170 @@ const capsLus = (valeurs) => [
   ),
 ];
 
+/**
+ * Delta `app_cache` d'une jambe `cache-stats.json` (T3), lu par les sources
+ * déjà utilisées — jamais un nouveau canal : delta explicite porté par la
+ * jambe, sinon hits des rounds mesurés (sonde du pilote : _stats ES /
+ * Prometheus surch), sinon différence des compteurs cumulés avant/après
+ * (forme scalaire des runners, ou objets timed-search). Compteur reculé ou
+ * absent : `null` (non démontrable), jamais un delta inventé.
+ */
+export function deltaAppCacheLeg(jambe) {
+  if (!jambe || typeof jambe !== 'object') return null;
+  const entier = (valeurBrute) => (Number.isSafeInteger(valeurBrute) && valeurBrute >= 0 ? valeurBrute : null);
+  for (const champ of ['app_cache_hit_delta', 'request_cache_hit_delta', 'measured_rounds_cache_hits', 'request_cache_hits']) {
+    const delta = entier(jambe[champ]);
+    if (delta !== null) return delta;
+  }
+  const parPaire = (avant, apres) => {
+    const b = entier(avant);
+    const a = entier(apres);
+    return b === null || a === null ? null : a >= b ? a - b : null;
+  };
+  const scalaire = parPaire(jambe.before, jambe.after);
+  if (scalaire !== null) return scalaire;
+  let pire = null;
+  for (const champ of ['query_cache_hits', 'request_cache_hits', 'es_request_cache_hits', 'surch_search_cache_hit_total', 'search_cache_hit_total']) {
+    const delta = parPaire(jambe.before?.[champ], jambe.after?.[champ]);
+    if (delta === null && entier(jambe.before?.[champ]) !== null && entier(jambe.after?.[champ]) !== null) return null;
+    if (delta !== null) pire = pire === null ? delta : Math.max(pire, delta);
+  }
+  return pire;
+}
+
+/**
+ * G0 `app_cache` (T3) : delta = 0 sur les rounds mesurés, contre
+ * `g0.cache_hits_max` (0 dans les critères). L'alias `caches` garde l'ancien
+ * nom pour les consommateurs existants (ctl de run-a.test.sh) : même statut,
+ * même valeur, même preuve.
+ */
+export function controleAppCache(caches, criteres) {
+  const seuil = criteres?.g0?.cache_hits_max ?? 0;
+  const lesDeux = (statut, champs) => ({
+    controle: sous('app_cache', statut, champs),
+    alias: sous('caches', statut, { valeur: champs.valeur ?? null, seuil, preuve: champs.preuve }),
+  });
+  if (!caches || !Array.isArray(caches.legs)) {
+    return lesDeux(OPEN, { preuve: 'cache-stats.json absent' });
+  }
+  const mesures = caches.legs.filter((jambe) => jambe?.measured === true);
+  const evaluables = mesures
+    .map((jambe) => ({ leg: jambe.leg ?? jambe.engine ?? '?', delta: deltaAppCacheLeg(jambe), source: jambe.source ?? null }))
+    .filter((entree) => entree.delta !== null);
+  if (mesures.length === 0 || evaluables.length === 0) {
+    return lesDeux(OPEN, { preuve: 'cache-stats.json : aucun round mesuré avec delta app_cache lisible' });
+  }
+  const pire = Math.max(...evaluables.map((entree) => entree.delta));
+  const statut = pire <= seuil ? PASS : FAIL;
+  const details = evaluables.filter((entree) => entree.delta > seuil);
+  return lesDeux(statut, {
+    valeur: pire,
+    seuil,
+    app_cache_delta_max: pire,
+    preuve: `cache-stats.json (${evaluables.length} jambe(s) mesurée(s), delta app_cache)`,
+    ...(details.length > 0 ? { details } : {}),
+  });
+}
+
+/**
+ * G0 `os_page_cache` (T3) — vocabulaire fermé avec `app_cache`. Protocoles
+ * existants réutilisés, aucun nouveau canal : le protocole d'étouffement
+ * `p3.plancher_valide[vm]` (vidage du cache de pages vérifié par palier,
+ * `protocoleEtouffement`) quand la VM l'exige, sinon un champ explicite
+ * porté par les jambes `cache-stats.json`. Sans exigence ni champ : relevé
+ * absent, donc RAPPORTE (jamais déduit, jamais un PASS sur rien) — les
+ * arbres antérieurs au protocole gardent leur G0.
+ */
+export function controleCacheOs(execution, criteres, nomVm = null) {
+  const preuve = 'protocoles existants (p3.plancher_valide, cache-stats.json)';
+  const exigenceVm = nomVm ? criteres?.p3?.plancher_valide?.[nomVm] : null;
+  if (exigenceVm) {
+    const manques = [];
+    const invalides = [];
+    const prouves = [];
+    for (const moteur of ['es', 'surch']) {
+      const exigence = exigenceVm[moteur];
+      if (!exigence) continue;
+      const nom = `squeeze-${moteur}.json`;
+      const brut = rapport(execution, nom);
+      if (!brut) {
+        manques.push(`${nom} absent`);
+        continue;
+      }
+      const protocole = protocoleEtouffement(brut, exigence);
+      prouves.push(`${moteur}:${protocole?.protocoleId ?? 'sans protocole'}`);
+      if (protocole && !protocole.ok) invalides.push(`${moteur} (${protocole.raison})`);
+    }
+    if (invalides.length > 0) {
+      return sous('os_page_cache', FAIL, { preuve, valeur: prouves, seuil: true, raison: invalides.join(' ; ') });
+    }
+    if (manques.length > 0) {
+      return sous('os_page_cache', OPEN, { preuve, valeur: prouves, raison: manques.join(' ; ') });
+    }
+    return sous('os_page_cache', PASS, { preuve, valeur: prouves, seuil: true });
+  }
+  const legs = rapport(execution, 'cache-stats.json')?.legs;
+  const booleens = (Array.isArray(legs) ? legs : []).flatMap((jambe) => {
+    const valeurs = [jambe?.os_page_cache, jambe?.os_page_cache_dropped, jambe?.drop_caches_applied]
+      .filter((valeurBrute) => typeof valeurBrute === 'boolean');
+    return valeurs.length > 0 ? [{ leg: jambe.leg ?? '?', applique: valeurs.every(Boolean) }] : [];
+  });
+  if (booleens.length > 0) {
+    const ok = booleens.every((entree) => entree.applique);
+    return sous('os_page_cache', ok ? PASS : FAIL, {
+      preuve: 'cache-stats.json, champ os_page_cache',
+      valeur: booleens,
+      seuil: true,
+      raison: ok ? undefined : 'vidage du cache de pages non appliqué sur une jambe mesurée',
+    });
+  }
+  return sous('os_page_cache', RAPPORTE, {
+    preuve,
+    valeur: null,
+    raison: 'os_page_cache non relevé sur cette VM (aucun protocole exigé, aucun champ porté) : rapporté, jamais déduit',
+  });
+}
+
 function gatesG0(execution, criteres, memoire, nomVm = null) {
   const controles = [];
   controles.push(controleManifeste(rapport(execution, 'manifest-check.json')));
   controles.push(controleComptes(rapport(execution, 'counts.json')));
   controles.push(controleImageGelee(rapport(execution, 'surch-image.json')));
+  controles.push(controleDigestsImages(rapport(execution, 'surch-image.json')));
   controles.push(controleEnvSurch(rapport(execution, 'surch-image.json')));
 
   for (const cle of ['es', 'surch']) {
     const conteneurSampler = conteneur(memoire, criteres, cle);
     if (!conteneurSampler) {
-      controles.push(sous(`caps_${cle}`, OPEN, { preuve: `conteneur ${cle} absent de memoire.json` }));
+      // T1 : sans échantillon du sampler, les plafonds relus directement dans
+      // le cgroup (`caps.json`, pack.sh) prouvent encore les caps — ou non.
+      const entreesCaps = capsJsonDe(execution, criteres, cle);
+      const cpusetsCaps = [...new Set(entreesCaps.map((entree) => capsLisible(entree.cpuset_cpus_effective)).filter(Boolean))].sort();
+      const maximaCaps = capsLus(entreesCaps.map((entree) => capsLisible(entree.memory_max)).filter(Boolean));
+      if (cpusetsCaps.length === 0 && maximaCaps.length === 0) {
+        controles.push(sous(`caps_${cle}`, OPEN, { preuve: `conteneur ${cle} absent de memoire.json ; caps.json sans plafond lisible` }));
+        continue;
+      }
+      const preuveCaps = `caps.json (${entreesCaps.map((entree) => entree.container).join(', ')})`;
+      controles.push(
+        cpusetsCaps.length === 0
+          ? sous(`caps_${cle}_cpu`, OPEN, { seuil: `${criteres.g0.cpus} CPU`, preuve: `${preuveCaps} : cpuset illisible` })
+          : sous(`caps_${cle}_cpu`, cpusetsCaps.length === 1 && compterCpus(cpusetsCaps[0]) === criteres.g0.cpus ? PASS : FAIL, {
+              valeur: cpusetsCaps.join(','),
+              seuil: `${criteres.g0.cpus} CPU`,
+              preuve: preuveCaps,
+            }),
+      );
+      controles.push(
+        maximaCaps.length === 0
+          ? sous(`caps_${cle}_memory`, OPEN, { preuve: `${preuveCaps} : memory.max illisible` })
+          : sous(`caps_${cle}_memory`, maximaCaps.every((valeurBrute) => valeurBrute === criteres.g0.memory_max_bytes) ? PASS : FAIL, {
+              valeur: maximaCaps,
+              seuil: criteres.g0.memory_max_bytes,
+              preuve: preuveCaps,
+            }),
+      );
+      controles.push(controleSwap(`caps_${cle}_swap`, swapsDe(execution, null, criteres, [cle]), criteres.g0.swap_bytes));
       continue;
     }
     const total = conteneurSampler.total || {};
@@ -621,6 +913,10 @@ function gatesG0(execution, criteres, memoire, nomVm = null) {
       );
     }
     controles.push(controleSwap(`caps_${cle}_swap`, swapsDe(execution, conteneurSampler, criteres, [cle]), criteres.g0.swap_bytes));
+    // T1 : confrontation des plafonds relus dans caps.json (preuve directe
+    // cgroup) aux mêmes critères ; émise seulement si une valeur est lisible.
+    const capsJsonCtl = controleCapsJson(execution, criteres, cle);
+    if (capsJsonCtl) controles.push(capsJsonCtl);
   }
 
   const hote = memoire?.hote || {};
@@ -721,29 +1017,12 @@ function gatesG0(execution, criteres, memoire, nomVm = null) {
     );
   }
 
-  // R20 : le cache de requête doit être à 0 hit sur les rounds MESURÉS. Les
-  // jambes non mesurées (contrôle cache activé) sont là pour prouver la mesure
-  // et ne comptent pas.
-  const caches = rapport(execution, 'cache-stats.json');
-  if (!caches || !Array.isArray(caches.legs)) {
-    controles.push(sous('caches', OPEN, { preuve: 'cache-stats.json absent' }));
-  } else {
-    const mesures = caches.legs.filter((jambe) => jambe.measured === true);
-    const hits = mesures.map((jambe) => jambe.request_cache_hits).filter((valeurBrute) => typeof valeurBrute === 'number');
-    if (mesures.length === 0 || hits.length === 0) {
-      controles.push(sous('caches', OPEN, { preuve: 'cache-stats.json : aucun round mesuré avec request_cache_hits' }));
-    } else {
-      const pire = Math.max(...hits);
-      controles.push(
-        sous('caches', pire <= criteres.g0.cache_hits_max ? PASS : FAIL, {
-          valeur: pire,
-          seuil: criteres.g0.cache_hits_max,
-          preuve: `cache-stats.json (${mesures.length} jambe(s) mesurée(s))`,
-          details: mesures.filter((jambe) => (jambe.request_cache_hits ?? 0) > criteres.g0.cache_hits_max),
-        }),
-      );
-    }
-  }
+  // R20 + T3 : `app_cache` (delta = 0 sur les rounds MESURÉS, sources _stats
+  // ES / Prometheus surch déjà utilisées par les runners) et `os_page_cache`
+  // (protocoles existants) — vocabulaire fermé, alias `caches` conservé.
+  const appCache = controleAppCache(rapport(execution, 'cache-stats.json'), criteres);
+  controles.push(appCache.controle, appCache.alias);
+  controles.push(controleCacheOs(execution, criteres, nomVm));
 
   controles.push(...controlesGardesRunC(execution));
   return combiner('G0', 'Run validity', controles);
@@ -879,22 +1158,40 @@ export function horodatageDmesg(ligne) {
   return Number.isFinite(ms) ? ms : null;
 }
 
+/**
+ * Marqueurs de phase `phases.ndjson` triés : `[{t: <ms>, phase}]`, plus les
+ * lignes illisibles localisées (`fichier:ligne N`) — NDJSON strict (T1) :
+ * une ligne malformée ou sans `t`/`phase` lisibles est rapportée, jamais
+ * absorbée en silence. Fichier absent : `{ marqueurs: null, erreurs: [] }`.
+ */
+export function lirePhasesAvecErreurs(dossier) {
+  const chemin = join(dossier, 'phases.ndjson');
+  const brut = lireTexte(chemin);
+  if (brut === null) return { marqueurs: null, erreurs: [] };
+  const marqueurs = [];
+  const erreurs = [];
+  brut.split('\n').forEach((ligne, index) => {
+    if (!ligne.trim()) return;
+    let entree;
+    try {
+      entree = JSON.parse(ligne);
+    } catch {
+      erreurs.push(`${chemin}: ligne ${index + 1} illisible`);
+      return;
+    }
+    const t = entree && typeof entree === 'object' ? Date.parse(entree.t) : NaN;
+    if (Number.isFinite(t) && typeof entree.phase === 'string') {
+      marqueurs.push({ t, phase: entree.phase });
+    } else {
+      erreurs.push(`${chemin}: ligne ${index + 1} illisible (t/phase)`);
+    }
+  });
+  return { marqueurs: marqueurs.sort((a, b) => a.t - b.t), erreurs };
+}
+
 /** Marqueurs de phase `phases.ndjson` triés : `[{t: <ms>, phase}]`. */
 export function lirePhases(dossier) {
-  const brut = lireTexte(join(dossier, 'phases.ndjson'));
-  if (brut === null) return null;
-  const marqueurs = [];
-  for (const ligne of brut.split('\n')) {
-    if (!ligne.trim()) continue;
-    try {
-      const entree = JSON.parse(ligne);
-      const t = Date.parse(entree.t);
-      if (Number.isFinite(t) && typeof entree.phase === 'string') marqueurs.push({ t, phase: entree.phase });
-    } catch {
-      // ligne illisible : ignorée, elle ne prouve rien
-    }
-  }
-  return marqueurs.sort((a, b) => a.t - b.t);
+  return lirePhasesAvecErreurs(dossier).marqueurs;
 }
 
 /** Phase active à l'instant `ms` (dernier marqueur ≤ ms), ou `null`. */
@@ -936,18 +1233,25 @@ export function sourcesOom(execution, criteres) {
   const estRapportee = (phase) => correspondPhase(phase, criteres.c1.oom_kill_phases_rapportees);
 
   const inspect = [];
-  const brutInspect = lireTexte(join(execution.dossier, 'oom.jsonl'));
-  for (const ligne of (brutInspect ?? '').split('\n')) {
-    if (!ligne.trim()) continue;
+  const erreursNdjson = [];
+  const cheminInspect = join(execution.dossier, 'oom.jsonl');
+  const brutInspect = lireTexte(cheminInspect);
+  (brutInspect ?? '').split('\n').forEach((ligne, index) => {
+    if (!ligne.trim()) return;
     let entree;
     try {
       entree = JSON.parse(ligne);
     } catch {
-      continue;
+      erreursNdjson.push(`${cheminInspect}: ligne ${index + 1} illisible`);
+      return;
+    }
+    if (!entree || typeof entree !== 'object' || Array.isArray(entree)) {
+      erreursNdjson.push(`${cheminInspect}: ligne ${index + 1} illisible (objet attendu)`);
+      return;
     }
     const conteneur = moteurDe(entree.container);
     const tue = entree.oom_killed === true || Number(entree.exit_code) === 137;
-    if (!conteneur || !tue) continue;
+    if (!conteneur || !tue) return;
     const rapportee = estRapportee(entree.phase);
     inspect.push({
       conteneur,
@@ -956,13 +1260,15 @@ export function sourcesOom(execution, criteres) {
       ingestion: !rapportee && estIngestion(entree.phase),
       etouffement: rapportee,
     });
-  }
+  });
 
   // review-fix3 F2 : `dmesg --time-format=iso` horodate chaque ligne ; avec les
   // marqueurs de `phases.ndjson`, une ligne tombée dans une fenêtre
   // d'étouffement est rapportée, pas imputée au service. Une ligne sans
   // horodatage lisible garde la règle d'avant (imputée si elle nomme un moteur).
-  const marqueurs = lirePhases(execution.dossier);
+  const phases = lirePhasesAvecErreurs(execution.dossier);
+  erreursNdjson.push(...phases.erreurs);
+  const marqueurs = phases.marqueurs;
   const texteDmesg = lireTexte(join(execution.dossier, 'dmesg-oom.txt'));
   const dmesg = { present: texteDmesg !== null, attribuees: [], rapportees: [], ingestion: [], anonymes: 0, kills: 0, lignes: 0 };
   // analysis-a, défaut 3 : le noyau écrit trois lignes par kill ; on compte
@@ -994,7 +1300,7 @@ export function sourcesOom(execution, criteres) {
     else if (phase !== null && estIngestion(phase)) dmesg.ingestion.push(extrait);
     else dmesg.attribuees.push(extrait);
   }
-  return { inspect, dmesg, inspect_present: brutInspect !== null };
+  return { inspect, dmesg, inspect_present: brutInspect !== null, erreurs_ndjson: erreursNdjson };
 }
 
 function gatesC1(execution, criteres, memoire, nomVm = null) {
@@ -1128,6 +1434,18 @@ function gatesC1(execution, criteres, memoire, nomVm = null) {
                   .filter(Boolean)
                   .join(' ; ')
               : undefined,
+      }),
+    );
+  }
+  // NDJSON strict (T1) : une ligne illisible dans phases.ndjson/oom.jsonl
+  // laisse la preuve indécidable (OPEN), localisée fichier:ligne — jamais
+  // absorbée en silence comme avant.
+  if ((autres.erreurs_ndjson || []).length > 0) {
+    controles.push(
+      sous('preuves_ndjson', OPEN, {
+        preuve: 'phases.ndjson, oom.jsonl',
+        raison: autres.erreurs_ndjson.join(' ; '),
+        details: autres.erreurs_ndjson.slice(0, 10),
       }),
     );
   }
@@ -2788,7 +3106,7 @@ export function decisionMarkdown(verdict, criteres) {
   const titreVm = (nom) => (nom === criteres.vm_locale ? `${nom.toUpperCase()} (local)` : `VM ${nom.toUpperCase()}`);
   const executions = Object.fromEntries(verdict.executions.map((execution) => [execution.nom, execution]));
   const seuils = {
-    G0: 'digests and corpus sha256, _count = N, 1 CPU / 4 608 MiB, steal p95 ≤ 10 %, MemAvailable ≥ 1 GiB, gap ≤ 10 s',
+    G0: 'digests and corpus sha256, _count = N, app_cache delta = 0, 1 CPU / 4 608 MiB, steal p95 ≤ 10 %, MemAvailable ≥ 1 GiB, gap ≤ 10 s',
     C1: 'surch: 0 OOM kill, 0 item error, 0 hard failure, _count = N',
     C2: `17/17 oracle, 0 skipped, 0 divergence, 0 diff (lastName cardinality ≤ ${criteres.c2.cardinalite_ecart_relatif_max_pct} %)`,
     C3: '0 search error, 0 link error, 0 HTTP 5xx',
@@ -2849,6 +3167,15 @@ export function decisionMarkdown(verdict, criteres) {
     `Disk and S3: index (du) ES ${memoire.disk_es_mib ?? 'n/a'} MiB / surch ${memoire.disk_surch_mib ?? 'n/a'} MiB ; ` +
       `${snapshot} ; restore ${memoire.restore_s ?? 'n/a'} s.`,
   );
+  // Vocabulaire cache fermé (T3) : app_cache / os_page_cache uniquement.
+  const cachesVm = (verdict.executions || []).filter((execution) => execution.present).map((execution) => {
+    const controles = execution.gates.G0?.controles || [];
+    const app = controles.find((controle) => controle.nom === 'app_cache');
+    const os = controles.find((controle) => controle.nom === 'os_page_cache');
+    const appTexte = app ? `${libelleStatut(app.statut)}${app.valeur !== null && app.valeur !== undefined ? ` (delta ${app.valeur})` : ''}` : 'n/a';
+    return `VM ${execution.nom.toUpperCase()} app_cache ${appTexte} / os_page_cache ${os ? libelleStatut(os.statut) : 'n/a'}`;
+  });
+  if (cachesVm.length > 0) lignes.push(`Cache (closed vocabulary): ${cachesVm.join(' ; ')}.`);
   if ((verdict.avertissements || []).length) {
     lignes.push(`Warnings (reported, not gating): ${verdict.avertissements.join('; ')}.`);
   }
@@ -3047,22 +3374,26 @@ function main() {
   } catch (cause) {
     console.error(`verdict.mjs : ${cause.message}`);
     console.error('usage : node verdict.mjs --results <répertoire> [--criteres criteres.json] [--out <répertoire>] [--vms=c|a,c|a,b]');
-    process.exit(2);
+    process.exit(EXIT_READ_PARSE);
   }
   const criteres = lire(args.criteres);
   if (!criteres) {
     console.error(`verdict.mjs : critères illisibles : ${args.criteres}`);
-    process.exit(2);
+    process.exit(EXIT_READ_PARSE);
   }
   // run-c : `--vms=c` (ou a,c) fixe les VM attendues ; L3 reste informative.
   if (args.vms) {
     const demandees = args.vms.split(',').map((nom) => nom.trim()).filter(Boolean);
     if (demandees.length === 0 || demandees.some((nom) => !/^[a-z][a-z0-9]*$/.test(nom))) {
       console.error(`verdict.mjs : --vms invalide : ${args.vms}`);
-      process.exit(2);
+      process.exit(EXIT_READ_PARSE);
     }
     criteres.vms = [...new Set([...demandees, ...(criteres.vm_locale ? [criteres.vm_locale] : [])])];
   }
+  // T1 : tout échec de lecture/parse/écriture ci-dessous sort en
+  // EXIT_READ_PARSE (2) avec message — jamais sous le code d'un verdict (1/3)
+  // qu'un plantage brut laisserait croire.
+  try {
   const brutes = Object.fromEntries(criteres.vms.map((nom) => [nom, chargerExecution(join(args.results, nom))]));
   const executions = criteres.vms.map((nom) => evaluerExecution(nom, brutes[nom], criteres));
   // analysis-d (F-b) : index surch restauré (VM D) → C1 ingestion et P4 lus sur
@@ -3105,9 +3436,17 @@ function main() {
     memoire,
     surch_image: imageCandidate(executions, brutes, verdictBrut),
   };
+  const decision = decisionMarkdown(verdict, criteres);
+  const verdictJson = `${JSON.stringify(verdict, null, 2)}\n`;
+  // Vocabulaire cache fermé (T3) : le verdict produit (JSON + markdown) ne
+  // peut pas contenir le mot nu — seuls app_cache/os_page_cache sont admis.
+  if (contientColdNu(verdictJson) || contientColdNu(decision)) {
+    console.error('verdict.mjs : vocabulaire cache fermé violé dans le verdict produit (app_cache/os_page_cache seuls)');
+    process.exit(EXIT_READ_PARSE);
+  }
   mkdirSync(args.out, { recursive: true });
-  writeFileSync(join(args.out, 'verdict.json'), `${JSON.stringify(verdict, null, 2)}\n`);
-  writeFileSync(join(args.out, 'decision.md'), decisionMarkdown(verdict, criteres));
+  writeFileSync(join(args.out, 'verdict.json'), verdictJson);
+  writeFileSync(join(args.out, 'decision.md'), decision);
 
   console.log(`verdict.mjs : ${verdict.reponse}`);
   for (const raison of verdict.raisons) console.log(`  ${raison}`);
@@ -3118,7 +3457,11 @@ function main() {
   }
   console.log(`  global ${['G0', ...DECISIVES].map((id) => `${id} ${libelleStatut(globalStatut[id])}`).join(' | ')}`);
   console.log(`  sortie : ${args.out}/verdict.json, ${args.out}/decision.md`);
-  process.exit(verdict.reponse === 'GO' ? 0 : verdict.reponse.startsWith('NO-GO') ? 1 : 3);
+  process.exit(verdict.reponse === 'GO' ? EXIT_GO : verdict.reponse.startsWith('NO-GO') ? EXIT_NO_GO : EXIT_INCONCLUSIVE);
+  } catch (cause) {
+    console.error(`verdict.mjs : échec de lecture/parse/écriture (${cause?.code || cause?.message || 'erreur'})`);
+    process.exit(EXIT_READ_PARSE);
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

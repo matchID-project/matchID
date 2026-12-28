@@ -1,10 +1,34 @@
 #!/usr/bin/env node
+// h-report.mjs — synthèse campagne (rôles h/j) depuis les mesures g-cpu/h-legs.
+//
+// Codes de sortie nominaux (T1) :
+//   0 = succès, résumé écrit ;
+//   2 = échec de lecture/parse/écriture (fichier requis absent, ligne NDJSON
+//       malformée localisée `fichier:ligne N`, JSON illisible, usage).
+// h-report ne rend aucun verdict : il n'émet jamais 1 (verdict non conforme,
+// NO-GO de verdict.mjs) ni 3 (indécis). Voir verdict.mjs pour le jeu complet.
+//
+// NDJSON strict (T1) : toute ligne non vide et non-objet fait échouer
+// explicitement, sans absorption silencieuse. Seule exception documentée :
+// `*-msearch.jsonl` absent vaut [], comme avant (le test h-legs l'exerce) ;
+// présent, il est lu strictement.
+//
+// Vocabulaire cache fermé (T3) : la sortie ne contient que `app_cache`
+// (deltas de compteurs déjà utilisés : _stats ES / Prometheus surch via
+// timed-search.mjs) et `os_page_cache` (première passe producteur, delta
+// io.stat rbytes). Le nom de passe producteur reste celui de g-cpu.mjs en
+// entrée ; il n'est jamais réémis tel quel dans le résumé.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { median, PASSES, readBodies } from './g-cpu.mjs';
 import { BATCH_SIZES, MATCH_RULE, PARITY_COUNT } from './h-legs.mjs';
 
-const COLD = ['cold'];
+export const EXIT_OK = 0;
+export const EXIT_READ_PARSE = 2;
+// Nom de la première passe côté producteur (g-cpu.mjs) ; en sortie, cette
+// condition s'appelle `os_page_cache` (vocabulaire fermé T3).
+const OS_PAGE_CACHE_PASSES = ['cold'];
 const WARM = Array.from({ length: PASSES }, (_, i) => i + 1);
 const ENGINES = ['es', 'surch'];
 const ENVELOPES = { P1: ENGINES, P2: ENGINES, P3: ['surch'], P1t: ['surch'] };
@@ -15,18 +39,69 @@ const ratio = (surch, es) => Number.isFinite(surch) && Number.isFinite(es) && es
 const successful = (row) => row?.status === 200 && !row.timedOut && row.invalid_response === false;
 const route = (body) => ROUTES.find((name) => body.family === name || body.family.startsWith(name + ' '));
 
+/** JSON optionnel : absent (ENOENT) vaut `null`, illisible fait échouer. */
 function json(file) {
-  try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; }
+  let texte;
+  try {
+    texte = readFileSync(file, 'utf8');
+  } catch (cause) {
+    if (cause?.code === 'ENOENT') return null;
+    throw new Error(`${file}: lecture impossible (${cause?.code || 'erreur'})`);
+  }
+  try {
+    return JSON.parse(texte);
+  } catch {
+    throw new Error(`${file}: JSON illisible`);
+  }
 }
 
-function ndjson(file) {
+/**
+ * NDJSON strict : chaque ligne non vide doit être un objet JSON. Toute
+ * ligne malformée fait échouer avec `fichier:ligne N` (le contenu de la
+ * ligne n'est jamais repris dans le message : il peut porter des réponses).
+ */
+export function parseNdjsonStrict(texte, fichier) {
+  const objets = [];
+  String(texte).split('\n').forEach((ligne, index) => {
+    if (!ligne.trim()) return;
+    let objet;
+    try {
+      objet = JSON.parse(ligne);
+    } catch {
+      throw new Error(`${fichier}: ligne ${index + 1} illisible`);
+    }
+    if (!objet || typeof objet !== 'object' || Array.isArray(objet)) {
+      throw new Error(`${fichier}: ligne ${index + 1} illisible (objet attendu)`);
+    }
+    objets.push(objet);
+  });
+  return objets;
+}
+
+/** Lecture NDJSON stricte ; `required: false` rend [] seulement si ENOENT. */
+export function readNdjsonStrict(file, { required = true } = {}) {
+  let texte;
   try {
-    return readFileSync(file, 'utf8').trim().split('\n').flatMap((line) => {
-      try { return [JSON.parse(line)]; } catch { return []; }
-    });
-  } catch {
-    return [];
+    texte = readFileSync(file, 'utf8');
+  } catch (cause) {
+    if (!required && cause?.code === 'ENOENT') return [];
+    throw new Error(`${file}: lecture impossible (${cause?.code || 'erreur'})`);
   }
+  return parseNdjsonStrict(texte, file);
+}
+
+/** Propriété `app_cache` (T3) depuis l'évidence timed-search déjà lue. */
+function appCache(cache) {
+  if (!cache || typeof cache !== 'object') return null;
+  const requestDelta = cache.request_cache_hit_delta ?? null;
+  const queryDelta = cache.query_cache_hit_delta ?? null;
+  return {
+    valid: cache.valid ?? null,
+    request_cache_hit_delta: requestDelta,
+    query_cache_hit_delta: queryDelta,
+    delta_zero: requestDelta === 0 && (queryDelta === null || queryDelta === 0),
+    source: cache.before?.source ?? cache.after?.source ?? null,
+  };
 }
 
 function p95(points, weighted) {
@@ -139,20 +214,50 @@ function bulk(rows, cache) {
   };
 }
 
+/** Renomme les passes producteur en vocabulaire fermé (T3) pour la sortie. */
+function passCounts(passes) {
+  if (!passes || typeof passes !== 'object') return null;
+  return Object.fromEntries(Object.entries(passes).map(([pass, compte]) =>
+    [pass === OS_PAGE_CACHE_PASSES[0] ? 'os_page_cache' : pass, compte]));
+}
+
+/** Lecture io.stat de la première passe (os_page_cache), par moteur/enveloppe. */
+function osPageCache(cpu, envelope, engine) {
+  const rows = cpu.filter((row) => row.envelope === envelope && row.engine === engine &&
+    OS_PAGE_CACHE_PASSES.includes(row.pass));
+  const samples = rows.filter((row) => Number.isFinite(row.read_bytes));
+  return {
+    requests: rows.length,
+    read_samples: samples.length,
+    read_bytes: rows.length > 0 && samples.length === rows.length
+      ? sum(samples.map((row) => row.read_bytes))
+      : null,
+    protocole: 'première passe avant chauffe ; delta io.stat rbytes du cgroup',
+  };
+}
+
 async function main([bodyFile, containerFile, out, role = 'h']) {
+  if (!bodyFile || !containerFile || !out) {
+    throw new Error('usage: node h-report.mjs <bodies.ndjson> <containers.jsonl> <out-dir> [role]');
+  }
   const prefix = role || 'h';
-  const bodies = (await readBodies(bodyFile)).map(({ body, ...labels }) => labels);
+  let bodies;
+  try {
+    bodies = (await readBodies(bodyFile)).map(({ body, ...labels }) => labels);
+  } catch (cause) {
+    throw new Error(`${bodyFile}: corps illisibles (${cause?.message || 'lecture/parse'})`);
+  }
   const sample = bodies.filter(({ kind }) => kind === 'median');
   const weightPlan = [...Map.groupBy(sample, ({ family }) => family).values()].flatMap((group) =>
     group.map((row) => ({ ...row, weight: row.share / group.length })));
-  const cpu = ndjson(join(out, `${prefix}-cpu.jsonl`));
-  const runs = ndjson(containerFile);
+  const cpu = readNdjsonStrict(join(out, `${prefix}-cpu.jsonl`));
+  const runs = readNdjsonStrict(containerFile);
   const memoryReport = json(join(out, 'memoire.json'));
   const envelopes = Object.fromEntries(Object.entries(ENVELOPES).map(([envelope, engines]) => {
     const legs = Object.fromEntries(runs.filter((run) => run.envelope === envelope).map((run) => [run.engine, run]));
     const rows = new Map(cpu.filter((row) => row.envelope === envelope)
       .map((row) => [`${row.engine}:${row.pass}:${bodyKey(row)}`, row]));
-    const conditions = Object.fromEntries(Object.entries({ cold: COLD, warm: WARM }).map(([condition, passes]) => {
+    const conditions = Object.fromEntries(Object.entries({ os_page_cache: OS_PAGE_CACHE_PASSES, warm: WARM }).map(([condition, passes]) => {
       const selected = observations(weightPlan, passes, engines, rows, legs);
       const diagnostics = observations(bodies.filter(({ kind }) => kind !== 'median'), passes, engines, rows, legs);
       return [condition, {
@@ -167,14 +272,16 @@ async function main([bodyFile, containerFile, out, role = 'h']) {
       ...conditions, engines: Object.fromEntries(engines.map((engine) => {
         const leg = legs[engine];
         return [engine, {
-          cache: leg?.cache ?? null, cgroup_limits: leg?.cgroup_limits ?? null,
-          cpu_stop_reason: leg?.cpu_stop_reason ?? 'missing', pass_counts: leg?.passes ?? null,
+          cache: leg?.cache ?? null, app_cache: appCache(leg?.cache),
+          os_page_cache: osPageCache(cpu, envelope, engine),
+          cgroup_limits: leg?.cgroup_limits ?? null,
+          cpu_stop_reason: leg?.cpu_stop_reason ?? 'missing', pass_counts: passCounts(leg?.passes),
           memory: memory(leg, envelope, engine, memoryReport),
         }];
       })),
     }];
   }));
-  const batches = ndjson(join(out, `${prefix}-msearch.jsonl`));
+  const batches = readNdjsonStrict(join(out, `${prefix}-msearch.jsonl`), { required: false });
   const supplemental = Object.fromEntries(ENGINES.map((engine) => {
     const legs = json(join(out, `${prefix}-p1-${engine}.json`));
     return [engine, {
@@ -190,7 +297,7 @@ async function main([bodyFile, containerFile, out, role = 'h']) {
   };
   const surchIngest = json(join(out, 'surch-ingest.json'));
   const restoreTiming = json(join(out, 'restore-timing.json'));
-  writeFileSync(join(out, `${prefix}-summary.json`), JSON.stringify({
+  const resume = {
     schema: `campaign-v1/${prefix}-summary`, envelopes, p1_supplemental: supplemental, parity,
     ...(surchIngest ? { surch_ingest: surchIngest } : {}),
     ...(restoreTiming !== null || prefix === 'h' ? { restore_first_query: restoreTiming } : {}),
@@ -201,16 +308,25 @@ async function main([bodyFile, containerFile, out, role = 'h']) {
       route_labels: Object.fromEntries(ROUTES.map((name) => [name, sample.filter((row) => route(row) === name).length])),
     },
     methods: {
-      cpu: 'Idle-adjusted cgroup CPU; warm body medians require all three successful passes, paired within pass where both engines were sampled. Cold uses its own single pass. Family traffic share is divided among planned median bodies, then weighted once.',
+      cpu: 'Idle-adjusted cgroup CPU; warm body medians require all three successful passes, paired within pass where both engines were sampled. The os_page_cache condition uses its own single pass. Family traffic share is divided among planned median bodies, then weighted once.',
       latency: 'Direct engine wall time for labelled production routes; weighted empirical p95 over successful observations, splitting body weight equally over planned passes. Paired ratios use the same successful positions in both engines. Diagnostics use unweighted observations.',
       scope: 'Backend end-to-end latency and unsampled routes are unavailable. Unlabelled diagnostics are identified separately.',
       parity: 'Exact total value, total relation and ordered ID page against ES. Missing or invalid responses are incomplete. Parity is independent of the VM completion marker.',
       throughput: 'Saturation is the first tested level whose every higher tested level gains less than 10% in goodput. Timeouts, transport failures, drain failures or incomplete evidence make saturation inconclusive.',
     },
-  }, null, 2) + '\n');
+  };
+  const texte = `${JSON.stringify(resume, null, 2)}\n`;
+  // Vocabulaire fermé (T3) : aucun mot nu dans le résumé produit, y compris
+  // dans les objets relus tels quels (pass_counts renommés ci-dessus).
+  if (/\bcold\b/i.test(texte)) {
+    throw new Error(`${join(out, `${prefix}-summary.json`)}: vocabulaire cache fermé (app_cache/os_page_cache) violé`);
+  }
+  writeFileSync(join(out, `${prefix}-summary.json`), texte);
 }
 
-await main(process.argv.slice(2)).catch(() => {
-  console.error('[h-report] input or output failed');
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await main(process.argv.slice(2)).catch((cause) => {
+    console.error(`[h-report] ${cause?.message || 'input or output failed'}`);
+    process.exitCode = EXIT_READ_PARSE;
+  });
+}

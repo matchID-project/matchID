@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dossierTemporaire } from '../chemins.mjs';
 import { agreger, estLigneHote, killsDmesg } from './memoire.mjs';
-import { bilanCible, borneFavorable, controlesGardesRunC, decisionMarkdown, disqueIndex, ecartsParite, ecartsRestaure, latenceDe, phaseReference, picMemoire, repartirOomKill, resumeRealq, resumeSondeAgg, sourceIngestionRestauree } from './verdict.mjs';
+import { bilanCible, borneFavorable, capsJsonDe, contientColdNu, controleAppCache, controleCacheOs, controleComptes, controleDigestsImages, controlesGardesRunC, decisionMarkdown, deltaAppCacheLeg, disqueIndex, ecartsParite, ecartsRestaure, EXIT_GO, EXIT_INCONCLUSIVE, EXIT_NO_GO, EXIT_READ_PARSE, latenceDe, lirePhasesAvecErreurs, parseNdjsonStrict, phaseReference, picMemoire, repartirOomKill, resumeRealq, resumeSondeAgg, sourceIngestionRestauree } from './verdict.mjs';
 
 const ICI = dirname(fileURLToPath(import.meta.url));
 const MIB = 1024 * 1024;
@@ -228,7 +228,7 @@ const imageSurch = ({ config = true, epingle = true, revision = true, propres = 
     ref: 'ghcr.io/rhanka/surch@sha256:e6d4355bb5002e98b39a59f5468fa92a555e8e860421e4f333089adb0df635ad',
     digest: 'sha256:e6d4355bb5002e98b39a59f5468fa92a555e8e860421e4f333089adb0df635ad',
     image_commit: '4a578ce48d089e908959acb196cd06e659dc34cd',
-    archive_config_digest: 'sha256:48990e86',
+    archive_config_digest: 'sha256:e6d4355bb5002e98b39a59f5468fa92a555e8e860421e4f333089adb0df635ad',
   },
   identity: {
     id_matches_archive_config: config,
@@ -2775,4 +2775,229 @@ test('run-e : rôle e lu comme d (grille e, protocole e-cache-charged-ref-v1, pa
   assert.equal(protocoleEtouffement(brut, criteres.p3.plancher_valide.e.surch).ok, true);
   assert.equal(protocoleEtouffement({ ...brut, protocol_id: 'd-cache-charged-ref-v1' }, criteres.p3.plancher_valide.e.surch).ok, false);
   assert.equal(plancherEncadre(normaliserEtouffement(brut), criteres, criteres.p3.grilles_par_vm.e.surch).ok, true);
+});
+
+// --- T1 : NDJSON strict, codes de sortie nominaux, _count/digests/caps ------
+const CRITERES_T1 = JSON.parse(readFileSync(new URL('./criteres.json', import.meta.url), 'utf8'));
+
+test('T1 : parseNdjsonStrict localise la ligne malformée (fichier:ligne)', () => {
+  assert.deepEqual(parseNdjsonStrict('{"a":1}\n\n{"b":2}\n', 'x.ndjson'), [{ a: 1 }, { b: 2 }]);
+  assert.throws(() => parseNdjsonStrict('{"a":1}\n{bad}\n', 'x.ndjson'), /x\.ndjson: ligne 2 illisible/);
+  assert.throws(() => parseNdjsonStrict('42\n', 'x.ndjson'), /x\.ndjson: ligne 1 illisible \(objet attendu\)/);
+  assert.throws(() => parseNdjsonStrict('[1,2]\n', 'x.ndjson'), /ligne 1 illisible \(objet attendu\)/);
+});
+
+test('T1 : codes de sortie nominaux — constantes et CLI lecture/usage en 2', async () => {
+  assert.deepEqual([EXIT_GO, EXIT_NO_GO, EXIT_READ_PARSE, EXIT_INCONCLUSIVE], [0, 1, 2, 3]);
+  const sansArgs = await lancer(join(ICI, 'verdict.mjs'), []);
+  assert.equal(sansArgs.status, EXIT_READ_PARSE, sansArgs.stderr);
+  const dossier = dossierTemporaire('verdict-exit-');
+  try {
+    const criteresAbsents = await lancer(join(ICI, 'verdict.mjs'), [
+      '--results', join(dossier, 'results'), '--criteres', join(dossier, 'absent.json'),
+    ]);
+    assert.equal(criteresAbsents.status, EXIT_READ_PARSE, criteresAbsents.stderr);
+    assert.match(criteresAbsents.stderr, /critères illisibles/);
+  } finally {
+    rmSync(dossier, { recursive: true, force: true });
+  }
+});
+
+test('T1 : phases.ndjson malformé — preuve C1 OPEN localisée, jamais absorbée', async () => {
+  const dossier = dossierTemporaire('verdict-ndjson-');
+  try {
+    const phases = [
+      JSON.stringify({ t: '2026-12-07T10:00:00Z', phase: 'surch-load' }),
+      '{ligne cassée',
+      JSON.stringify({ t: '2026-12-07T11:00:00Z', phase: 'surch-squeeze-3072' }),
+    ].join('\n') + '\n';
+    const { verdict } = await verdictSur(dossier, ['a'], {
+      surcharges: { 'phases.ndjson': phases, 'dmesg-oom.txt': REEL.dmesgA },
+    });
+    const ctl = controle(verdict, 'a', 'C1', 'preuves_ndjson');
+    assert.equal(ctl.statut, 'OPEN', JSON.stringify(ctl));
+    assert.match(ctl.raison, /phases\.ndjson: ligne 2 illisible/);
+    const dossier2 = join(dossier, 'seul');
+    mkdirSync(dossier2, { recursive: true });
+    writeFileSync(join(dossier2, 'phases.ndjson'), phases);
+    const relues = lirePhasesAvecErreurs(dossier2);
+    assert.equal(relues.marqueurs.length, 2);
+    assert.match(relues.erreurs[0], /phases\.ndjson: ligne 2 illisible/);
+  } finally {
+    rmSync(dossier, { recursive: true, force: true });
+  }
+});
+
+test('T1 : _count exact — flottant, négatif ou chaîne ne prouvent rien (OPEN)', () => {
+  const releves = (count, expected) => ({ checks: [{ engine: 'es', when: 'apres', count, expected }] });
+  assert.equal(controleComptes(releves(100, 100)).statut, 'PASS');
+  assert.equal(controleComptes(releves(99, 100)).statut, 'FAIL');
+  assert.equal(controleComptes(releves(1.5, 1.5)).statut, 'OPEN');
+  assert.equal(controleComptes(releves(-1, -1)).statut, 'OPEN');
+  assert.equal(controleComptes(releves('100', 100)).statut, 'OPEN');
+  assert.equal(controleComptes(releves(100, null)).statut, 'OPEN');
+});
+
+test('T1 : digests d’images rapportés — forme et cohérence vérifiées par le verdict', () => {
+  const digest = `sha256:${'e'.repeat(64)}`;
+  const autre = `sha256:${'a'.repeat(64)}`;
+  const image = (extras = {}) => ({
+    schema: 'campaign-v1/surch-image',
+    image_id: digest,
+    repo_digests: [],
+    pinned: { ref: `ghcr.io/rhanka/surch@${digest}`, digest, archive_config_digest: digest },
+    identity: { id_matches_archive_config: true, id_or_repo_digest_matches_pin: true, revision_matches_commit: true },
+    toggles: { all_containers_clean: true },
+    ...extras,
+  });
+  assert.equal(controleDigestsImages(image()).statut, 'PASS');
+  assert.equal(controleDigestsImages(null).statut, 'OPEN');
+  assert.equal(controleDigestsImages({ schema: 'campaign-v1/surch-image', pinned: {}, identity: {} }).statut, 'OPEN');
+  const malforme = image();
+  malforme.pinned = { ...malforme.pinned, digest: 'sha256:xyz' };
+  const malformeCtl = controleDigestsImages(malforme);
+  assert.equal(malformeCtl.statut, 'FAIL');
+  assert.match(malformeCtl.raison, /malformé/);
+  const refAutre = image();
+  refAutre.pinned = { ...refAutre.pinned, ref: `ghcr.io/rhanka/surch@${autre}` };
+  assert.equal(controleDigestsImages(refAutre).statut, 'FAIL');
+  const idAutre = image();
+  idAutre.image_id = autre;
+  idAutre.pinned = { ...idAutre.pinned, archive_config_digest: autre };
+  const incoherent = controleDigestsImages(idAutre);
+  assert.equal(incoherent.statut, 'FAIL');
+  assert.match(incoherent.raison, /pinned\.digest/);
+});
+
+test('T1 : caps.json confronté — plafond différent FAIL, conforme PASS, repli sans sampler', async () => {
+  const dossier = dossierTemporaire('verdict-caps-');
+  try {
+    const caps = (memoryMax, cpuset = '0') => ({
+      containers: [
+        { label: 'es', container: 'bench-es', memory_max: '4831838208', memory_swap_max: '0', cpuset_cpus_effective: '0', cpu_max: 'max 100000' },
+        { label: 'surch', container: 'bench-surch', memory_max: memoryMax, memory_swap_max: '0', cpuset_cpus_effective: cpuset, cpu_max: '100000 100000' },
+      ],
+    });
+    assert.equal(capsJsonDe({ rapports: { 'caps.json': caps('1') } }, CRITERES_T1, 'surch')[0].container, 'bench-surch');
+    const conforme = await verdictSur(join(dossier, 'conforme'), ['a'], { surcharges: { 'caps.json': caps('4831838208') } });
+    assert.equal(controle(conforme.verdict, 'a', 'G0', 'caps_surch_json').statut, 'PASS');
+    const faux = await verdictSur(join(dossier, 'faux'), ['a'], { surcharges: { 'caps.json': caps('1073741824') } });
+    const fauxCtl = controle(faux.verdict, 'a', 'G0', 'caps_surch_json');
+    assert.equal(fauxCtl.statut, 'FAIL', JSON.stringify(fauxCtl));
+    assert.equal(porte(faux.verdict, 'a', 'G0').statut, 'FAIL');
+    // Sans conteneur sampler : caps.json porte seul les caps cpu/memory.
+    const memoireVide = {
+      schema: 'bench.memoire.v1', conteneurs: {},
+      hote: { 'es-load': { echantillons: 60, steal_p95: 1, mem_disponible_min: 8 * 1024 * MIB } },
+      ecart_max_observe_s: 1,
+    };
+    const repli = await verdictSur(join(dossier, 'repli'), ['a'], {
+      surcharges: { 'memoire.json': memoireVide, 'caps.json': caps('4831838208') },
+    });
+    assert.equal(controle(repli.verdict, 'a', 'G0', 'caps_surch_cpu').statut, 'PASS');
+    assert.equal(controle(repli.verdict, 'a', 'G0', 'caps_surch_memory').statut, 'PASS');
+    assert.equal(controle(repli.verdict, 'a', 'G0', 'caps_es_memory').statut, 'PASS');
+    const repliFaux = await verdictSur(join(dossier, 'repli-faux'), ['a'], {
+      surcharges: { 'memoire.json': memoireVide, 'caps.json': caps('1073741824', '0-3') },
+    });
+    assert.equal(controle(repliFaux.verdict, 'a', 'G0', 'caps_surch_memory').statut, 'FAIL');
+    assert.equal(controle(repliFaux.verdict, 'a', 'G0', 'caps_surch_cpu').statut, 'FAIL');
+  } finally {
+    rmSync(dossier, { recursive: true, force: true });
+  }
+});
+
+// --- T3 : app_cache delta=0 / os_page_cache, mot nu interdit ----------------
+
+test('T3 : deltaAppCacheLeg lit les formes existantes (explicite, mesuré, avant/après)', () => {
+  assert.equal(deltaAppCacheLeg({ app_cache_hit_delta: 0 }), 0);
+  assert.equal(deltaAppCacheLeg({ request_cache_hit_delta: 3 }), 3);
+  assert.equal(deltaAppCacheLeg({ measured_rounds_cache_hits: 0, before: 50, after: 99 }), 0);
+  assert.equal(deltaAppCacheLeg({ before: 50, after: 53 }), 3);
+  assert.equal(deltaAppCacheLeg({ before: 53, after: 50 }), null);
+  assert.equal(deltaAppCacheLeg({
+    before: { es_request_cache_hits: 10, query_cache_hits: 0 },
+    after: { es_request_cache_hits: 10, query_cache_hits: 0 },
+  }), 0);
+  assert.equal(deltaAppCacheLeg({
+    before: { request_cache_hits: 10 },
+    after: { request_cache_hits: 12 },
+  }), 2);
+  assert.equal(deltaAppCacheLeg({}), null);
+  assert.equal(deltaAppCacheLeg(null), null);
+});
+
+test('T3 : app_cache — delta 0 PASS (alias caches), delta compté avant/après FAIL', async () => {
+  const criteres = { g0: { cache_hits_max: 0 } };
+  const caches = (legs) => ({ schema: 'bench.cache-stats.v1', legs });
+  const zero = controleAppCache(caches([
+    { leg: 'es-load', measured: true, before: { es_request_cache_hits: 10 }, after: { es_request_cache_hits: 10 } },
+    { leg: 'surch-load', measured: true, before: 7, after: 7 },
+    { leg: 'surch-cache-on', measured: false, request_cache_hits: 640 },
+  ]), criteres);
+  assert.equal(zero.controle.nom, 'app_cache');
+  assert.equal(zero.controle.statut, 'PASS');
+  assert.equal(zero.controle.app_cache_delta_max, 0);
+  assert.equal(zero.alias.nom, 'caches');
+  assert.equal(zero.alias.statut, 'PASS');
+  const trois = controleAppCache(caches([
+    { leg: 'es-load', measured: true, before: 10, after: 13 },
+  ]), criteres);
+  assert.equal(trois.controle.statut, 'FAIL');
+  assert.equal(trois.controle.valeur, 3);
+  assert.equal(controleAppCache(null, criteres).controle.statut, 'OPEN');
+  assert.equal(controleAppCache(caches([{ leg: 'x', measured: true }]), criteres).controle.statut, 'OPEN');
+  // Via un arbre complet : les compteurs avant/après priment sur l'ancien champ.
+  const dossier = dossierTemporaire('verdict-appcache-');
+  try {
+    const { verdict } = await verdictSur(dossier, ['a'], {
+      surcharges: {
+        'cache-stats.json': caches([
+          { leg: 'es-load', engine: 'es', measured: true, before: 10, after: 10, source: 'leg-delta' },
+          { leg: 'surch-load', engine: 'surch', measured: true, request_cache_hits: 0, source: 'driver-pass-probe' },
+        ]),
+      },
+    });
+    assert.equal(controle(verdict, 'a', 'G0', 'app_cache').statut, 'PASS');
+    assert.equal(controle(verdict, 'a', 'G0', 'app_cache').app_cache_delta_max, 0);
+    assert.equal(controle(verdict, 'a', 'G0', 'caches').statut, 'PASS');
+    assert.equal(porte(verdict, 'a', 'G0').statut, 'PASS');
+  } finally {
+    rmSync(dossier, { recursive: true, force: true });
+  }
+});
+
+test('T3 : os_page_cache — champ explicite jugé, absence rapportée sans bloquer', async () => {
+  const execution = (legs) => ({ rapports: { 'cache-stats.json': { legs } } });
+  assert.equal(controleCacheOs(execution([{ leg: 'es-load', os_page_cache_dropped: true }]), CRITERES_T1, 'a').statut, 'PASS');
+  assert.equal(controleCacheOs(execution([{ leg: 'es-load', os_page_cache_dropped: false }]), CRITERES_T1, 'a').statut, 'FAIL');
+  const rapporte = controleCacheOs(execution([{ leg: 'es-load', measured: true, request_cache_hits: 0 }]), CRITERES_T1, 'a');
+  assert.equal(rapporte.statut, 'RAPPORTE');
+  assert.match(rapporte.raison, /os_page_cache non relevé/);
+  // VM sous protocole p3.plancher_valide (c) : le protocole d'étouffement décide.
+  const dossier = dossierTemporaire('verdict-ospage-');
+  try {
+    const { verdict } = await verdictSur(dossier, ['a'], {});
+    assert.equal(controle(verdict, 'a', 'G0', 'os_page_cache').statut, 'RAPPORTE');
+    assert.equal(porte(verdict, 'a', 'G0').statut, 'PASS');
+  } finally {
+    rmSync(dossier, { recursive: true, force: true });
+  }
+});
+
+test('T3 : le verdict produit ne contient jamais le mot cache nu interdit', async () => {
+  assert.equal(contientColdNu('passage cold nu'), true);
+  assert.equal(contientColdNu('app_cache os_page_cache'), false);
+  assert.equal(contientColdNu('drop_caches appliqué'), false);
+  const dossier = dossierTemporaire('verdict-vocab-');
+  try {
+    const { verdict, decision } = await verdictSur(dossier, ['a'], {});
+    assert.equal(contientColdNu(JSON.stringify(verdict)), false);
+    assert.equal(contientColdNu(decision), false);
+    assert.match(decision, /app_cache/);
+    assert.match(decision, /os_page_cache/);
+    assert.match(decision, /Cache \(closed vocabulary\)/);
+  } finally {
+    rmSync(dossier, { recursive: true, force: true });
+  }
 });
