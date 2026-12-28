@@ -1,5 +1,5 @@
-FROM docker.elastic.co/elasticsearch/elasticsearch-oss:6.2.2
+FROM docker.elastic.co/elasticsearch/elasticsearch-oss:6.2.2@sha256:2340904dc75d43373b6cc81935b43eda459dbabec83455f6cee6fd24269abe18
 ARG proxy
 ENV https_proxy $proxy
-RUN wget https://artifacts.elastic.co/downloads/elasticsearch-plugins/analysis-phonetic/analysis-phonetic-6.2.2.zip -O /tmp/analysis-phonetic-6.2.2.zip `echo $proxy | sed 's/\(\S\S*\)/-e use_proxy=yes/'` > /tmp/analysis-phonetic-6.2.2.zip
-RUN /usr/share/elasticsearch/bin/elasticsearch-plugin install file:///tmp/analysis-phonetic-6.2.2.zip
+RUN wget https://artifacts.elastic.co/downloads/elasticsearch-plugins/analysis-phonetic/analysis-phonetic-6.2.2.zip -O /tmp/analysis-phonetic-6.2.2.zip `echo $proxy | sed 's/\(\S\S*\)/-e use_proxy=yes/'`
+RUN /usr/share/elasticsearch/bin/elasticsearch-plugin install file:///tmp/analysis-phonetic-6.2.2.zip && rm -f /tmp/analysis-phonetic-6.2.2.zip

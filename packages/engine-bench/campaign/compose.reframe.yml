@@ -1,0 +1,60 @@
+# Compose >=2.24.4. Both data directories must be on the verified encrypted mount.
+x-private: &private
+  logging: { driver: none }
+  pull_policy: never
+services:
+  init:
+    <<: *private
+    volumes: !override
+      - ${REFRAME_CRYPT:?}/backend:/data
+  backend:
+    read_only: true
+    <<: *private
+    cpus: 1.5
+    mem_limit: 2g
+    memswap_limit: 2g
+    environment:
+      BACKEND_LOG_LEVEL: error
+      BACKEND_TMP_MAX: "1000000"
+    volumes: !override
+      - ${REFRAME_CRYPT:?}/backend:/data
+      - ${BENCH_REFS_DIR:?}:/refs:ro
+    tmpfs: ["/tmp"]
+    networks:
+      - hote
+  redis:
+    read_only: true
+    tmpfs: ["/tmp"]
+    <<: *private
+    cpus: 0.1
+    mem_limit: 512m
+    memswap_limit: 512m
+    command: [redis-server, --appendonly, "yes", --appendfsync, everysec, --dir, /data, --maxmemory, 384mb, --maxmemory-policy, noeviction]
+    volumes: !override
+      - ${REFRAME_CRYPT:?}/redis:/data
+  smtp-sink:
+    <<: *private
+    read_only: true
+  proxy:
+    <<: *private
+    cpus: 0.25
+    mem_limit: 256m
+    memswap_limit: 256m
+    ports: ["127.0.0.1:${REFRAME_PORT:?}:9443"]
+    environment:
+      BENCH_PROFILE: reframe
+      EXT_INDEX: ${REFRAME_INDEX:?}
+      REFRAME_RUN: ${REFRAME_RUN:?}
+    volumes:
+      - ${REFRAME_TLS:?}:/run/tls:ro
+      - ${REFRAME_MODULES:?}:/bench/campaign:ro
+
+networks:
+  interne:
+    internal: true
+  # Publishes the backend on the host loopback, which an internal network alone
+  # does not allow. No other service joins it and no packet is translated out.
+  hote:
+    name: engine-bench-ext-${EXT_SIDE:?}-hote
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
