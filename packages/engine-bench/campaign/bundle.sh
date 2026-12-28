@@ -99,11 +99,11 @@ SURCH_SRC=${SURCH_SRC:-$HOME/src/surch}
 # Addendum `addendum-image-25eca75.md`, DERNIÈRE section (2026-12-07, « NEW
 # CANDIDATE ») : e6d4355b (main 4a578ce) remplace 25eca75 et ff64f63 partout.
 # L'image est gelée à la création de la VM A, et jusqu'à la fin de la campagne.
-SURCH_IMAGE_COMMIT=${SURCH_IMAGE_COMMIT:-4a578ce48d089e908959acb196cd06e659dc34cd}
+SURCH_IMAGE_COMMIT=${SURCH_IMAGE_COMMIT:-f60603a14b9151fdcfc51fb77ceef2fd01ac201b}
 # Commit du HARNAIS surch (revue R19, addendum) : d209516 passe
 # SURCH_POSTINGS_DISK=1 et SURCH_SOURCE_COMPRESS=1 au conteneur restauré.
 SURCH_HARNESS_COMMIT=${SURCH_HARNESS_COMMIT:-d209516bf63a5aee64b46b669856eecbe0767596}
-SURCH_IMAGE_REF=${SURCH_IMAGE_REF:-ghcr.io/rhanka/surch@sha256:e6d4355bb5002e98b39a59f5468fa92a555e8e860421e4f333089adb0df635ad}
+SURCH_IMAGE_REF=${SURCH_IMAGE_REF:-ghcr.io/rhanka/surch@sha256:1e722f1f8a884951a5637fa169ef59cc901b9f0c90fcce4f865e136693120648}
 SURCH_DIGEST=${SURCH_DIGEST:-sha256:e6d4355bb5002e98b39a59f5468fa92a555e8e860421e4f333089adb0df635ad}
 ES_IMAGE_REF=docker.elastic.co/elasticsearch/elasticsearch:8.6.1@sha256:159534b0af912835c708face6c4620029adbbd0d27c8cccd34968d2dba8d74b8
 ES_DIGEST=sha256:159534b0af912835c708face6c4620029adbbd0d27c8cccd34968d2dba8d74b8
@@ -262,9 +262,9 @@ m_build_slot_timeout_s() {
     m-build-w1) v=${M_DATAPREP_TIMEOUT_S_W1:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
     m-build-w8) v=${M_DATAPREP_TIMEOUT_S_W8:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
     m-build-w30) v=${M_DATAPREP_TIMEOUT_S_W30:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
-    rh-a473fd2-w1) v=${M_DATAPREP_TIMEOUT_S_W1:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
-    rh-a473fd2-w8) v=${M_DATAPREP_TIMEOUT_S_W8:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
-    rh-a473fd2-w30) v=${M_DATAPREP_TIMEOUT_S_W30:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
+    rh-f60603a-w1) v=${M_DATAPREP_TIMEOUT_S_W1:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
+    rh-f60603a-w8) v=${M_DATAPREP_TIMEOUT_S_W8:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
+    rh-f60603a-w30) v=${M_DATAPREP_TIMEOUT_S_W30:-${M_DATAPREP_TIMEOUT_S:-2700}} ;;
     *) v=${M_DATAPREP_TIMEOUT_S:-$default_s} ;;
   esac
   printf '%s\n' "$v"
@@ -278,9 +278,9 @@ m_build_slot_dataprep_config() {
     m-build-w1)  printf '1|3|5|M3 1w|%s\n' "$(m_build_slot_timeout_s m-build-w1 2700)" ;;
     m-build-w8)  printf '8|10|12|M3 8w|%s\n' "$(m_build_slot_timeout_s m-build-w8 2700)" ;;
     m-build-w30) printf '30|32|34|M3 30w|%s\n' "$(m_build_slot_timeout_s m-build-w30 2700)" ;;
-    rh-a473fd2-w1)  printf '1|3|5|RH 1w|%s\n' "$(m_build_slot_timeout_s rh-a473fd2-w1 2700)" ;;
-    rh-a473fd2-w8)  printf '8|10|12|RH 8w|%s\n' "$(m_build_slot_timeout_s rh-a473fd2-w8 2700)" ;;
-    rh-a473fd2-w30) printf '30|32|34|RH 30w|%s\n' "$(m_build_slot_timeout_s rh-a473fd2-w30 2700)" ;;
+    rh-f60603a-w1)  printf '1|3|5|RH 1w|%s\n' "$(m_build_slot_timeout_s rh-f60603a-w1 2700)" ;;
+    rh-f60603a-w8)  printf '8|10|12|RH 8w|%s\n' "$(m_build_slot_timeout_s rh-f60603a-w8 2700)" ;;
+    rh-f60603a-w30) printf '30|32|34|RH 30w|%s\n' "$(m_build_slot_timeout_s rh-f60603a-w30 2700)" ;;
     *) printf '%s|%s|%s||%s\n' \
          "${M_DATAPREP_ES_THREADS:-30}" "${M_DATAPREP_RECIPE_THREADS:-32}" \
          "${M_DATAPREP_RECIPE_QUEUE:-34}" "${M_DATAPREP_TIMEOUT_S:-}" ;;
@@ -376,8 +376,8 @@ m_validate_build_slots() {
   local -a parsed=()
   for s in ${raw//,/ }; do
     case "$s" in
-      m-build-es|m-build-cand|m-build-base|m-build-w1|m-build-w8|m-build-w30|rh-a473fd2-w1|rh-a473fd2-w8|rh-a473fd2-w30) ;;
-      *) die "Run M fleet: invalid builder slot '$s' in M_BUILD_SLOTS='$raw' (allowed: m-build-es,m-build-cand,m-build-base,m-build-w1,m-build-w8,m-build-w30,rh-a473fd2-w1,rh-a473fd2-w8,rh-a473fd2-w30)" ;;
+      m-build-es|m-build-cand|m-build-base|m-build-w1|m-build-w8|m-build-w30|rh-f60603a-w1|rh-f60603a-w8|rh-f60603a-w30) ;;
+      *) die "Run M fleet: invalid builder slot '$s' in M_BUILD_SLOTS='$raw' (allowed: m-build-es,m-build-cand,m-build-base,m-build-w1,m-build-w8,m-build-w30,rh-f60603a-w1,rh-f60603a-w8,rh-f60603a-w30)" ;;
     esac
     case "$seen" in
       *",$s,"*) die "Run M fleet: duplicate builder slot '$s' in M_BUILD_SLOTS='$raw'" ;;
@@ -436,15 +436,15 @@ m_fleet_slot_specs() {
   fi
   # Slots rh-* : même variante d'écriture surch-w<N> que les m-build-w<N>
   # correspondants (dispatch run-j.sh), mais nom de slot neuf, label RH <N>w
-  # (m_build_slot_dataprep_config) et snap neuf rh-surch-a473fd2-w<N>.
-  if m_build_slot_enabled rh-a473fd2-w1; then
-    printf 'rh-a473fd2-w1|0|PRO2-L|150|build|surch-w1|rh-surch-a473fd2-w1|1|surch-candidate|ingest|0||%s\n' "$RUN_MAX_BUILD_M"
+  # (m_build_slot_dataprep_config) et snap neuf rh-surch-f60603a-w<N>.
+  if m_build_slot_enabled rh-f60603a-w1; then
+    printf 'rh-f60603a-w1|0|PRO2-L|150|build|surch-w1|rh-surch-f60603a-w1|1|surch-candidate|ingest|0||%s\n' "$RUN_MAX_BUILD_M"
   fi
-  if m_build_slot_enabled rh-a473fd2-w8; then
-    printf 'rh-a473fd2-w8|0|PRO2-L|150|build|surch-w8|rh-surch-a473fd2-w8|1|surch-candidate|ingest|0||%s\n' "$RUN_MAX_BUILD_M"
+  if m_build_slot_enabled rh-f60603a-w8; then
+    printf 'rh-f60603a-w8|0|PRO2-L|150|build|surch-w8|rh-surch-f60603a-w8|1|surch-candidate|ingest|0||%s\n' "$RUN_MAX_BUILD_M"
   fi
-  if m_build_slot_enabled rh-a473fd2-w30; then
-    printf 'rh-a473fd2-w30|0|PRO2-L|150|build|surch-w30|rh-surch-a473fd2-w30|1|surch-candidate|ingest|0||%s\n' "$RUN_MAX_BUILD_M"
+  if m_build_slot_enabled rh-f60603a-w30; then
+    printf 'rh-f60603a-w30|0|PRO2-L|150|build|surch-w30|rh-surch-f60603a-w30|1|surch-candidate|ingest|0||%s\n' "$RUN_MAX_BUILD_M"
   fi
   if [ "${M_BUILDERS_ONLY:-0}" != 1 ]; then
     cat <<EOF
