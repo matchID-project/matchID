@@ -21,3 +21,4 @@ log-db
 .env.production.local
 .codex-runs
 .playwright-mcp
+.lane/

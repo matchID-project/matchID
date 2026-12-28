@@ -22,7 +22,7 @@ import { join } from 'node:path';
 import { cacheDuBanc, dossierTemporaire } from '../chemins.mjs';
 
 const OUTIL = new URL('./load-driver-patch.mjs', import.meta.url).pathname;
-const SOURCE_SURCH = process.env.SURCH_LOAD_DRIVER || '/home/antoinefa/src/surch/scripts/bench/deces-backend-load.ts';
+const SOURCE_SURCH = process.env.SURCH_LOAD_DRIVER || join(process.env.HOME, 'src', 'surch', 'scripts', 'bench', 'deces-backend-load.ts');
 const sha256 = (texte) => createHash('sha256').update(texte).digest('hex');
 
 // Le pilote dérivé est du TypeScript : seule une exécution réelle prouve quelles

@@ -356,7 +356,7 @@ test('sans --recreate ni --reuse, l’outil refuse de supposer quoi que ce soit'
 test('le corpus de tranche .gz est lu en flux et retargeté', async () => {
   // Tranche publique de 10 000 documents du dépôt surch (lecture seule) :
   // elle prouve la lecture `gzip -dc` sans décompression en mémoire.
-  const tranche = process.env.BENCH_SLICE_10K || '/home/antoinefa/src/surch/tests/matchid_compat/deces/slice-10000-backend.ndjson.gz';
+  const tranche = process.env.BENCH_SLICE_10K || join(process.env.HOME, 'src', 'surch', 'tests', 'matchid_compat', 'deces', 'slice-10000-backend.ndjson.gz');
   const dossier = dossierTemporaire('bulk-slice-');
   const moteur = await demarrerMoteur();
   try {

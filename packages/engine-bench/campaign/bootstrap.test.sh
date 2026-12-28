@@ -248,7 +248,7 @@ P
   fi
   cp "$FAKEBIN/s5cmd" "$FAKEBIN/systemctl" "$FAKEBIN/poweroff" "$dir/in/toolchain/bin/"
   printf '{"ndjson":{"legs":1}}\n' > "$dir/out/run/ndjson"
-  printf 'BENCH_S3_BUCKET=bucket-de-test\nBENCH_S3_ACCESS_KEY=AKIAFACTICE000000000\nBENCH_S3_SECRET_KEY=fausse/valeur/de/test\n' > "$dir/s3.env"
+  printf 'BENCH_S3_BUCKET=bucket-de-test\nBENCH_S3_ACCESS_KEY=AKIAEXAMPLE123456789\nBENCH_S3_SECRET_KEY=fausse/valeur/de/test\n' > "$dir/s3.env"
   cat > "$dir/run/bench.env" <<EOF
 BENCH_ROOT=$dir
 BENCH_IN=$dir/in
