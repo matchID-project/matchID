@@ -305,6 +305,96 @@ test('scale serving retries slow counter reads and uses the same verdicts for bo
   }));
 });
 
+test('surch serving cache verdict uses the cumulative counter delta, ES stays absolute', async (t) => {
+  const snap = (request, issues = []) => ({ counters: { request }, issues });
+  assert.deepEqual(servingCacheCheck(snap(5), snap(5), 'surch'), { status: 'verified' });
+  assert.deepEqual(servingCacheCheck(snap(0), snap(0), 'surch'), { status: 'verified' });
+  assert.deepEqual(servingCacheCheck(snap(5), snap(8), 'surch'), {
+    status: 'failed', reason: 'cache hits request before 5 after 8 delta 3',
+    before: 5, after: 8, delta: 3,
+  });
+  assert.deepEqual(servingCacheCheck(snap(null, ['timeout']), snap(5), 'surch'),
+    { status: 'unknown', reason: 'before timeout' });
+  assert.deepEqual(servingCacheCheck(snap(5), snap(null, ['counter absent']), 'surch'),
+    { status: 'unknown', reason: 'after counter absent' });
+  assert.deepEqual(servingCacheCheck(snap(null, ['timeout']), snap(null, ['counter absent']), 'surch'),
+    { status: 'unknown', reason: 'before timeout / after counter absent' });
+  assert.deepEqual(servingCacheCheck(snap(8), snap(5), 'surch'), {
+    status: 'unknown', reason: 'cache counter decreased request before 8 after 5',
+    before: 8, after: 5, delta: -3,
+  });
+  // ES semantics are unchanged: absolute zeros at both bounds, old reasons.
+  const es = (request, query, issues = []) => ({ counters: { request, query }, issues });
+  assert.deepEqual(servingCacheCheck(es(0, 0), es(0, 0), 'es'), { status: 'verified' });
+  assert.deepEqual(servingCacheCheck(es(0, 0), es(2, 0), 'es'),
+    { status: 'failed', reason: 'cache hits after request 2' });
+  assert.deepEqual(servingCacheCheck(es(0, 1), es(0, 0)),
+    { status: 'failed', reason: 'cache hits before query 1' });
+  assert.deepEqual(servingCacheCheck(es(0, 0), es(null, 0, ['timeout'])),
+    { status: 'unknown', reason: 'after timeout' });
+  // The live driver passes its engine to the check at both serving call sites.
+  const live = readFileSync(join(cwd, 'live-rehearsal.mjs'), 'utf8');
+  assert.equal(live.split('servingCacheCheck(before, after, side)').length - 1, 2);
+  // Snapshot reads the process-wide cumulative surch counter from prometheus.
+  let cumulative = 7;
+  const server = createServer((req, res) => {
+    assert.equal(req.url, '/_prometheus_metrics');
+    res.end('# TYPE surch_search_cache_hit_total counter\nsurch_search_cache_hit_total ' + cumulative + '\n');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const before = await servingCacheSnapshot(url, 'fixture', 'surch');
+  assert.deepEqual(before.counters, { request: 7 });
+  assert.deepEqual(servingCacheCheck(before, await servingCacheSnapshot(url, 'fixture', 'surch'), 'surch'),
+    { status: 'verified' });
+  cumulative = 9;
+  assert.deepEqual(servingCacheCheck(before, await servingCacheSnapshot(url, 'fixture', 'surch'), 'surch'), {
+    status: 'failed', reason: 'cache hits request before 7 after 9 delta 2',
+    before: 7, after: 9, delta: 2,
+  });
+});
+
+test('engine error receipt conserves the full body and the failing search identity', async (t) => {
+  const fullBody = '{"error":{"type":"too_many_requests_exception","reason":"invented full engine body with detail"}}';
+  const { preserveEngineError, engineErrorDetail } = await import('./timed-search.mjs');
+  assert.equal(typeof preserveEngineError, 'function');
+  assert.equal(typeof engineErrorDetail, 'function');
+  const err = preserveEngineError(Error('HTTP 429 engine too_many_requests_exception'), fullBody, { phase: 'F16 API terms' });
+  assert.equal(err.message, 'HTTP 429 engine too_many_requests_exception');
+  preserveEngineError(err, undefined, { ordinal: 3, field: 'COMMUNE_NAISSANCE.raw' });
+  assert.deepEqual(engineErrorDetail(err), {
+    engineErrorText: fullBody,
+    searchIdentity: { phase: 'F16 API terms', ordinal: 3, field: 'COMMUNE_NAISSANCE.raw' },
+  });
+  assert.equal(engineErrorDetail(Error('plain')), null);
+  assert.equal(engineErrorDetail(null), null);
+  // The surch counter snapshot 429 path carries the full body, not only the type.
+  const mock = t.mock.method(globalThis, 'fetch', async () => new Response(fullBody, { status: 429 }));
+  const { cacheSnapshot } = await import('./timed-search.mjs');
+  await assert.rejects(
+    cacheSnapshot('http://engine.invalid', 'deces', 'surch', { profile: 'scale' }),
+    (error) => {
+      assert.equal(error.message, 'HTTP 429 engine too_many_requests_exception');
+      assert.deepEqual(engineErrorDetail(error), {
+        engineErrorText: fullBody,
+        searchIdentity: { phase: 'cacheSnapshot', endpoint: '/_prometheus_metrics' },
+      });
+      return true;
+    },
+  );
+  mock.mock.restore();
+  // Live driver wiring: terms ordinal+field, interactive ordinal+route+form,
+  // preserved json() 429 bodies, and the extra receipt line in failScale.
+  const live = readFileSync(join(cwd, 'live-rehearsal.mjs'), 'utf8');
+  assert.match(live, /preserveEngineError\(error, undefined, \{ phase, ordinal, field \}\)/);
+  assert.match(live, /preserveEngineError\(e, undefined, \{ phase, ordinal: row\.ordinal, route: row\.route, form: row\.form \}\)/);
+  assert.match(live, /preserveEngineError\(Error\('HTTP 429 '/);
+  assert.match(live, /preserveEngineError\(Error\('HTTP 429 engine '/);
+  assert.match(live, /engineErrorDetail\(error\)/);
+  assert.match(live, /'engine error ' \+ JSON\.stringify\(detail\)/);
+});
+
 test('failure diagnostics preserve local source and known counter facts only', () => {
   assert.throws(() => servingCacheCheck({}, {}), (error) => {
     assert.match(phaseLocation(error), /^timed-search\.mjs:\d+$/);

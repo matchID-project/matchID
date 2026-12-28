@@ -1,5 +1,6 @@
 // Run only inside the private rehearsal network. Stdout is the receipt.
-// No server-provided string, raw exception, identity or request is logged.
+// No server-provided string is logged, except a full engine error body
+// conserved on the private phase failure line (see failScale).
 import { readFileSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createRequire } from 'node:module';
@@ -23,7 +24,7 @@ import { observe, redisReader, joinQueues } from './attempts.mjs';
 import { Worker, MessageChannel } from 'node:worker_threads';
 import { once } from 'node:events';
 import { lookup } from 'node:dns/promises';
-import { cacheSnapshot, cacheEvidence, servingCacheSnapshot, servingCacheCheck } from './timed-search.mjs';
+import { cacheSnapshot, cacheEvidence, servingCacheSnapshot, servingCacheCheck, preserveEngineError, engineErrorDetail } from './timed-search.mjs';
 import { createSinkServer } from '../smtp-sink.mjs';
 import { check, digest, sha } from './reframe.mjs';
 import { measurePhase, checkSearchLimit } from './phase-client.mjs';
@@ -80,13 +81,17 @@ function failure(e) {
     ? code
     : 'other';
 }
-function failProbe(code, status) {
+function failProbe(code, status, error) {
   const phase = (mode === 'wide' ? widePhases : csvPhases).includes(leg) ? leg : mode;
   writeSync(2, 'optional probe failed ' + phase + ' ' + code + '\n');
+  const detail = engineErrorDetail(error);
+  if (detail) writeSync(2, 'engine error ' + JSON.stringify(detail) + '\n');
   process.exit(status);
 }
 function failScale(error, status) {
   writeSync(2, driverFailure(error, failure(error)) + '\n');
+  const detail = engineErrorDetail(error);
+  if (detail) writeSync(2, 'engine error ' + JSON.stringify(detail) + '\n');
   process.exit(status);
 }
 const send = (url, init) =>
@@ -98,6 +103,9 @@ const send = (url, init) =>
     // No retries, including on a reset at an idle keepalive boundary.
     headers: { ...init?.headers, connection: 'close' },
   });
+const endpointOf = (u) => {
+  try { return new URL(u).pathname; } catch { return String(u).split('?')[0]; }
+};
 const json = async (url, body, method = body ? 'POST' : 'GET', signal) => {
   const res = await send(url, {
     method,
@@ -123,16 +131,23 @@ const json = async (url, body, method = body ? 'POST' : 'GET', signal) => {
       body: JSON.stringify(body),
     }),
   });
-  // Classify known limits locally. The response can contain request values.
-  if (scale && !res.ok) {
-    if (res.status === 429) {
+  // Classify known limits locally. The response can contain request values,
+  // so its full text never enters the message; it is conserved only as the
+  // phase failure detail, with the endpoint path (never query values).
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    if (scale && res.status === 429) {
       const direct = url.startsWith(engine + '/');
-      const type = httpErrorType(await res.text().catch(() => ''), direct ? 'engine' : 'backend');
-      throw Error('HTTP 429 ' + (direct ? 'engine' : type === 'backend_job_limit' ? 'backend' : 'unknown') + ' ' + type);
+      const type = httpErrorType(text, direct ? 'engine' : 'backend');
+      throw preserveEngineError(Error('HTTP 429 ' + (direct ? 'engine' : type === 'backend_job_limit' ? 'backend' : 'unknown') + ' ' + type), text, { phase, endpoint: endpointOf(url) });
     }
-    checkSearchLimit(await res.text());
+    if (scale) {
+      try { checkSearchLimit(text); } catch (error) {
+        throw preserveEngineError(error, text, { phase, endpoint: endpointOf(url) });
+      }
+    }
+    throw preserveEngineError(Error('HTTP ' + res.status), text, { phase, endpoint: endpointOf(url) });
   }
-  check(res.ok, 'HTTP ' + res.status);
   return res.json();
 };
 const save = (file, data) =>
@@ -347,8 +362,14 @@ async function interactive(data, origin) {
             );
           elapsed = performance.now() - start;
           const x = response.response;
-          if (scale && response.error) checkSearchLimit(JSON.stringify(response.error));
-          check(!response.error && Number.isInteger(x?.total), scale ? 'backend rejected search' : undefined);
+          if (scale && response.error) {
+            try { checkSearchLimit(JSON.stringify(response.error)); } catch (error) {
+              throw preserveEngineError(error, JSON.stringify(response.error));
+            }
+          }
+          if (response.error)
+            throw preserveEngineError(Error(scale ? 'backend rejected search' : 'invalid evidence'), JSON.stringify(response.error));
+          check(Number.isInteger(x?.total), scale ? 'backend rejected search' : undefined);
           if (route === 'agg') {
             check(Array.isArray(x.aggregations));
             const buckets = x.aggregations.map(({ key, doc_count }) => {
@@ -405,6 +426,7 @@ async function interactive(data, origin) {
       })()
         .catch((e) => {
           failed = true;
+          preserveEngineError(e, undefined, { phase, ordinal: row.ordinal, route: row.route, form: row.form });
           if (scale) requestError ??= e;
           if (!scale) console.error(
             'request failed',
@@ -481,8 +503,9 @@ async function bulk(data, index, observer, stop) {
     send: scale ? async (url, init) => {
       const response = await sendBulk(url, init);
       if (response.status === 429) {
-        const type = httpErrorType(await response.text().catch(() => ''), 'backend');
-        throw Error('HTTP 429 ' + (type === 'backend_job_limit' ? 'backend' : 'unknown') + ' ' + type);
+        const text = await response.text().catch(() => '');
+        const type = httpErrorType(text, 'backend');
+        throw preserveEngineError(Error('HTTP 429 ' + (type === 'backend_job_limit' ? 'backend' : 'unknown') + ' ' + type), text, { phase, endpoint: endpointOf(url) });
       }
       return response;
     } : sendBulk,
@@ -551,8 +574,15 @@ async function termsPanel(observer) {
   for (let ordinal = 0; ordinal < 6; ordinal++) {
     const body = requestShape('F16', ordinal);
     const field = body.aggs[0];
-    const response = await json(api + '/agg', body);
-    check(!response.error && Array.isArray(response.response?.aggregations));
+    let response;
+    try {
+      response = await json(api + '/agg', body);
+      if (response.error)
+        throw preserveEngineError(Error('invalid evidence'), typeof response.error === 'string' ? response.error : JSON.stringify(response.error));
+    } catch (error) {
+      throw preserveEngineError(error, undefined, { phase, ordinal, field });
+    }
+    check(Array.isArray(response.response?.aggregations));
     const buckets = response.response.aggregations;
     const attempts = await observer.drain();
     check(attempts.filter((x) => x.op === '_search').length === 1);
@@ -615,13 +645,18 @@ async function diagnoseTerms(observer) {
   const events = await observer.drain();
   check(events.filter((x) => x.op === '_search').length === 1);
   const raw = async (name, field, size) => {
-    const result = await json(
-      engine + '/' + name + '/_search?request_cache=false',
-      {
-        size: 0,
-        aggs: { termsTest: { terms: { field, size } } },
-      },
-    );
+    let result;
+    try {
+      result = await json(
+        engine + '/' + name + '/_search?request_cache=false',
+        {
+          size: 0,
+          aggs: { termsTest: { terms: { field, size } } },
+        },
+      );
+    } catch (error) {
+      throw preserveEngineError(error, undefined, { phase, index: name, field, size });
+    }
     check(!result._shards?.failed && !result.timed_out);
     return result.aggregations.termsTest.buckets;
   };
@@ -884,7 +919,7 @@ async function probeCache(index, before) {
       return Number.isSafeInteger(a) && Number.isSafeInteger(b) && b >= a ? b - a : null;
     };
     return { cacheHits: { query: delta('query'), request: delta('request') },
-      cacheCheck: servingCacheCheck(before, after) };
+      cacheCheck: servingCacheCheck(before, after, side) };
   }
   const cache = cacheEvidence(
     side,
@@ -1037,12 +1072,13 @@ async function serve() {
   } catch (error) {
     if (scale) {
       const diagnosis = await observer.http429().catch(() => null);
+      const detail = engineErrorDetail(error);
       if (diagnosis?.engine) {
         const status = /^HTTP ([1-5]\d{2})\b/.exec(error.message)?.[1];
-        throw Error('HTTP 429 engine ' + diagnosis.engine + (status ? ' via HTTP ' + status : ''));
+        throw preserveEngineError(Error('HTTP 429 engine ' + diagnosis.engine + (status ? ' via HTTP ' + status : '')), detail?.engineErrorText, detail?.searchIdentity);
       }
       if (diagnosis?.complete && /^HTTP 429 unknown /.test(error.message))
-        throw Error(error.message.replace('unknown', 'backend'));
+        throw preserveEngineError(Error(error.message.replace('unknown', 'backend')), detail?.engineErrorText, detail?.searchIdentity);
     }
     throw error;
   }
@@ -1115,7 +1151,7 @@ async function serveBackend(index, observer) {
     if (leg === 'M') check(overlap > 0);
     if (scale) {
       const after = await servingCacheSnapshot(engine, index, side);
-      report.cacheCheck = servingCacheCheck(before, after);
+      report.cacheCheck = servingCacheCheck(before, after, side);
       check(report.cacheCheck.status !== 'failed', report.cacheCheck.reason);
     }
     for (const [kind, res] of Object.entries({ unitary: u, bulk: b })) {
@@ -1213,12 +1249,14 @@ try {
   process.exit(0);
 } catch (err) {
   if (scale) failScale(err, err.name === 'TimeoutError' ? 124 : 1);
-  if (optional) failProbe(failure(err), err.name === 'TimeoutError' ? 124 : 1);
+  if (optional) failProbe(failure(err), err.name === 'TimeoutError' ? 124 : 1, err);
   console.error(
     'failed',
     phase,
     err.stack?.match(/live-rehearsal\.mjs:\d+:\d+/)?.[0],
     failure(err),
   );
+  const detail = engineErrorDetail(err);
+  if (detail) console.error('engine error ' + JSON.stringify(detail));
   process.exit(1);
 }

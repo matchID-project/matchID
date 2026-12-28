@@ -51,6 +51,26 @@ export function searchResult(response) {
 const hitCount = (value) =>
   Number.isSafeInteger(value) && value >= 0 ? value : null;
 
+// Conserve the full engine error body and the failing search identity on
+// the thrown error. The message stays the classified summary, so existing
+// status and failure.json shapes keep their old fields and reasons; the
+// detail is an addition to the phase receipt only.
+export function preserveEngineError(error, text, identity) {
+  if (error && typeof error === 'object') {
+    if (typeof text === 'string' && text) error.engineErrorText = text;
+    if (identity) error.searchIdentity = { ...error.searchIdentity, ...identity };
+  }
+  return error;
+}
+
+export function engineErrorDetail(error) {
+  const detail = {};
+  if (typeof error?.engineErrorText === 'string' && error.engineErrorText)
+    detail.engineErrorText = error.engineErrorText;
+  if (error?.searchIdentity) detail.searchIdentity = error.searchIdentity;
+  return Object.keys(detail).length ? detail : null;
+}
+
 export async function cacheSnapshot(
   url,
   index,
@@ -67,8 +87,11 @@ export async function cacheSnapshot(
       });
       if (response.ok) return await read(response);
       if (profile === 'scale' && response.status === 429) {
-        const type = httpErrorType(await response.text().catch(() => ''), 'engine');
-        throw Error('HTTP 429 engine ' + type);
+        const text = await response.text().catch(() => '');
+        const type = httpErrorType(text, 'engine');
+        let endpoint = '/_prometheus_metrics';
+        try { endpoint = new URL(url).pathname; } catch {}
+        throw preserveEngineError(Error('HTTP 429 engine ' + type), text, { phase: 'cacheSnapshot', endpoint });
       }
       unavailable?.('HTTP ' + response.status);
     } catch (error) {
@@ -180,7 +203,28 @@ export async function servingCacheSnapshot(url, index, engine, timeouts = servin
   return { counters, issues };
 }
 
-export function servingCacheCheck(before, after) {
+export function servingCacheCheck(before, after, engine) {
+  if (engine === 'surch') {
+    // surch_search_cache_hit_total is process-cumulative: only the delta
+    // between the two bounds proves this leg added no cache hit. An absent
+    // or unreadable bound (or a counter reset) is never verified by default.
+    const start = before.counters.request;
+    const end = after.counters.request;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
+      const unknown = Object.entries({ before, after }).filter(([, snapshot]) =>
+        !Number.isSafeInteger(snapshot.counters.request));
+      return {
+        status: 'unknown',
+        reason: unknown.map(([boundary, snapshot]) => boundary + ' ' +
+          (snapshot.issues?.length ? snapshot.issues.join(', ') : 'counter absent')).join(' / '),
+      };
+    }
+    if (end > start)
+      return { status: 'failed', reason: `cache hits request before ${start} after ${end} delta ${end - start}`, before: start, after: end, delta: end - start };
+    if (end < start)
+      return { status: 'unknown', reason: `cache counter decreased request before ${start} after ${end}`, before: start, after: end, delta: end - start };
+    return { status: 'verified' };
+  }
   for (const [boundary, snapshot] of Object.entries({ before, after })) {
     for (const [name, count] of Object.entries(snapshot.counters))
       if (count > 0)
