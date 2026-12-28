@@ -117,8 +117,8 @@ STAGE0_SLOTS=()
 _seen_bs=,
 for _bs in ${BUILD_SLOTS//,/ }; do
   case "$_bs" in
-    m-build-es|m-build-cand|m-build-base|m-build-w1|m-build-w8|m-build-w30) ;;
-    *) die "invalid builder slot '$_bs' in --build-slots='$BUILD_SLOTS' (allowed: m-build-es,m-build-cand,m-build-base,m-build-w1,m-build-w8,m-build-w30)" ;;
+    m-build-es|m-build-cand|m-build-base|m-build-w1|m-build-w8|m-build-w30|rh-f60603a-w1|rh-f60603a-w8|rh-f60603a-w30) ;;
+    *) die "invalid builder slot '$_bs' in --build-slots='$BUILD_SLOTS' (allowed: m-build-es,m-build-cand,m-build-base,m-build-w1,m-build-w8,m-build-w30,rh-f60603a-w1,rh-f60603a-w8,rh-f60603a-w30)" ;;
   esac
   case "$_seen_bs" in
     *",$_bs,"*) die "duplicate builder slot '$_bs' in --build-slots='$BUILD_SLOTS'" ;;
