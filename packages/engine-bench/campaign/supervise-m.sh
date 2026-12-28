@@ -136,10 +136,10 @@ else
 fi
 
 slot_flavor() {
-  case "$1" in m-build-*) printf 'PRO2-L\n' ;; *) printf 'BASIC3-X4C-16G\n' ;; esac
+  case "$1" in m-build-*|rh-f60603a-w1|rh-f60603a-w8|rh-f60603a-w30) printf 'PRO2-L\n' ;; *) printf 'BASIC3-X4C-16G\n' ;; esac
 }
 slot_disk_gb() {
-  case "$1" in m-build-*) printf '150\n' ;; *) printf '100\n' ;; esac
+  case "$1" in m-build-*|rh-f60603a-w1|rh-f60603a-w8|rh-f60603a-w30) printf '150\n' ;; *) printf '100\n' ;; esac
 }
 
 LOCAL_ROOT=
