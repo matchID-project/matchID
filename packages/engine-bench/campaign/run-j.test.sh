@@ -1377,15 +1377,28 @@ FAKES5
   # 6) End-to-end run-j.sh --dry-run checks for campaign-v1-mi build + legacy campaign-v1-m serving overrides
   BENCH_IN="$W/in-m" BENCH_OUT="$W/out-mi-es" BENCH_RUN="$W/run-mi-es" \
     S3_PREFIX=campaign-v1-mi M_HOST_CPUS=32 M_HOST_MEM_MIB=128000 \
-    RUN_J_VARIANT=m M_SLOT=m-build-es VM_SLOT=m-build-es M_ROLE_MODE=build M_ENGINE=es M_SNAP_SUBDIR=m-es \
+    RUN_J_VARIANT=m M_SLOT=m-build-es VM_SLOT=m-build-es M_ROLE_MODE=build M_ENGINE=es M_SNAP_SUBDIR=m-es M_EXPECTED_DOCS=29357141 \
     bash "$B/run-j.sh" --dry-run > "$W/dry-mi-es.log" 2>&1
   grep -q 'snapshot s3://.../campaign-v1-mi/snap/m-es (snap-m-es)' "$W/dry-mi-es.log"
   ! grep -q 'campaign-v1-mi/campaign-v1-mi/' "$W/dry-mi-es.log"
 
+  # 6b) Gate-0.2 : même dry-run build dataprep sans valeur effective (ni
+  # M_EXPECTED_DOCS ni replis) refusé avant lancement — message de la porte,
+  # aucune ligne DRY build.
+  if ( unset M_EXPECTED_DOCS M_DATAPREP_EXPECT_COUNT EXPECT_COUNT EXPECT_COUNT_EXPLICIT; \
+       BENCH_IN="$W/in-m" BENCH_OUT="$W/out-mi-noexp" BENCH_RUN="$W/run-mi-noexp" \
+       S3_PREFIX=campaign-v1-mi M_HOST_CPUS=32 M_HOST_MEM_MIB=128000 \
+       RUN_J_VARIANT=m M_SLOT=m-build-es VM_SLOT=m-build-es M_ROLE_MODE=build M_ENGINE=es M_SNAP_SUBDIR=m-es \
+       bash "$B/run-j.sh" --dry-run > "$W/dry-mi-noexp.log" 2>&1 ); then
+    echo "expected M_EXPECTED_DOCS refusal" >&2; exit 1
+  fi
+  grep -q 'M_EXPECTED_DOCS is required' "$W/dry-mi-noexp.log"
+  ! grep -q 'DRY m_build_one_engine' "$W/dry-mi-noexp.log"
+
   ! BENCH_IN="$W/in-m" BENCH_OUT="$W/out-mi-bad" BENCH_RUN="$W/run-mi-bad" \
     S3_PREFIX=campaign-v1-mi M_HOST_CPUS=32 M_HOST_MEM_MIB=128000 \
     M_SNAP_BASE_PATH_OVERRIDE=snap/m-es \
-    RUN_J_VARIANT=m M_SLOT=m-build-es VM_SLOT=m-build-es M_ROLE_MODE=build M_ENGINE=es M_SNAP_SUBDIR=m-es \
+    RUN_J_VARIANT=m M_SLOT=m-build-es VM_SLOT=m-build-es M_ROLE_MODE=build M_ENGINE=es M_SNAP_SUBDIR=m-es M_EXPECTED_DOCS=29357141 \
     bash "$B/run-j.sh" --dry-run > "$W/dry-mi-bad.log" 2>&1
 
   BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m-leg" BENCH_RUN="$W/run-m-leg" \
