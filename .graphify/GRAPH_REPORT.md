@@ -14,7 +14,7 @@
 - Resolved: committed (source: cli)
 - Included files: 816 · Candidates: 1375
 - Excluded: 0 untracked · 0 ignored · 1 sensitive · 0 missing committed
-- Recommendation: Use --scope all or graphify.yaml inputs.corpus for a knowledge-base folder.
+- Recommendation: Use --scope all or inputs.corpus for a knowledge-base folder.
 ## God Nodes (most connected - your core abstractions)
 1. `Log` - 70 edges
 2. `p()` - 55 edges
