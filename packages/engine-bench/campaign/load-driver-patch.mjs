@@ -62,8 +62,9 @@ if (!source || !dest) {
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 
-// Ancres exactes de `deces-backend-load.ts@d209516`. Chacune doit apparaître
-// une fois et une seule.
+// Ancres exactes de `deces-backend-load.ts@2c9f9bec` (B1, 2026-12-22 : `run()`
+// multi-lignes rendant `offered`/`completed`, chauffe comptabilisée). Chacune
+// doit apparaître une fois et une seule.
 const PATCHES = [
   {
     id: 'send-measured-param',
@@ -155,15 +156,25 @@ const PATCHES = [
   },
   {
     id: 'run-measured-param',
+    // Signature complète : `probeBefore` doit être inséré juste après l'accolade.
     from:
-      'async function run(entries: Entry[], inflight: number): Promise<{ samples: Sample[]; wallMs: number }> {',
+      'async function run(\n' +
+      '  entries: Entry[],\n' +
+      '  inflight: number,\n' +
+      '): Promise<{ samples: Sample[]; wallMs: number; offered: number; completed: number }> {',
     to:
-      'async function run(entries: Entry[], inflight: number, measured = false): Promise<{ samples: Sample[]; wallMs: number }> {\n' +
+      'async function run(\n' +
+      '  entries: Entry[],\n' +
+      '  inflight: number,\n' +
+      '  measured = false,\n' +
+      '): Promise<{ samples: Sample[]; wallMs: number; offered: number; completed: number }> {\n' +
       '  const probeBefore = PASS_PROBE ? await probe() : null;',
   },
   {
     id: 'run-probe-after',
-    from: '  return { samples, wallMs: performance.now() - t0 };',
+    // Ancre réduite au préfixe du retour : la queue (`offered, completed…`)
+    // passe telle quelle après le `wallMs` calculé.
+    from: '  return { samples, wallMs: performance.now() - t0,',
     to:
       '  const wallMs = performance.now() - t0;\n' +
       '  if (PASS_PROBE) {\n' +
@@ -180,7 +191,7 @@ const PATCHES = [
       '      cache_hits_delta: delta(probeBefore?.request_cache_hits, probeAfter.request_cache_hits),\n' +
       '    });\n' +
       '  }\n' +
-      '  return { samples, wallMs };',
+      '  return { samples, wallMs,',
   },
   {
     id: 'run-passes-measured',
@@ -189,9 +200,9 @@ const PATCHES = [
   },
   {
     id: 'search-warmup-and-cache-on-round',
-    from: '  await run(searchOrder, concurrency); // warm-up, not measured',
+    from: '  const warmSearch = await run(searchOrder, concurrency); // warm-up: latency unmeasured, validity counted',
     to:
-      '  await run(searchOrder, concurrency, false); // warm-up, not measured: caches stay on\n' +
+      '  const warmSearch = await run(searchOrder, concurrency, false); // warm-up: latency unmeasured, validity counted\n' +
       '  // campaign-v1 R20: one informative round with caches ON, reported separately;\n' +
       '  // every measured round below bypasses the cache (request_cache=false).\n' +
       '  // CACHE_ON_ROUND=0 drops it (the runner measures ES request-cache hits per\n' +
@@ -201,18 +212,19 @@ const PATCHES = [
   },
   {
     id: 'search-measured-round',
-    from: '    const { samples, wallMs } = await run(searchOrder, concurrency);',
-    to: '    const { samples, wallMs } = await run(searchOrder, concurrency, true);',
+    from: '    const { samples, wallMs, offered } = await run(searchOrder, concurrency);',
+    to: '    const { samples, wallMs, offered } = await run(searchOrder, concurrency, true);',
   },
   {
     id: 'link-warmup',
-    from: '  await run(links, linkConcurrency); // warm-up, not measured',
-    to: '  await run(links, linkConcurrency, false); // warm-up, not measured',
+    // Sans le commentaire de chauffe : il reste en place après le `false` ajouté.
+    from: '  const warmLink = await run(links, linkConcurrency);',
+    to: '  const warmLink = await run(links, linkConcurrency, false);',
   },
   {
     id: 'link-measured-round',
-    from: '    const { samples, wallMs } = await run(links, linkConcurrency);',
-    to: '    const { samples, wallMs } = await run(links, linkConcurrency, true);',
+    from: '    const { samples, wallMs, offered } = await run(links, linkConcurrency);',
+    to: '    const { samples, wallMs, offered } = await run(links, linkConcurrency, true);',
   },
   {
     id: 'report-provenance',

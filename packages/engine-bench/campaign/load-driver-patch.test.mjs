@@ -60,6 +60,15 @@ function commande(cmd, args, options = {}) {
 
 const node = (args, options) => commande(process.execPath, args, options);
 
+// Depuis B1 (surch 2c9f9bec, 2026-12-22), le pilote rejette tout corpus dont
+// un chunk de lien n'a pas exactement 50 lignes ou dont une phase est vide,
+// et il valide la forme des réponses (`hits.hits` présent, pages de lien non
+// toutes vides) sous peine de sortir en 1. Les répliques gardent les mêmes
+// entrées mesurées, avec un vrai chunk de 50 lignes et des réponses bien
+// formées, pour que l'exécution dérivée atteigne les assertions R20/fix3.
+const chunkLien50 = Array.from({ length: 100 }, (_, i) => (i % 2 === 0 ? { index: 'deces' } : { query: { match_all: {} } }));
+const reponseBienFormee = JSON.stringify({ responses: [{ hits: { hits: [{}] } }], hits: { hits: [] } });
+
 test('la copie dérivée porte request_cache=false sur les seules _search mesurées', { skip: sansTsx }, async () => {
   const racine = dossierTemporaire('r20-');
   const derive = join(racine, 'deces-backend-load.ts');
@@ -98,7 +107,7 @@ test('la copie dérivée porte request_cache=false sur les seules _search mesur�
   const serveur = createServer((req, res) => {
     urls.push(req.url);
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ responses: [], hits: { total: { value: 0 } } }));
+    res.end(reponseBienFormee);
   });
   await new Promise((resolve) => serveur.listen(0, '127.0.0.1', resolve));
   const port = serveur.address().port;
@@ -109,7 +118,7 @@ test('la copie dérivée porte request_cache=false sur les seules _search mesur�
       requests: [
         { name: 'q_nom#1', request: { method: 'POST', path: '/deces/_search', body: { query: { match: { NOM: 'MARTIN' } } } } },
         { name: 'agg_last_sex_birthdate#1', request: { method: 'POST', path: '/deces/_search', body: { size: 0, aggs: { sex: {} } } } },
-        { name: 'bulk_link_chunk_50#1', request: { method: 'POST', path: '/_msearch', body_ndjson: [{ index: 'deces' }, { query: { match_all: {} } }] } },
+        { name: 'bulk_link_chunk_50#1', request: { method: 'POST', path: '/_msearch', body_ndjson: chunkLien50 } },
       ],
       generator: { sets: 1, seed: 42 },
     }),
@@ -188,7 +197,7 @@ test('CACHE_ON_ROUND=0 retire le round informatif : le delta de cache d’une ja
   const serveur = createServer((req, res) => {
     urls.push(req.url);
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ responses: [], hits: { total: { value: 0 } } }));
+    res.end(reponseBienFormee);
   });
   await new Promise((resolve) => serveur.listen(0, '127.0.0.1', resolve));
   const port = serveur.address().port;
@@ -199,6 +208,8 @@ test('CACHE_ON_ROUND=0 retire le round informatif : le delta de cache d’une ja
       requests: [
         { name: 'q_nom#1', request: { method: 'POST', path: '/deces/_search', body: { query: { match: { NOM: 'MARTIN' } } } } },
         { name: 'agg_last_sex_birthdate#1', request: { method: 'POST', path: '/deces/_search', body: { size: 0, aggs: { sex: {} } } } },
+        // B1 : une phase de lien vide rejette le corpus avant toute requête.
+        { name: 'bulk_link_chunk_50#1', request: { method: 'POST', path: '/_msearch', body_ndjson: chunkLien50 } },
       ],
       generator: { sets: 1, seed: 42 },
     }),
@@ -252,7 +263,7 @@ function fauxSurch({ trie = true, metriques = 200 } = {}) {
       }
       if (trie && req.url.includes('/_search') && corps.includes('"sort"')) compteur += 1;
       res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ responses: [], hits: { total: { value: 0 } } }));
+      res.end(reponseBienFormee);
     });
   });
   return { serveur, urls };
@@ -265,7 +276,7 @@ const repliqueTri = (chemin) =>
       requests: [
         { name: 'adv_last_sort_birthdate#1', request: { method: 'POST', path: '/deces/_search', body: { query: { match: { NOM: 'MARTIN' } }, sort: [{ DATE_NAISSANCE: 'asc' }] } } },
         { name: 'q_nom#1', request: { method: 'POST', path: '/deces/_search', body: { query: { match: { NOM: 'MARTIN' } } } } },
-        { name: 'bulk_link_chunk_50#1', request: { method: 'POST', path: '/_msearch', body_ndjson: [{ index: 'deces' }, { query: { match_all: {} } }] } },
+        { name: 'bulk_link_chunk_50#1', request: { method: 'POST', path: '/_msearch', body_ndjson: chunkLien50 } },
       ],
       generator: { sets: 1, seed: 42 },
     }),
@@ -366,7 +377,7 @@ test('PASS_PROBE=es : hits du cache de requête comptés sur les SEULES passes m
         else if ((mesureesVues += 1) === 3) hits += 1; // un hit réel dans un round mesuré
       }
       res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ responses: [], hits: { total: { value: 0 } } }));
+      res.end(reponseBienFormee);
     });
   });
   await new Promise((resolve) => serveur.listen(0, '127.0.0.1', resolve));
