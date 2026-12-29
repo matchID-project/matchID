@@ -160,6 +160,26 @@ else
   fail "run-j.sh RUN_J_VARIANT=m --dry-run failed ($(cat "$W/dry-m.log"))"
 fi
 
+mkdir -p "$W/in-r" "$W/out-r" "$W/run-r"
+if BENCH_IN="$W/in-r" BENCH_OUT="$W/out-r" BENCH_RUN="$W/run-r" RUN_J_VARIANT=r \
+     G_ES_ENVELOPES='P1:2.5:8g:4g' G_SURCH_ENVELOPES='P1:2.5:8g' \
+     bash "$B/run-j.sh" --dry-run > "$W/dry-r.log" 2>&1; then
+  if grep -q 'DRY restauration de surch' "$W/dry-r.log" \
+     && grep -q 'DRY ingest r:' "$W/dry-r.log" \
+     && grep -q 'cpu-P1-es' "$W/dry-r.log" \
+     && grep -q 'cpu-P1-surch' "$W/dry-r.log" \
+     && ! grep -q 'cpu-P2' "$W/dry-r.log" \
+     && grep -q '292 parity queries' "$W/dry-r.log" \
+     && grep -q -- '--cpus=2.5 --memory=8g (ES heap 4g)' "$W/dry-r.log" \
+     && ! no_stray_tmp "$W/dry-r.log"; then
+    ok "run-j.sh RUN_J_VARIANT=r --dry-run: surch-restore first, P1-only legs, 292 parity under P1 caps, no /tmp"
+  else
+    fail "run-j.sh RUN_J_VARIANT=r --dry-run unexpected output ($(cat "$W/dry-r.log"))"
+  fi
+else
+  fail "run-j.sh RUN_J_VARIANT=r --dry-run failed ($(cat "$W/dry-r.log"))"
+fi
+
 if BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m" BENCH_RUN="$W/run-m" RUN_J_VARIANT=z bash "$B/run-j.sh" --dry-run >/dev/null 2>&1; then
   fail "run-j.sh must reject invalid RUN_J_VARIANT=z"
 else
@@ -175,6 +195,17 @@ if BENCH_IN="$W/in-m" BENCH_OUT="$W/out-m2" BENCH_RUN="$W/run-m" RUN_J_VARIANT=m
   ok "check-expected passes when all expected Run M files exist"
 else
   fail "check-expected failed for Run M"
+fi
+
+mkdir -p "$W/out-r2"
+while IFS= read -r line; do
+  case "$line" in ''|'#'*) continue ;; esac
+  printf '{}' > "$W/out-r2/$line"
+done < "$B/expected-files-r.txt"
+if BENCH_IN="$W/in-r" BENCH_OUT="$W/out-r2" BENCH_RUN="$W/run-r" RUN_J_VARIANT=r bash "$B/run-j.sh" --check-expected >/dev/null 2>&1; then
+  ok "check-expected passes when all expected Recherches (r) files exist (snap-source, no bulk-surch)"
+else
+  fail "check-expected failed for Recherches (r)"
 fi
 
 # M2: m_init_tmpfs must die when target directory is not a writable tmpfs (no disk fallback).

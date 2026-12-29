@@ -197,6 +197,21 @@ M_BASE_REPO=${M_BASE_REPO:-ghcr.io/rhanka/surch}
 M_BASE_CUSTOM=0
 M_BASE_LABEL=${M_BASE_LABEL:-}
 M_EXPECTED_DOCS=${M_EXPECTED_DOCS:-}
+# Essai RECHERCHES (RUN_J_VARIANT=r, une VM PRO2-L < 1 h 30) : image surch
+# paramétrée par l'environnement, jamais épinglée ici — elle désigne l'image
+# publiée du commit fusionné de la PR surch #118 (head de PR 134fd801 au
+# 28/12, SHA/digest de merge inconnus tant que #118 n'est pas fusionnée).
+# Sans ces variables, la variante r refuse de générer (fail-closed).
+RECHERCHES_SURCH_COMMIT=${RECHERCHES_SURCH_COMMIT:-}
+RECHERCHES_SURCH_DIGEST=${RECHERCHES_SURCH_DIGEST:-}
+RECHERCHES_SURCH_CONFIG=${RECHERCHES_SURCH_CONFIG:-auto}
+RECHERCHES_SURCH_REPO=${RECHERCHES_SURCH_REPO:-ghcr.io/rhanka/surch}
+RECHERCHES_EXPECT_COUNT=${RECHERCHES_EXPECT_COUNT:-28917511}
+RECHERCHES_G_ES_ENVELOPES=${RECHERCHES_G_ES_ENVELOPES:-P1:2.5:8g:4g}
+RECHERCHES_G_SURCH_ENVELOPES=${RECHERCHES_G_SURCH_ENVELOPES:-P1:2.5:8g}
+RECHERCHES_G_IDLE_S=${RECHERCHES_G_IDLE_S:-10}
+RECHERCHES_INGEST_TIMEOUT_S=${RECHERCHES_INGEST_TIMEOUT_S:-2700}
+RECHERCHES_PARITY_BUDGET_S=${RECHERCHES_PARITY_BUDGET_S:-600}
 REPLAY_PACK_KEY=${REPLAY_PACK_KEY:-replay/pack.sealed}
 REPLAY_PACK_SHA256=${REPLAY_PACK_SHA256:-}
 REPLAY_WORKLOADS=${REPLAY_WORKLOADS:-warmup,S1,S2}
@@ -461,7 +476,7 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
   *,j,*)
     [ "$REQUIRE,$USER_DATA_ROLES,$NEW_SURCH,$UPLOAD,$SKIP_CORPUS" = j,j,1,0,0 ] && [ "$S3_BASE_PREFIX" = campaign-v1 ] \
       || die "Run J requires --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload and the corpus"
-    case "$RUN_J_VARIANT" in j|k|l|m) ;; *) die "RUN_J_VARIANT must be j, k, l or m (got $RUN_J_VARIANT)" ;; esac
+    case "$RUN_J_VARIANT" in j|k|l|m|r) ;; *) die "RUN_J_VARIANT must be j, k, l, m or r (got $RUN_J_VARIANT)" ;; esac
     BUILD_J=1
     if [ "$RUN_J_VARIANT" = k ]; then
       [ "${S3_PREFIX_GIVEN:-campaign-v1-k}" = campaign-v1-k ] || die "Unexpected Run K prefix"
@@ -563,6 +578,28 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
         SURCH_BASELINE_REF=ghcr.io/rhanka/surch:sha-$SURCH_BASELINE_COMMIT@$SURCH_BASELINE_DIGEST
       fi
       SURCH_BASELINE_TAG=campaign-v1/surch:sha-${SURCH_BASELINE_COMMIT:0:7}
+    elif [ "$RUN_J_VARIANT" = r ]; then
+      # Essai RECHERCHES : préfixe neuf campaign-v1-r[-suffixe], image surch
+      # de l'environnement (voir RECHERCHES_SURCH_* ci-dessus). Aucun défaut
+      # silencieux : sans commit/digest prouvés de l'image fusionnée #118,
+      # la génération du bundle r s'arrête ici.
+      r_prefix=${S3_PREFIX_GIVEN:-campaign-v1-r}
+      [[ "$r_prefix" =~ ^campaign-v1-r(-[a-z0-9][a-z0-9-]*)?$ ]] \
+        || die "Unexpected Recherches prefix: $r_prefix"
+      S3_PREFIX=$r_prefix
+      [[ "$RECHERCHES_SURCH_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
+        || die "Run Recherches (r) requires RECHERCHES_SURCH_COMMIT as the 40-hex merged surch commit of PR #118 (got '${RECHERCHES_SURCH_COMMIT:-<empty>}')"
+      [[ "$RECHERCHES_SURCH_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] \
+        || die "Run Recherches (r) requires RECHERCHES_SURCH_DIGEST as sha256:<64 hex> of the published surch image (got '${RECHERCHES_SURCH_DIGEST:-<empty>}')"
+      [[ "$RECHERCHES_SURCH_CONFIG" =~ ^(auto|sha256:[0-9a-f]{64})$ ]] \
+        || die "Run Recherches (r) requires RECHERCHES_SURCH_CONFIG as auto or sha256:<64 hex> (got '$RECHERCHES_SURCH_CONFIG')"
+      [[ "$RECHERCHES_EXPECT_COUNT" =~ ^[1-9][0-9]*$ ]] \
+        || die "RECHERCHES_EXPECT_COUNT must be a positive integer (got '$RECHERCHES_EXPECT_COUNT')"
+      [[ "$RUN_MAX_J" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$RUN_MAX_J" -le 5400 ] \
+        || die "Run Recherches (r) timer exceeds 5400 seconds (external cap 1h30; RUN_MAX_J default is 9600, set RUN_MAX_J=5100)"
+      SURCH_IMAGE_COMMIT=$RECHERCHES_SURCH_COMMIT
+      SURCH_DIGEST=$RECHERCHES_SURCH_DIGEST
+      H_SURCH_CONFIG=$RECHERCHES_SURCH_CONFIG
     else
       [ "${S3_PREFIX_GIVEN:-campaign-v1-j}" = campaign-v1-j ] || die "Unexpected Run J prefix"
       S3_PREFIX=campaign-v1-j
@@ -572,6 +609,8 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
     fi
     if [ "$M_CAND_CUSTOM" = 1 ]; then
       SURCH_IMAGE_REF="${M_CAND_REPO}@${SURCH_DIGEST}"
+    elif [ "$RUN_J_VARIANT" = r ]; then
+      SURCH_IMAGE_REF="${RECHERCHES_SURCH_REPO}:sha-$SURCH_IMAGE_COMMIT@${SURCH_DIGEST}"
     else
       SURCH_IMAGE_REF=ghcr.io/rhanka/surch:sha-$SURCH_IMAGE_COMMIT@$SURCH_DIGEST
     fi
@@ -587,6 +626,9 @@ case ",$REQUIRE,$USER_DATA_ROLES," in
       [ -n "$H_EXTRA_BODIES_FILE" ] || die "Run J requires H_EXTRA_BODIES_FILE"
       node "$B/h-legs.mjs" check "$G_BODIES_FILE" "$H_EXTRA_BODIES_FILE" >/dev/null || die "Invalid Run J sample"
       [[ "$RUN_MAX_J" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$RUN_MAX_J" -le 9600 ] || die "Run J timer exceeds 9600 seconds"
+      if [ "$RUN_J_VARIANT" = r ]; then
+        [ "$RUN_MAX_J" -le 5400 ] || die "Run Recherches (r) timer exceeds 5400 seconds (external cap 1h30)"
+      fi
     fi
     ;;
   *,i,*)
@@ -1002,6 +1044,9 @@ collect_scripts() {
     for fj in run-j.sh h-runner.sh h-legs.mjs h-report.mjs i-parity.mjs timed-search.mjs expected-files-j.txt; do
       [ -s "$BUNDLE/inputs/scripts/$fj" ] || die "Missing Run J file: $fj"
     done
+    if [ "${RUN_J_VARIANT:-j}" = r ]; then
+      [ -s "$BUNDLE/inputs/scripts/expected-files-r.txt" ] || die "Missing Recherches file: expected-files-r.txt"
+    fi
     if [ "${RUN_J_VARIANT:-j}" = m ]; then
       for fj in replay-seal.mjs replay-run.mjs replay-report.mjs expected-files-m.txt; do
         [ -s "$BUNDLE/inputs/scripts/$fj" ] || die "Missing Run M file: $fj"
@@ -1948,6 +1993,21 @@ write_user_data() {
           printf 'export SURCH_BASELINE_CONFIG=%q\n' "$SURCH_BASELINE_CONFIG"
           printf '# --- run-m-end ---\n'
         fi
+        if [ "$role" = j ] && [ "${RUN_J_VARIANT:-j}" = r ]; then
+          # Essai RECHERCHES : jambes P1 seules (cap de service réaliste),
+          # repos court, budgets bornés pour tenir l'enveloppe externe 1 h 30.
+          printf '# --- essai-recherches-start ---\n'
+          printf 'export RUN_J_VARIANT=r\n'
+          printf 'export SURCH_IMAGE_COMMIT=%q\n' "$SURCH_IMAGE_COMMIT"
+          printf 'export SURCH_DIGEST=%q\n' "$SURCH_DIGEST"
+          printf 'export G_ES_ENVELOPES=%q\n' "$RECHERCHES_G_ES_ENVELOPES"
+          printf 'export G_SURCH_ENVELOPES=%q\n' "$RECHERCHES_G_SURCH_ENVELOPES"
+          printf 'export G_IDLE_S=%q\n' "$RECHERCHES_G_IDLE_S"
+          printf 'export J_INGEST_TIMEOUT_S=%q\n' "$RECHERCHES_INGEST_TIMEOUT_S"
+          printf 'export J_PARITY_BUDGET_S=%q\n' "$RECHERCHES_PARITY_BUDGET_S"
+          printf 'export EXPECT_COUNT=%q\n' "$RECHERCHES_EXPECT_COUNT"
+          printf '# --- essai-recherches-end ---\n'
+        fi
         printf '\nwrite_h_verifier() {\nbase64 -d <<\x27VERIFIER\x27 | zstd -dqc\n'
         zstd -qc "$B/manifest-verify.mjs" | base64
         printf 'VERIFIER\n}\n'
@@ -2367,6 +2427,12 @@ if [ "$BUILD_J" = 1 ]; then
       no_marker_before_t0_s:($budget+1500)
     }' > "$BUNDLE/collector-m.json"
     write_m_fleet_collector
+  elif [ "$RUN_J_VARIANT" = r ]; then
+    jq -n --arg prefix "$S3_PREFIX" --arg zone "$BENCH_ZONE" --argjson budget "$RUN_MAX_J" '{
+      role:"j", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-j",
+      host:"bench-engine-2026-12-r", zone:$zone, interval_s:120, run_max_s:$budget,
+      no_marker_before_t0_s:($budget+1500)
+    }' > "$BUNDLE/collector-r.json"
   else
     jq -n --arg prefix "$S3_PREFIX" --arg zone "$BENCH_ZONE" --argjson budget "$RUN_MAX_J" '{
       role:"j", prefix:$prefix, output:"tmp/bench-cache/campaign-v1/results-j",

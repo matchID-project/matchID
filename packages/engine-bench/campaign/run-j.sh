@@ -13,7 +13,7 @@ export HOME=${HOME:-/root}
 J_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export RUN_J=1
 RUN_J_VARIANT=${RUN_J_VARIANT:-j}
-case "$RUN_J_VARIANT" in j|k|l|m) ;; *) printf '[run-j] RUN_J_VARIANT must be j, k, l or m (got %s)\n' "$RUN_J_VARIANT" >&2; exit 2 ;; esac
+case "$RUN_J_VARIANT" in j|k|l|m|r) ;; *) printf '[run-j] RUN_J_VARIANT must be j, k, l, m or r (got %s)\n' "$RUN_J_VARIANT" >&2; exit 2 ;; esac
 ROLE_TAG=j
 RUNNER_TAG=run-j
 RUN_ID=${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$RUN_J_VARIANT}
@@ -21,6 +21,12 @@ if [ "$RUN_J_VARIANT" = m ]; then
   EXPECTED_FILES=${EXPECTED_FILES:-$J_DIR/expected-files-m.txt}
   S3_PREFIX=${S3_PREFIX:-campaign-v1-m}
   RUN_MAX_S=${RUN_MAX_S:-2400}
+elif [ "$RUN_J_VARIANT" = r ]; then
+  # Essai RECHERCHES (une VM, externe 1 h 30) : même mécanique que j
+  # (ingest + cpu/h + parity), budget borné par bundle.sh (RUN_MAX_J ≤ 5400).
+  EXPECTED_FILES=${EXPECTED_FILES:-$J_DIR/expected-files-r.txt}
+  S3_PREFIX=${S3_PREFIX:-campaign-v1-r}
+  RUN_MAX_S=${RUN_MAX_S:-5100}
 else
   EXPECTED_FILES=${EXPECTED_FILES:-$J_DIR/expected-files-j.txt}
   S3_PREFIX=${S3_PREFIX:-campaign-v1-j}
@@ -47,6 +53,9 @@ RUNNER_TAG=run-j
 if [ "$RUN_J_VARIANT" = m ]; then
   C_PROTOCOL_ID=m-replay-v1
   EXPECTED_FILES=${EXPECTED_FILES:-$J_DIR/expected-files-m.txt}
+elif [ "$RUN_J_VARIANT" = r ]; then
+  C_PROTOCOL_ID=r-v1
+  EXPECTED_FILES=${EXPECTED_FILES:-$J_DIR/expected-files-r.txt}
 else
   C_PROTOCOL_ID=j-v1
   EXPECTED_FILES=${EXPECTED_FILES:-$J_DIR/expected-files-j.txt}
@@ -150,7 +159,14 @@ fi
 H_EXTRA_BODIES_FILE=${H_EXTRA_BODIES_FILE:-$IN/private/realq/h-extra-bodies.ndjson}
 J_PRIVATE_DIR=
 J_MARKER=DONE
-D_SURCH_SOURCE=ingest
+if [ "$RUN_J_VARIANT" = r ]; then
+  # r : restauration du snapshot surch épinglé d'abord (phase surch-restore,
+  # avant ingest) ; repli ingestion fraîche automatique si liste différente
+  # (d_surch_restore pose alors D_SURCH_SOURCE=ingest). ES reste frais témoin.
+  D_SURCH_SOURCE=restore
+else
+  D_SURCH_SOURCE=ingest
+fi
 
 for arg in "$@"; do
   case "$arg" in
@@ -3576,7 +3592,11 @@ j_read_cgroup_mem() {
 j_ingest() {
   phase ingest
   if [ "$DRY" = "1" ]; then
-    log "DRY ingest sequential: ES alone (queries.cache.enabled=false, timeout ${T_INGEST}s) then fresh surch alone (SURCH_IDMAP_DISK=1 SURCH_PREFIX_DISK=1, SURCH_PHASE_METRICS absent, timeout ${T_INGEST}s, record docs/s, RSS and memory.peak)"
+    if [ "$RUN_J_VARIANT" = r ]; then
+      log "DRY ingest r: surch-restore snapshot first (fallback fresh), ES fresh alone (queries.cache.enabled=false, timeout ${T_INGEST}s), then surch fresh only on fallback (SURCH_IDMAP_DISK=1 SURCH_PREFIX_DISK=1, record count/RSS/memory.peak)"
+    else
+      log "DRY ingest sequential: ES alone (queries.cache.enabled=false, timeout ${T_INGEST}s) then fresh surch alone (SURCH_IDMAP_DISK=1 SURCH_PREFIX_DISK=1, SURCH_PHASE_METRICS absent, timeout ${T_INGEST}s, record docs/s, RSS and memory.peak)"
+    fi
     return 0
   fi
   start_es
@@ -3587,10 +3607,25 @@ j_ingest() {
   fi
   stop_engine "$ES_NAME"
 
+  if [ "$RUN_J_VARIANT" = r ] && [ "$D_SURCH_SOURCE" = restore ] \
+     && ! jq -e '.surch_source == "restore" and .status == "ok"' "$OUT/snap-source.json" >/dev/null 2>&1; then
+    # Phase surch-restore désactivée ou repli déjà journalisé : ne jamais
+    # sauter l'ingestion sur un volume vide en croyant un snapshot restauré.
+    log "variante r: snapshot surch non restauré (snap-source.json) — ingestion surch fraîche"
+    D_SURCH_SOURCE=ingest
+  fi
   start_surch "$SURCH_NAME" "$SURCH_VOLUME" "$SURCH_PORT" "$CPUSET_SURCH"
-  c_index_state ingest "$SURCH_NAME" fresh
-  ingest_engine surch "$SURCH_URL"
-  record_count surch avant "$SURCH_URL" "$INDEX"
+  if [ "$RUN_J_VARIANT" = r ] && [ "$D_SURCH_SOURCE" = restore ]; then
+    # Témoin surch = snapshot restauré : ingest_engine recréerait l'index
+    # (--recreate), donc aucun bulk ; le compte exact ci-dessous fait foi,
+    # comme le _count restauré de C4. État d'index déjà posé par
+    # d_surch_restore (restored + reopen check), ne pas réécrire "fresh".
+    record_count surch avant "$SURCH_URL" "$INDEX"
+  else
+    c_index_state ingest "$SURCH_NAME" fresh
+    ingest_engine surch "$SURCH_URL"
+    record_count surch avant "$SURCH_URL" "$INDEX"
+  fi
   local cg_json bulk_ok=false docs_s=null wall_s=null refresh_s=null docs=null item_err=null hard_fail=null
   cg_json=$(j_read_cgroup_mem "$SURCH_NAME")
   if [ -s "$OUT/bulk-surch.json" ]; then
@@ -3601,6 +3636,13 @@ j_ingest() {
     docs=$(jq -c '.docs // null' "$OUT/bulk-surch.json" 2>/dev/null || echo null)
     item_err=$(jq -c '.item_errors // null' "$OUT/bulk-surch.json" 2>/dev/null || echo null)
     hard_fail=$(jq -c '.hard_failures // null' "$OUT/bulk-surch.json" 2>/dev/null || echo null)
+  fi
+  if [ "$RUN_J_VARIANT" = r ] && [ "$D_SURCH_SOURCE" = restore ]; then
+    # Pas de bulk-surch.json sur le chemin restauré : ok ⟺ compte exact lu
+    # dans le moteur restauré (jamais une valeur recopiée du snapshot).
+    docs=$(count_of "$SURCH_URL" "$INDEX")
+    [[ "$docs" =~ ^[0-9]+$ ]] || docs=null
+    if [ "$docs" != null ] && [ "$docs" = "$EXPECT_COUNT" ]; then bulk_ok=true; else bulk_ok=false; fi
   fi
   jq -nc --argjson cg "$cg_json" --argjson ok "$bulk_ok" --argjson docs "$docs" \
     --argjson expected "$EXPECT_COUNT" --argjson docs_s "$docs_s" --argjson wall_s "$wall_s" \
@@ -3715,7 +3757,11 @@ collect_evidence() {
   fi
   c_write_reopen_report || true
   c_write_surch_env_report || true
-  printf 'role: j (run-j.sh, variant %s, protocol %s); surch source: fresh ingest\n' "$RUN_J_VARIANT" "$C_PROTOCOL_ID" >> "$OUT/versions.txt"
+  if [ "$RUN_J_VARIANT" = r ]; then
+    printf 'role: j (run-j.sh, variant r, protocol %s); surch source: %s (snap-source.json: snapshot restaure ou repli ingestion)\n' "$C_PROTOCOL_ID" "$D_SURCH_SOURCE" >> "$OUT/versions.txt"
+  else
+    printf 'role: j (run-j.sh, variant %s, protocol %s); surch source: fresh ingest\n' "$RUN_J_VARIANT" "$C_PROTOCOL_ID" >> "$OUT/versions.txt"
+  fi
 }
 
 finalize() {
@@ -3803,6 +3849,7 @@ start_sampler
 if [ "$RUN_J_VARIANT" = m ]; then
   m_run
 else
+  if [ "$RUN_J_VARIANT" = r ] && phase_enabled surch-restore; then d_surch_restore; fi
   if phase_enabled ingest; then j_ingest; fi
   if phase_enabled cpu; then g_cpu; fi
   if phase_enabled parity; then j_parity; fi

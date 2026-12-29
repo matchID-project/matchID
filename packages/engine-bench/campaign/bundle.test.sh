@@ -594,12 +594,16 @@ avec_cale_c env S3_PREFIX=campaign-v1 BUNDLE=$W2/bundle-c-x7 timeout 280 "$BUNDL
   --require=c --user-data=c --base-prefix=campaign-v1 > "$W2/run-c-x7.log" 2>&1
 [ $? -ne 0 ] && grep -q 'un seul préfixe' "$W2/run-c-x7.log" && ok "--base-prefix = S3_PREFIX : refusé" || fail "--base-prefix = S3_PREFIX accepté"
 
-# ---- Run J variants (RUN_J_VARIANT=j|k|l|m, default j) ----------------------
-log "Run J variants: switch, K, L and M pins and collectors, J unchanged"
+# ---- Run J variants (RUN_J_VARIANT=j|k|l|m|r, default j) ----------------------
+log "Run J variants: switch, K, L, M and Recherches pins and collectors, J unchanged"
 grep -q 'RUN_J_VARIANT=${RUN_J_VARIANT:-j}' "$BUNDLE_SH" \
   && ok "RUN_J_VARIANT defaults to j" || fail "RUN_J_VARIANT default missing"
-grep -q 'RUN_J_VARIANT must be j, k, l or m' "$BUNDLE_SH" \
+grep -q 'RUN_J_VARIANT must be j, k, l, m or r' "$BUNDLE_SH" \
   && ok "invalid RUN_J_VARIANT rejected" || fail "RUN_J_VARIANT guard missing"
+grep -q 'RECHERCHES_SURCH_COMMIT.*40-hex merged surch commit of PR #118' "$BUNDLE_SH" \
+  && grep -q 'Run Recherches (r) timer exceeds 5400' "$BUNDLE_SH" \
+  && grep -q 'collector-r.json' "$BUNDLE_SH" \
+  && ok "Run Recherches (r): PR #118 image by env, 5400s cap, collector-r" || fail "Run Recherches (r) bundle wiring missing"
 grep -q 'SURCH_IMAGE_COMMIT=77f802709d89fd545f2337d7ede675fd15b5c50c' "$BUNDLE_SH" \
   && ok "Run K surch commit 77f8027 pinned" || fail "Run K commit missing"
 grep -q 'SURCH_DIGEST=sha256:5466dfc4937ca1c113dd6fecc8e27de2075f07456a441805808cd6e73746c5bf' "$BUNDLE_SH" \
@@ -1098,6 +1102,19 @@ if ! (RUN_J_VARIANT=m S3_PREFIX=campaign-v1-mi M_CAND_DIGEST="sha256:$(printf 'a
   ok "PREP-LOTB/MLC: bundle.sh validates M_CAND_*/M_BASE_* pairs, labels, M_EXPECTED_DOCS, and allows campaign-v1-mi*/mlb/mlc prefixes"
 else
   fail "PREP-LOTB/MLC: M_CAND_*/M_BASE_*/label/M_EXPECTED_DOCS validation failed"
+fi
+
+# Recherches (r): no PR #118 image in env -> die before any docker/cache work;
+# oversized timer -> die as well. Both must fail closed, never fall back to j pins.
+if ! (RUN_J_VARIANT=r S3_PREFIX=campaign-v1-r BUNDLE="$W2/r-noimg" \
+        timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/r-nc.log" 2>&1) \
+   && grep -q 'RECHERCHES_SURCH_COMMIT.*PR #118' "$W2/r-nc.log" \
+   && ! (RUN_J_VARIANT=r S3_PREFIX=campaign-v1-r RECHERCHES_SURCH_COMMIT="$(printf 'a%.0s' {1..40})" RECHERCHES_SURCH_DIGEST="sha256:$(printf 'b%.0s' {1..64})" RUN_MAX_J=9600 BUNDLE="$W2/r-bigmax" \
+        timeout 30 "$BUNDLE_SH" --require=j --user-data=j --new-surch --base-prefix=campaign-v1 --no-upload > "$W2/r-bm.log" 2>&1) \
+   && grep -q 'Run Recherches (r) timer exceeds 5400' "$W2/r-bm.log"; then
+  ok "Recherches (r): bundle.sh refuses missing PR #118 image env and RUN_MAX_J > 5400"
+else
+  fail "Recherches (r): bundle.sh must refuse missing image env / oversized timer ($(cat "$W2/r-nc.log" "$W2/r-bm.log" 2>/dev/null | head -c 400))"
 fi
 
 # Static check: rehearse-dataprep-proxy.mjs excluded from bundle, surch-log-sanitize.mjs included
