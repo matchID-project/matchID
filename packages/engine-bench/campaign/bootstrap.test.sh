@@ -267,6 +267,35 @@ EOF
 }
 
 # --- 4.0 les vrais systemctl/poweroff sont hors d'atteinte -----------------
+# Exercer host-guard.sh en ne redirigeant que ses chemins de lecture. Le
+# répertoire systemd existe, les marqueurs de conteneur sont absents.
+HG=$W/host-guard
+mkdir -p "$HG/run/systemd/system" "$HG/run/cloud-init"
+sed -E 's# (/run/(systemd/system|systemd/container|\.containerenv|cloud-init/cloud-id)|/\.dockerenv)([ ;])# "$guard_root\1"\3#g' \
+  "$B/host-guard.sh" > "$HG/guard.sh"
+for cas in scaleway scaleway-sans-lf openstack openstack-sans-lf absent none espace multiligne double-lf nul; do
+  attendu=2
+  case "$cas" in
+    scaleway|openstack) printf '%s\n' "$cas" > "$HG/run/cloud-init/cloud-id"; attendu=0 ;;
+    scaleway-sans-lf|openstack-sans-lf) printf '%s' "${cas%-sans-lf}" > "$HG/run/cloud-init/cloud-id"; attendu=0 ;;
+    absent) rm -f "$HG/run/cloud-init/cloud-id" ;;
+    none) printf 'none\n' > "$HG/run/cloud-init/cloud-id" ;;
+    espace) printf 'openstack \n' > "$HG/run/cloud-init/cloud-id" ;;
+    multiligne) printf 'scaleway\nnone\n' > "$HG/run/cloud-init/cloud-id" ;;
+    double-lf) printf 'openstack\n\n' > "$HG/run/cloud-init/cloud-id" ;;
+    nul) printf 'openstack\0' > "$HG/run/cloud-init/cloud-id" ;;
+  esac
+  rc=0
+  guard_root="$HG" CLOUD_ID=scaleway bash -euo pipefail -c '. "$1"; printf "démarrage autorisé\n"' _ "$HG/guard.sh" \
+    > "$HG/$cas.out" 2>&1 || rc=$?
+  if [ "$attendu" -eq 0 ]; then motif='^démarrage autorisé$'; else motif='^REFUS host-system-bus :'; fi
+  if [ "$rc" -eq "$attendu" ] && grep -q "$motif" "$HG/$cas.out"; then
+    ok "host-guard ($cas) : sortie $rc"
+  else
+    fail "host-guard ($cas) : sortie $rc ($attendu attendu), $(cat "$HG/$cas.out")"
+  fi
+done
+
 # Incident du 22/12/2026 : le PATH de stop.sh menait au vrai systemctl du poste.
 # Les lignes PATH sont EXTRAITES de stop.sh et résolues comme il le fait, pour
 # un rôle avec outillage factice, le même rôle sans lui (échec avant l'étape
