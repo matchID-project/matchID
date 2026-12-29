@@ -1,0 +1,5 @@
+# Secrets locaux et état de la pile de référence (lot 1) : jamais versionnés.
+.env
+refs/
+data/
+*.log

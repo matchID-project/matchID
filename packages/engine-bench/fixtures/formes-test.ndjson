@@ -1,0 +1,10 @@
+{"route":"search","method":"POST","body":{"q":"JEANTEST DUPONTSECRET","fuzzy":true,"size":10}}
+{"route":"search","method":"POST","body":{"q":"MARIE CURIE","fuzzy":true,"size":10}}
+{"route":"search","method":"POST","body":{"q":"GEORGES POMPIDOU","fuzzy":false,"size":20}}
+{"route":"search","method":"POST","body":{"firstName":"JEANTEST","lastName":"DUPONTSECRET","sex":"M","birthDate":"1930-01-01","sort":{"0":{"score":"asc"}},"size":10}}
+{"route":"search","method":"POST","body":{"firstName":"SIMONE","lastName":"VEIL","birthDate":"1927","deathDate":"2017-06-30","birthGeoPoint":"48.85,2.35","headerLang":"french"}}
+{"route":"agg","body":{"lastName":"DUPONTSECRET","aggs":["sex","birthDate"],"aggsSize":10}}
+{"route":"agg","body":{"q":"JEANTEST DUPONTSECRET","aggs":["deathDepartment"]}}
+{"route":"bulk","colonnes":["lastName","firstName","birthDate","sex","q","commune"],"colonnesTotal":6,"options":{"sep":";","chunkSize":50,"candidateNumber":2,"pruneScore":0.3,"dateFormat":"dd/MM/yyyy","tmpfilePersistence":3600000},"lignes":1200}
+{"route":"bulk","colonnes":["lastName","firstName"],"colonnesTotal":2,"options":{},"lignes":49}
+{"route":"bulk","colonnes":["lastName","firstName"],"colonnesTotal":2,"options":{},"lignes":50}
