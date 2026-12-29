@@ -48,7 +48,6 @@ export DC_FILE=${DC_DIR}/docker-compose
 export DC_PREFIX := $(shell echo ${APP} | tr '[:upper:]' '[:lower:]')
 export DC_NETWORK := $(shell echo ${APP} | tr '[:upper:]' '[:lower:]')
 export DC_IMAGE_NAME = ${DC_PREFIX}
-export DC_BUILD_ARGS = --pull --no-cache
 export DC := docker-compose
 
 # performance test confs
@@ -314,12 +313,6 @@ ifeq ("$(wildcard /usr/bin/docker-compose ${HOME}/.local/bin/docker-compose /usr
 	@sudo chmod +x /usr/local/bin/docker-compose
 endif
 	@touch ${CONFIG_DOCKER_FILE}
-
-docker-build:
-	@if [ ! -z "${VERBOSE}" ];then\
-		${DC} config;\
-	fi;
-	@${DC} build $(DC_BUILD_ARGS)
 
 docker-tag:
 	@if [ "${GIT_BRANCH}" == "${GIT_BRANCH_MASTER}" ];then\
