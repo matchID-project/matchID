@@ -378,11 +378,18 @@ step_timer() {
 # identique dans stop.sh, run-a.sh et run-b.sh (contrôlé par bootstrap.test.sh).
 guarded_poweroff() { # guarded_poweroff <raison journalisée>
   local cloud=
-  { read -r cloud < /run/cloud-init/cloud-id; } 2>/dev/null || true
-  if [ "$cloud" != scaleway ]; then
-    log "shutdown-refused-no-vm-proof : /run/cloud-init/cloud-id = '${cloud:-absent}' (scaleway attendu), machine laissée allumée"
-    return 0
+  # Lire jusqu'à EOF ; un NUL termine read avec succès et invalide la preuve.
+  if { IFS= read -r -d '' cloud < /run/cloud-init/cloud-id; } 2>/dev/null; then
+    cloud=
   fi
+  cloud=${cloud%$'\n'}
+  case "$cloud" in
+    scaleway|openstack) ;;
+    *)
+      log "shutdown-refused-no-vm-proof : /run/cloud-init/cloud-id = $(printf '%q' "${cloud:-absent}") (cloud-id acceptés : scaleway, openstack), machine laissée allumée"
+      return 0
+      ;;
+  esac
   log "extinction ($1)"
   systemctl poweroff >/dev/null 2>&1 || poweroff -f || true
 }

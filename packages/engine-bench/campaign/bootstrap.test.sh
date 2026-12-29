@@ -288,9 +288,9 @@ done
 [ "$reachable" = 0 ] || { printf 'FAIL bootstrap.test.sh — binaires système atteignables, stop.sh non lancé\n'; exit 1; }
 
 # stop-vm.sh : le même stop.sh, dont le chemin de preuve (en dur) est réécrit
-# vers un cloud-id de recette. Le vrai stop.sh, lui, sert aux cas de refus.
+# vers un cloud-id de recette, pour maîtriser les cas d'acceptation et de refus.
 sed "s#< /run/cloud-init/cloud-id#< $W/cloud-id#" "$HELPERS/stop.sh" > "$HELPERS/stop-vm.sh"
-grep -qF "< $W/cloud-id" "$HELPERS/stop-vm.sh" || fail "chemin de preuve introuvable dans stop.sh"
+grep -qF "< $W/cloud-id" "$HELPERS/stop-vm.sh" || { fail "chemin de preuve introuvable dans stop.sh"; exit 1; }
 printf 'scaleway\n' > "$W/cloud-id"
 
 # --- 4a. rôle valide sur VM louée : trois objets poussés, puis extinction ---
@@ -319,7 +319,7 @@ else
   fail "PARTIAL.json absent du bucket"
 fi
 [ -e "$V/out/run/stop" ] && ok "marqueur d'arrêt écrit pour sampler.sh (couche 1)" || fail "marqueur \$OUT/run/stop absent"
-grep -qx 'systemctl poweroff' "$FAKE_LOG" && ok "extinction demandée après poussée (W1-09)" || fail "aucune extinction après poussée réussie"
+grep -qx 'systemctl poweroff' "$FAKE_LOG" && ok "scaleway : extinction demandée après poussée (W1-09)" || fail "scaleway : aucune extinction après poussée réussie"
 # Le bug corrigé : un `exec 9>>… 2>/dev/null` muet envoyait TOUT le journal de
 # stop.sh (poussée, refus, décision d'extinction) à /dev/null.
 if grep -q '^\[stop ' "$W/stop-a.out" && grep -q 'extinction' "$W/stop-a.out"; then
@@ -377,6 +377,7 @@ n=$(grep -c 'pack lente' "$W/stop-lock-1.out" "$W/stop-lock-2.out" 2>/dev/null |
 # stop.sh tardif (couche 3) ne doit pas écraser DONE par un second PARTIAL.
 V=$W/vm-pushed
 mkvm "$V" a
+printf 'openstack\n' > "$W/cloud-id"
 printf 'DONE 2026-12-07T10:00:00Z\n' > "$V/run/pushed"
 export FAKE_LOG=$V/fake.log
 export FAKE_BUCKET_ROOT=$V/bucket
@@ -387,24 +388,29 @@ rc=$?
 [ -z "$(find "$V/bucket" -type f 2>/dev/null | head -1)" ] && ok "aucun second emballage ni PARTIAL poussé (F4)" \
   || fail "stop.sh a poussé malgré la sentinelle : $(find "$V/bucket" -type f | head -3)"
 grep -q 'pack.sh' "$FAKE_LOG" && fail "pack.sh appelé malgré la sentinelle" || true
-grep -qx 'systemctl poweroff' "$FAKE_LOG" && ok "extinction demandée (les preuves sont déjà poussées)" || fail "pas d'extinction après sentinelle"
+grep -qx 'systemctl poweroff' "$FAKE_LOG" && ok "openstack : extinction demandée (les preuves sont déjà poussées)" || fail "openstack : pas d'extinction après sentinelle"
 grep -q 'déjà poussé' "$W/stop-pushed.out" && ok "décision journalisée (runner déjà poussé)" || fail "décision non journalisée"
 
 # --- 4f. sans preuve de VM louée : tout est poussé, l'extinction est refusée -
-# absent : vrai stop.sh, aucun cloud-id ; none : cloud-init présent mais aucun
-# cloud détecté ; pushed : branche « le runner a déjà poussé ».
-for cas in absent none pushed; do
+# Le fichier est absent, inconnu ou mal formé. Avec pushed, il manque après
+# la poussée du runner.
+for cas in absent none espace multiligne nul pushed; do
   V=$W/vm-noproof-$cas
   mkvm "$V" a
   export FAKE_LOG=$V/fake.log
   export FAKE_BUCKET_ROOT=$V/bucket
   : > "$FAKE_LOG"
-  stop=$HELPERS/stop.sh
-  if [ "$cas" = none ]; then stop=$HELPERS/stop-vm.sh; printf 'none\n' > "$W/cloud-id"; fi
+  case "$cas" in
+    absent|pushed) rm -f "$W/cloud-id" ;;
+    none) printf 'none\n' > "$W/cloud-id" ;;
+    espace) printf 'openstack \n' > "$W/cloud-id" ;;
+    multiligne) printf 'openstack\nnone\n' > "$W/cloud-id" ;;
+    nul) printf 'openstack\0' > "$W/cloud-id" ;;
+  esac
   if [ "$cas" = pushed ]; then printf 'DONE 2026-12-22T00:00:00Z\n' > "$V/run/pushed"; fi
-  CLOUD_ID=scaleway cloud=scaleway BENCH_ROOT=$V PUSH_BACKOFF_S=0 timeout 180 bash "$stop" > "$W/stop-noproof-$cas.out" 2>&1
+  CLOUD_ID=scaleway cloud=scaleway BENCH_ROOT=$V PUSH_BACKOFF_S=0 timeout 180 bash "$HELPERS/stop-vm.sh" > "$W/stop-noproof-$cas.out" 2>&1
   rc=$?
-  [ "$rc" -eq 0 ] && grep -q 'shutdown-refused-no-vm-proof' "$W/stop-noproof-$cas.out" \
+  [ "$rc" -eq 0 ] && grep -q 'shutdown-refused-no-vm-proof.*cloud-id acceptés : scaleway, openstack' "$W/stop-noproof-$cas.out" \
     && ok "sans preuve ($cas) : refus journalisé, sortie 0" || fail "sans preuve ($cas) : sortie $rc, $(tail -2 "$W/stop-noproof-$cas.out")"
   grep -q 'poweroff' "$FAKE_LOG" && fail "sans preuve ($cas) : extinction demandée" || ok "sans preuve ($cas) : aucune extinction"
   if [ "$cas" != pushed ]; then
@@ -414,8 +420,13 @@ for cas in absent none pushed; do
 done
 
 # --- 4g. un seul chemin d'extinction, le même partout ----------------------
-fn() { sed -n '/^guarded_poweroff() {/,/^}/p' "$1"; }
-fn "$SCRIPT" > "$W/fn-stop.txt"
+# declare -f reformate la fonction émise. Comparer les trois déclarations
+# sérialisées de la même façon sans appeler la fonction.
+fn() {
+  sed -n '/^guarded_poweroff *()/,/^}/p' "$1" |
+    bash -c '. /dev/stdin; declare -f guarded_poweroff'
+}
+fn "$HELPERS/stop.sh" > "$W/fn-stop.txt"
 [ -s "$W/fn-stop.txt" ] && fn "$B/run-a.sh" | cmp -s - "$W/fn-stop.txt" && fn "$B/run-b.sh" | cmp -s - "$W/fn-stop.txt" \
   && ok "guarded_poweroff identique dans stop.sh, run-a.sh et run-b.sh" || fail "guarded_poweroff diverge entre stop.sh, run-a.sh et run-b.sh"
 hors=$(for f in "$B"/*.sh; do
