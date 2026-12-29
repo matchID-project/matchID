@@ -1,5 +1,5 @@
 FROM cgr.dev/chainguard/wolfi-base@sha256:046a67617955321254c25dcffa15f1e0d237249e244286edebf0e3a4ea526a22 AS build
-ARG WOLFI_FALLBACK=1
+ARG WOLFI_FALLBACK=0
 ARG http_proxy
 ARG https_proxy
 ARG no_proxy
@@ -12,8 +12,9 @@ RUN /opt/app-venv/bin/python -m pip install "setuptools>=65,<66" wheel && \
     /opt/app-venv/bin/python -m pip install -r requirements.txt && \
     /opt/app-venv/bin/python -m pip uninstall -y setuptools wheel
 
-# The bare Wolfi fallback needs the interpreter and runtime libraries for the venv.
-# For the loaded CI base, this directory is empty.
+# The final ghcr.io/rhanka/base/python-matchid image already provides the interpreter.
+# When testing with a bare Wolfi final base, pass --build-arg WOLFI_FALLBACK=1
+# to add the interpreter and runtime libraries for the venv.
 RUN mkdir -p /fallback-runtime && \
     if [ "$WOLFI_FALLBACK" = 1 ]; then \
         mkdir -p /fallback-runtime/etc/apk && \
@@ -57,3 +58,21 @@ EXPOSE ${BACKEND_PORT}
 
 ENTRYPOINT []
 CMD ["./code/api.py"]
+
+FROM production AS development
+ARG APP
+ENV BACKEND_PORT=${BACKEND_PORT}
+ENV APP=${APP}
+ENV BACKEND_DEBUG=True
+ENV BACKEND_RELOAD=True
+
+VOLUME /${APP}/code
+VOLUME /${APP}/conf
+VOLUME /${APP}/projects
+VOLUME /${APP}/referential_data
+VOLUME /${APP}/log
+VOLUME /${APP}/models
+VOLUME /${APP}/upload
+VOLUME /${APP}/tests
+
+EXPOSE ${BACKEND_PORT}
