@@ -106,6 +106,38 @@ function cpuDelta(before, after) {
   return Number.isFinite(before) && Number.isFinite(after) && after >= before ? after - before : null;
 }
 
+// Monotonic stamps (CLOCK_MONOTONIC via hrtime) per envelope window. Values
+// are comparable only within this process: c1 lines, then the c3 window.
+const nowNs = () => Number(process.hrtime.bigint());
+
+// Idle adjustment mirrors g-cpu.mjs: raw delta minus background rate times
+// wall, negative estimates retained. Null rate or delta stays null.
+function cpuAdjusted(deltaUs, rateUsPerMs, wallMs) {
+  return deltaUs !== null && rateUsPerMs !== null ? Math.round(deltaUs - rateUsPerMs * wallMs) : null;
+}
+
+function idleMs() {
+  const value = Number(process.env.H_LEGS_IDLE_MS);
+  return Number.isFinite(value) && value >= 0 ? value : 1000;
+}
+
+async function sampleIdleRate(dir) {
+  const before = cpuUsage(dir);
+  if (!Number.isFinite(before)) return null;
+  const start = performance.now();
+  await sleep(idleMs());
+  const elapsed = performance.now() - start;
+  const after = cpuUsage(dir);
+  return Number.isFinite(after) && after >= before && elapsed > 0 ? (after - before) / elapsed : null;
+}
+
+// Socket-level parallelism inside the engine for one envelope window. Surch
+// reads max_concurrent_searches from the _msearch query string (msearch.rs);
+// the value used is journalled in every emitted window/line.
+function withConcurrency(url, value) {
+  return `${url}${url.includes('?') ? '&' : '?'}max_concurrent_searches=${value}`;
+}
+
 export async function request(url, body, timeout, ndjson = false) {
   const signal = AbortSignal.timeout(timeout);
   try {
@@ -172,34 +204,79 @@ function batchOutcome(part, response, error) {
 }
 
 async function batches(rows, ctx, deadline) {
-  let completed = 0;
-  let failed = false;
+  const parts = [];
   for (let start = 0; start < rows.length; start += BATCH_SIZE) {
+    parts.push({ start, part: rows.slice(start, start + BATCH_SIZE) });
+  }
+  const envelopes = { offered: parts.length, answered: 0, unsent: 0,
+    errors: { http: 0, timeout: 0, invalid_response: 0, transport: 0 } };
+  const counts = { offered: rows.length, matched: 0, zero_match: 0, item_errors: 0, item_timeouts: 0,
+    in_failed_envelopes: 0, unsent: 0 };
+  const url = withConcurrency(ctx.multi, 1);
+  let completed = 0;
+  let dispatchedRows = 0;
+  let failed = false;
+  let unsafeToContinue = false;
+  let inFlight = 0;
+  let clientPeak = 0;
+  let cpuTotal = 0;
+  let cpuComplete = true;
+  const tOpen = nowNs();
+  const windowStart = performance.now();
+  for (const { start, part } of parts) {
     const remaining = Math.floor(deadline - performance.now());
     if (remaining < 1) break;
-    const part = rows.slice(start, start + BATCH_SIZE);
     const body = batchBody(part);
     const cpu = cpuUsage(ctx.cgroup);
     const sent = performance.now();
-    const { response, error, status } = await request(ctx.multi, body, Math.min(remaining, ctx.timeout), true);
+    const tDispatch = nowNs();
+    inFlight++;
+    clientPeak = Math.max(clientPeak, inFlight);
+    const { response, error, status } = await request(url, body, Math.min(remaining, ctx.timeout), true);
+    inFlight--;
+    const tDone = nowNs();
     const wall = performance.now() - sent;
-    const cpu_us = cpuDelta(cpu, cpuUsage(ctx.cgroup));
-    const { requestError, matched, zero, itemErrors, itemTimeouts, unsafeToContinue } = batchOutcome(part, response, error);
-    failed ||= Boolean(requestError || itemErrors || cpu_us === null);
+    const cpuUs = cpuAdjusted(cpuDelta(cpu, cpuUsage(ctx.cgroup)), ctx.idleRate ?? null, wall);
+    const { requestError, matched, zero, itemErrors, itemTimeouts, unsafeToContinue: unsafe } = batchOutcome(part, response, error);
+    failed ||= Boolean(requestError || itemErrors || cpuUs === null);
     completed++;
+    dispatchedRows += part.length;
+    if (cpuUs === null) cpuComplete = false;
+    else cpuTotal += cpuUs;
+    if (requestError) {
+      envelopes.errors[requestError]++;
+      counts.in_failed_envelopes += part.length;
+    } else envelopes.answered++;
+    counts.matched += matched;
+    counts.zero_match += zero;
+    counts.item_errors += itemErrors;
+    counts.item_timeouts += itemTimeouts;
     appendFileSync(join(ctx.out, `${ctx.prefix}-msearch.jsonl`), `${JSON.stringify({
       engine: ctx.engine, envelope: 'P1', batch: completed - 1, start_index: start,
-      queries: part.length, wall_ms: wall, cpu_us, matched_rows: matched, zero_match_rows: zero,
+      queries: part.length, wall_ms: wall, cpu_us: cpuUs, matched_rows: matched, zero_match_rows: zero,
       item_errors: itemErrors, item_timeouts: itemTimeouts, request_error: requestError,
       request_status: status ?? (response ? 200 : null), match_rule: MATCH_RULE,
+      t_open_ns: tDispatch, t_close_ns: tDone, max_concurrent_searches: 1,
+      client_peak_in_flight: clientPeak, server_peak_in_flight: null,
     })}\n`);
-    if (unsafeToContinue) return { completed, failed, unsafeToContinue };
+    if (unsafe) {
+      unsafeToContinue = true;
+      break;
+    }
   }
-  return { completed, failed, unsafeToContinue: false };
+  envelopes.unsent = parts.length - completed;
+  counts.unsent = rows.length - dispatchedRows;
+  const window = { window_id: 'msearch', envelopes_in_flight: 1, client_peak_in_flight: clientPeak,
+    server_peak_in_flight: null, max_concurrent_searches: 1, t_open_ns: tOpen, t_close_ns: nowNs(),
+    wall_ms: performance.now() - windowStart, cpu_us: cpuComplete && completed > 0 ? cpuTotal : null,
+    idle_cpu_us_per_ms: ctx.idleRate ?? null, envelopes, rows: counts };
+  return { completed, failed, unsafeToContinue, window };
 }
 
 // Backend chunks overlap here, so CPU is sampled once around the whole window:
 // per-envelope deltas would charge the shared work to every open envelope.
+// The window delta is idle-adjusted; server peak has no recorder on the
+// direct-engine path (test doubles observe it), so it is journalled null.
 async function concurrentBatches(rows, ctx, deadline) {
   const parts = [];
   for (let start = 0; start < rows.length; start += BATCH_SIZE) parts.push(rows.slice(start, start + BATCH_SIZE));
@@ -207,7 +284,10 @@ async function concurrentBatches(rows, ctx, deadline) {
     errors: { http: 0, timeout: 0, invalid_response: 0, transport: 0 } };
   const counts = { offered: rows.length, matched: 0, zero_match: 0, item_errors: 0, item_timeouts: 0,
     in_failed_envelopes: 0, unsent: 0 };
+  const url = withConcurrency(ctx.multi, ENVELOPES_IN_FLIGHT);
   let next = 0;
+  let inFlight = 0;
+  let clientPeak = 0;
   let unsafeToContinue = false;
 
   async function client() {
@@ -215,7 +295,15 @@ async function concurrentBatches(rows, ctx, deadline) {
       const remaining = Math.floor(deadline - performance.now());
       if (remaining < 1) break;
       const part = parts[next++];
-      const { response, error } = await request(ctx.multi, batchBody(part), Math.min(remaining, ctx.timeout), true);
+      inFlight++;
+      clientPeak = Math.max(clientPeak, inFlight);
+      let response;
+      let error;
+      try {
+        ({ response, error } = await request(url, batchBody(part), Math.min(remaining, ctx.timeout), true));
+      } finally {
+        inFlight--;
+      }
       const outcome = batchOutcome(part, response, error);
       unsafeToContinue ||= outcome.unsafeToContinue;
       if (outcome.requestError) {
@@ -230,28 +318,33 @@ async function concurrentBatches(rows, ctx, deadline) {
   }
 
   const cpu = cpuUsage(ctx.cgroup);
+  const tOpen = nowNs();
   const sent = performance.now();
   await Promise.all(Array.from({ length: ENVELOPES_IN_FLIGHT }, client));
   const wall = performance.now() - sent;
-  const cpu_us = cpuDelta(cpu, cpuUsage(ctx.cgroup));
+  const cpuUs = cpuAdjusted(cpuDelta(cpu, cpuUsage(ctx.cgroup)), ctx.idleRate ?? null, wall);
   envelopes.unsent = parts.length - next;
   counts.unsent = parts.slice(next).reduce((sum, part) => sum + part.length, 0);
   // A window that only returns empty pages is not evidence of matching work.
   const complete = envelopes.answered === envelopes.offered && counts.matched > 0 &&
-    counts.matched + counts.zero_match === counts.offered && cpu_us !== null;
+    counts.matched + counts.zero_match === counts.offered && cpuUs !== null;
   return { status: complete ? 'complete' : 'partial',
-    window: { envelopes_in_flight: ENVELOPES_IN_FLIGHT, wall_ms: wall, cpu_us, envelopes, rows: counts } };
+    window: { window_id: 'msearch_concurrent', envelopes_in_flight: ENVELOPES_IN_FLIGHT,
+      client_peak_in_flight: clientPeak, server_peak_in_flight: null,
+      max_concurrent_searches: ENVELOPES_IN_FLIGHT, t_open_ns: tOpen, t_close_ns: nowNs(),
+      wall_ms: wall, cpu_us: cpuUs, idle_cpu_us_per_ms: ctx.idleRate ?? null, envelopes, rows: counts } };
 }
 
 const percentile = (sorted, p) => sorted[Math.ceil(sorted.length * p) - 1] ?? null;
 
-export async function throughput(connection, rows, concurrency, duration, timeout, cgroup) {
+export async function throughput(connection, rows, concurrency, duration, timeout, cgroup, idleRate = null) {
   const latencies = [];
   const errors = { http: 0, timeout: 0, invalid_response: 0, transport: 0 };
   const drainErrors = { ...errors };
   let unsafeToContinue = false;
   let next = 0;
   const cpu = cpuUsage(cgroup);
+  const tOpen = nowNs();
   const start = performance.now();
   const end = start + duration;
   const timer = sleep(duration).then(() => ({
@@ -281,8 +374,11 @@ export async function throughput(connection, rows, concurrency, duration, timeou
   const successes = latencies.length;
   const failed = Object.values(errors).reduce((sum, count) => sum + count, 0);
   latencies.sort((a, b) => a - b);
+  const cpuRaw = cpuDelta(cpu, window.cpu);
   return {
-    concurrency, duration_ms: duration, cpu_sample_elapsed_ms: window.wall, cpu_us: cpuDelta(cpu, window.cpu),
+    concurrency, duration_ms: duration, cpu_sample_elapsed_ms: window.wall,
+    cpu_us: idleRate === null ? cpuRaw : cpuAdjusted(cpuRaw, idleRate, window.wall), cpu_us_raw: cpuRaw,
+    idle_cpu_us_per_ms: idleRate, t_open_ns: tOpen, t_close_ns: nowNs(),
     attempted: next, completed: successes + failed, successes, errors,
     in_flight_at_end: next - successes - failed, drain_errors: drainErrors, unsafe_to_continue: unsafeToContinue,
     req_s: successes * 1000 / duration,
@@ -309,7 +405,8 @@ async function measure([file, extra, out, privateDir, engine, url, index, cgroup
   const timeout = Number(timeoutMs);
   const duration = Number(durationMs);
   const { all, median } = await inputs(file, extra);
-  const ctx = { out, privateDir, engine, cgroup, timeout, prefix, key: readFileSync(join(privateDir, 'parity.key')),
+  const ctx = { out, privateDir, engine, cgroup, timeout, prefix, idleRate: null,
+    key: readFileSync(join(privateDir, 'parity.key')),
     search: timedSearchUrl(url, index), multi: timedSearchUrl(url, index, '_msearch', engine) };
   const legs = {};
   async function withCache(name, run) {
@@ -333,17 +430,21 @@ async function measure([file, extra, out, privateDir, engine, url, index, cgroup
   });
   if (legs.parity.cache.valid && parityResult) writeSignatures(ctx, parityResult.signatures);
   const batchDeadline = Math.min(deadline - throughputReserve, performance.now() + 120_000);
+  // Idle rate for the envelope windows, sampled between legs while the
+  // engine is untouched. A failed sample nulls every adjusted CPU below.
+  if (!parityResult?.unsafeToContinue) ctx.idleRate = await sampleIdleRate(cgroup);
   const batch = parityResult?.unsafeToContinue ? null : await withCache('msearch', async () => {
     const result = await batches(all, ctx, batchDeadline);
     return { ...result, status: !result.failed && result.completed === BATCH_SIZES.length ? 'complete' : 'partial' };
   });
+  if (batch) legs.msearch.window = batch.window;
   legs.msearch ??= { status: 'skipped_after_timeout_or_transport', cache: null };
   const stages = [];
   if (!(parityResult?.unsafeToContinue || batch?.unsafeToContinue)) {
     await withCache('throughput', async () => {
       for (const concurrency of CONCURRENCIES) {
         if (deadline - performance.now() < duration + timeout) break;
-        const stage = await throughput(ctx.search, median, concurrency, duration, timeout, cgroup);
+        const stage = await throughput(ctx.search, median, concurrency, duration, timeout, cgroup, ctx.idleRate);
         stages.push(stage);
         if (stage.unsafe_to_continue) break;
       }

@@ -13,6 +13,9 @@ import { fuzzyOnly, nestedMsm, saturation, throughput } from './h-legs.mjs';
 const exec = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
 const script = join(here, 'h-legs.mjs');
+// Short idle sample for the spawned measures: fake cgroup files are static
+// while idle, so the journalled idle rate stays 0 and raw deltas are kept.
+process.env.H_LEGS_IDLE_MS = '5';
 
 test('query classification and saturation are explicit', () => {
   const branch = { bool: { should: [{ term: { key: 'sample' } }] } };
@@ -65,6 +68,7 @@ test('both engines disable caching and all P1 legs emit only allowed evidence', 
   for (const engine of ['es', 'surch']) {
     const bad = [];
     const batchSizes = [];
+    const batchParams = [];
     let cpuUsage = 0;
     writeFileSync(cpu, 'usage_usec 0\n');
     const server = createServer(async (req, res) => {
@@ -80,8 +84,10 @@ test('both engines disable caching and all P1 legs emit only allowed evidence', 
       if (url.pathname === '/_prometheus_metrics') return res.end('surch_search_cache_hit_total 0\n');
       const isBatch = url.pathname.endsWith('/_msearch');
       const esBatch = isBatch && engine === 'es';
-      const wantsCacheOff = esBatch ? !url.search : url.search === '?request_cache=false';
+      const wantsCacheOff = esBatch ? !url.searchParams.has('request_cache')
+        : url.searchParams.get('request_cache') === 'false';
       if (req.method !== 'POST' || !wantsCacheOff) bad.push('request');
+      if (isBatch) batchParams.push(url.searchParams.get('max_concurrent_searches'));
       let raw = '';
       for await (const chunk of req) raw += chunk;
       function hit(shape) {
@@ -123,8 +129,30 @@ test('both engines disable caching and all P1 legs emit only allowed evidence', 
     assert.deepEqual(batchSizes.slice(0, 6), [50, 50, 50, 50, 50, 42]);
     // Overlapping envelopes may reach the server in any order.
     assert.deepEqual(batchSizes.slice(6).sort(), [42, 50, 50, 50, 50, 50]);
-    const { status, window } = JSON.parse(out(`h-p1-${engine}.json`)).msearch_concurrent;
+    // Serial window pins engine parallelism to 1, concurrent window to 3.
+    assert.deepEqual(batchParams.slice(0, 6), Array(6).fill('1'));
+    assert.deepEqual(batchParams.slice(6), Array(6).fill('3'));
+    const legsFile = JSON.parse(out(`h-p1-${engine}.json`));
+    const { status, window } = legsFile.msearch_concurrent;
     assert.equal(status, 'partial');
+    assert.equal(window.max_concurrent_searches, 3);
+    assert.equal(window.client_peak_in_flight, 3);
+    assert.equal(window.server_peak_in_flight, null);
+    assert.equal(window.idle_cpu_us_per_ms, 0);
+    assert.ok(Number.isSafeInteger(window.t_open_ns) && window.t_open_ns < window.t_close_ns);
+    const serial = legsFile.msearch.window;
+    assert.equal(serial.max_concurrent_searches, 1);
+    assert.equal(serial.client_peak_in_flight, 1);
+    assert.equal(serial.idle_cpu_us_per_ms, 0);
+    assert.ok(Number.isSafeInteger(serial.t_open_ns) && serial.t_open_ns < serial.t_close_ns);
+    for (const win of [serial, window]) {
+      const envs = win.envelopes;
+      assert.equal(envs.answered + Object.values(envs.errors).reduce((sum, n) => sum + n, 0) + envs.unsent,
+        envs.offered);
+      const rowsWin = win.rows;
+      assert.equal(rowsWin.matched + rowsWin.zero_match + rowsWin.item_errors + rowsWin.in_failed_envelopes + rowsWin.unsent,
+        rowsWin.offered);
+    }
     assert.deepEqual(window.rows, { offered: 292, matched: 290, zero_match: 1, item_errors: 1, item_timeouts: 0,
       in_failed_envelopes: 0, unsent: 0 });
     const throughput = JSON.parse(out(`h-throughput-${engine}.json`));
@@ -147,6 +175,16 @@ test('both engines disable caching and all P1 legs emit only allowed evidence', 
     assert.equal(batch.matched_rows, 48);
     assert.equal(batch.zero_match_rows, 1);
     assert.equal(batch.item_errors, 1);
+  }
+  // Producer uniqueness: exactly one line per batch index and engine, with
+  // disjoint monotonic stamps and the pinned parallelism journalled.
+  for (const engine of ['es', 'surch']) {
+    const mine = batches.filter((row) => row.engine === engine).sort((a, b) => a.batch - b.batch);
+    assert.deepEqual(mine.map(({ batch }) => batch), [0, 1, 2, 3, 4, 5]);
+    assert.ok(mine.every(({ max_concurrent_searches, client_peak_in_flight, server_peak_in_flight }) =>
+      max_concurrent_searches === 1 && client_peak_in_flight === 1 && server_peak_in_flight === null));
+    assert.ok(mine.every(({ t_open_ns, t_close_ns }) => Number.isSafeInteger(t_open_ns) && t_open_ns < t_close_ns));
+    for (let i = 1; i < mine.length; i++) assert.ok(mine[i - 1].t_close_ns <= mine[i].t_open_ns);
   }
   for (const file of ['h-parity.json', 'h-msearch.jsonl', 'h-throughput-es.json', 'h-throughput-surch.json',
     'h-p1-es.json', 'h-p1-surch.json']) {
@@ -184,6 +222,7 @@ test('three envelopes in flight account for every offered row and refuse an inva
     let inFlight = 0;
     let peak = 0;
     let usage = 0;
+    const concurrencyParams = [];
     writeFileSync(cpu, 'usage_usec 0\n');
     const server = createServer(async (req, res) => {
       const concurrent = envelopes > 6;
@@ -201,6 +240,7 @@ test('three envelopes in flight account for every offered row and refuse an inva
         return res.end(JSON.stringify(page(['a'])));
       }
       const order = ++envelopes;
+      concurrencyParams.push(new URL(req.url, 'http://localhost').searchParams.get('max_concurrent_searches'));
       peak = Math.max(peak, ++inFlight);
       for await (const chunk of req) raw += chunk;
       await sleep(20);
@@ -226,18 +266,33 @@ test('three envelopes in flight account for every offered row and refuse an inva
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
     }
-    const { msearch_concurrent: leg, ...others } = JSON.parse(readFileSync(join(dir, `h-p1-${engine}.json`), 'utf8'));
-    return { code, peak, leg, others: Object.values(others).map(({ status }) => status) };
+    const { msearch_concurrent: leg, msearch, ...others } = JSON.parse(readFileSync(join(dir, `h-p1-${engine}.json`), 'utf8'));
+    return { code, peak, leg, serialWindow: msearch?.window, concurrencyParams,
+      others: [others.parity?.status, msearch?.status, others.throughput?.status] };
   }
   const older = ['complete', 'complete', 'complete'];
 
   for (const engine of ['es', 'surch']) {
-    const { code, peak, leg, others } = await run(null, { engine });
+    const { code, peak, leg, serialWindow, concurrencyParams, others } = await run(null, { engine });
     assert.equal(code, 0);
     assert.equal(peak, 3);
+    assert.deepEqual(concurrencyParams.slice(0, 6), Array(6).fill('1'));
+    assert.deepEqual(concurrencyParams.slice(6), Array(6).fill('3'));
     assert.deepEqual(others, older);
     assert.equal(leg.status, 'complete');
     assert.equal(leg.window.envelopes_in_flight, 3);
+    // Client peak attained equals the server-observed peak of the double.
+    assert.equal(leg.window.client_peak_in_flight, peak);
+    assert.equal(leg.window.server_peak_in_flight, null);
+    assert.equal(leg.window.max_concurrent_searches, 3);
+    assert.equal(leg.window.idle_cpu_us_per_ms, 0);
+    assert.ok(Number.isSafeInteger(leg.window.t_open_ns) && leg.window.t_open_ns < leg.window.t_close_ns);
+    assert.equal(serialWindow.max_concurrent_searches, 1);
+    assert.equal(serialWindow.client_peak_in_flight, 1);
+    assert.equal(serialWindow.envelopes.answered + Object.values(serialWindow.envelopes.errors)
+      .reduce((sum, n) => sum + n, 0) + serialWindow.envelopes.unsent, serialWindow.envelopes.offered);
+    assert.ok(serialWindow.t_open_ns < serialWindow.t_close_ns);
+    assert.ok(leg.window.t_open_ns >= serialWindow.t_close_ns);
     // Six envelopes cost 1000 us each: one window sample counts them once.
     assert.equal(leg.window.cpu_us, 6000);
     assert.deepEqual(leg.window.envelopes, { offered: 6, answered: 6, unsent: 0,
@@ -267,6 +322,11 @@ test('three envelopes in flight account for every offered row and refuse an inva
     assert.equal(leg.status, fault === 'cache' ? 'cache_policy_invalid' : 'partial', fault);
     const { offered, matched, zero_match, item_errors, in_failed_envelopes, unsent } = leg.window.rows;
     assert.equal(matched + zero_match + item_errors + in_failed_envelopes + unsent, offered, fault);
+    const envs = leg.window.envelopes;
+    assert.equal(envs.answered + Object.values(envs.errors).reduce((sum, n) => sum + n, 0) + envs.unsent,
+      envs.offered, fault);
+    assert.equal(leg.window.max_concurrent_searches, 3, fault);
+    assert.ok(leg.window.t_open_ns < leg.window.t_close_ns, fault);
     check(leg);
   }
 
@@ -288,6 +348,22 @@ test('a timed-out request in the drain invalidates saturation and prevents anoth
   assert.equal(stage.drain_errors.timeout, 1);
   assert.equal(stage.unsafe_to_continue, true);
   assert.equal(saturation([stage]).status, 'timeout_or_drain_failure');
+  // Idle adjustment: static cgroup (raw 0) minus a positive rate times wall
+  // keeps the negative estimate, like g-cpu.mjs.
+  const adjusted = await throughput(`http://127.0.0.1:${server.address().port}`, [{ body: '{}' }], 1, 20, 100, dir, 10);
+  assert.equal(adjusted.cpu_us_raw, 0);
+  assert.ok(adjusted.cpu_us < 0);
+  assert.equal(adjusted.idle_cpu_us_per_ms, 10);
+  assert.ok(adjusted.t_open_ns < adjusted.t_close_ns);
+});
+
+test('T2 : entrée corrompue ou absente rejetée par check-g', async (t) => {
+  const dir = mkdtempSync(join(here, '.h-entrees-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const g = join(dir, 'g.ndjson');
+  writeFileSync(g, '{"kind":"median","share":1,"i":0,"body":{}}\n{bad\n', { mode: 0o600 });
+  await assert.rejects(exec(process.execPath, [script, 'check-g', g]));
+  await assert.rejects(exec(process.execPath, [script, 'check-g', join(dir, 'absent.ndjson')]));
 });
 
 test('Run H observes ES settings and counters, validates every CPU pass and reports paired coverage', async (t) => {

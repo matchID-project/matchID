@@ -113,6 +113,65 @@ test('T1 : ligne NDJSON malformée dans le cpu — exit 2 localisé, aucun résu
   assert.equal(existsSync(join(out, 'h-summary.json')), false);
 });
 
+const ligneBatch = (engine, batch, size) => ligne({
+  engine, envelope: 'P1', batch, start_index: batch * 50, queries: size, cpu_us: 1000,
+  wall_ms: 5, request_error: null, request_status: 200, item_errors: 0,
+  matched_rows: size, zero_match_rows: 0,
+});
+
+test('T2 : doublon d\'enveloppe msearch — couverture partial_or_invalid, fenêtre journalisée', async (t) => {
+  const dossier = dossierTemporaire('h-report-doublon-');
+  t.after(() => rmSync(dossier, { recursive: true, force: true }));
+  const { out, bodies, containers } = arbre(dossier);
+  const sizes = [50, 50, 50, 50, 50, 42];
+  const ecrire = (batches) => writeFileSync(join(out, 'h-msearch.jsonl'),
+    batches.map((batch) => ligneBatch('es', batch, sizes[batch])).join('\n') + '\n');
+  writeFileSync(join(out, 'h-p1-es.json'), JSON.stringify({
+    msearch: { cache: { valid: true } },
+    msearch_concurrent: { status: 'complete', window: { max_concurrent_searches: 3, client_peak_in_flight: 3 } },
+  }));
+  // Batch 0 dupliqué, batch 5 absent : chaque ligne seule semble complète.
+  ecrire([0, 0, 1, 2, 3, 4]);
+  let run = await lancer([bodies, containers, out]);
+  assert.equal(run.status, EXIT_OK, run.stderr);
+  let resume = JSON.parse(readFileSync(join(out, 'h-summary.json'), 'utf8'));
+  assert.equal(resume.p1_supplemental.es.bulk_matching.coverage, 'partial_or_invalid');
+  assert.equal(resume.p1_supplemental.es.bulk_matching.batches.find(({ batch }) => batch === 5).complete, false);
+  // La valeur de parallélisme de la fenêtre traverse le résumé tel quel.
+  assert.equal(resume.p1_supplemental.es.cache_and_leg_status.msearch_concurrent.window.max_concurrent_searches, 3);
+  // Sept lignes dont un doublon complet : refusé aussi (longueur inattendue).
+  ecrire([0, 1, 2, 3, 4, 5, 0]);
+  run = await lancer([bodies, containers, out]);
+  assert.equal(run.status, EXIT_OK, run.stderr);
+  resume = JSON.parse(readFileSync(join(out, 'h-summary.json'), 'utf8'));
+  assert.equal(resume.p1_supplemental.es.bulk_matching.coverage, 'partial_or_invalid');
+});
+
+test('T2 : ligne msearch corrompue — exit 2 localisé, aucun résumé', async (t) => {
+  const dossier = dossierTemporaire('h-report-msearch-ko-');
+  t.after(() => rmSync(dossier, { recursive: true, force: true }));
+  const { out, bodies, containers } = arbre(dossier);
+  writeFileSync(join(out, 'h-msearch.jsonl'), `${ligneBatch('es', 0, 50)}\n{bad\n`);
+  const run = await lancer([bodies, containers, out]);
+  assert.equal(run.status, EXIT_READ_PARSE, run.stderr);
+  assert.match(run.stderr, /h-msearch\.jsonl: ligne 2 illisible/);
+  assert.equal(existsSync(join(out, 'h-summary.json')), false);
+});
+
+test('T2 : fichiers supplémentaux absents — exit 0, couvertures partielles explicites', async (t) => {
+  const dossier = dossierTemporaire('h-report-absent-');
+  t.after(() => rmSync(dossier, { recursive: true, force: true }));
+  const { out, bodies, containers } = arbre(dossier);
+  // Ni h-msearch.jsonl (exception documentée : []), ni h-p1-*.json, ni throughput.
+  const run = await lancer([bodies, containers, out]);
+  assert.equal(run.status, EXIT_OK, run.stderr);
+  const resume = JSON.parse(readFileSync(join(out, 'h-summary.json'), 'utf8'));
+  assert.equal(resume.p1_supplemental.es.bulk_matching.coverage, 'partial_or_invalid');
+  assert.equal(resume.p1_supplemental.es.throughput.saturation.status, 'missing');
+  assert.equal(resume.p1_supplemental.es.cache_and_leg_status, null);
+  assert.equal(resume.p1_supplemental.surch.cache_and_leg_status, null);
+});
+
 test('T1 : containers absent ou JSON illisible ou usage — exit 2, jamais 1', async (t) => {
   const dossier = dossierTemporaire('h-report-exit-');
   t.after(() => rmSync(dossier, { recursive: true, force: true }));
