@@ -1,7 +1,6 @@
 blake3
 boto3
 elasticsearch==7.17.7
-enum34
 Flask
 flask-login
 flask_restx
@@ -21,7 +20,6 @@ simplejson
 smart-open==4.2.0
 sqlalchemy
 tslib
-typing
 Werkzeug==3.0.3
 rsa>=4.7 # not directly required, pinned by Snyk to avoid a vulnerability
 zipp>=3.19.1 # not directly required, pinned by Snyk to avoid a vulnerability
