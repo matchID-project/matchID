@@ -1,6 +1,6 @@
 blake3
 boto3
-elasticsearch==7.17.7
+elasticsearch==7.17.13
 Flask
 flask-login
 flask_restx
