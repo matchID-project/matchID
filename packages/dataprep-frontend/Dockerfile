@@ -1,6 +1,10 @@
-FROM ghcr.io/rhanka/base/node-dev:26@sha256:fec922260433efeec04cf72abf0674b84387b2ff5b64431ff8516b16a82de5a1 as base
+FROM ghcr.io/rhanka/base/node-dev:26@sha256:fec922260433efeec04cf72abf0674b84387b2ff5b64431ff8516b16a82de5a1 AS base
 # node-dev runs as uid 65532; the global npm install below needs root.
 USER 0:0
+ENV HOME=/root
+COPY --from=node:24.22.2-alpine3.24@sha256:a34ab6d7f6f4813f4d0c5469d74685604b962fbdbf5793a7bc7b4998ecb867c8 /usr/local/bin/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+CMD ["node"]
 ARG proxy
 
 ARG http_proxy

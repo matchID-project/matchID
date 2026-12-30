@@ -12,5 +12,5 @@
   "excluded_sensitive_count": 1,
   "missing_committed_count": 0,
   "warnings": [],
-  "recommendation": "Use --scope all or graphify.yaml inputs.corpus for a knowledge-base folder."
+  "recommendation": "Use --scope all or inputs.corpus for a knowledge-base folder."
 }
