@@ -38,9 +38,11 @@ RUN if [ ! -z "$http_proxy" ] ; then \
    [ -z "$npm_ssl" ] || npm config set strict-ssl false ; \
    [ -z "${sass_registry}" ] || npm config set sass_binary_site=$sass_registry;
 
-RUN [ -z "${NPM_LATEST}" ] || npm i npm@latest -g
+USER 0:0
+RUN ([ -z "${NPM_LATEST}" ] || npm i npm@latest -g --cache /root/.npm) && chown 65532:65532 .
+USER 65532:65532
 
-COPY package.json package-lock.json ./
+COPY --chown=65532:65532 package.json package-lock.json ./
 
 RUN package_version="${APP_VERSION}" ; \
     printf '%s\n' "${package_version}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$$' || package_version="0.0.0-${package_version}" ; \
