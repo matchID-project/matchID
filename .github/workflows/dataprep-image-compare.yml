@@ -7,20 +7,30 @@ name: Dataprep backend image compare (trial)
 # slice of the same public death file, and the job fails if the output counts
 # or the SHA-256 of the sorted outputs differ.
 #
-# Confidentiality: no person name and no line content ever reaches the logs or
-# the artifacts. The job summary and the artifact hold only image references,
-# slice size, counts, fingerprints and timings. Input, output dumps and recipe
-# logs stay on the ephemeral runner and are deleted by the cleanup step.
+# Public sources: data.gouv dataset "fichier-des-personnes-decedees"
+# (catalog: https://www.data.gouv.fr/datasets/fichier-des-personnes-decedees).
+# The default source is the published yearly file deces-2020.txt and the
+# published opposition register fichier-opposition-deces-<version>.csv (plain
+# .csv, no .gz in the catalog).
 #
+# Confidentiality: no person name and no line content ever reaches the logs or
+# the artifacts. The job summary and the artifact hold only numbers,
+# fingerprints and public image references (public tag/digest); the source
+# file name and the local image tags/ids stay on the runner. Input, output
+# dumps and recipe logs stay on the ephemeral runner and are deleted by the
+# cleanup step.
+#
+# workflow_dispatch requires this file on the default branch: merge to main
+# before any dispatch (dispatching from a feature branch is not possible).
 # Review by another family is required before any dispatch.
 
 on:
   workflow_dispatch:
     inputs:
       source_file:
-        description: 'Public resource name (URL basename) in the data.gouv dataset fichier-des-personnes-decedees'
+        description: 'Public resource name (URL basename) in the data.gouv dataset fichier-des-personnes-decedees (catalog: https://www.data.gouv.fr/datasets/fichier-des-personnes-decedees); default is the published yearly file deces-2020.txt'
         required: true
-        default: 'deces-2020-m01.txt.gz'
+        default: 'deces-2020.txt'
         type: string
       slice_lines:
         description: 'Number of first lines of the source file processed by each image'
@@ -28,7 +38,7 @@ on:
         default: '5000'
         type: string
       old_image:
-        description: 'Published image reference (tag@digest) compared against the image built from main'
+        description: 'Public image reference compared against the image built from main; imposed form matchid/matchid-backend:<tag>@sha256:<64 lowercase hex digits>, any other form is rejected'
         required: true
         default: 'matchid/matchid-backend:0.4.0-300ef7@sha256:7dd916b8aecc33afcbe74302793b14c6bbdc8b3e4893fde824fb1aa4d3562f36'
         type: string
@@ -66,7 +76,13 @@ jobs:
       RECIPE: deces_dataprep
       DATAGOUV_CONNECTOR: upload
       DATAPREP_PROJECT_NAME: deces-dataprep
-      OPPOSITION_FILES_PATTERN: 'fichier-opposition-deces-.*\.csv\.gz'
+      # Python re applied as-is (^...$) by the backend to the upload dir file
+      # names (packages/dataprep-backend/code/recipes.py): one backslash before
+      # each dot, same convention as packages/deces-dataprep/Makefile. The
+      # catalog publishes the register as a plain .csv
+      # (fichier-opposition-deces-<version>.csv), not .csv.gz, so the pattern
+      # must recognise that real name.
+      OPPOSITION_FILES_PATTERN: 'fichier-opposition-deces-.*\.csv'
       STORAGE_BUCKET: fichier-des-personnes-decedees
       DATAGOUV_DATASET: fichier-des-personnes-decedees
       DATAGOUV_API: https://www.data.gouv.fr/api/1/datasets
@@ -88,12 +104,14 @@ jobs:
             || { echo "::error::source_file must be a plain resource name"; exit 1; }
           [[ "$SLICE_LINES" =~ ^[0-9]+$ ]] && [ "$SLICE_LINES" -gt 0 ] \
             || { echo "::error::slice_lines must be a positive integer"; exit 1; }
-          [[ "$OLD_IMAGE" == *@sha256:* ]] \
-            || { echo "::error::old_image must be pinned by digest (name:tag@sha256:...)"; exit 1; }
+          # Imposed form: public matchid/matchid-backend reference with tag and
+          # digest pinned; any other form is rejected by name.
+          [[ "$OLD_IMAGE" =~ ^matchid/matchid-backend:[A-Za-z0-9_][A-Za-z0-9._-]{0,127}@sha256:[0-9a-f]{64}$ ]] \
+            || { echo "::error::old_image rejected: expected the public reference form matchid/matchid-backend:<tag>@sha256:<64 lowercase hex digits>"; exit 1; }
 
           # Same catalog resolution as packages/tools (datagouv_resources):
           # resource name = URL basename, with advertised checksum and size.
-          curl -fsSL "${DATAGOUV_API}/${DATAGOUV_DATASET}/" | jq -er '
+          curl -fsSL --max-time 60 "${DATAGOUV_API}/${DATAGOUV_DATASET}/" | jq -er '
             .resources[] | [(.url | split("?")[0] | split("/")[-1]),
               (if (.checksum.value // "") != "" then (.checksum.type + ":" + .checksum.value)
                else (.extras["analysis:checksum"] // "-") end),
@@ -130,32 +148,48 @@ jobs:
           death_line=$(awk -F'\t' -v f="$SOURCE_FILE" '$1 == f {print; exit}' "$work/catalog.tsv")
           [ -n "$death_line" ] \
             || { echo "::error::source resource '$SOURCE_FILE' not found in the public dataset catalog"; exit 1; }
-          curl -fsSL -o "$work/source.gz" "$(printf '%s' "$death_line" | cut -f3)"
-          verify_download "$work/source.gz" \
+          curl -fsSL --max-time 900 -o "$work/source.download" "$(printf '%s' "$death_line" | cut -f3)"
+          verify_download "$work/source.download" \
             "$(printf '%s' "$death_line" | cut -f2)" \
             "$(printf '%s' "$death_line" | cut -f4)"
-          source_sha=$(sha256sum "$work/source.gz" | cut -d' ' -f1)
+          source_sha=$(sha256sum "$work/source.download" | cut -d' ' -f1)
 
-          gzip -dc "$work/source.gz" > "$work/source.raw"
+          # The catalog publishes plain .txt resources; a gzipped resource is
+          # still accepted (gzip magic bytes) so the default cannot fail at
+          # source resolution.
+          if [ "$(head -c 2 "$work/source.download" | od -An -tx1 | tr -d ' \n')" = "1f8b" ]; then
+            gzip -dc "$work/source.download" > "$work/source.raw"
+          else
+            mv "$work/source.download" "$work/source.raw"
+          fi
           head -n "$SLICE_LINES" "$work/source.raw" > "$work/slice.raw"
           slice_lines=$(wc -l < "$work/slice.raw")
           [ "$slice_lines" -eq "$SLICE_LINES" ] \
             || { echo "::error::source file holds $slice_lines lines, fewer than the requested slice $SLICE_LINES"; exit 1; }
-          # gzip -n: no timestamp, no original name -> deterministic slice bytes.
-          gzip -n -c "$work/slice.raw" > "$work/upload/$SOURCE_FILE"
-          slice_sha=$(sha256sum "$work/upload/$SOURCE_FILE" | cut -d' ' -f1)
-          rm -f "$work/source.gz" "$work/source.raw" "$work/slice.raw"
+          # deces_src.yml declares compression: gzip, so the deterministic
+          # slice (gzip -n: no timestamp, no original name) is uploaded gzipped
+          # under a name that states it: <source>.gz, unless the source name
+          # already ends in .gz (same convention as packages/tools/datagouv-download.sh).
+          case "$SOURCE_FILE" in
+            *.gz) slice_name="$SOURCE_FILE" ;;
+            *) slice_name="$SOURCE_FILE.gz" ;;
+          esac
+          gzip -n -c "$work/slice.raw" > "$work/upload/$slice_name"
+          slice_sha=$(sha256sum "$work/upload/$slice_name" | cut -d' ' -f1)
+          rm -f "$work/source.download" "$work/source.raw" "$work/slice.raw"
 
           # Opposition register: the recipe joins it and cannot run without it
           # (the monthly snapshot staging requires it too). Public resources of
           # the same dataset, downloaded in full, like the real FILES_TO_SYNC.
-          mapfile -t opp_lines < <(awk -F'\t' '$1 ~ /^fichier-opposition-deces-.*[.]csv[.]gz$/ {print}' "$work/catalog.tsv")
+          # The catalog publishes the register as a plain .csv (no .gz): it is
+          # uploaded as-is and oppositions_rgpd.yml declares no compression.
+          mapfile -t opp_lines < <(awk -F'\t' '$1 ~ /^fichier-opposition-deces-.*[.]csv$/ {print}' "$work/catalog.tsv")
           [ "${#opp_lines[@]}" -gt 0 ] \
             || { echo "::error::no public opposition register resource found in the dataset catalog"; exit 1; }
           opp_count=0
           for line in "${opp_lines[@]}"; do
             name=$(printf '%s' "$line" | cut -f1)
-            curl -fsSL -o "$work/upload/$name" "$(printf '%s' "$line" | cut -f3)"
+            curl -fsSL --max-time 120 -o "$work/upload/$name" "$(printf '%s' "$line" | cut -f3)"
             verify_download "$work/upload/$name" \
               "$(printf '%s' "$line" | cut -f2)" \
               "$(printf '%s' "$line" | cut -f4)"
@@ -163,8 +197,9 @@ jobs:
           done
 
           # FILES_TO_PROCESS is a python re matched as ^...$ against the file
-          # names in the upload dir: escape the dots of the resource name.
-          escaped=$(printf '%s' "$SOURCE_FILE" | sed 's/\./\\./g')
+          # names in the upload dir (recipes.py applies it as-is): escape the
+          # dots of the uploaded slice name (one backslash per dot).
+          escaped=$(printf '%s' "$slice_name" | sed 's/\./\\./g')
           {
             echo "FILES_TO_PROCESS=$escaped"
             echo "ADMIN_PASSWORD_HASH=$(printf '%s' "$(openssl rand -base64 24)" | sha384sum | sed 's/\s*-.*//')"
@@ -173,7 +208,6 @@ jobs:
           main_sha=$(git rev-parse HEAD)
           dataprep_version=$(cd packages/deces-dataprep && bash version.sh)
           {
-            echo "source_file=$SOURCE_FILE"
             echo "source_sha256=$source_sha"
             echo "slice_lines=$slice_lines"
             echo "slice_sha256=$slice_sha"
@@ -201,7 +235,7 @@ jobs:
             "$ES_IMAGE" > /dev/null
           timeout=180; ret=1
           until [ "$timeout" -le 0 ] || [ "$ret" -eq 0 ]; do
-            if docker exec deces-elasticsearch curl -s --fail -XGET localhost:9200/ > /dev/null; then ret=0; else ret=1; fi
+            if docker exec deces-elasticsearch curl -s --max-time 15 --fail -XGET localhost:9200/ > /dev/null; then ret=0; else ret=1; fi
             [ "$ret" -eq 0 ] || sleep 2
             timeout=$((timeout - 2))
           done
@@ -215,19 +249,17 @@ jobs:
           # Same target as the real chain (docker-compose BACKEND_ENV=production).
           new_tag="essaicomp/new:$(git rev-parse --short=12 HEAD)"
           docker build --target production -t "$new_tag" packages/dataprep-backend
-          new_id=$(docker image inspect "$new_tag" --format '{{.Id}}')
           docker pull "$OLD_IMAGE"
           old_id=$(docker image inspect "$OLD_IMAGE" --format '{{.Id}}')
           docker tag "$old_id" essaicomp/old:published
+          # Only public image references are recorded for publication: the
+          # local tag and the image ids stay on the runner (GITHUB_ENV, logs).
           {
-            echo "new_tag=$new_tag"
-            echo "new_image_id=$new_id"
             echo "old_image=$OLD_IMAGE"
-            echo "old_image_id=$old_id"
             echo "old_repo_digests=$(docker image inspect "$OLD_IMAGE" --format '{{json .RepoDigests}}')"
           } > "$work/image-facts.txt"
           echo "NEW_TAG=$new_tag" >> "$GITHUB_ENV"
-          echo "new image $new_tag built from main; old image $OLD_IMAGE pulled"
+          echo "image built from main; old image $OLD_IMAGE pulled"
 
       - name: Run the trial with both images (old published, then new from main)
         run: |
@@ -249,7 +281,7 @@ jobs:
             mkdir -p "$logdir"
 
             # Fresh output index for this image (the real chain runs on a fresh worker).
-            status=$(docker exec deces-elasticsearch curl -s -o /dev/null -w '%{http_code}' -XDELETE localhost:9200/deces || true)
+            status=$(docker exec deces-elasticsearch curl -s --max-time 30 -o /dev/null -w '%{http_code}' -XDELETE localhost:9200/deces || true)
             { [ "$status" = "200" ] || [ "$status" = "404" ]; } \
               || fail "could not reset the output index before run $label (HTTP $status)"
 
@@ -302,14 +334,14 @@ jobs:
             # API readiness, like the backend target of the dataprep-backend Makefile.
             timeout=120; ret=1
             until [ "$timeout" -le 0 ] || [ "$ret" -eq 0 ]; do
-              if docker exec "$container" curl -s --noproxy "*" --fail -XGET localhost:8081/matchID/api/v0/ > /dev/null; then ret=0; else ret=1; fi
+              if docker exec "$container" curl -s --max-time 15 --noproxy "*" --fail -XGET localhost:8081/matchID/api/v0/ > /dev/null; then ret=0; else ret=1; fi
               [ "$ret" -eq 0 ] || sleep 2
               timeout=$((timeout - 2))
             done
             [ "$ret" -eq 0 ] || fail "backend API of run $label did not start within 120s"
 
             # Recipe trigger: exact command of the recipe-run target.
-            docker exec "$container" curl -s -XPUT "http://localhost:8081/matchID/api/v0/recipes/${RECIPE}/run" \
+            docker exec "$container" curl -s --max-time 60 -XPUT "http://localhost:8081/matchID/api/v0/recipes/${RECIPE}/run" \
               > "$work/resp-${label}.json"
             grep -q "new job" "$work/resp-${label}.json" \
               || fail "recipe trigger of run $label was not accepted"
@@ -325,7 +357,7 @@ jobs:
                 if grep -q "finished with errors on" "$logfile"; then
                   fail "recipe of run $label reported chunk errors"
                 fi
-                status=$(docker exec "$container" curl -s "http://localhost:8081/matchID/api/v0/recipes/${RECIPE}/status" \
+                status=$(docker exec "$container" curl -s --max-time 30 "http://localhost:8081/matchID/api/v0/recipes/${RECIPE}/status" \
                   | jq -r '.status // empty' 2>/dev/null || true)
                 if [ -n "$status" ] && [ "$status" != "up" ]; then
                   now=$(date +%s); mtime=$(stat -c %Y "$logfile")
@@ -359,8 +391,8 @@ jobs:
 
             # Output extraction from the elasticsearch index: count + SHA-256 of
             # the canonically sorted dump. Never logged, never uploaded.
-            docker exec deces-elasticsearch curl -s -o /dev/null -XPOST localhost:9200/deces/_refresh
-            count=$(docker exec deces-elasticsearch curl -s localhost:9200/deces/_count \
+            docker exec deces-elasticsearch curl -s --max-time 60 -o /dev/null -XPOST localhost:9200/deces/_refresh
+            count=$(docker exec deces-elasticsearch curl -s --max-time 30 localhost:9200/deces/_count \
               | jq -r '.count // empty' 2>/dev/null || true)
             [ -n "$count" ] \
               || fail "could not read the output index count for run $label"
@@ -368,7 +400,7 @@ jobs:
               || fail "recipe of run $label wrote 0 documents to the output index"
             [ "$count" -le 10000 ] \
               || fail "output count $count of run $label exceeds the single-request export window (10000); reduce slice_lines"
-            docker exec deces-elasticsearch curl -s "localhost:9200/deces/_search?size=10000" \
+            docker exec deces-elasticsearch curl -s --max-time 120 "localhost:9200/deces/_search?size=10000" \
               > "$work/hits-${label}.json"
             jq -e '.hits.hits | type == "array"' "$work/hits-${label}.json" > /dev/null \
               || fail "unexpected search response for run $label"
@@ -384,7 +416,6 @@ jobs:
             peak_mib=$(awk -v p="$peak" 'BEGIN {printf "%.0f", p / 1048576}')
             {
               echo "label=$label"
-              echo "image=$image"
               echo "wall_seconds=$wall"
               echo "cpu_seconds=$cpu_seconds"
               echo "peak_memory_bytes=$peak"
@@ -396,6 +427,8 @@ jobs:
               echo "log_written=$written"
             } > "$work/results-${label}.txt"
 
+            # Trial cleanup only: removes this job's own backend container for
+            # run $label, nothing else.
             docker rm -f "$container" > /dev/null
             rm -f "$work/hits-${label}.json" "$work/sorted-${label}.jsonl" "$work/resp-${label}.json"
             echo "run $label done: count=$count sha256=$sha wall=${wall}s cpu=${cpu_seconds}s peak=${peak_mib}MiB"
@@ -427,7 +460,6 @@ jobs:
           old_written=$(get "$work/results-old.txt" log_written)
           new_written=$(get "$work/results-new.txt" log_written)
 
-          fact_source_file=$(get "$work/input-facts.txt" source_file)
           fact_source_sha=$(get "$work/input-facts.txt" source_sha256)
           fact_slice_lines=$(get "$work/input-facts.txt" slice_lines)
           fact_slice_sha=$(get "$work/input-facts.txt" slice_sha256)
@@ -435,8 +467,6 @@ jobs:
           fact_main_sha=$(get "$work/input-facts.txt" main_sha)
           fact_dataprep_version=$(get "$work/input-facts.txt" dataprep_version)
           fact_old_image=$(get "$work/image-facts.txt" old_image)
-          fact_new_tag=$(get "$work/image-facts.txt" new_tag)
-          fact_new_id=$(get "$work/image-facts.txt" new_image_id)
 
           verdict="identical"
           if [ "$old_count" != "$new_count" ] || [ "$old_sha" != "$new_sha" ]; then
@@ -446,11 +476,11 @@ jobs:
           {
             echo "### Essai comparé des images backend dataprep"
             echo ""
-            echo "- Déclenchement manuel (workflow_dispatch), runner public ubuntu-latest, aucun secret."
-            echo "- Entrée: premières \`$fact_slice_lines\` lignes de \`$fact_source_file\` (dataset public data.gouv \`fichier-des-personnes-decedees\`), sha256 source \`$fact_source_sha\`, sha256 de la tranche \`$fact_slice_sha\`, \`$fact_opp\` fichier(s) d'opposition publics joints."
+            echo "- Déclenchement manuel (workflow_dispatch, workflow fusionné sur main requis), runner public ubuntu-latest, aucun secret."
+            echo "- Entrée: premières \`$fact_slice_lines\` lignes de la ressource source publique, sha256 source \`$fact_source_sha\`, sha256 de la tranche \`$fact_slice_sha\`, \`$fact_opp\` fichier(s) d'opposition publics joints."
             echo "- Recette \`deces_dataprep\` (version dataprep \`$fact_dataprep_version\`), projet monté depuis main \`$fact_main_sha\`, invoquée comme dans dataprep-monthly.yml (curl PUT sur /recipes/deces_dataprep/run dans le conteneur)."
-            echo "- Ancienne image: \`$fact_old_image\`."
-            echo "- Nouvelle image: \`$fact_new_tag\` construite dans le job depuis le Dockerfile de main (\`packages/dataprep-backend\`, cible \`production\`), id \`$fact_new_id\`."
+            echo "- Ancienne image (référence publique): \`$fact_old_image\`."
+            echo "- Nouvelle image: construite dans le job depuis le Dockerfile de main (\`packages/dataprep-backend\`, cible \`production\`), sans référence publiée (tag local et id restant sur le runner)."
             echo ""
             echo "| Image | Wall (s) | CPU (s) | Pic mémoire (MiB) | Fiches en sortie | SHA-256 du trié |"
             echo "| --- | --- | --- | --- | --- | --- |"
@@ -465,7 +495,7 @@ jobs:
               echo "Verdict: sorties **DIFFÉRENTES** — le job échoue."
             fi
             echo ""
-            echo "Confidentialité: aucun nom ni contenu de ligne dans les logs ou artefacts; ce résumé ne contient que des nombres, empreintes et références publiques."
+            echo "Confidentialité: aucun nom ni contenu de ligne dans les logs ou artefacts; ce résumé et l'artefact ne contiennent que des nombres, empreintes et références d'images publiques (tag/digest)."
           } >> "$GITHUB_STEP_SUMMARY"
 
           cp "$work/results-old.txt" "$work/results-new.txt" "$work/input-facts.txt" "$work/image-facts.txt" "$work/artifact/"
@@ -488,6 +518,9 @@ jobs:
         if: always()
         run: |
           set +e
+          # Trial cleanup only: removes this job's own containers
+          # (essaicomp-backend-old/new, deces-elasticsearch) and its network;
+          # nothing else on the runner is touched.
           docker rm -f essaicomp-backend-old essaicomp-backend-new deces-elasticsearch > /dev/null 2>&1
           docker network rm essaicomp-net > /dev/null 2>&1
           rm -rf "${RUNNER_TEMP}/essaicomp"
