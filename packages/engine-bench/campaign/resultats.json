@@ -3,7 +3,7 @@
   "regles": [
     "Une entrée par essai. Une entrée publiée n’est jamais réécrite : une correction est une nouvelle entrée qui cite l’ancienne.",
     "Verdicts : PASS, FAIL ou NON MESURÉ, selon les numéros de criteres.json (criteres_stables).",
-    "Les chemins tmp/ désignent des fichiers locaux non versionnés.",
+    "Les pièces justificatives locales ne sont pas versionnées.",
     "Dates : le ledger date du 25/12 des entrées de la nuit et du matin du 24/12 ; la date réelle est retenue ici."
   ],
   "mesures_indexation": { "regle": "A et B ne sont jamais comparées entre elles.", "A": "Dataprep réel de bout en bout : lecture des fichiers sources, préparation et indexation.", "B": "Chargement direct d’un fichier déjà préparé." },
@@ -36,7 +36,7 @@
       "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "NON MESURÉ", "C4": "NON MESURÉ", "P1-U": "NON MESURÉ", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "NON MESURÉ" },
       "motifs": "Aucune passe ES dans cet essai.",
       "preuve": [
-        "tmp/studies/es-to-rust/campaign-v1/ledger.md, entrée « CYCLE 5 DATAPREP TERMINÉ »"
+        "journal de campagne, entrée « CYCLE 5 DATAPREP TERMINÉ »"
       ]
     },
     {
@@ -61,9 +61,9 @@
       "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "NON MESURÉ", "C4": "NON MESURÉ", "P1-U": "NON MESURÉ", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "PASS" },
       "motifs": "P4 : la passe surch la plus lente (41 610/s) dépasse la passe ES la plus rapide (39 284/s). Cause de l’écart S1 contre S2 et S3 : inconnue. CPU moteur : non relevé dans les rapports.",
       "preuve": [
-        "tmp/matchid-lanes/TABLEAU-PROFIL.md",
-        "tmp/matchid-lanes/TRIAL4-LIVRAISON/LIVRAISON.md",
-        "bruts : missing source (dossier bundle-gain/resultats absent le 29/12)"
+        "tableau comparatif des profils mesurés",
+        "rapport de livraison de l’essai 4",
+        "bruts : missing source (dossier des résultats bruts absent le 29/12)"
       ]
     },
     {
@@ -88,7 +88,7 @@
       "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "FAIL", "C4": "NON MESURÉ", "P1-U": "NON MESURÉ", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "NON MESURÉ" },
       "motifs": "C3 : 252 erreurs surch absentes côté ES (F7, F16, F17) ; F6 échoue sur les deux moteurs, non imputé. P1-U : cache coupé et compteur de tri non prouvés, donc NON MESURÉ ; lecture indicative défavorable à surch, p95 au-dessus de 1,05 × ES sur 13 des 16 formes comparables.",
       "preuve": [
-        "tmp/matchid-lanes/TABLEAU-PROFIL.md, tableau « Unitaire moteur seul »"
+        "tableau comparatif des profils mesurés, tableau « Unitaire moteur seul »"
       ]
     },
     {
@@ -107,7 +107,7 @@
       "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "NON MESURÉ", "C4": "NON MESURÉ", "P1-U": "NON MESURÉ", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "NON MESURÉ" },
       "motifs": "surch non exécuté : machine détruite avant.",
       "preuve": [
-        "tmp/matchid-lanes/TABLEAU-PROFIL.md"
+        "tableau comparatif des profils mesurés"
       ]
     },
     {
@@ -126,7 +126,7 @@
       "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "NON MESURÉ", "C4": "NON MESURÉ", "P1-U": "NON MESURÉ", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "NON MESURÉ" },
       "motifs": "surch non exécuté et charge non simultanée côté ES.",
       "preuve": [
-        "tmp/matchid-lanes/TABLEAU-PROFIL.md"
+        "tableau comparatif des profils mesurés"
       ]
     },
     {
@@ -145,7 +145,7 @@
       "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "NON MESURÉ", "C4": "NON MESURÉ", "P1-U": "NON MESURÉ", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "NON MESURÉ" },
       "motifs": "Petit corpus : aucun critère d’échelle jugé.",
       "preuve": [
-        "tmp/matchid-lanes/diag2m/small-f60603a.md, §8"
+        "rapport de diagnostic sur petit corpus, référence f60603a, §8"
       ]
     },
     {
@@ -164,7 +164,7 @@
       "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "NON MESURÉ", "C4": "NON MESURÉ", "P1-U": "NON MESURÉ", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "NON MESURÉ" },
       "motifs": "Aucune passe ES dans cet essai. Le banc avait rendu FAIL en comptant 159 812 réécritures du même identifiant comme des pertes ; compte final exact, porte corrigée ensuite.",
       "preuve": [
-        "tmp/studies/es-to-rust/campaign-v1/ledger.md, entrée 2026-12-28 08:47"
+        "journal de campagne, entrée 2026-12-28 08:47"
       ]
     },
     {
@@ -183,7 +183,7 @@
       "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "NON MESURÉ", "C4": "NON MESURÉ", "P1-U": "NON MESURÉ", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "NON MESURÉ" },
       "motifs": "Petit corpus : aucun critère d’échelle jugé.",
       "preuve": [
-        "tmp/matchid-lanes/diag2m/smoke-100k.md"
+        "rapport de vérification sur 100 000 documents"
       ]
     },
     {
@@ -217,10 +217,10 @@
       "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "NON MESURÉ", "C4": "NON MESURÉ", "P1-U": "NON MESURÉ", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "PASS" },
       "motifs": "P4 : P3 (53 362/s) dépasse la meilleure passe ES (43 296/s) ; le reçu de P2 a été écrasé, verdict appuyé sur une seule passe surch mesurée. C1 : 0 erreur et 0 OOM relevés sur P1, P3 et P4, mais sans le plafond de service, donc NON MESURÉ. CPU moteur : P3 = 0,52 × P1 et 0,58 × P4. Statut du critère CPU : proposition non ratifiée.",
       "preuve": [
-        "tmp/supervise-comparatif-out/extract/part-P1-m-build-es.json (sha256 06c683b6b5994dc5cb1958f6e9d4330281e3a1e26e77a28d451ffcc172c0fd30)",
-        "tmp/supervise-comparatif-out/extract/part-P3-rh-w30.json (sha256 1987d9c30e65c419a28f17ba86e20d0d8b4baf1732839467b2759902b28cb00e)",
-        "tmp/supervise-comparatif-out/extract/part-P4-m-build-es.json (sha256 0b026bc5e4590d6d41454e8b38cfdc2d934de55d76d1f0df8ba3391cb73f7afd)",
-        "tmp/studies/es-to-rust/campaign-v1/ledger.md, entrées 2026-12-28 15:57 et 16:28 (P2)"
+        "extrait des mesures de construction de l’index ES, passe P1 (sha256 06c683b6b5994dc5cb1958f6e9d4330281e3a1e26e77a28d451ffcc172c0fd30)",
+        "extrait des mesures de la passe P3 (sha256 1987d9c30e65c419a28f17ba86e20d0d8b4baf1732839467b2759902b28cb00e)",
+        "extrait des mesures de construction de l’index ES, passe P4 (sha256 0b026bc5e4590d6d41454e8b38cfdc2d934de55d76d1f0df8ba3391cb73f7afd)",
+        "journal de campagne, entrées 2026-12-28 15:57 et 16:28 (P2)"
       ]
     },
     {
@@ -239,9 +239,9 @@
       "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "NON MESURÉ", "C4": "NON MESURÉ", "P1-U": "NON MESURÉ", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "NON MESURÉ" },
       "motifs": "Arrêt par minuteur avant l’ingestion surch et avant toute recherche. Seule l’ingestion ES est complète.",
       "preuve": [
-        "tmp/supervise-recherches-out/j/results-j/bulk-es.json (sha256 db0ea359da4e6719e1428dfdf32148e3b4554cfd41872ecbcad37161778d70a1)",
-        "tmp/supervise-recherches-out/j/results-j/caps.jsonl (sha256 9758e7750412a8da45e4d5c58885183fefe0aced2db674aafd81e47ba0274272)",
-        "tmp/studies/es-to-rust/campaign-v1/ledger.md, « Essai recherches (opt. C) — clôture PARTIAL »"
+        "relevé des mesures d’ingestion ES (sha256 db0ea359da4e6719e1428dfdf32148e3b4554cfd41872ecbcad37161778d70a1)",
+        "relevé des plafonds de ressources (sha256 9758e7750412a8da45e4d5c58885183fefe0aced2db674aafd81e47ba0274272)",
+        "journal de campagne, « Essai recherches (opt. C) — clôture PARTIAL »"
       ]
     },
     {
@@ -266,7 +266,7 @@
       "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "NON MESURÉ", "C4": "NON MESURÉ", "P1-U": "NON MESURÉ", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "NON MESURÉ" },
       "motifs": "Petit corpus : aucun critère d’échelle jugé. Lecture indicative défavorable à surch, p95 surch / ES : 2,10 en unitaire, 4,09 par lots, 2,84 en « mixte ».",
       "preuve": [
-        "tmp/worktrees/essai-recherches-prep/tmp-rehearsal/rapport-rehearsal.md"
+        "rapport de la répétition locale d’ingestion et de recherche"
       ]
     },
     {
@@ -286,7 +286,7 @@
       "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "NON MESURÉ", "C4": "NON MESURÉ", "P1-U": "NON MESURÉ", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "NON MESURÉ" },
       "motifs": "P4 : conditions inégales entre les moteurs, essai non retenu. Valeurs brutes à l’avantage d’ES.",
       "preuve": [
-        "dépôt surch, tmp/HANDOVER-2026-12-27-reprise-muse.md, tour 283",
+        "note de suivi de campagne, relevé des conditions et mesures du chargement direct",
         "protocole du second passage, section « Conditions égales »"
       ]
     },
@@ -308,8 +308,8 @@
       "motifs": "Identité à l’octet retirée des critères : la règle du 05/12 ne la demande pas. Les totaux sont égaux. Rien ne prouve encore que les 54 différences d’ordre se produisent à score égal.",
       "preuve_attendue": "Second passage : bits f32 des scores des deux premiers résultats, dans chaque moteur, pour les 27 requêtes dont le premier résultat diffère. Les 27 autres différences d’ordre demandent la même preuve ; le protocole du second passage ne prévoit pas la capture de leurs scores.",
       "preuve": [
-        "tmp/studies/es-to-rust/campaign-v1/ledger.md, entrée 16:50 EST (29/12)",
-        "dépôt surch, tmp/HANDOVER-2026-12-27-reprise-muse.md, tour 283"
+        "journal de campagne, entrée 16:50 EST (29/12)",
+        "note de suivi de campagne, relevé des résultats du premier passage de recherche"
       ]
     },
     {
