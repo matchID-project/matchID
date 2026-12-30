@@ -1,7 +1,7 @@
 #######################
 # Step 1: Base target #
 #######################
-FROM node:24.22.2-alpine3.24 as base
+FROM ghcr.io/rhanka/base/node-dev:26@sha256:fec922260433efeec04cf72abf0674b84387b2ff5b64431ff8516b16a82de5a1 AS base
 ARG http_proxy
 ARG https_proxy
 ARG no_proxy
@@ -22,13 +22,8 @@ ENV APP_VERSION ${app_ver}
 
 WORKDIR /$app_path
 
-# update debian w/proxy & mirror then installs git in case of git dependencies
+# rewrite git dependency URLs to use HTTPS
 RUN if [ ! -z "${NPM_GIT}" ]; then \
-      echo "$http_proxy $no_proxy"; \
-      (set -x && [ -z "$MIRROR_DEBIAN" ] || sed -i.orig -e "s|http://deb.debian.org\([^[:space:]]*\)|$MIRROR_DEBIAN/debian9|g ; s|http://security.debian.org\([^[:space:]]*\)|$MIRROR_DEBIAN/debian9-security|g" /etc/apt/sources.list) ; \
-      apt-get update; \
-      buildDeps="git"; \
-      apt-get install -qy --no-install-recommends $buildDeps ; \
       git config --global url."https://".insteadOf git:// ; \
    fi
 
@@ -43,9 +38,11 @@ RUN if [ ! -z "$http_proxy" ] ; then \
    [ -z "$npm_ssl" ] || npm config set strict-ssl false ; \
    [ -z "${sass_registry}" ] || npm config set sass_binary_site=$sass_registry;
 
-RUN [ -z "${NPM_LATEST}" ] || npm i npm@latest -g
+USER 0:0
+RUN ([ -z "${NPM_LATEST}" ] || npm i npm@latest -g --cache /root/.npm) && chown 65532:65532 .
+USER 65532:65532
 
-COPY package.json package-lock.json ./
+COPY --chown=65532:65532 package.json package-lock.json ./
 
 RUN package_version="${APP_VERSION}" ; \
     printf '%s\n' "${package_version}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$$' || package_version="0.0.0-${package_version}" ; \
