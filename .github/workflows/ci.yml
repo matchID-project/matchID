@@ -40,7 +40,7 @@ jobs:
 
           prefixed_version_files() {
             local dir="$1"
-            make -s -C "${dir}" version-files | sed "s#^#${dir}/#" | LC_ALL=C sort -u
+            make -s -C "${dir}" version-files | sed "s#^#${dir}/#" | xargs -r -d '\n' realpath -m --relative-to=. | LC_ALL=C sort -u
           }
 
           emit_flag() {
@@ -70,6 +70,16 @@ jobs:
           else
             emit_flag integration_stack false
           fi
+
+  nginx-smoke:
+    name: Shared nginx smoke test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify both nginx images
+        run: python3 .github/scripts/nginx-smoke.py
 
   dataprep-backend-test:
     name: dataprep-backend pull request test
