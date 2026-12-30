@@ -86,6 +86,7 @@ def build_image(profile, context, archive, top_dir, *build_args):
         try:
             with tarfile.open(fileobj=output, mode="w:gz") as bundle:
                 bundle.addfile(page, io.BytesIO(PAGE))
+            output.flush()
             docker(
                 "build", "--target", "production", "--tag", f"nginx-smoke-{profile}",
                 "--build-context", "nginx-launcher=packages/nginx-launcher",
@@ -182,10 +183,13 @@ def run_image(profile, env, listen_port, page_path, api_path, csp, expected_prot
 
 
 def main():
-    context = Path("packages/dataprep-frontend/nginx")
-    build_image(
-        "dataprep", context, context / "dist/matchID-frontend-nginx-smoke-dist.tar.gz",
-        "dist", "--build-arg", "app_pkg=matchID-frontend",
+    assets = Path(".github/tests/fixtures/nginx-smoke/dataprep")
+    # Supply the same /assets/dist tree as the production archive stage.
+    docker(
+        "build", "--target", "production", "--tag", "nginx-smoke-dataprep",
+        "--build-context", "nginx-launcher=packages/nginx-launcher",
+        "--build-context", f"frontend-assets={assets}",
+        "packages/dataprep-frontend/nginx",
     )
     context = Path("packages/deces-ui/nginx")
     build_image(
