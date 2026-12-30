@@ -2,6 +2,7 @@ docker-compose-build.yml
 docker-compose.yml
 Dockerfile
 nginx
+../nginx-launcher/entrypoint.go
 package.json
 public
 src

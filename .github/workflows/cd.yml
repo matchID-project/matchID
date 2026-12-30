@@ -63,7 +63,7 @@ jobs:
 
           prefixed_version_files() {
             local dir="$1"
-            make -s -C "${dir}" version-files | sed "s#^#${dir}/#" | LC_ALL=C sort -u
+            make -s -C "${dir}" version-files | sed "s#^#${dir}/#" | xargs -r -d '\n' realpath -m --relative-to=. | LC_ALL=C sort -u
           }
 
           emit_flag() {
