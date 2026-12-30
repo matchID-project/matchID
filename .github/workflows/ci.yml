@@ -254,7 +254,7 @@ jobs:
           STORAGE_ACCESS_KEY: ${{ secrets.STORAGE_ACCESS_KEY }}
           STORAGE_SECRET_KEY: ${{ secrets.STORAGE_SECRET_KEY }}
       - name: Start backend stack
-        run: make -C packages/deces-backend backend-start GIT_BRANCH=${GIT_BRANCH}
+        run: make -C packages/deces-backend backend-start BACKEND_TMP_MAX=100000 GIT_BRANCH=${GIT_BRANCH}
       - name: Run artillery scenario
         run: make -C packages/deces-backend test-perf-v1 GIT_BRANCH=${GIT_BRANCH}
       - name: Stop perf dependencies
@@ -262,6 +262,13 @@ jobs:
         run: |
           make -C packages/deces-backend backend-stop backend-redis-stop backend-smtp-stop GIT_BRANCH=${GIT_BRANCH}
           make -C packages/deces-infra elasticsearch-stop GIT_BRANCH=${GIT_BRANCH}
+      - name: Upload Artillery JSON report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deces-backend-artillery-report
+          path: packages/deces-backend/tests/performance/reports/test-backend-v1-api-perf.json
+          if-no-files-found: error
 
   deces-ui-pull-request-test:
     name: deces-ui pull request test
