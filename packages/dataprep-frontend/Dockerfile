@@ -58,6 +58,9 @@ RUN if [ -z "${NPM_AUDIT_IGNORE}" ]; then\
         npm audit fix --registry=https://registry.npmjs.org || npm audit --production --registry=https://registry.npmjs.org; \
       fi;\
     fi
+
+# Give Vite write access to the app directory and dependency caches.
+RUN chown -R 65532 .
 ################################
 # Step 2: "development" target #
 ################################
@@ -75,6 +78,8 @@ ARG PORT
 
 EXPOSE ${PORT}
 
+ENV HOME=/home/nonroot
+USER 65532
 CMD ["npm", "run", "dev"]
 
 ################################
@@ -98,8 +103,10 @@ ENV APP_NAME ${app_name}
 
 # VOLUME /$app_path/build
 
-COPY ${app_pkg}-${APP_VERSION}.tar.gz .
+COPY --chown=65532 ${app_pkg}-${APP_VERSION}.tar.gz .
 
+ENV HOME=/home/nonroot
+USER 65532
 RUN  set -ex ; tar -zxvf ${APP_PKG}-${APP_VERSION}.tar.gz  && \
      npm run build 2>&1 | tee npm.log; egrep -E '(ERROR|error)' npm.log && exit 1 ; rm -f npm.log \
      rm -rf ${APP_PKG}-${APP_VERSION}.tar.gz
