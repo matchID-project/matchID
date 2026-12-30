@@ -48,7 +48,6 @@ export DC_FILE=${DC_DIR}/docker-compose
 export DC_PREFIX := $(shell echo ${APP} | tr '[:upper:]' '[:lower:]')
 export DC_NETWORK := $(shell echo ${APP} | tr '[:upper:]' '[:lower:]')
 export DC_IMAGE_NAME = ${DC_PREFIX}
-export DC_BUILD_ARGS = --pull --no-cache
 export DC := docker-compose
 
 # performance test confs
@@ -56,8 +55,6 @@ export PERF=${APP_PATH}/performance
 export PERF_REPORTS=${PERF}/reports/
 export PERF_NAMES=${PERF}/ids.csv
 
-AWS=${TOOLS_PATH}/aws
-SWIFT=${TOOLS_PATH}/swift
 RCLONE=/usr/bin/rclone
 RCLONE_SYNC=sync
 
@@ -78,7 +75,6 @@ STORAGE_BUCKET = $(shell echo ${APP_GROUP} | tr '[:upper:]' '[:lower:]')
 STORAGE_CHUNK_SIZE=50M
 CATALOG = ${DATA_DIR}/${STORAGE_BUCKET}.${STORAGE_CLI}.list
 CATALOG_TAG = ${DATA_DIR}/${STORAGE_BUCKET}.tag
-S3_CONFIG = ${TOOLS_PATH}/.aws/config
 export RCLONE_PROVIDER = s3
 export RCLONE_CONFIG_S3_ACCESS_KEY_ID=${STORAGE_ACCESS_KEY}
 export RCLONE_CONFIG_S3_SECRET_ACCESS_KEY=${STORAGE_SECRET_KEY}
@@ -111,8 +107,6 @@ CONFIG_REMOTE_PROXY_FILE=${CONFIG_DIR}/remote.proxy
 CONFIG_TOOLS_FILE=${CONFIG_DIR}/${TOOLS}.deployed
 CONFIG_APP_FILE=${CONFIG_DIR}/${APP}.deployed
 CONFIG_DOCKER_FILE=${CONFIG_DIR}/docker
-CONFIG_AWS_FILE=${CONFIG_DIR}/aws
-CONFIG_SWIFT_FILE=${CONFIG_DIR}/swift
 CONFIG_RCLONE_FILE=${CONFIG_DIR}/rclone
 # override if empty
 ifndef SLACK_MSG
@@ -319,12 +313,6 @@ ifeq ("$(wildcard /usr/bin/docker-compose ${HOME}/.local/bin/docker-compose /usr
 	@sudo chmod +x /usr/local/bin/docker-compose
 endif
 	@touch ${CONFIG_DOCKER_FILE}
-
-docker-build:
-	@if [ ! -z "${VERBOSE}" ];then\
-		${DC} config;\
-	fi;
-	@${DC} build $(DC_BUILD_ARGS)
 
 docker-tag:
 	@if [ "${GIT_BRANCH}" == "${GIT_BRANCH_MASTER}" ];then\
@@ -982,116 +970,6 @@ rclone-sync-push:
 rclone-mount:
 	@${RCLONE} -q mount --daemon --vfs-cache-mode writes ${STORAGE_OPTIONS} ${RCLONE_PROVIDER}:${STORAGE_BUCKET} ${DATA_DIR}
 
-# swift section
-${CONFIG_SWIFT_FILE}: ${CONFIG_DIR} docker-check
-
-config-swift: ${CONFIG_SWIFT_FILE}
-
-swift-get-catalog: ${CONFIG_SWIFT_FILE} ${DATA_DIR}
-	@echo getting ${SWIFT_STORAGE_BUCKET} catalog from ${CLOUD_CLI} API
-	@unset OS_REGION_NAME;\
-	${SWIFT} --os-auth-url ${OS_AUTH_URL} --auth-version ${OS_IDENTITY_API_VERSION}\
-			  --os-tenant-name ${OS_TENANT_NAME}\
-			  --os-storage-url ${OS_SWIFT_URL}${OS_SWIFT_ID}\
-			  --os-username ${STORAGE_ACCESS_KEY}\
-			  --os-password ${STORAGE_SECRET_KEY}\
-			  list ${STORAGE_BUCKET}\
-	| egrep '^${FILES_PATTERN}$$' | sort > ${CATALOG}
-
-swift-push:
-	@${SWIFT} --os-auth-url ${OS_AUTH_URL} --auth-version ${OS_IDENTITY_API_VERSION}\
-		--os-project-id ${OS_PROJECT_ID}\
-		--os-project-name ${OS_PROJECT_NAME}\
-		--os-user-domain-name ${OS_USER_DOMAIN_NAME}\
-		--os-username ${OS_USERNAME}\
-		--os-password ${OS_PASSWORD}\
-		--os-region-name ${OS_REGION_NAME}\
-		--insecure \
-		upload ${STORAGE_BUCKET} ${FILE}\
-		--object-name $$(basename ${FILE})
-
-swift-pull:
-	@${SWIFT} --os-auth-url ${OS_AUTH_URL} --auth-version ${OS_IDENTITY_API_VERSION}\
-		--os-project-id ${OS_PROJECT_ID}\
-		--os-project-name ${OS_PROJECT_NAME}\
-		--os-user-domain-name ${OS_USER_DOMAIN_NAME}\
-		--os-username ${OS_USERNAME}\
-		--os-password ${OS_PASSWORD}\
-		--os-region-name ${OS_REGION_NAME}\
-		--insecure \
-		download ${STORAGE_BUCKET} $$(basename ${FILE}) -o ${PWD}/${FILE}
-
-#EC2 section
-
-${CONFIG_AWS_FILE}: ${CONFIG_DIR} docker-check
-	@if [ ! -d "${HOME}/.aws" ];then\
-		echo create aws configuration;\
-		mkdir -p ${HOME}/.aws;\
-		echo -e "[default]\naws_access_key_id=${STORAGE_ACCESS_KEY}\naws_secret_access_key=${STORAGE_SECRET_KEY}\n" \
-		> ${HOME}/.aws/credentials;\
-		cp .aws/config ${HOME}/.aws/;\
-	fi;
-	@touch ${CONFIG_AWS_FILE}
-
-config-aws: ${CONFIG_AWS_FILE}
-
-EC2-add-sshkey: config-aws
-	@if [ ! -f "${CLOUD_SSHKEY_FILE}" ];then\
-		(\
-			(\
-				(${AWS} ${EC2} describe-key-pairs --key-name ${SSHKEYNAME}  > /dev/null 2>&1) &&\
-				(echo "ssh key already deployed to EC2";\
-				touch ${CLOUD_SSHKEY_FILE})\
-			) \
-		|| \
-			(\
-				(${AWS} ${EC2} import-key-pair --key-name ${SSHKEYNAME} --public-key-material file://${SSHKEY} \
-					> /dev/null 2>&1)\
-				&&\
-					(echo "ssh key deployed with success to EC2";\
-					touch ${CLOUD_SSHKEY_FILE})\
-			) \
-		);\
-	fi
-
-EC2-instance-order: ${CLOUD_DIR} config-aws EC2-add-sshkey
-	@if [ ! -f "${CLOUD_SERVER_ID_FILE}" ];then\
-		(\
-			(\
-				${AWS} ${EC2} run-instances --key-name ${SSHKEYNAME} \
-		 			--image-id ${EC2_IMAGE_ID} --instance-type ${EC2_FLAVOR_TYPE} \
-				| jq -r '.Instances[0].InstanceId' > ${CLOUD_SERVER_ID_FILE} 2>&1 \
-		 	) && echo "EC2 instance ordered with success"\
-		) || echo "EC2 instance order failed";\
-	fi
-
-EC2-instance-get-host: EC2-instance-wait-running
-	@if [ ! -f "${CLOUD_HOST_FILE}" ];then\
-		EC2_SERVER_ID=$$(cat ${CLOUD_SERVER_ID_FILE});\
-		(${AWS} ${EC2} describe-instances --instance-ids $$EC2_SERVER_ID \
-			| jq -r ".Reservations[].Instances[].${EC2_IP}" > ${CLOUD_HOST_FILE});\
-	fi
-
-EC2-instance-wait-running: ${CLOUD_SERVER_ID_FILE}
-	@if [ ! -f "${CLOUD_UP_FILE}" ];then\
-		EC2_SERVER_ID=$$(cat ${CLOUD_SERVER_ID_FILE});\
-		timeout=${START_TIMEOUT} ; ret=1 ;\
-		until [ "$$timeout" -le 0 -o "$$ret" -eq "0"  ] ; do\
-			${AWS} ${EC2} describe-instances --instance-ids $$EC2_SERVER_ID | jq -c '.Reservations[].Instances[].State.Name' | (grep running > /dev/null);\
-			ret=$$? ; \
-			if [ "$$ret" -ne "0" ] ; then echo -en "\rwaiting for EC2 instance $$EC2_SERVER_ID to start $$timeout" ; fi ;\
-			((timeout--)); sleep 1 ; \
-		done ; echo ;\
-		exit $$ret;\
-	fi
-
-EC2-instance-delete:
-	@if [ -f "${CLOUD_SERVER_ID_FILE}" ];then\
-		EC2_SERVER_ID=$$(cat ${CLOUD_SERVER_ID_FILE});\
-		${AWS} ${EC2} terminate-instances --instance-ids $$EC2_SERVER_ID |\
-			jq -r '.TerminatingInstances[0].CurrentState.Name' | sed 's/$$/ EC2 instance/';\
-	fi
-
 #Storage section
 ${CATALOG}: ${STORAGE_CLI}-get-catalog
 
@@ -1113,24 +991,6 @@ storage-pull: ${STORAGE_CLI}-pull
 storage-sync-pull: ${STORAGE_CLI}-sync-pull
 
 storage-mount: ${STORAGE_CLI}-mount
-
-#aws S3 section
-
-aws-get-catalog: ${CONFIG_AWS_FILE} ${DATA_DIR}
-	@echo getting ${STORAGE_BUCKET} catalog from s3 API
-	@${AWS} s3 ls ${STORAGE_BUCKET} | awk '{print $$NF}' | egrep '^${FILES_PATTERN}$$' | sort > ${CATALOG}
-
-aws-push:
-	@${AWS} s3 cp ${FILE} s3://${STORAGE_BUCKET}/$$(basename ${FILE})
-
-aws-pull:
-	@${AWS} s3 cp s3://${STORAGE_BUCKET}/${FILE} ${DATA_DIR}/${FILE}
-
-datagouv-to-aws: aws-get-catalog datagouv-get-files
-	@set -eu; while IFS= read -r file; do \
-		${AWS} s3 cp "${DATA_DIR}/$$file" "s3://${STORAGE_BUCKET}/$$file"; \
-		${AWS} s3api put-object-acl --acl public-read --bucket "${STORAGE_BUCKET}" --key "$$file"; \
-	done < "${DATA_DIR}/downloads.list"
 
 # Keep the raw resource digest and byte size for verification before decoding.
 datagouv_resources = .resources[] | [(.url | split("?")[0] | split("/")[-1]), \
