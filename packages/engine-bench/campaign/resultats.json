@@ -7,19 +7,17 @@
     "Dates : le ledger date du 25/12 des entrées de la nuit et du matin du 24/12 ; la date réelle est retenue ici."
   ],
   "mesures_indexation": { "regle": "A et B ne sont jamais comparées entre elles.", "A": "Dataprep réel de bout en bout : lecture des fichiers sources, préparation et indexation.", "B": "Chargement direct d’un fichier déjà préparé." },
-  "cpu_es_a_contre_b": {
-    "faits": [
+  "cpu_indexation": {
+    "statut": "proposition non ratifiée",
+    "voie_a": [
       "A : 9 451,6 s (P1) et 8 482,8 s (P4) de CPU moteur ES, préparation exclue (cpu_scope recipe_run_engine_only).",
-      "B : CPU jamais mesuré. Plafonds calculés : 2 938 s, client compris, pour 2026-12-29-c ; 2 387 s pour 2026-12-29-a. A dépasse donc B d’un facteur d’au moins 2,9.",
-      "La préparation n’explique pas l’écart : elle est comptée à part (11 216,3 s et 10 827,1 s).",
-      "Le volume non plus : 29 516 953 lignes écrites en A contre 28 917 511 en B, soit 2 % de plus.",
-      "Le mapping de 2026-12-29-a a les mêmes 28 champs et types que celui de la recette A. Celui de 2026-12-29-c n’est pas consigné."
+      "CPU de préparation : 11 216,3 s (P1) et 10 827,1 s (P4)."
     ],
-    "hypotheses_non_prouvees": [
-      "Plus de segments et de fusions en A, avec davantage de cœurs et un tas de 62 Go contre 4 Go. Fusions et nettoyage mémoire non relevés.",
-      "Secondes CPU gonflées par une machine presque pleine : médianes de 13,5 cœurs (ES) et 16,6 cœurs (préparation) sur 32 vCPU en P1."
+    "voie_b": [
+      "2026-12-29-a : CPU non mesuré, plafond calculé de 2 387 s.",
+      "2026-12-29-c : conditions inégales, non retenu. CPU non mesuré, plafond calculé de 2 938 s, client compris."
     ],
-    "preuve_attendue": "CPU moteur et client séparés, fusions et nettoyage mémoire relevés sur A et B."
+    "preuve_attendue": "Pour chaque voie, relever séparément le CPU du moteur et du client, ainsi que les fusions et le nettoyage mémoire."
   },
   "essais": [
     {
@@ -217,7 +215,7 @@
         "index_octets": { "P2": null, "P3": 15369306586 }
       },
       "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "NON MESURÉ", "C4": "NON MESURÉ", "P1-U": "NON MESURÉ", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "PASS" },
-      "motifs": "P4 : P3 (53 362/s) dépasse la meilleure passe ES (43 296/s) ; le reçu de P2 a été écrasé, verdict appuyé sur une seule passe surch mesurée. C1 : 0 erreur et 0 OOM relevés sur P1, P3 et P4, mais sans le plafond de service, donc NON MESURÉ. CPU moteur : P3 = 0,52 × P1 et 0,58 × P4, sans cible ratifiée.",
+      "motifs": "P4 : P3 (53 362/s) dépasse la meilleure passe ES (43 296/s) ; le reçu de P2 a été écrasé, verdict appuyé sur une seule passe surch mesurée. C1 : 0 erreur et 0 OOM relevés sur P1, P3 et P4, mais sans le plafond de service, donc NON MESURÉ. CPU moteur : P3 = 0,52 × P1 et 0,58 × P4. Statut du critère CPU : proposition non ratifiée.",
       "preuve": [
         "tmp/supervise-comparatif-out/extract/part-P1-m-build-es.json (sha256 06c683b6b5994dc5cb1958f6e9d4330281e3a1e26e77a28d451ffcc172c0fd30)",
         "tmp/supervise-comparatif-out/extract/part-P3-rh-w30.json (sha256 1987d9c30e65c419a28f17ba86e20d0d8b4baf1732839467b2759902b28cb00e)",
@@ -289,7 +287,7 @@
       "motifs": "P4 : conditions inégales entre les moteurs, essai non retenu. Valeurs brutes à l’avantage d’ES.",
       "preuve": [
         "dépôt surch, tmp/HANDOVER-2026-12-27-reprise-muse.md, tour 283",
-        "dépôt surch, tmp/fiche-commande-second-passage-920-2812.md, « Conditions égales »"
+        "protocole du second passage, section « Conditions égales »"
       ]
     },
     {
@@ -308,7 +306,7 @@
       "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "NON MESURÉ", "C4": "NON MESURÉ", "P1-U": "NON MESURÉ", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "NON MESURÉ" },
       "detail_c2": { "totaux": "PASS (920/920)", "cles_de_tri_a_score_egal": "NON MESURÉ" },
       "motifs": "Identité à l’octet retirée des critères : la règle du 05/12 ne la demande pas. Les totaux sont égaux. Rien ne prouve encore que les 54 différences d’ordre se produisent à score égal.",
-      "preuve_attendue": "Second passage : bits f32 des scores des deux premiers résultats, dans chaque moteur, pour les 27 requêtes dont le premier résultat diffère. Les 27 autres différences d’ordre demandent la même preuve ; la fiche v3 ne prévoit pas la capture de leurs scores.",
+      "preuve_attendue": "Second passage : bits f32 des scores des deux premiers résultats, dans chaque moteur, pour les 27 requêtes dont le premier résultat diffère. Les 27 autres différences d’ordre demandent la même preuve ; le protocole du second passage ne prévoit pas la capture de leurs scores.",
       "preuve": [
         "tmp/studies/es-to-rust/campaign-v1/ledger.md, entrée 16:50 EST (29/12)",
         "dépôt surch, tmp/HANDOVER-2026-12-27-reprise-muse.md, tour 283"
@@ -317,7 +315,7 @@
     {
       "id": "2026-12-29-e",
       "date": "2026-12-29",
-      "objet": "rejeu de 920 recherches, second passage",
+      "objet": "rejeu du jeu gelé de 920 requêtes, second passage",
       "mesure_indexation": "B",
       "commit_surch": "a4e20efd74d5d78a4e3e77c0b91fd85644db5cd5",
       "version_es": "8.6.1",
@@ -342,18 +340,19 @@
         "debit_rps": { "unitaire": 117.1 },
         "cpu_moteur_s": { "unitaire": 5.05 },
         "erreurs": { "unitaire": 0, "lots20": 1, "lots50": 47, "mixte": 0 },
-        "cache_interne": "lots20, lots50 et mixte : requêtes répétées sous cache interne Surch, aucun compteur exposé"
+        "cache_interne": "lots20, lots50 et mixte : cache interne Surch possible sur les requêtes répétées, aucun compteur exposé"
       },
-      "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "FAIL", "C4": "NON MESURÉ", "P1-U": "PASS", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "NON MESURÉ" },
+      "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "FAIL", "C4": "NON MESURÉ", "P1-U": "NON MESURÉ", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "NON MESURÉ" },
       "detail_c2": {
         "bits_f32_des_27_cibles": "égaux prouvés 27/27 CONFORMES",
         "totaux_et_formes": "égaux 920/920",
         "autres_ecarts_ordre": "42 sans preuve de bits (bits non stockés)",
         "calibration_es_es_prime": "pas de calibration ES/ES'"
       },
-      "motifs": "G0 : NON MESURÉ (lots/mixte : 0 hit de cache non prouvable côté Surch ; unitaire seul citable à froid relatif). C1 : NON MESURÉ au titre G0 (construction étiquetée hors caps ; faits exacts 0 erreur ci-dessus). C2 : NON MESURÉ global — 27 cibles bits f32 égaux prouvés 27/27 CONFORMES ; totaux/formes égaux 920/920 ; 42 autres écarts d'ordre sans preuve de bits (bits non stockés) ; pas de calibration ES/ES'. C3 : FAIL (NON TENU) — imputées Surch : unitaire 0, mixte 0, lots20 1/920, lots50 47/920 ; ES 0 partout ; cause des 47 indéterminable (pas de journalisation, logs détruits) ; re-mesure journalisée requise. C4 : NON MESURÉ (non exercé). P1-U : PASS (TENU) — ratio p95 0,26 ≤ 1,05, 0 erreur, réserve froid relatif (warmup identique). P1-L : NON MESURÉ (cache interne Surch sur répétées, ambiguïté confirmée CPU moteur 5,05→0,19 s). P1-M : NON MESURÉ (même confondant cache). P2 : NON MESURÉ (séries lots invalidées par le cache + erreurs). P3 : NON MESURÉ (pic RSS non rapporté ; squeeze hors passage). P4 : NON MESURÉ (sonde 30×500 non exécutée, PARTIAL nommé ; construction étiquetée ≠ mesure cible).",
+      "motifs": "G0 : NON MESURÉ (lots/mixte : 0 hit de cache non prouvable côté Surch ; unitaire seul citable à froid relatif). C1 : NON MESURÉ au titre G0 (construction étiquetée hors caps ; faits exacts 0 erreur ci-dessus). C2 : NON MESURÉ global — 27 cibles bits f32 égaux prouvés 27/27 CONFORMES ; totaux/formes égaux 920/920 ; 42 autres écarts d'ordre sans preuve de bits (bits non stockés) ; pas de calibration ES/ES'. C3 : FAIL (NON TENU) — imputées Surch : unitaire 0, mixte 0, lots20 1/920, lots50 47/920 ; ES 0 partout ; cause des 47 indéterminable (pas de journalisation, logs détruits) ; re-mesure journalisée requise. C4 : NON MESURÉ (non exercé). P1-U : NON MESURÉ — seul le ratio p95 agrégé est consigné (0,26 ≤ 1,05, 0 erreur, froid relatif, warmup identique). Preuves absentes pour les ratios par forme admissible, le zéro hit de cache en unitaire et la hausse du compteur de tri ordonné. P1-L : NON MESURÉ (cache interne Surch possible sur les requêtes répétées, aucun compteur exposé ; CPU moteur 5,05→0,19 s). P1-M : NON MESURÉ (cache interne Surch possible sur les requêtes répétées). P2 : NON MESURÉ (cache interne possible et erreurs dans les lots). P3 : NON MESURÉ (pic RSS non rapporté ; squeeze hors passage). P4 : NON MESURÉ (sonde 30×500 non exécutée, PARTIAL nommé ; construction étiquetée ≠ mesure cible).",
       "preuve": [
-        "« rapport surch second passage 29/12 » : tableau surch transmis au conducteur, chemin non consigné"
+        "« rapport surch second passage 29/12 » : tableau surch transmis au conducteur, chemin non consigné",
+        "Jeu gelé : 920 premières requêtes interactives S1 du pack scellé replay-mf2, hors warmup, bulk et scroll (ledger de campagne, entrée du 29/12 à 15:53 EST)"
       ]
     }
   ]

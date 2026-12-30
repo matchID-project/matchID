@@ -125,6 +125,14 @@
         "corpus": "28 917 511 documents (corpus.expect_count), identique pour les deux moteurs ; tout autre compte est consigné avec l’essai",
         "machine": "même gamme de machine, un seul moteur ingère à la fois",
         "forme_recherches": "sans objet"
+      },
+      {
+        "numero": "CPU",
+        "regle_05_12": null,
+        "libelle": "Temps CPU d’indexation",
+        "statut": "proposition non ratifiée",
+        "cible": null,
+        "mesure": "temps CPU du moteur, relevé séparément du temps CPU de préparation"
       }
     ]
   },
