@@ -5,6 +5,8 @@ services:
     image: ${DOCKER_USERNAME}/deces-ui:${APP_VERSION}
     build:
       context: ${NGINX_PATH}
+      additional_contexts:
+        nginx-launcher: ../nginx-launcher
       target: production
       dockerfile: ${NGINX_PATH}/Dockerfile
       args:

@@ -63,7 +63,7 @@ export ES_VERSION
 BACKEND_NODE_IMAGE ?= $(shell awk 'toupper($$1) == "FROM" && $$2 ~ /^node:/ { print $$2; exit }' ${BACKEND_PATH}/Dockerfile)
 BACKEND_NODE_IMAGE := $(BACKEND_NODE_IMAGE)
 export BACKEND_NODE_IMAGE
-FRONTEND_NGINX_IMAGE ?= $(shell awk 'toupper($$1) == "FROM" && $$2 ~ /^nginx:/ { print $$2; exit }' ${FRONTEND_PATH}/nginx/Dockerfile)
+FRONTEND_NGINX_IMAGE ?= $(shell awk 'toupper($$1) == "FROM" && $$2 ~ /^ghcr[.]io\/rhanka\/base\/web:/ { print $$2; exit }' ${FRONTEND_PATH}/nginx/Dockerfile)
 FRONTEND_NGINX_IMAGE := $(FRONTEND_NGINX_IMAGE)
 export FRONTEND_NGINX_IMAGE
 REDIS_IMAGE ?= $(shell awk '$$1 == "image:" && $$2 ~ /^redis:/ { print $$2; exit }' ${INFRA_PATH}/docker-compose-redis.yml)

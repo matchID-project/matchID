@@ -1,7 +1,6 @@
 package main
 
 import (
-	_ "embed"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -16,12 +15,6 @@ import (
 	"syscall"
 	"unicode"
 )
-
-//go:embed nginx-run.template
-var nginxTemplate string
-
-//go:embed default-run.template
-var serverTemplate string
 
 var (
 	placeholder = regexp.MustCompile(`<[A-Z][A-Z0-9_]*>`)
@@ -76,18 +69,22 @@ func validResourceURL(value string, allowPath bool) bool {
 func nginxValue(name, value string) (string, error) {
 	var valid bool
 	switch name {
-	case "PORT", "BACKEND_PORT", "ES_PORT":
+	case "PORT", "BACKEND_PORT", "ES_PORT", "FRONTEND_DEV_PORT":
 		valid = validPort(value)
-	case "BACKEND_HOST", "ES_HOST":
+	case "BACKEND_HOST", "ES_HOST", "FRONTEND_DEV_HOST":
 		valid = validHost(value)
+	case "APP_NAME":
+		valid = dnsLabel.MatchString(value) || variable.MatchString(value)
+	case "API_PATH":
+		valid = pathLiteral.MatchString(value)
 	case "API_USER_SCOPE":
 		valid = variable.MatchString(value)
 	case "API_SEARCH_LIMIT_RATE", "API_SEARCH_GLOBAL_LIMIT_RATE", "API_AGG_LIMIT_RATE",
 		"API_AGG_GLOBAL_LIMIT_RATE", "API_MISC_LIMIT_RATE", "API_MISC_GLOBAL_LIMIT_RATE",
-		"API_DOWNLOAD_LIMIT_RATE", "API_BULK_SUBMIT_LIMIT_RATE":
+		"API_DOWNLOAD_LIMIT_RATE", "API_BULK_SUBMIT_LIMIT_RATE", "API_USER_LIMIT_RATE", "API_GLOBAL_LIMIT_RATE":
 		valid = rate.MatchString(value)
 	case "API_SEARCH_USER_BURST", "API_SEARCH_GLOBAL_BURST", "API_AGG_USER_BURST",
-		"API_AGG_GLOBAL_BURST", "API_MISC_USER_BURST", "API_MISC_GLOBAL_BURST", "API_BULK_SUBMIT_BURST":
+		"API_AGG_GLOBAL_BURST", "API_MISC_USER_BURST", "API_MISC_GLOBAL_BURST", "API_BULK_SUBMIT_BURST", "API_USER_BURST", "API_GLOBAL_BURST":
 		valid = burst.MatchString(value)
 	case "API_READ_TIMEOUT", "API_SEND_TIMEOUT":
 		valid = duration.MatchString(value)
@@ -112,9 +109,13 @@ func nginxValue(name, value string) (string, error) {
 	return value, nil
 }
 
-func writeConfig(path, template string) error {
+func writeConfig(path, templatePath string, adapt func(string) string) error {
+	template, err := os.ReadFile(templatePath)
+	if err != nil {
+		return err
+	}
 	var configErr error
-	config := placeholder.ReplaceAllStringFunc(template, func(token string) string {
+	config := placeholder.ReplaceAllStringFunc(string(template), func(token string) string {
 		if configErr != nil {
 			return ""
 		}
@@ -131,30 +132,69 @@ func writeConfig(path, template string) error {
 	if configErr != nil {
 		return configErr
 	}
+	if adapt != nil {
+		config = adapt(config)
+	}
 	return os.WriteFile(path, []byte(config), 0600)
 }
 
-func main() {
-	const dir = "/tmp/deces-ui-nginx"
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		log.Fatal(err)
-	}
-	configPath := filepath.Join(dir, "nginx.conf")
-	if err := writeConfig(configPath, nginxTemplate); err != nil {
-		log.Fatal(err)
-	}
-	if err := writeConfig(filepath.Join(dir, "default.conf"), serverTemplate); err != nil {
-		log.Fatal(err)
-	}
+// Adapt the dataprep configuration for the unprivileged image while keeping
+// the mounted templates and their HTTP directives intact.
+func dataprepConfig(config string) string {
+	return strings.NewReplacer(
+		"user  nginx;\n", "",
+		"/var/log/nginx/error.log", "/dev/stderr",
+		"/var/log/nginx/access.log", "/dev/stdout",
+		"/var/run/nginx.pid", "/tmp/dataprep-nginx/nginx.pid",
+		"/etc/nginx/conf.d/*.conf", "default.conf",
+		"http {", `http {
+    client_body_temp_path /tmp/dataprep-nginx/client_temp;
+    proxy_temp_path       /tmp/dataprep-nginx/proxy_temp;
+    fastcgi_temp_path     /tmp/dataprep-nginx/fastcgi_temp;
+    uwsgi_temp_path       /tmp/dataprep-nginx/uwsgi_temp;
+    scgi_temp_path        /tmp/dataprep-nginx/scgi_temp;
+`,
+	).Replace(config)
+}
+
+func writeLiveConfig(dir string) error {
 	liveConfig, err := json.Marshal(map[string]string{
 		"googleAnalyticsId": os.Getenv("GOOGLE_ANALYTICS_ID"),
 		"googleAdsenseId":   os.Getenv("GOOGLE_ADSENSE_ID"),
 	})
 	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "liveConfig.json"), liveConfig, 0600)
+}
+
+func main() {
+	var dir string
+	var adapt func(string) string
+	profile := os.Getenv("NGINX_LAUNCHER_PROFILE")
+	switch profile {
+	case "dataprep":
+		dir = "/tmp/dataprep-nginx"
+		adapt = dataprepConfig
+	case "deces-ui":
+		dir = "/tmp/deces-ui-nginx"
+	default:
+		log.Fatalf("unknown nginx launcher profile %q", profile)
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		log.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "liveConfig.json"), liveConfig, 0600); err != nil {
+	configPath := filepath.Join(dir, "nginx.conf")
+	if err := writeConfig(configPath, os.Getenv("NGINX_MAIN_TEMPLATE"), adapt); err != nil {
 		log.Fatal(err)
+	}
+	if err := writeConfig(filepath.Join(dir, "default.conf"), os.Getenv("NGINX_SERVER_TEMPLATE"), nil); err != nil {
+		log.Fatal(err)
+	}
+	if profile == "deces-ui" {
+		if err := writeLiveConfig(dir); err != nil {
+			log.Fatal(err)
+		}
 	}
 
 	const nginx = "/usr/sbin/nginx"

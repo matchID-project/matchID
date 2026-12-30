@@ -1,4 +1,5 @@
 FROM ghcr.io/rhanka/base/node-dev:26@sha256:fec922260433efeec04cf72abf0674b84387b2ff5b64431ff8516b16a82de5a1 AS base
+# node-dev runs as uid 65532; the global npm install below needs root.
 USER 0:0
 ENV HOME=/root
 COPY --from=node:24.22.2-alpine3.24@sha256:a34ab6d7f6f4813f4d0c5469d74685604b962fbdbf5793a7bc7b4998ecb867c8 /usr/local/bin/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
@@ -57,6 +58,9 @@ RUN if [ -z "${NPM_AUDIT_IGNORE}" ]; then\
         npm audit fix --registry=https://registry.npmjs.org || npm audit --production --registry=https://registry.npmjs.org; \
       fi;\
     fi
+
+# Give Vite write access to the app directory and dependency caches.
+RUN chown -R 65532 .
 ################################
 # Step 2: "development" target #
 ################################
@@ -74,6 +78,8 @@ ARG PORT
 
 EXPOSE ${PORT}
 
+ENV HOME=/home/nonroot
+USER 65532
 CMD ["npm", "run", "dev"]
 
 ################################
@@ -97,8 +103,10 @@ ENV APP_NAME ${app_name}
 
 # VOLUME /$app_path/build
 
-COPY ${app_pkg}-${APP_VERSION}.tar.gz .
+COPY --chown=65532 ${app_pkg}-${APP_VERSION}.tar.gz .
 
+ENV HOME=/home/nonroot
+USER 65532
 RUN  set -ex ; tar -zxvf ${APP_PKG}-${APP_VERSION}.tar.gz  && \
      npm run build 2>&1 | tee npm.log; egrep -E '(ERROR|error)' npm.log && exit 1 ; rm -f npm.log \
      rm -rf ${APP_PKG}-${APP_VERSION}.tar.gz

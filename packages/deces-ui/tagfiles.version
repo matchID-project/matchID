@@ -5,6 +5,7 @@ docker-compose.yml
 Dockerfile
 Makefile
 nginx
+../nginx-launcher/entrypoint.go
 package.json
 package-lock.json
 public
