@@ -1,7 +1,7 @@
 #######################
 # Step 1: Base target #
 #######################
-FROM node:24.22.2-alpine3.24 as base
+FROM ghcr.io/rhanka/base/node-dev:26@sha256:fec922260433efeec04cf72abf0674b84387b2ff5b64431ff8516b16a82de5a1 AS base
 ARG http_proxy
 ARG https_proxy
 ARG no_proxy
@@ -22,13 +22,8 @@ ENV APP_VERSION ${app_ver}
 
 WORKDIR /$app_path
 
-# update debian w/proxy & mirror then installs git in case of git dependencies
+# rewrite git dependency URLs to use HTTPS
 RUN if [ ! -z "${NPM_GIT}" ]; then \
-      echo "$http_proxy $no_proxy"; \
-      (set -x && [ -z "$MIRROR_DEBIAN" ] || sed -i.orig -e "s|http://deb.debian.org\([^[:space:]]*\)|$MIRROR_DEBIAN/debian9|g ; s|http://security.debian.org\([^[:space:]]*\)|$MIRROR_DEBIAN/debian9-security|g" /etc/apt/sources.list) ; \
-      apt-get update; \
-      buildDeps="git"; \
-      apt-get install -qy --no-install-recommends $buildDeps ; \
       git config --global url."https://".insteadOf git:// ; \
    fi
 
