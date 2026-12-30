@@ -313,6 +313,48 @@
         "tmp/studies/es-to-rust/campaign-v1/ledger.md, entrée 16:50 EST (29/12)",
         "dépôt surch, tmp/HANDOVER-2026-12-27-reprise-muse.md, tour 283"
       ]
+    },
+    {
+      "id": "2026-12-29-e",
+      "date": "2026-12-29",
+      "objet": "rejeu de 920 recherches, second passage",
+      "mesure_indexation": "B",
+      "commit_surch": "a4e20efd74d5d78a4e3e77c0b91fd85644db5cd5",
+      "version_es": "8.6.1",
+      "corpus": "réel, 28 917 511 documents (deces-28M)",
+      "petit_corpus": false,
+      "machine": "b3-16 GRA11",
+      "configuration": "un moteur à la fois ; construction étiquetée : flux unique séquentiel concurrency=1 des deux côtés, comptes exacts 28 917 511 documents, 0 erreur, même hash de flux sha256:2a7e7aef6bb0c880b565bc175f1aebcd57ba347c22304fce96238d214a582c3a ; durées de construction, refresh inclus : ES 1 946,5 s / 14 856 doc/s, surch 1 518,8 s / 19 040 doc/s ; séries de recherche sous caps G0 relus : 1 CPU dédié/moteur, 4 608 Mio sans swap, tas ES 2 304m dans le plafond, client cœurs séparés, warmup 50/mode identique ; commit surch a4e20efd (digest sha256:c1d26a9a…) ; machine détruite 0/0, coût ~1,79 EUR HT, fin 20:29 EST",
+      "es": {
+        "mur_s": 1946.5,
+        "docs_par_s": 14856,
+        "p95_ms": { "unitaire": 176.27, "lots20": 1190.15, "lots50": 2498.4, "mixte": 1494.96 },
+        "p50_ms": { "unitaire": 2.29 },
+        "debit_rps": { "unitaire": 18.5 },
+        "cpu_moteur_s": { "unitaire": 50.97 },
+        "erreurs": { "unitaire": 0, "lots20": 0, "lots50": 0, "mixte": 0 }
+      },
+      "surch": {
+        "mur_s": 1518.8,
+        "docs_par_s": 19040,
+        "p95_ms": { "unitaire": 44.99, "lots20": 7.11, "lots50": 23.13, "mixte": 6.65 },
+        "p50_ms": { "unitaire": 0.48 },
+        "debit_rps": { "unitaire": 117.1 },
+        "cpu_moteur_s": { "unitaire": 5.05 },
+        "erreurs": { "unitaire": 0, "lots20": 1, "lots50": 47, "mixte": 0 },
+        "cache_interne": "lots20, lots50 et mixte : requêtes répétées sous cache interne Surch, aucun compteur exposé"
+      },
+      "verdicts": { "G0": "NON MESURÉ", "C1": "NON MESURÉ", "C2": "NON MESURÉ", "C3": "FAIL", "C4": "NON MESURÉ", "P1-U": "PASS", "P1-L": "NON MESURÉ", "P1-M": "NON MESURÉ", "P2": "NON MESURÉ", "P3": "NON MESURÉ", "P4": "NON MESURÉ" },
+      "detail_c2": {
+        "bits_f32_des_27_cibles": "égaux prouvés 27/27 CONFORMES",
+        "totaux_et_formes": "égaux 920/920",
+        "autres_ecarts_ordre": "42 sans preuve de bits (bits non stockés)",
+        "calibration_es_es_prime": "pas de calibration ES/ES'"
+      },
+      "motifs": "G0 : NON MESURÉ (lots/mixte : 0 hit de cache non prouvable côté Surch ; unitaire seul citable à froid relatif). C1 : NON MESURÉ au titre G0 (construction étiquetée hors caps ; faits exacts 0 erreur ci-dessus). C2 : NON MESURÉ global — 27 cibles bits f32 égaux prouvés 27/27 CONFORMES ; totaux/formes égaux 920/920 ; 42 autres écarts d'ordre sans preuve de bits (bits non stockés) ; pas de calibration ES/ES'. C3 : FAIL (NON TENU) — imputées Surch : unitaire 0, mixte 0, lots20 1/920, lots50 47/920 ; ES 0 partout ; cause des 47 indéterminable (pas de journalisation, logs détruits) ; re-mesure journalisée requise. C4 : NON MESURÉ (non exercé). P1-U : PASS (TENU) — ratio p95 0,26 ≤ 1,05, 0 erreur, réserve froid relatif (warmup identique). P1-L : NON MESURÉ (cache interne Surch sur répétées, ambiguïté confirmée CPU moteur 5,05→0,19 s). P1-M : NON MESURÉ (même confondant cache). P2 : NON MESURÉ (séries lots invalidées par le cache + erreurs). P3 : NON MESURÉ (pic RSS non rapporté ; squeeze hors passage). P4 : NON MESURÉ (sonde 30×500 non exécutée, PARTIAL nommé ; construction étiquetée ≠ mesure cible).",
+      "preuve": [
+        "« rapport surch second passage 29/12 » : tableau surch transmis au conducteur, chemin non consigné"
+      ]
     }
   ]
 }
