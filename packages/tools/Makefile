@@ -1255,8 +1255,7 @@ cdn-cache-purge:
 # test artillery
 test-api-generic:
 	@export report=reports/`basename ${PERF_SCENARIO} .yml`-${PERF_TEST_ENV}.json ;\
-		${DC} -f ${DC_FILE}-artillery.yml run artillery run -e ${PERF_TEST_ENV} -o $${report} scenario.yml; \
-		${DC} -f ${DC_FILE}-artillery.yml run artillery report $${report}
+		${DC} -f ${DC_FILE}-artillery.yml run artillery run -e ${PERF_TEST_ENV} --output "$${report}" scenario.yml
 
 slack-notification:
 	@if [ ! -z "${SLACK_WEBHOOK}" ]; then curl -X POST -H 'Content-type: application/json' --data '{"text":"${SLACK_TITLE}", "username": "matchid-bot", "blocks": [{"type": "header", "text": {"type": "plain_text", "text": "${SLACK_TITLE}"}}, { "type": "divider" }, { "type": "section", "text": { "type": "mrkdwn", "text": "${SLACK_MSG}" }}], "icon_url": "https://matchid.io/assets/images/logo-square.png"}' https://hooks.slack.com/services/${SLACK_WEBHOOK};fi
