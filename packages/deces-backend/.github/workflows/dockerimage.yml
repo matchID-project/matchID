@@ -64,5 +64,5 @@ jobs:
         with:
           name: match-results
           path: |
-            backend/tests/performance/reports/*.html
+            packages/deces-backend/tests/performance/reports/*.json
             backend/clinic/*html
