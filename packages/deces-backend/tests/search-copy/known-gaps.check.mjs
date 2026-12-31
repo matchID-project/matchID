@@ -1,6 +1,7 @@
 // Checks that the recorded-gaps filter of measure.mjs only lets the recorded score gaps through.
 // Run by run.sh before measure.mjs. Synthetic counters and gaps only: no search, no person.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { findUnrecordedGaps } from './known-gaps.mjs';
 
 const recordedReplay = {
@@ -12,6 +13,17 @@ const recordedReplay = {
 assert.deepEqual(findUnrecordedGaps(
   { 'msearch.name_date.fuzzy': { gaps: { score: { count: 1 } } } }, [recordedReplay],
 ), []);
+
+// A full-text (q) search is named fulltext.fuzzy by the live copy: the replay must name it the same way,
+// or this recorded gap is rejected as unrecorded under name_only.fuzzy (run 52921515696).
+const recordedFulltext = { ...recordedReplay, form: 'fulltext.fuzzy' };
+assert.deepEqual(findUnrecordedGaps(
+  { 'fulltext.fuzzy': { gaps: { score: { count: 1 } } } }, [recordedFulltext],
+), []);
+assert.equal(findUnrecordedGaps({}, [{ ...recordedFulltext, form: 'name_only.fuzzy' }]).length, 1);
+const replaySource = readFileSync(new URL('./replay.cjs', import.meta.url), 'utf8');
+assert.match(replaySource, /searchForm\(body, Boolean\(entry\.params\?\.q\)\)/,
+  'replay.cjs must pass the full-text flag of a q search, like the live copy');
 
 // A score gap on an exact form is new: it fails, live and replayed.
 assert.equal(findUnrecordedGaps({ 'name_only.exact': { gaps: { score: { count: 1 } } } }, []).length, 1);
