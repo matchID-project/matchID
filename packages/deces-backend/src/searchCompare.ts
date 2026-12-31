@@ -104,7 +104,7 @@ const groupTies = (hits: ObservedHit[]) => {
 const sameList = (a: unknown[], b: unknown[]): boolean => a.length === b.length && a.every((item, i) => item === b[i]);
 const sameSet = (a: string[], b: string[]): boolean => sameList([...a].sort(), [...b].sort());
 
-const compareHits = (es: Observation, surch: Observation, offset: number, gaps: Set<GapClass>) => {
+const compareHits = (es: Observation, surch: Observation, offset: number, size: number | undefined, gaps: Set<GapClass>) => {
   if (es.hits.length !== surch.hits.length) gaps.add('count');
   const surchByUid = new Map(surch.hits.map(hit => [hit.uid, hit]));
   for (const hit of es.hits) {
@@ -127,8 +127,11 @@ const compareHits = (es: Observation, surch: Observation, offset: number, gaps: 
   let cut = false;
   const last = esGroups.length - 1;
   // A page can start or end in the middle of a tie group. Which of its members are on the page is then free.
-  const continues = es.totalValue === undefined || es.total?.startsWith('gte') ||
-    offset + es.hits.length < es.totalValue;
+  // The last group can only continue past the page when the page is full: with the requested size known,
+  // a short page means the results are exhausted, whatever a remaining or lower-bound total suggests.
+  const continues = size === undefined
+    ? es.totalValue === undefined || es.total?.startsWith('gte') || offset + es.hits.length < es.totalValue
+    : es.hits.length >= size;
   esGroups.forEach(({uids}, i) => {
     const others = surchGroups[i].uids;
     if (uids.length !== others.length) gaps.add('groupSize');
@@ -158,18 +161,23 @@ const compareAggregation = (es: ObservedAggregation, surch: ObservedAggregation 
   return withinLimit;
 };
 
-/** `offset` is the number of results before this page. */
-export const compareSearch = (es: Observation, surch: Observation, offset = 0): Comparison => {
+/**
+ * `offset` is the number of results before this page.
+ * `size` is the requested page size when known: it proves whether the page is full, hence cut inside a tie group.
+ */
+export const compareSearch = (es: Observation, surch: Observation, offset = 0, size?: number): Comparison => {
   const gaps = new Set<GapClass>();
-  // Elasticsearch gives no total when the search asks not to count (track_total_hits: false).
-  if (es.total !== undefined && es.total !== surch.total) gaps.add('total');
-  const {tieOrder, cut} = compareHits(es, surch, offset, gaps);
+  // No total when the search asked not to count (track_total_hits: false, as blocked batch searches do):
+  // equal totals cannot be proven, so the comparison stays inconclusive unless another gap decides it.
+  const totalUnknown = es.total === undefined;
+  if (!totalUnknown && es.total !== surch.total) gaps.add('total');
+  const {tieOrder, cut} = compareHits(es, surch, offset, size, gaps);
   let cardinalityWithinLimit = false;
   for (const [name, aggregation] of Object.entries(es.aggregations)) {
     if (compareAggregation(aggregation, surch.aggregations[name], gaps)) cardinalityWithinLimit = true;
   }
   return {
-    verdict: gaps.size ? 'different' : cut ? 'inconclusive' : 'identical',
+    verdict: gaps.size ? 'different' : cut || totalUnknown ? 'inconclusive' : 'identical',
     gaps: gapClasses.filter(gap => gaps.has(gap)),
     tieOrder: tieOrder && !gaps.size && !cut,
     cardinalityWithinLimit,

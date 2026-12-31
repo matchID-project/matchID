@@ -9,8 +9,8 @@ const byDate = [{ DATE_DECES_NORM: 'asc' }];
 const response = (hits: Hit[], total: unknown = { value: hits.length, relation: 'eq' }, aggregations?: unknown) => ({
   hits: { total, hits: hits.map(([UID, _score, sort]) => ({ _id: UID, _score, _source: { UID }, sort })) }, aggregations,
 });
-const compare = (es: unknown, surch: unknown, sort: unknown = byScore, offset = 0) =>
-  compareSearch(observe(es, sort), observe(surch, sort), offset);
+const compare = (es: unknown, surch: unknown, sort: unknown = byScore, offset = 0, size?: number) =>
+  compareSearch(observe(es, sort), observe(surch, sort), offset, size);
 const identical = { verdict: 'identical', gaps: [] as string[], tieOrder: false, cardinalityWithinLimit: false };
 // The next f32 after a score: the smallest difference that must be reported.
 const nextF32 = (score: number) => {
@@ -70,8 +70,24 @@ describe('ISO comparison', () => {
     expect(compare(response(es, total), response(surch, total), byScore, offset).verdict).toBe(verdict);
   });
 
-  it('skips the total when the search asked not to count', () => {
-    expect(compare(response(hits, null), response(hits))).toEqual(identical);
+  it('does not conclude identical when the search asked not to count', () => {
+    // track_total_hits: false (blocked batch searches): no total is observable, so a same page is not proof.
+    expect(compare(response(hits, null), response(hits, null)))
+      .toMatchObject({ verdict: 'inconclusive', gaps: [] });
+    expect(compare(response(hits, null), response(hits)))
+      .toMatchObject({ verdict: 'inconclusive', gaps: [] });
+  });
+
+  it('reports a replacement in the last tie group when the page is not full', () => {
+    const total = { value: 3, relation: 'eq' };
+    const es: Hit[] = [['a', 2], ['b', 1]];
+    const surch: Hit[] = [['a', 2], ['c', 1]];
+    // The page asked for 10 results and got 2: the group of score 1 is complete, its member differs.
+    expect(compare(response(es, total), response(surch, total), byScore, 0, 10))
+      .toMatchObject({ verdict: 'different', gaps: ['groupMembers'] });
+    // The page is full: the next hit is unobserved and may belong to the group.
+    expect(compare(response(es, total), response(surch, total), byScore, 0, 2))
+      .toMatchObject({ verdict: 'inconclusive' });
   });
 
   it('rejects a response without results', () => expect(() => observe({ hits: {} }, byScore)).toThrow(SyntaxError));
