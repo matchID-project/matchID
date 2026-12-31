@@ -40,7 +40,7 @@ interface FormCounters {
   different: number;
   inconclusive: number;
   allowed: {tieOrder: number; cardinalityWithinLimit: number};
-  gaps: Partial<Record<GapClass, {count: number; example: unknown}>>;
+  gaps: Partial<Record<GapClass, {count: number; example: unknown; maxRelativeScoreGap?: number}>>;
   failed: {surch: number; es: number; both: number};
   surchErrors: Record<string, number>;
   notCompared: Partial<Record<NotComparedReason, number>>;
@@ -187,6 +187,14 @@ const recordRace = (counters: FormCounters, simultaneous: boolean, esMs: number,
   counters.surchMinusEsMs.add(surchMs - esMs);
 };
 
+// Number behind f32 score bits as stored in an observation ('none' when the search has no score).
+const scoreValue = (bits: string): number | null => {
+  if (bits === 'none') return null;
+  const view = new DataView(new ArrayBuffer(4));
+  view.setUint32(0, parseInt(bits, 16));
+  return view.getFloat32(0);
+};
+
 const compareItem = (
   form: string, es: ItemResult, surch: ItemResult, body: unknown, offset: number, size: number | undefined,
   esMs: number, surchMs: number, simultaneous: boolean,
@@ -202,9 +210,27 @@ const compareItem = (
   counters[result.verdict]++;
   if (result.tieOrder) counters.allowed.tieOrder++;
   if (result.cardinalityWithinLimit) counters.allowed.cardinalityWithinLimit++;
+  // Largest relative score gap of this search, so a live score gap is bound by amplitude like a replayed one.
+  let scoreGap: number | undefined;
+  if (result.gaps.includes('score')) {
+    const surchScores = new Map(surch.observation.hits.map(hit => [hit.uid, hit.score]));
+    for (const hit of es.observation.hits) {
+      const other = surchScores.get(hit.uid);
+      if (!other || other === hit.score) continue;
+      const esScore = scoreValue(hit.score);
+      const surchScore = scoreValue(other);
+      if (esScore === null || surchScore === null || esScore === 0) continue;
+      const relative = Math.abs(surchScore - esScore) / Math.abs(esScore);
+      scoreGap = scoreGap === undefined ? relative : Math.max(scoreGap, relative);
+    }
+  }
   for (const gap of result.gaps) {
     counters.gaps[gap] ??= {count: 0, example: syntheticExample(body)};
     counters.gaps[gap].count++;
+    if (gap === 'score' && scoreGap !== undefined) {
+      const entry = counters.gaps[gap];
+      entry.maxRelativeScoreGap = Math.max(entry.maxRelativeScoreGap ?? 0, scoreGap);
+    }
   }
   // Form names, gap names and durations only: nothing that identifies a search, a user or a person.
   if (result.gaps.length) {

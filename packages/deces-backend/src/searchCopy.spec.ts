@@ -536,6 +536,25 @@ describe('counters', () => {
     expect(form('agg.terms').identical).toBe(1);
   });
 
+  it('measures the largest relative score gap of a live score gap', async () => {
+    const scored = (b: number) => ({
+      took: 1, _shards: { failed: 0 },
+      hits: {
+        total: { value: 2, relation: 'eq' },
+        hits: [
+          { _id: 'a', _score: 10, _source: { UID: 'a' } },
+          { _id: 'b', _score: b, _source: { UID: 'b' } },
+        ],
+      },
+    });
+    search.mockResolvedValue(scored(5));
+    reply = () => ({ json: scored(5.01) });
+    await runSearchRequest(bodyFor({ q: 'Ari Exemplet' }), '', { queryShape: 'fulltext.fuzzy', engine: 'es' });
+    await idle();
+    expect(form('fulltext.fuzzy').gaps.score.count).toBe(1);
+    expect(form('fulltext.fuzzy').gaps.score.maxRelativeScoreGap).toBeCloseTo(0.002, 3);
+  });
+
   it('classifies a gap with a synthetic example, and keeps searches and people out of logs and counters', async () => {
     const request = bodyFor({ lastName: 'PrivateName', birthDate: '17/04/1902' });
     reply = () => ({ json: page(['a', 'surch-person'], undefined, 7) });

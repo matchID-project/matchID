@@ -9,16 +9,24 @@ const recordedReplay = {
   maxRelativeScoreGap: 0.004, elasticsearchUnstable: false,
 };
 
-// The recorded gap passes, live and replayed.
+const fuzzyExample = {
+  query: { bool: { must: [{ match: { PRENOMS_NOM: { query: 'ari exemple', fuzziness: 'auto' } } }] } },
+};
+const liveRecorded = (amplitude = 0.003) => ({
+  gaps: { score: { count: 1, example: fuzzyExample, maxRelativeScoreGap: amplitude } },
+});
+
+// The recorded gap passes, live and replayed: the live gap carries its amplitude and fuzzy example
+// and is tied to the recorded replayed gap of the same form.
 assert.deepEqual(findUnrecordedGaps(
-  { 'msearch.name_date.fuzzy': { gaps: { score: { count: 1 } } } }, [recordedReplay],
+  { 'msearch.name_date.fuzzy': liveRecorded() }, [recordedReplay],
 ), []);
 
 // A full-text (q) search is named fulltext.fuzzy by the live copy: the replay must name it the same way,
 // or this recorded gap is rejected as unrecorded under name_only.fuzzy (run 52921515696).
 const recordedFulltext = { ...recordedReplay, form: 'fulltext.fuzzy' };
 assert.deepEqual(findUnrecordedGaps(
-  { 'fulltext.fuzzy': { gaps: { score: { count: 1 } } } }, [recordedFulltext],
+  { 'fulltext.fuzzy': liveRecorded() }, [recordedFulltext],
 ), []);
 assert.equal(findUnrecordedGaps({}, [{ ...recordedFulltext, form: 'name_only.fuzzy' }]).length, 1);
 const replaySource = readFileSync(new URL('./replay.cjs', import.meta.url), 'utf8');
@@ -39,6 +47,27 @@ assert.equal(findUnrecordedGaps({}, [{ ...recordedReplay, form: 'name_only.exact
 assert.equal(findUnrecordedGaps({}, [{ ...recordedReplay, clauses: ['term'] }]).length, 1);
 assert.equal(findUnrecordedGaps({}, [{ ...recordedReplay, maxRelativeScoreGap: 0.02 }]).length, 1);
 assert.equal(findUnrecordedGaps({}, [{ ...recordedReplay, clauses: [] }]).length, 1);
+
+// A live score gap on a recorded form is bound like a replayed one: amplitude present and within the
+// record, the recorded clause in its example, and a stable recorded replay of the same form to tie to.
+assert.equal(findUnrecordedGaps(
+  { 'fulltext.fuzzy': { gaps: { score: { count: 1, example: fuzzyExample } } } }, [recordedFulltext],
+).length, 1, 'a live score gap without a measured amplitude is not recorded');
+assert.equal(findUnrecordedGaps(
+  { 'fulltext.fuzzy': liveRecorded(0.02) }, [recordedFulltext],
+).length, 1, 'a live score gap beyond the recorded amplitude is not recorded');
+assert.equal(findUnrecordedGaps(
+  { 'fulltext.fuzzy': liveRecorded() }, [],
+).length, 1, 'a live score gap with no recorded replayed gap to tie to is not recorded');
+assert.equal(findUnrecordedGaps(
+  { 'fulltext.fuzzy': liveRecorded() }, [{ ...recordedFulltext, elasticsearchUnstable: true }],
+).length, 1, 'an unstable replayed gap proves nothing about the live gap');
+assert.equal(findUnrecordedGaps(
+  { 'fulltext.fuzzy': { gaps: { score: {
+    count: 1, maxRelativeScoreGap: 0.003,
+    example: { query: { bool: { must: [{ term: { SEXE: 'F' } }] } } },
+  } } } }, [recordedFulltext],
+).length, 1, 'a live score gap whose example has no fuzzy clause is not recorded');
 
 // A non-score gap fails even on a recorded form.
 assert.equal(findUnrecordedGaps({}, [{ ...recordedReplay, gaps: ['total'] }]).length, 1);

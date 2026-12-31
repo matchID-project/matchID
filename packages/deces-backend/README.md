@@ -220,7 +220,10 @@ The job records this gap in `tests/search-copy/known-gaps.mjs`, bound to its for
 (`fulltext.fuzzy`, `msearch.name_date.fuzzy`), to fuzzy `match` clauses and to the 0.4%
 amplitude above. The replay calibrates each gap with ES/ES' — a gap Elasticsearch already
 has against its second index is not proven against surch — and replays the bulk searches
-through `_msearch`. Any other proven gap fails the job.
+through `_msearch`. A live score gap is bound the same way: the copy measures its largest
+relative score gap, its stored example must carry the recorded clause, and a stable
+recorded replay of the same form in the same run must prove the cause. Any other proven
+gap fails the job.
 
 ## Bulk-match replay capture
 
