@@ -303,16 +303,9 @@ export const setCopyPercent = (percent: number): void => {
 };
 
 const startCopy = (
-  search: CopiedSearch, response: Promise<unknown>, esStartedAt: number,
+  config: SplitConfig, percent: number, search: CopiedSearch, response: Promise<unknown>, esStartedAt: number,
   accessLog: SearchAccessLog | undefined, skip: NotComparedReason | undefined
 ): void => {
-  const config = readSplitConfig();
-  const percent = effectivePercent(config);
-  if (accessLog) accessLog.copy ??= percent ? 'notCopied' : 'copyOff';
-  if (!percent) {
-    if (running.size || queue.length) stopCopies();
-    return;
-  }
   const form = search.kind === 'msearch' ? 'msearch' : search.kind === 'scroll' ? 'scroll_next_page'
     : searchForm(search.body, accessLog?.queryShape.startsWith('fulltext'), Boolean(search.scroll));
   const link = search.kind === 'scroll' ? scrollLinks.get(search.scrollId) : undefined;
@@ -366,10 +359,17 @@ const startCopy = (
 export const withCopy = <T>(
   search: CopiedSearch, sendToElasticsearch: () => Promise<T>, accessLog?: SearchAccessLog, skip?: NotComparedReason
 ): Promise<T> => {
+  const config = readSplitConfig();
+  const percent = effectivePercent(config);
+  if (accessLog) accessLog.copy ??= percent ? 'notCopied' : 'copyOff';
+  if (!percent) {
+    if (running.size || queue.length) stopCopies();
+    return sendToElasticsearch();
+  }
   const startedAt = performance.now();
   const response = sendToElasticsearch();
   try {
-    startCopy(search, response, startedAt, accessLog, skip);
+    startCopy(config, percent, search, response, startedAt, accessLog, skip);
   } catch {
     countNotCompared(search.kind, 'internalError');
   }
