@@ -10,11 +10,16 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$here/../../../.." && pwd)"
 mkdir -p "$report_dir"
 
-# The versions deployed in production.
-es_image=$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[] | select(.name == "elasticsearch") | .image' \
-  "$repo_root/deploy/k8s/overlays/prod/elasticsearch.prod.yaml")
-surch_image=$(yq 'select(.kind == "StatefulSet") | .spec.template.spec.containers[] | select(.name == "surch") | .image' \
-  "$repo_root/deploy/k8s/overlays/prod/surch.prod.yaml")
+# The versions deployed in production. `annotate --local` only converts the rendered YAML to JSON.
+production=$(kubectl kustomize "$repo_root/deploy/k8s/overlays/prod" |
+  kubectl annotate --local -f - -o json matchid.test/render=1 |
+  jq -s '[.[] | if .kind == "List" then .items[] else . end]')
+image_of() {
+  jq -er --arg name "$1" '.[] | select(.kind == "StatefulSet" and .metadata.name == $name)
+    | .spec.template.spec.containers[] | select(.name == $name) | .image' <<< "$production"
+}
+es_image=$(image_of elasticsearch)
+surch_image=$(image_of surch)
 # The index of production, without the settings read from the environment.
 yq -o json '.datasets.deces_index.body | del(.settings.index.store)' \
   "$repo_root/packages/deces-dataprep/projects/deces-dataprep/datasets/deces_index.yml" > "$report_dir/index.json"
