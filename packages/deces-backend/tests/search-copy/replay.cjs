@@ -1,12 +1,13 @@
 // Runs inside the backend container: replays synthetic searches on both engines, straight from the compiled backend.
-// Elasticsearch is asked twice (ES, then ES'), to tell its own instability from a gap with surch.
+// Elasticsearch is asked on two indices of the same people, built separately (ES and ES'), to tell its own instability
+// from a gap with surch.
 // Reads [{label, params}] on standard input and writes the gaps found.
 const { buildRequest } = require('/deces-backend/dist/buildRequest');
 const { RequestInput } = require('/deces-backend/dist/models/requestInput');
 const { compareSearch, observe } = require('/deces-backend/dist/searchCompare');
 
-const ask = async (engine, body) => {
-  const response = await fetch(`http://${engine}:9200/deces/_search`, {
+const ask = async (engine, body, index = 'deces') => {
+  const response = await fetch(`http://${engine}:9200/${index}/_search`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
   if (!response.ok) throw new Error(`${engine}: ${response.status}`);
@@ -55,13 +56,21 @@ const main = async () => {
   let input = '';
   for await (const chunk of process.stdin) input += chunk;
   const searches = JSON.parse(input);
-  const result = { searches: searches.length, unstableElasticsearch: 0, identical: 0, gaps: [] };
+  const result = { searches: searches.length, identical: 0, gaps: [], unstable: [] };
   for (const { label, params } of searches) {
     const body = buildRequest(new RequestInput(params));
     const [es, surch] = await Promise.all([ask('elasticsearch', body), ask('surch', body)]);
-    const again = await ask('elasticsearch', body);
-    if (compareSearch(es, again).verdict !== 'identical') result.unstableElasticsearch++;
+    const other = await ask('elasticsearch', body, 'deces_calibration');
     const { verdict, gaps } = compareSearch(es, surch, body.from ?? 0);
+    const calibration = compareSearch(es, other, body.from ?? 0);
+    if (calibration.verdict === 'different') {
+      const otherHits = new Map(other.hits.map(hit => [hit.uid, hit.score]));
+      const first = es.hits.find(hit => otherHits.has(hit.uid) && otherHits.get(hit.uid) !== hit.score);
+      result.unstable.push({
+        label, params, gaps: calibration.gaps, es: scoreOf(first?.score), other: scoreOf(otherHits.get(first?.uid)), surchDiffers: verdict === 'different',
+        surchMatchesOther: compareSearch(other, surch, body.from ?? 0).verdict === 'identical',
+      });
+    }
     if (verdict === 'identical') result.identical++;
     if (verdict !== 'different') continue;
     const surchHits = new Map(surch.hits.map(hit => [hit.uid, hit]));
@@ -69,7 +78,10 @@ const main = async () => {
       uid, es: scoreOf(score), surch: scoreOf(surchHits.get(uid).score), steps: steps(score, surchHits.get(uid).score),
     }));
     const explained = scores.length ? await explain('elasticsearch', body, scores[0].uid) : undefined;
-    result.gaps.push({ label, params, gaps, results: es.hits.length, scores, isolated: await isolate(body), body, explained });
+    result.gaps.push({
+      label, params, gaps, elasticsearchUnstable: calibration.verdict === 'different',
+      results: es.hits.length, scores, isolated: await isolate(body), body, explained,
+    });
   }
   process.stdout.write(JSON.stringify(result));
 };

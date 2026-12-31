@@ -110,19 +110,22 @@ const idle = () => waitFor('copies still running', async () => {
 
 const load = async () => {
   const definition = JSON.parse(readFileSync(`${reportDir}/index.json`, 'utf8'));
-  await Promise.all(Object.entries(engines).map(async ([name, url]) => {
+  // The calibration index holds the same people, sent in other batches: its segments differ.
+  const targets = [['es', 'deces', 5000], ['surch', 'deces', 5000], ['es', 'deces_calibration', 3700]];
+  await Promise.all(targets.map(async ([name, index, batch]) => {
+    const url = engines[name];
     await waitFor(`${name} did not start`, () => call(url));
-    await json(`${url}/deces`, definition, 'PUT');
-    for (let start = 0; start < people; start += 5000) {
-      const lines = Array.from({ length: Math.min(5000, people - start) }, (_, i) => person(start + i))
-        .flatMap(doc => [JSON.stringify({ index: { _index: 'deces', _id: doc.UID } }), JSON.stringify(doc)]);
+    await json(`${url}/${index}`, definition, 'PUT');
+    for (let start = 0; start < people; start += batch) {
+      const lines = Array.from({ length: Math.min(batch, people - start) }, (_, i) => person(start + i))
+        .flatMap(doc => [JSON.stringify({ index: { _index: index, _id: doc.UID } }), JSON.stringify(doc)]);
       const result = JSON.parse(await call(`${url}/_bulk`, {
         method: 'POST', headers: { 'content-type': 'application/x-ndjson' }, body: `${lines.join('\n')}\n`,
       }));
       if (result.errors) throw new Error(`${name}: ${JSON.stringify(result.items.find(item => item.index?.error)).slice(0, 400)}`);
     }
-    await call(`${url}/deces/_refresh`, { method: 'POST' });
-    const { count } = await json(`${url}/deces/_count`, undefined, 'GET');
+    await call(`${url}/${index}/_refresh`, { method: 'POST' });
+    const { count } = await json(`${url}/${index}/_count`, undefined, 'GET');
     if (count !== people) throw new Error(`${name}: ${count} documents instead of ${people}`);
   }));
 };
@@ -329,11 +332,14 @@ const main = async () => {
         Object.entries(form.surchErrors).map(([error, count]) => `${error} ${count}`).join(', '),
         `${form.surchFirst} / ${form.esFirst}`, `${form.gapMs.median} / ${form.gapMs.p95}`])),
     ...byForm.flatMap(([name, form]) => Object.entries(form.gaps).map(([gap, { example }]) => `- ${name}, ${gap}: \`${JSON.stringify(example)}\``)),
-    '### Replay, with Elasticsearch asked twice',
-    `${gaps.searches} searches replayed: ${gaps.identical} identical, ${gaps.gaps.length} different. Elasticsearch differed from itself on ${gaps.unstableElasticsearch}.`,
+    "### Replay, calibrated with a second Elasticsearch index (ES')",
+    `${gaps.searches} searches replayed: ${gaps.identical} identical, ${gaps.gaps.length} different. Elasticsearch differed from its second index on ${gaps.unstable.length}, including ${gaps.gaps.filter(gap => gap.elasticsearchUnstable).length} of the gaps with surch.`,
     gaps.gaps.length ? table(['Search', 'Synthetic input', 'Gaps', 'Results with another score', 'Elasticsearch', 'surch', 'Largest gap, in f32 values'],
       gaps.gaps.map(({ label, params, gaps: kinds, results, scores }) => [label, `\`${JSON.stringify(params)}\``, kinds.join(', '),
         `${scores.length} / ${results}`, scores[0]?.es ?? '', scores[0]?.surch ?? '', Math.max(0, ...scores.map(({ steps }) => steps))])) : '',
+    gaps.unstable.length ? table(["ES / ES' search", 'Synthetic input', 'Gaps', 'ES', "ES'", 'surch differs from ES', "surch identical to ES'"],
+      gaps.unstable.map(({ label, params, gaps: kinds, es, other, surchDiffers, surchMatchesOther }) =>
+        [label, `\`${JSON.stringify(params)}\``, kinds.join(', '), es, other, surchDiffers ? 'yes' : 'no', surchMatchesOther ? 'yes' : 'no'])) : '',
     ...gaps.gaps.map(({ params, isolated }) => [
       `- \`${JSON.stringify(params)}\`: ${isolated.different.length} of ${isolated.clauses} clauses differ on their own.`,
       ...isolated.different.map(({ query, gaps: kinds, es, surch }) =>
