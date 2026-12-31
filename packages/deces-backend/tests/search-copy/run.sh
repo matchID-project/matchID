@@ -56,4 +56,5 @@ docker run -d --name search-copy-backend --network "$network" -p 127.0.0.1:18080
   -e WIKIDATA_LINKS=$data/wikidata.json -e JOBS=$data/jobs -e PROOFS=$data/proofs \
   -e SURCH_BASE_URL=http://surch:9200 "$backend_image" >/dev/null
 
+node "$here/known-gaps.check.mjs"
 node "$here/measure.mjs" "$report_dir"

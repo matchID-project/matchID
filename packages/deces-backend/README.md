@@ -216,6 +216,12 @@ below fails the job.
   of `Loro Zozoro` changed (55.2155, then 55.1427) while the surch score did not
   (55.0979). To be settled in surch before it serves users.
 
+The job records this gap in `tests/search-copy/known-gaps.mjs`, bound to its forms
+(`fulltext.fuzzy`, `msearch.name_date.fuzzy`), to fuzzy `match` clauses and to the 0.4%
+amplitude above. The replay calibrates each gap with ES/ES' — a gap Elasticsearch already
+has against its second index is not proven against surch — and replays the bulk searches
+through `_msearch`. Any other proven gap fails the job.
+
 ## Bulk-match replay capture
 
 CSV bulk matching can sample successful `_msearch` envelopes for engine

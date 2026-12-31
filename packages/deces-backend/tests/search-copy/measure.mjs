@@ -6,6 +6,7 @@ import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { findUnrecordedGaps } from './known-gaps.mjs';
 
 const reportDir = process.argv[2];
 const engines = { es: 'http://127.0.0.1:19200', surch: 'http://127.0.0.1:19201' };
@@ -16,8 +17,8 @@ const roundSeconds = 10;
 // Each share is measured at four moments, in both orders, so that a drift of the runner affects them all.
 const rounds = [0, 5, 25, 100, 100, 25, 5, 0, 0, 5, 25, 100, 100, 25, 5, 0];
 
-// Gaps recorded in the backend README. They stay counted as different. Any other one fails the job.
-const knownGaps = ['score'];
+// Gaps recorded in the backend README and known-gaps.mjs, by form, clause and amplitude.
+// They stay counted as different. Any proven gap beyond them fails the job.
 
 const problems = [];
 const check = (condition, message) => { if (!condition) problems.push(message); };
@@ -203,7 +204,8 @@ const checkForms = async () => {
   const matched = Array.from({ length: 500 }, someone);
   const rows = matched.map(p => [p.PRENOM, p.NOM, slashDate(p.DATE_NAISSANCE)].join(','));
   replayed.push(...matched.map(p => ({
-    label: 'bulk matching', params: { firstName: p.PRENOM, lastName: p.NOM, birthDate: slashDate(p.DATE_NAISSANCE), block },
+    label: 'bulk matching', batch: true,
+    params: { firstName: p.PRENOM, lastName: p.NOM, birthDate: slashDate(p.DATE_NAISSANCE), block },
   })));
   form.append('fileName', new Blob([['first,last,birth', ...rows].join('\n')], { type: 'text/csv' }), 'people.csv');
   const { id } = JSON.parse(await call(`${api}/search/csv`, { method: 'POST', headers: auth, body: form }));
@@ -312,9 +314,8 @@ const main = async () => {
   for (const [name, { notCompared }] of byForm) check(!Object.keys(notCompared).length, `${name} was not always compared: ${JSON.stringify(notCompared)}`);
 
   const delta = percent => `${(users[percent].p50 - users[0].p50).toFixed(2)} / ${(users[percent].p95 - users[0].p95).toFixed(2)}`;
-  for (const [name, { gaps: kinds }] of byForm) {
-    for (const kind of Object.keys(kinds)) check(knownGaps.includes(kind), `${name} has a gap that is not recorded: ${kind}`);
-  }
+  // Live gaps by form, and replayed gaps proven against surch by the ES/ES' calibration.
+  for (const problem of findUnrecordedGaps(forms.byForm, gaps.gaps)) problems.push(problem);
   const report = [
     '## Copy of searches to surch',
     `${people} synthetic people; Elasticsearch, surch and the backend limited to 1 CPU each, on the same runner.`,
@@ -333,7 +334,7 @@ const main = async () => {
         `${form.surchFirst} / ${form.esFirst}`, `${form.gapMs.median} / ${form.gapMs.p95}`])),
     ...byForm.flatMap(([name, form]) => Object.entries(form.gaps).map(([gap, { example }]) => `- ${name}, ${gap}: \`${JSON.stringify(example)}\``)),
     "### Replay, calibrated with a second Elasticsearch index (ES')",
-    `${gaps.searches} searches replayed: ${gaps.identical} identical, ${gaps.gaps.length} different. Elasticsearch differed from its second index on ${gaps.unstable.length}, including ${gaps.gaps.filter(gap => gap.elasticsearchUnstable).length} of the gaps with surch.`,
+    `${gaps.searches} searches replayed: ${gaps.identical} identical, ${gaps.inconclusive} inconclusive, ${gaps.gaps.length} different. Elasticsearch differed from its second index on ${gaps.unstable.length}, including ${gaps.gaps.filter(gap => gap.elasticsearchUnstable).length} of the gaps with surch.`,
     gaps.gaps.length ? table(['Search', 'Synthetic input', 'Gaps', 'Results with another score', 'Elasticsearch', 'surch', 'Largest gap, in f32 values'],
       gaps.gaps.map(({ label, params, gaps: kinds, results, scores }) => [label, `\`${JSON.stringify(params)}\``, kinds.join(', '),
         `${scores.length} / ${results}`, scores[0]?.es ?? '', scores[0]?.surch ?? '', Math.max(0, ...scores.map(({ steps }) => steps))])) : '',
