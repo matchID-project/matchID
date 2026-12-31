@@ -52,7 +52,7 @@ make stop
 
 #### frontend
 
-- build only the frontend : `make docker-build`
+- build only the frontend : `make frontend-build`
 - stop the frontend : `make frontend-stop`
 - start the frontend : `make frontend`
 - restart the frontend : `make frontend-stop frontend`

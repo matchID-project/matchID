@@ -7,6 +7,8 @@ services:
     image: ${DOCKER_USERNAME}/${DC_PREFIX}-${APP}:${APP_VERSION}
     build:
       context: ${NGINX}
+      additional_contexts:
+        nginx-launcher: ../nginx-launcher
       target: production
       dockerfile: ${NGINX}/Dockerfile
       args:

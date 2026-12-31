@@ -37,7 +37,7 @@ export TEST_HOST=nginx
 # Playwright image tag; must match the @playwright/test version pinned in ui-test/package.json
 export PLAYWRIGHT_VERSION ?= 1.60.0
 # Unit tests run in the same Node image as the frontend build (Dockerfile base stage)
-FRONTEND_NODE_IMAGE := $(shell sed -n 's/^FROM \(node:[^[:space:]]*\).*/\1/p' ${FRONTEND_PATH}/Dockerfile | head -n 1)
+FRONTEND_NODE_IMAGE := $(shell sed -En 's~^FROM ((node:|ghcr\.io/rhanka/base/node-dev:)[^[:space:]]*).*~\1~p' ${FRONTEND_PATH}/Dockerfile | head -n 1)
 export MITM_URL=/mitm/mitm.html
 export THEME_DNUM=0
 
@@ -137,8 +137,9 @@ frontend-test: frontend-test-check-version smtp
 
 # Unit tests (vitest + jsdom): no stack needed. node_modules lives in an
 # anonymous volume so that nothing is written to the host checkout.
+# The anonymous volume starts out owned by root.
 frontend-unit-test:
-	docker run --rm -v ${FRONTEND_PATH}:/app -v /app/node_modules -w /app ${FRONTEND_NODE_IMAGE} sh -c "npm ci --ignore-scripts --no-audit --no-fund && npm test"
+	docker run --rm $(if $(filter ghcr.io/rhanka/base/node-dev:%,$(FRONTEND_NODE_IMAGE)),--user 0:0) -v ${FRONTEND_PATH}:/app -v /app/node_modules -w /app ${FRONTEND_NODE_IMAGE} sh -c "npm ci --ignore-scripts --no-audit --no-fund && npm test"
 
 clean-frontend: rollup-clean build-dir-clean frontend-clean-dist frontend-clean-dist-archive
 

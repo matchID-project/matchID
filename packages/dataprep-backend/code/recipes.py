@@ -25,7 +25,7 @@ import itertools
 import time
 import operator
 import simplejson
-from collections import Iterable
+from collections.abc import Iterable
 from collections import OrderedDict
 from collections import deque
 

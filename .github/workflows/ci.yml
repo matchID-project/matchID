@@ -22,7 +22,6 @@ jobs:
       artifact_deces_ui: ${{ steps.detect.outputs.artifact_deces_ui }}
       artifact_dataprep_snapshot: ${{ steps.detect.outputs.artifact_dataprep_snapshot }}
       integration_stack: ${{ steps.detect.outputs.integration_stack }}
-      tools: ${{ steps.detect.outputs.tools }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,7 +40,7 @@ jobs:
 
           prefixed_version_files() {
             local dir="$1"
-            make -s -C "${dir}" version-files | sed "s#^#${dir}/#" | LC_ALL=C sort -u
+            make -s -C "${dir}" version-files | sed "s#^#${dir}/#" | xargs -r -d '\n' realpath -m --relative-to=. | LC_ALL=C sort -u
           }
 
           emit_flag() {
@@ -66,31 +65,21 @@ jobs:
           resolve_artifact_flag artifact_deces_ui packages/deces-ui
           resolve_artifact_flag artifact_dataprep_snapshot packages/deces-dataprep
 
-          if grep -Eq '^(Makefile$|packages/tools/|\.github/workflows/ci\.yml$)' /tmp/changed-files.txt; then
-            emit_flag tools true
-          else
-            emit_flag tools false
-          fi
-
           if grep -Eq '^(Makefile$|packages/tools/|packages/deces-infra/|scripts/|\.github/workflows/(ci|cd|release-prod)\.yml$)' /tmp/changed-files.txt; then
             emit_flag integration_stack true
           else
             emit_flag integration_stack false
           fi
 
-  tools-swift:
-    name: build docker swift
-    needs: changes
-    if: needs.changes.outputs.tools == 'true'
+  nginx-smoke:
+    name: Shared nginx smoke test
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: Config
-        run: make -C packages/tools config
-      - name: Build docker swift
-        run: make -C packages/tools docker-check CLOUD_CLI=swift || make -C packages/tools docker-build CLOUD_CLI=swift
+      - name: Build and verify both nginx images
+        run: python3 .github/scripts/nginx-smoke.py
 
   dataprep-backend-test:
     name: dataprep-backend pull request test
@@ -275,7 +264,7 @@ jobs:
           STORAGE_ACCESS_KEY: ${{ secrets.STORAGE_ACCESS_KEY }}
           STORAGE_SECRET_KEY: ${{ secrets.STORAGE_SECRET_KEY }}
       - name: Start backend stack
-        run: make -C packages/deces-backend backend-start GIT_BRANCH=${GIT_BRANCH}
+        run: make -C packages/deces-backend backend-start BACKEND_TMP_MAX=100000 GIT_BRANCH=${GIT_BRANCH}
       - name: Run artillery scenario
         run: make -C packages/deces-backend test-perf-v1 GIT_BRANCH=${GIT_BRANCH}
       - name: Stop perf dependencies
@@ -283,6 +272,13 @@ jobs:
         run: |
           make -C packages/deces-backend backend-stop backend-redis-stop backend-smtp-stop GIT_BRANCH=${GIT_BRANCH}
           make -C packages/deces-infra elasticsearch-stop GIT_BRANCH=${GIT_BRANCH}
+      - name: Upload Artillery JSON report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deces-backend-artillery-report
+          path: packages/deces-backend/tests/performance/reports/test-backend-v1-api-perf.json
+          if-no-files-found: error
 
   deces-ui-pull-request-test:
     name: deces-ui pull request test

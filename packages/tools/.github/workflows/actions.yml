@@ -3,28 +3,6 @@ name: build and test
 on: [push]
 
 jobs:
-  swift:
-    name: build docker swift
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v1
-      - name: Extract branch name
-        shell: bash
-        run: echo "##[set-output name=branch;]$(echo ${GITHUB_REF#refs/heads/})"
-        id: extract_branch
-      - name: Display branch name
-        run: echo using ${GIT_BRANCH}
-        env:
-          GIT_BRANCH: ${{ steps.extract_branch.outputs.branch }}
-      - name: Build docker swift
-        run: |
-          make docker-check CLOUD_CLI=swift || make docker-build CLOUD_CLI=swift &&\
-          if [[ "$GIT_BRANCH" == "master" ]]; then
-            make docker-push GIT_BRANCH="$GIT_BRANCH" CLOUD_CLI=swift
-          fi
-        env:
-          GIT_BRANCH: ${{ steps.extract_branch.outputs.branch }}
-          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
   remote:
     name: configure cloud instance
     runs-on: ubuntu-latest
