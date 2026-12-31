@@ -25,6 +25,12 @@ const replaySource = readFileSync(new URL('./replay.cjs', import.meta.url), 'utf
 assert.match(replaySource, /searchForm\(body, Boolean\(entry\.params\?\.q\)\)/,
   'replay.cjs must pass the full-text flag of a q search, like the live copy');
 
+// Batch bodies built from blocked params carry track_total_hits: false (buildRequest), which makes every
+// live batch comparison inconclusive by construction. The replay asks both engines for totals (observation
+// only: hits, scores and order are unchanged), so batch verdicts on the _msearch path are real verdicts.
+assert.match(replaySource, /track_total_hits: true \}\)/,
+  'replay.cjs must ask for totals on batch searches so their verdicts are not all inconclusive');
+
 // A score gap on an exact form is new: it fails, live and replayed.
 assert.equal(findUnrecordedGaps({ 'name_only.exact': { gaps: { score: { count: 1 } } } }, []).length, 1);
 assert.equal(findUnrecordedGaps({}, [{ ...recordedReplay, form: 'name_only.exact' }]).length, 1);

@@ -130,7 +130,9 @@ const main = async () => {
   const batches = searches.filter(({ batch }) => batch);
   for (let start = 0; start < batches.length; start += 50) {
     const chunk = batches.slice(start, start + 50);
-    const bodies = chunk.map(({ params }) => buildRequest(new RequestInput(params)));
+    // Totals are observation only (hits, scores and order unchanged): asking for them turns the
+    // blocked bodies (track_total_hits: false) into real verdicts on the _msearch path.
+    const bodies = chunk.map(({ params }) => ({ ...buildRequest(new RequestInput(params)), track_total_hits: true }));
     const es = await askBatch('elasticsearch', bodies);
     const other = await askBatch('elasticsearch', bodies, 'deces_calibration');
     const surch = await askBatch('surch', bodies);
