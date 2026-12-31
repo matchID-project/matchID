@@ -129,7 +129,10 @@ const compareHits = (es: Observation, surch: Observation, offset: number, size: 
   // A page can start or end in the middle of a tie group. Which of its members are on the page is then free.
   // The last group can only continue past the page when the page is full: with the requested size known,
   // a short page means the results are exhausted, whatever a remaining or lower-bound total suggests.
-  const continues = size === undefined
+  // An exact total already reached leaves no next hit in any case, full page or not.
+  const exhausted = es.totalValue !== undefined && es.total?.startsWith('eq:') &&
+    offset + es.hits.length >= es.totalValue;
+  const continues = exhausted ? false : size === undefined
     ? es.totalValue === undefined || es.total?.startsWith('gte') || offset + es.hits.length < es.totalValue
     : es.hits.length >= size;
   esGroups.forEach(({uids}, i) => {

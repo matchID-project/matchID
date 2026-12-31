@@ -90,6 +90,15 @@ describe('ISO comparison', () => {
       .toMatchObject({ verdict: 'inconclusive' });
   });
 
+  it('reports a replacement in the last tie group when the exact total is exhausted', () => {
+    const total = { value: 2, relation: 'eq' };
+    const es: Hit[] = [['a', 2], ['b', 1]];
+    const surch: Hit[] = [['a', 2], ['c', 1]];
+    // The page is full, but the exact total leaves no next hit: the group of score 1 is complete.
+    expect(compare(response(es, total), response(surch, total), byScore, 0, 2))
+      .toMatchObject({ verdict: 'different', gaps: ['groupMembers'] });
+  });
+
   it('rejects a response without results', () => expect(() => observe({ hits: {} }, byScore)).toThrow(SyntaxError));
 });
 
