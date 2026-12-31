@@ -132,8 +132,8 @@ describe('what is copied', () => {
       text: [body, other, body].map(item => `{"index":"deces"}\n${JSON.stringify(item)}\n`).join(''),
     }]);
     expect(form('msearch')).toMatchObject({ copies: 1, compared: 0 });
-    expect(form('msearch.name_only.fuzzy')).toMatchObject({ identical: 1, failed: { surch: 1, es: 0, both: 0 }, surchErrors: { item_429: 1 } });
-    expect(form('msearch.name_only.fuzzy.sorted_date')).toMatchObject({ different: 1, gaps: { groupMembers: { count: 1 } } });
+    expect(form('msearch.name_only.fuzzy')).toMatchObject({ copies: 2, identical: 1, failed: { surch: 1, es: 0, both: 0 }, surchErrors: { item_429: 1 } });
+    expect(form('msearch.name_only.fuzzy.sorted_date')).toMatchObject({ copies: 1, different: 1, gaps: { groupMembers: { count: 1 } } });
   });
 
   it('counts the batch race under each of its searches', async () => {
@@ -144,6 +144,7 @@ describe('what is copied', () => {
     await idle();
     for (const name of ['msearch.name_only.fuzzy', 'msearch.name_date.fuzzy']) {
       const counters = form(name);
+      expect(counters.copies).toBe(1);
       expect(counters.identical).toBe(1);
       expect(counters.surchFirst + counters.esFirst).toBe(1);
       expect(counters.gapMs.count).toBe(1);
@@ -205,6 +206,24 @@ describe('scroll', () => {
     await next('es-1');
     await idle();
     // The page consumed while the copy was off breaks the chain: surch-1 would answer page 2 again.
+    expect(received.map(({ url }) => url)).toEqual(['/deces/_search?scroll=1m']);
+    expect(form('scroll_next_page')).toMatchObject({ copies: 0, notCompared: { scrollNotCopied: 1 } });
+  });
+
+  it('does not register a scroll whose first page answers after a cut-off', async () => {
+    let releaseEs: (value: any) => void = () => undefined;
+    search.mockImplementation(() => new Promise(resolve => { releaseEs = resolve; }));
+    reply = () => ({ json: page(['a'], 'surch-1', 2) });
+    const user = runRequest(body, '1m');
+    await vi.waitFor(() => expect(received).toHaveLength(1));
+    setCopyPercent(0);
+    setCopyPercent(100);
+    // The Elasticsearch answer arrives after the cut-off: its scroll link must not be registered.
+    releaseEs(page(['a'], 'es-1', 2));
+    await user;
+    scroll.mockResolvedValue(page(['b'], 'es-1', 2));
+    await next('es-1');
+    await idle();
     expect(received.map(({ url }) => url)).toEqual(['/deces/_search?scroll=1m']);
     expect(form('scroll_next_page')).toMatchObject({ copies: 0, notCompared: { scrollNotCopied: 1 } });
   });

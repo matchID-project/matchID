@@ -268,6 +268,10 @@ const run = async (copy: Copy, config: SplitConfig): Promise<void> => {
     }
     const {path, body, contentType} = requestOf(search, surchScrollId);
     counters.copies++;
+    // A batch copy also counts once under each of its searches, like its race and verdicts do.
+    if (search.kind === 'msearch') {
+      for (const item of batchBodies(search.searches) ?? []) formCounters(`msearch.${searchForm(item)}`).copies++;
+    }
     sent = true;
     // The user response counts as copied only from here: admitted by the breaker and actually sent.
     if (copy.accessLog) copy.accessLog.copy = 'copied';
