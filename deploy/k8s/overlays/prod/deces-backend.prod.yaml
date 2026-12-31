@@ -88,7 +88,7 @@ spec:
               mountPath: /data
       containers:
         - name: deces-backend
-          image: matchid/deces-backend:1.0.0-530ba0
+          image: matchid/deces-backend:1.0.0-283aff
           env:
             - name: APP_DNS
               value: deces.matchid.io
@@ -101,6 +101,12 @@ spec:
             - name: BACKEND_CHUNK_CONCURRENCY
               value: "3"
             - name: BACKEND_BULK_CAPTURE_RATIO
+              value: "0"
+            # Copy of the searches to surch: off. Without SURCH_BASE_URL, the backend
+            # uses Elasticsearch alone. To activate it, see deploy/k8s/README.md.
+            - name: SURCH_COPY_PERCENT
+              value: "0"
+            - name: SURCH_TRAFFIC_PERCENT
               value: "0"
           envFrom:
             - secretRef:

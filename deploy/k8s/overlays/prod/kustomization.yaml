@@ -6,6 +6,7 @@ namespace: matchid-prod
 resources:
   - ../../base
   - backend-data.pvc.yaml
+  - surch.prod.yaml
   - log-forwarder.configmap.yaml
   - log-forwarder.daemonset.yaml
 

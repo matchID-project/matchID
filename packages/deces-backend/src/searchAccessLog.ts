@@ -100,9 +100,14 @@ export const classifySearchBody = (body: unknown, fullText = false) => {
   return {queryShape, effective: {fuzzy, place}};
 };
 
+// Whether a copy of the search was sent to surch: copies off, search left out of the copied share, or copied.
+export type CopyMode = 'copyOff' | 'notCopied' | 'copied';
+
 export interface SearchAccessLog {
   queryShape: QueryShape;
   engine: typeof engineLabel;
+  correlationId?: string;
+  copy?: CopyMode;
   engineTimeMs?: number;
   hits?: number | null;
   page?: number;

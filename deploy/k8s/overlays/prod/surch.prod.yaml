@@ -1,0 +1,149 @@
+# surch next to Elasticsearch, which receives a copy of the searches of deces-backend.
+# Off by default: zero replicas here and SURCH_COPY_PERCENT=0 in deces-backend.prod.yaml.
+# No pod runs and no volume is created until an activation commit; see
+# "surch next to Elasticsearch" in deploy/k8s/README.md.
+apiVersion: v1
+kind: Service
+metadata:
+  name: surch
+  labels:
+    app.kubernetes.io/name: surch
+    app.kubernetes.io/component: search-copy
+    app.kubernetes.io/part-of: matchid
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: surch
+  ports:
+    - name: http
+      port: 9200
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: surch
+  labels:
+    app.kubernetes.io/name: surch
+    app.kubernetes.io/component: search-copy
+    app.kubernetes.io/part-of: matchid
+spec:
+  serviceName: surch
+  # surch accepts a single writer per data directory: never more than 1.
+  replicas: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: surch
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: surch
+        app.kubernetes.io/component: search-copy
+        app.kubernetes.io/part-of: matchid
+    spec:
+      nodeSelector:
+        k8s.scaleway.com/pool-name: matchid
+      tolerations:
+        - key: dedicated
+          operator: Equal
+          value: matchid
+          effect: NoSchedule
+      automountServiceAccountToken: false
+      # The Service would otherwise inject its own SURCH_* variables.
+      enableServiceLinks: false
+      # surch commits every index on SIGTERM.
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+      containers:
+        - name: surch
+          # surch image 2, tag sha-7bcca7728b11c2fe3f31bf915782fffa8fdb3530:
+          # the version deces-backend requires for date filters.
+          image: ghcr.io/rhanka/surch@sha256:4cb1c8ac227457df5f72dcdca8fbf88144b3cb35691b6d87496b6d5b8f15de68
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 9200
+              protocol: TCP
+          env:
+            - name: SURCH_HOST
+              value: "0.0.0.0"
+            - name: SURCH_PORT
+              value: "9200"
+            - name: SURCH_DATA_DIR
+              value: /data
+            # Container logs are forwarded to S3 and New Relic: keep warnings only.
+            - name: RUST_LOG
+              value: warn
+            # Lets Elasticsearch clients load the index.
+            - name: SURCH_ELASTIC_PRODUCT_COMPAT
+              value: "1"
+            # Keep the index structures on disk rather than in memory.
+            - name: SURCH_SOURCE_COMPRESS
+              value: "1"
+            - name: SURCH_POSTINGS_DISK
+              value: "1"
+            - name: SURCH_IDMAP_DISK
+              value: "1"
+            - name: SURCH_PREFIX_DISK
+              value: "1"
+            - name: SURCH_FLUSH_BUDGET_BYTES
+              value: "268435456"
+            - name: SURCH_DENSIFY_BUDGET_DOCS
+              value: "1000000"
+            - name: SURCH_MERGE_FANIN
+              value: "8"
+            - name: SURCH_MERGE_MAX_DOCS
+              value: "7000000"
+          # HTTP starts once every index has been verified and reopened from disk.
+          startupProbe:
+            httpGet:
+              path: /_cat/indices?h=index
+              port: http
+            timeoutSeconds: 3
+            periodSeconds: 5
+            failureThreshold: 240
+          readinessProbe:
+            httpGet:
+              path: /_cat/indices?h=index
+              port: http
+            timeoutSeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            timeoutSeconds: 3
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1150Mi
+            limits:
+              cpu: "1"
+              # Hard cap: surch is killed before it can starve Elasticsearch,
+              # which shares this node.
+              memory: 2Gi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: scw-bssd
+        resources:
+          requests:
+            # The full index takes about 15 GiB; a reload holds two copies.
+            storage: 40Gi

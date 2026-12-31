@@ -34,6 +34,199 @@ make up
 Before starting a database has to be charged in elasticsearch. Please refer to
 [dataprep repository](https://github.com/matchID-project/deces-dataprep).
 
+## Search split between Elasticsearch and surch
+
+`GET /search` and `POST /search` can send a share of queries to surch. The split
+is off by default. Aggregations, bulk matching, CSV exports, lookups by id,
+corrections and `/version` are always answered by Elasticsearch.
+
+Separately, every search answered by Elasticsearch can also be copied to surch to
+compare both responses. See "Copy of searches to surch" below.
+
+| Environment variable | Default | Behavior |
+| --- | --- | --- |
+| `SURCH_BASE_URL` | Unset | HTTP(S) URL of surch, without credentials. Unset disables the split and the copy. |
+| `SURCH_TRAFFIC_PERCENT` | `0` | Integer from 0 to 100. Share of distinct queries served by surch. |
+| `SURCH_TIMEOUT_MS` | `2000` | Time allowed for surch before Elasticsearch answers instead. |
+| `SURCH_COPY_PERCENT` | `0` | Integer from 0 to 100. Share of searches also sent to surch. |
+| `SURCH_COPY_TIMEOUT_MS` | `10000` | Time allowed for a copy, and longest time it may stay queued. Up to 30000. |
+| `SURCH_COPY_MAX_IN_FLIGHT` | `10` | Copies running at the same time, from 1 to 100. |
+| `SURCH_COPY_MAX_QUEUED` | `20` | Copies waiting for their turn, from 0 to 1000. |
+| `SURCH_BREAKER` | `1` | `0` disables the circuit breakers. |
+| `SURCH_BREAKER_THRESHOLD` | `10` | surch errors within the window that open the circuit, from 1 to 1000. |
+| `SURCH_BREAKER_WINDOW_MS` | `60000` | Sliding window for counting errors, up to 600000. |
+| `SURCH_BREAKER_OPEN_MS` | `30000` | Time without calls to surch once the circuit is open, up to 600000. |
+
+An invalid value disables both the split and the copy, and logs one
+`SURCH_SPLIT_CONFIG_INVALID` warning. A process reads its environment at startup,
+so changing a value requires a backend restart, without a new image. The share of
+copies can also be changed without a restart, see below.
+
+The backend is chosen from a hash of the normalized query, so a query keeps its
+backend across pages, page sizes and sorts, except date sorts (see below). Raising the percentage only moves
+queries from Elasticsearch to surch. The percentage applies to distinct queries:
+check `surchShare` for the actual share of requests.
+
+Which searches can use surch:
+
+- Filtering on a birth or death date: yes.
+- Sorting by a birth or death date: no, it takes seconds on surch.
+- Aggregations (`aggs`) and `post_filter`: no, aggregations take seconds on surch.
+- Anything the backend does not recognize: no. A new clause type or body key has
+  to be added to the lists in `src/searchSplit.ts` before surch can serve it.
+
+Dates are the `DATE_NAISSANCE` and `DATE_DECES` fields and their `_NORM` and
+`.raw` variants. Listing them in `_source` has no effect. A refused search is
+served by Elasticsearch. These rules only decide what surch may serve: copies ignore
+them.
+
+**Required surch version.** Date filters on surch (backend commit `7c49816d` and
+later) require surch image 2 (surch commit `7bcca77`), which actually stops
+cancelled searches and limits each one to 512 MiB. The backend does not check the
+surch version. Deploy in this order, before setting `SURCH_TRAFFIC_PERCENT` or
+`SURCH_COPY_PERCENT` above `0`:
+
+1. surch image 2;
+2. the backend.
+
+With an older surch, date filters are slow and use a lot of memory, as measured in
+benchmark cycle 4. The timeout, the circuit breaker and the surch container memory
+limit contain the impact, and no wrong results are served. The previous backend (`40433382`) with surch image 2 is
+safe: it only underuses surch. Earlier split backends have no such rules and also
+send date sorts to surch: keep their split off.
+
+A surch error, timeout or unusable response falls back to Elasticsearch and logs
+`SURCH_FALLBACK`. Scroll ids issued by surch start with `surch:`. If surch cannot
+continue a scroll, the backend reopens it on Elasticsearch and advances to the
+requested page, up to 100 pages. This needs either the search criteria in the
+request or the process that opened the scroll. Without them the scroll fails,
+because surch only continues a scroll whose search is known to be allowed.
+
+After repeated surch errors, a circuit breaker opens: queries assigned to surch go
+straight to Elasticsearch, without waiting for a timeout. Once the open period
+ends, the next such query probes surch while the others stay on Elasticsearch. A
+success closes the circuit; a failure opens it for another period. Only user
+requests count: copies have their own circuit. Nor does a scroll id that surch rejects
+(HTTP 400 or 404) count. HTTP 429, which surch returns for a search over its memory
+limit, does count: repeated oversized searches open the circuit. The backend logs
+`SURCH_BREAKER_OPEN` and `SURCH_BREAKER_CLOSED`. Each process has its own circuit.
+
+`GET /search-split` returns the counters to a token with the `admin` scope,
+including `breakerState` (`closed`, `open`, `half-open` or `disabled`),
+`breakerOpenings` and `breakerRejections`. `byShape` counts searches by shape, even
+when the split is off: `dateNaissance`, `dateDeces` and `noDate`. A search on both
+dates counts in both. Scroll pages are not counted, and `noDate` includes unknown
+shapes kept on Elasticsearch.
+Counters are per process and restart at zero.
+
+`byShape` describes traffic, not what surch can serve. Searches filtering on a date
+are eligible, but `dateNaissance` and `dateDeces` also include date sorts, which are
+not. To read the counters without counting a search twice:
+
+- Do not add the three counters to get a total. With the split configured, the
+  total is `served.es + served.surch`.
+- The eligible share cannot be calculated from `byShape`: date sorts and unknown
+  shapes, including `aggs`, are refused because of another part of the request and
+  have no counter of their own.
+- At `SURCH_TRAFFIC_PERCENT=100`, `surchShare` is the eligible share, provided
+  `fallbacks` and `breakerRejections` are zero. Below 100, it also depends on the
+  percentage.
+- `/agg` requests do not go through the split: they only appear in the counters of
+  the copy, under `copy`.
+
+`../deces-infra/docker-compose-surch.yml` runs surch with a hard memory limit of
+2560 MiB, swap included.
+
+### Copy of searches to surch
+
+With `SURCH_COPY_PERCENT` above `0`, searches answered by Elasticsearch are also
+sent to surch: `/search`, `/agg`, lookups by id, sorts, scrolls, CSV exports, bulk
+matching (`_msearch`), corrections and `/version`. The copy leaves in the same tick
+as the Elasticsearch request. Users only get the Elasticsearch response and never
+wait for surch.
+
+The share is drawn at random for each search. The pages of a scroll follow its first
+page. Copies beyond the limits are dropped, never delayed for the user.
+
+To cut the copy off at once, without a restart, an administrator sends:
+
+```
+PUT /deces/api/v1/search-split/copy
+{"percent": 0}
+```
+
+Queued copies are dropped and those in flight are aborted. The same request sets any
+other share. The value applies to one process and lasts until it restarts, which
+brings back `SURCH_COPY_PERCENT`.
+
+A failed copy (error, timeout, unusable response, or failed search in a batch) counts
+for the circuit breaker of the copies, which uses the `SURCH_BREAKER*` settings. Once
+open, it suspends the copies and changes nothing for users.
+
+**Comparison rules.** They are those of
+[`criteres.json`](../engine-bench/campaign/criteres.json), ratified on 2026-12-05:
+
+- same total, same number of results, same sort keys, same number of results per tie
+  group, and same set of UIDs in each group. The order inside a tie group is free;
+- scores are equal when their f32 bits are equal, with no tolerance;
+- bucket keys, counts and order are equal. A cardinality aggregation is approximate
+  and may differ by 2% (`c2.cardinalite_ecart_relatif_max_pct`).
+
+When a page starts or ends inside a tie group, its members can differ without breaking
+these rules: the verdict is then `inconclusive`. The backend does not calibrate
+Elasticsearch against itself (ES/ES'), so it never excuses a gap as Elasticsearch
+instability.
+
+**Counters.** `GET /search-split` returns them under `copy`. For each form of search,
+in `byForm`:
+
+| Counter | Meaning |
+| --- | --- |
+| `copies`, `compared` | Copies sent, and comparisons made. |
+| `identical`, `different`, `inconclusive` | Verdicts. |
+| `allowed` | Differences the rules allow, found in identical responses: `tieOrder`, `cardinalityWithinLimit`. |
+| `gaps` | For each kind of gap, its count and an example: the first search concerned, with every typed value replaced by a synthetic one. |
+| `failed`, `surchErrors` | Failures by engine, and surch error codes. |
+| `notCompared` | Searches not compared, by reason: `tooManyCopies`, `waitedTooLong`, `breakerOpen`, `stopped`, `scrollNotCopied`, `servedBySurch`, `surchFailedFirst`, `unknownBatch`, `internalError`. |
+| `surchFirst`, `esFirst` | Which response arrived first. |
+| `gapMs`, `surchMinusEsMs` | Median and p95 of the time between both responses, absolute then signed, over the last 1000. |
+| `notSimultaneous` | Compared copies left out of the race because they were queued, or waited for the surch scroll id. |
+
+A batch counts its duration under `msearch` and compares each of its searches under
+`msearch.<form>`. `outsideShare` counts the searches left out by the percentage.
+`userResponseMs` gives the full response time of searches: `copyOff`, `notCopied` and
+`copied`.
+
+Logs hold form names, gap names, error codes and durations only: neither searches nor
+person ids. `SURCH_COPY_DIFFERENT` reports a gap and `SURCH_COPY_FAILED` a failure.
+
+`tests/search-copy` runs the backend against real Elasticsearch and surch with
+synthetic people, in the K8s smoke workflow. It lists the gaps by form, replays them
+clause by clause, compares two Elasticsearch indices of the same people (ES/ES'), and
+measures the response time with the copy off, then on. A kind of gap that is not listed
+below fails the job.
+
+**Known gaps.** They stay counted as `different`.
+
+- `score`: a fuzzy `match` on two words that are within two edits of each other, such as
+  `{"match": {"PRENOMS_NOM": {"query": "Rodufe Rofe", "fuzziness": "auto"}}}`. Totals,
+  results and groups are the same, but scores differ by up to about 0.4%. This was seen
+  on 3 or 4 of the 925 searches of the bench. The cause is unknown. In one run, ES and
+  ES' agreed on all of them, but across runs on the same people the Elasticsearch score
+  of `Loro Zozoro` changed (55.2155, then 55.1427) while the surch score did not
+  (55.0979). To be settled in surch before it serves users.
+
+The job records this gap in `tests/search-copy/known-gaps.mjs`, bound to its forms
+(`fulltext.fuzzy`, `msearch.name_date.fuzzy`), to fuzzy `match` clauses and to the 0.4%
+amplitude above. The replay calibrates each gap with ES/ES' — a gap Elasticsearch already
+has against its second index is not proven against surch — and replays the bulk searches
+through `_msearch`. A live score gap is bound divergence by divergence, to its own replay:
+the copy records each divergence under its own synthetic example with its measured largest
+relative score gap — or as unmeasurable when no amplitude can be measured, which no other
+divergence maximum covers — and each recorded divergence must carry the recorded clause and
+match a stable recorded replay of the same form, clause, request example and amplitude bound
+in the same run. Any other proven gap fails the job.
+
 ## Bulk-match replay capture
 
 CSV bulk matching can sample successful `_msearch` envelopes for engine

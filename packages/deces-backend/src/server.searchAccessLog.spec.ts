@@ -11,6 +11,7 @@ import { sign } from 'jsonwebtoken';
 import supertest from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QUERY_SHAPES } from './searchAccessLog';
+import { copyStats, resetCopyState } from './searchCopy';
 import { app } from './server';
 import { updatedFields } from './updatedIds';
 
@@ -520,6 +521,86 @@ describe('search fields in the JSON access log', () => {
     });
     expect(result.body.response.total).toBe(0);
     expect(JSON.stringify({logs: allLogs(), response: result.body})).not.toContain(marker);
+  });
+
+  it('serves /search from surch and keeps other routes on Elasticsearch', async () => {
+    vi.stubEnv('SURCH_BASE_URL', 'http://surch.example.test');
+    vi.stubEnv('SURCH_TRAFFIC_PERCENT', '100');
+    const surch = vi.fn().mockImplementation(() => Promise.resolve(Response.json({ ...engineResult, _scroll_id: 'raw' })));
+    vi.stubGlobal('fetch', surch);
+    try {
+      const result = await api.post(`${base}/search`).send({ firstName: 'Ari', scroll: '1m' }).expect(200);
+      expect(result.body.response).toMatchObject({ total: 42, scrollId: 'surch:1:raw' });
+      expect(accessRecord()).toMatchObject({ engine: 'surch', hits: 42, 'correlation-id': expect.any(String) });
+      expect(search).not.toHaveBeenCalled();
+
+      await api.get(`${base}/id/abcdefghijkl`).expect(200);
+      await api.post(`${base}/search`).set('Accept', 'text/csv').send({ firstName: 'Ari' }).expect(200);
+      expect(search).toHaveBeenCalledTimes(2);
+      expect(surch).toHaveBeenCalledOnce();
+
+      const stats = await api.get(`${base}/search-split`).expect(200);
+      expect(authenticate).toHaveBeenLastCalledWith(expect.anything(), 'jwt', ['admin'], expect.anything());
+      expect(stats.body).toMatchObject({ served: { es: 0, surch: 1 }, surchShare: 1 });
+      // Searches from the previous tests are counted too.
+      expect(stats.body.byShape).toEqual({
+        dateNaissance: expect.any(Number), dateDeces: expect.any(Number), noDate: expect.any(Number),
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('changes the share of copied searches without a restart, for administrators only', async () => {
+    const copy = `${base}/search-split/copy`;
+    await api.put(copy).send({ percent: 5 }).expect(409);
+    vi.stubEnv('SURCH_BASE_URL', 'http://surch.example.test');
+    for (const percent of [-1, 101, 2.5, 'all', null]) await api.put(copy).send({ percent }).expect(422);
+    const surch = vi.fn().mockImplementation(() => Promise.resolve(Response.json(engineResult)));
+    vi.stubGlobal('fetch', surch);
+    try {
+      expect((await api.put(copy).send({ percent: 100 }).expect(200)).body).toMatchObject({ percent: 100, percentSource: 'runtime' });
+      expect(authenticate).toHaveBeenLastCalledWith(expect.anything(), 'jwt', ['admin'], expect.anything());
+      const result = await api.post(`${base}/search`).send({ firstName: 'Ari' }).expect(200);
+      expect(result.body.response.total).toBe(42);
+      expect(surch).toHaveBeenCalledOnce();
+      // Cutting off works even when the settings are gone.
+      vi.stubEnv('SURCH_BASE_URL', '');
+      await api.put(copy).send({ percent: 0 }).expect(200);
+      vi.stubEnv('SURCH_BASE_URL', 'http://surch.example.test');
+      await api.post(`${base}/search`).send({ firstName: 'Ari' }).expect(200);
+      expect(surch).toHaveBeenCalledOnce();
+      const { userResponseMs } = (await api.get(`${base}/search-split`).expect(200)).body.copy;
+      expect(userResponseMs.copied.count).toBe(1);
+      expect(userResponseMs.copyOff.count).toBeGreaterThan(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // Last on purpose: enabling the copy here would add to the served and copied counters the tests above read.
+  it('omits connection data from search logs while the copy is on', async () => {
+    resetCopyState();
+    vi.stubEnv('SURCH_BASE_URL', 'http://127.0.0.1:9');
+    vi.stubEnv('SURCH_COPY_PERCENT', '100');
+    await api.get(`${base}/search`).query({ firstName: 'Ari' })
+      .set('X-Forwarded-For', '192.0.2.10').auth('test-user', 'test-password').expect(200);
+    const logged = accessRecord();
+    for (const field of ['remote-address', 'forwarded-address', 'user', 'maildomain']) {
+      expect(logged).not.toHaveProperty(field);
+    }
+    expect(logged).toMatchObject({
+      'query-shape': 'name_only.fuzzy', engine: 'es', hits: 42, page: 1, size: 20,
+    });
+  });
+
+  it('counts CSV search responses in the copied user times while the copy is on', async () => {
+    resetCopyState();
+    vi.stubEnv('SURCH_BASE_URL', 'http://127.0.0.1:9');
+    vi.stubEnv('SURCH_COPY_PERCENT', '100');
+    const before = copyStats().userResponseMs.copied.count;
+    await api.post(`${base}/search`).set('Accept', 'text/csv').send({ firstName: 'Ari', size: 5 }).expect(200);
+    await vi.waitFor(() => expect(copyStats().userResponseMs.copied.count).toBe(before + 1));
   });
 
   it('omits search fields on a non-search request', async () => {

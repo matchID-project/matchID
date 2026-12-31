@@ -44,6 +44,9 @@ jobs:
       - name: Check raw production image pins match content versions
         run: bash deploy/k8s/tests/runtime-images.sh
 
+      - name: Check that surch is off in the production overlay
+        run: bash deploy/k8s/tests/prod-surch-off.sh
+
       - name: Build app images from the checkout
         run: |
           set -euo pipefail
@@ -147,3 +150,34 @@ jobs:
         if: always()
         run: |
           k3d cluster delete matchid-ci || true
+
+  search-copy:
+    name: search-copy (Elasticsearch and surch in runner)
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.target == 'local'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the backend image from the checkout
+        run: |
+          set -euo pipefail
+          backend_version=$(make -s artifact-version-deces-backend GIT_BRANCH=dev)
+          make -C packages/deces-backend DATA_DIR=data NPM_AUDIT_DRY_RUN=true \
+            backend-build-image GIT_BRANCH=dev APP_VERSION="$backend_version"
+          echo "DECES_BACKEND_IMAGE_VERSION=$backend_version" >> "$GITHUB_ENV"
+
+      - name: Compare both engines and measure user response times
+        run: |
+          bash packages/deces-backend/tests/search-copy/run.sh \
+            "matchid/deces-backend:$DECES_BACKEND_IMAGE_VERSION" "$RUNNER_TEMP/search-copy"
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: search-copy-report
+          path: ${{ runner.temp }}/search-copy
+          if-no-files-found: ignore
