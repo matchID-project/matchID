@@ -6,9 +6,12 @@
 // relative score gap ('about 0.4%' in the README). A replayed gap only counts as proven
 // against surch when Elasticsearch agrees with its second index (ES') on the same search:
 // when ES/ES' already differ, the gap is calibration noise, reported as unstable.
-// A live score gap is bound the same way: its measured amplitude must stay within the record,
-// its example must carry the recorded clause, and a stable recorded replay of the same form
-// in this run must prove the cause — otherwise the live gap is not tied to the record.
+// A live score gap is bound divergence by divergence, to its own replay: the copy records each
+// divergence under its own synthetic example (its request) with its measured amplitude — or as
+// unmeasurable — and every recorded divergence must stay within the record amplitude, carry the
+// recorded clause in its example, and match a stable recorded replay of the same form, clause,
+// request example and amplitude bound in this run. An aggregate example or maximum cannot cover
+// a divergence from another clause or request, nor an unmeasurable amplitude.
 export const recordedScoreGaps = [
   { form: 'fulltext.fuzzy', clause: 'match+fuzziness', maxRelativeScoreGap: 0.004 },
   { form: 'msearch.name_date.fuzzy', clause: 'match+fuzziness', maxRelativeScoreGap: 0.004 },
@@ -33,11 +36,26 @@ const clauseSignatures = query => {
   return [...found];
 };
 
+// Canonical form of a synthetic example for request equality: keys sorted, and the totals
+// observation flag dropped (the batch replay asks for totals the live batch body does not;
+// hits, scores and order are unchanged by it).
+const canonicalExample = value => {
+  if (Array.isArray(value)) return value.map(canonicalExample);
+  if (typeof value === 'object' && value !== null) {
+    return Object.fromEntries(Object.keys(value).filter(key => key !== 'track_total_hits').sort()
+      .map(key => [key, canonicalExample(value[key])]));
+  }
+  return value;
+};
+const sameExample = (a, b) => a !== undefined && b !== undefined &&
+  JSON.stringify(canonicalExample(a)) === JSON.stringify(canonicalExample(b));
+
 /**
  * Problems for every gap that is not recorded, live (byForm counters) or replayed (replay.cjs gaps).
- * `liveForms` maps a form to counters with a `gaps` object (a live score gap also carries its
- * `maxRelativeScoreGap` and synthetic `example`); replay gaps carry
- * {form, gaps, clauses, maxRelativeScoreGap, elasticsearchUnstable}.
+ * `liveForms` maps a form to counters with a `gaps` object (a live score gap also carries the
+ * divergences recorded by the copy: per synthetic `example`, its `maxRelativeScoreGap` or its
+ * `unmeasurable` count); replay gaps carry
+ * {form, gaps, clauses, maxRelativeScoreGap, elasticsearchUnstable, example}.
  */
 export const findUnrecordedGaps = (liveForms, replayGaps) => {
   const problems = [];
@@ -49,19 +67,32 @@ export const findUnrecordedGaps = (liveForms, replayGaps) => {
         continue;
       }
       const label = `${form} live score`;
-      const amplitude = entry?.maxRelativeScoreGap;
-      if (amplitude === null || amplitude === undefined || amplitude > record.maxRelativeScoreGap) {
-        problems.push(`${label} gap is not recorded: amplitude ${amplitude} beyond ${record.maxRelativeScoreGap}`);
+      const divergences = entry?.divergences;
+      if (!Array.isArray(divergences) || !divergences.length) {
+        problems.push(`${label} gap is not tied per request: no divergence recorded`);
+        continue;
       }
-      if (!clauseSignatures(entry?.example?.query).includes(record.clause)) {
-        problems.push(`${label} gap comes from an unrecorded clause: ${clauseSignatures(entry?.example?.query).join(', ') || 'none'}`);
+      if (entry?.divergencesOverflow > 0) {
+        problems.push(`${label} gap is not tied per request: ${entry.divergencesOverflow} divergence(s) not recorded`);
       }
-      const tied = replayGaps.some(replayed => replayed.form === form && !replayed.elasticsearchUnstable &&
-        replayed.gaps?.length > 0 && replayed.gaps.every(kind => kind === 'score') &&
-        replayed.clauses?.length > 0 && replayed.clauses.every(clause => clause === record.clause) &&
-        replayed.maxRelativeScoreGap !== null && replayed.maxRelativeScoreGap !== undefined &&
-        replayed.maxRelativeScoreGap <= record.maxRelativeScoreGap);
-      if (!tied) problems.push(`${label} gap is not tied to a recorded replayed gap`);
+      for (const divergence of divergences) {
+        const amplitude = divergence?.maxRelativeScoreGap;
+        if (divergence?.unmeasurable > 0) {
+          problems.push(`${label} gap is not recorded: amplitude not measurable`);
+        } else if (amplitude === null || amplitude === undefined || amplitude > record.maxRelativeScoreGap) {
+          problems.push(`${label} gap is not recorded: amplitude ${amplitude} beyond ${record.maxRelativeScoreGap}`);
+        }
+        if (!clauseSignatures(divergence?.example?.query).includes(record.clause)) {
+          problems.push(`${label} gap comes from an unrecorded clause: ${clauseSignatures(divergence?.example?.query).join(', ') || 'none'}`);
+        }
+        const tied = replayGaps.some(replayed => replayed.form === form && !replayed.elasticsearchUnstable &&
+          replayed.gaps?.length > 0 && replayed.gaps.every(kind => kind === 'score') &&
+          replayed.clauses?.length > 0 && replayed.clauses.every(clause => clause === record.clause) &&
+          replayed.maxRelativeScoreGap !== null && replayed.maxRelativeScoreGap !== undefined &&
+          replayed.maxRelativeScoreGap <= record.maxRelativeScoreGap &&
+          sameExample(replayed.example, divergence?.example));
+        if (!tied) problems.push(`${label} gap is not tied to a recorded replayed gap of its request`);
+      }
     }
   }
   for (const gap of replayGaps) {

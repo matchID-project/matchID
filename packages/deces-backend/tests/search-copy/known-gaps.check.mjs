@@ -4,16 +4,20 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { findUnrecordedGaps } from './known-gaps.mjs';
 
-const recordedReplay = {
-  form: 'msearch.name_date.fuzzy', gaps: ['score'], clauses: ['match+fuzziness'],
-  maxRelativeScoreGap: 0.004, elasticsearchUnstable: false,
-};
-
 const fuzzyExample = {
   query: { bool: { must: [{ match: { PRENOMS_NOM: { query: 'ari exemple', fuzziness: 'auto' } } }] } },
 };
+
+const recordedReplay = {
+  form: 'msearch.name_date.fuzzy', gaps: ['score'], clauses: ['match+fuzziness'],
+  maxRelativeScoreGap: 0.004, elasticsearchUnstable: false, example: fuzzyExample,
+};
+
 const liveRecorded = (amplitude = 0.003) => ({
-  gaps: { score: { count: 1, example: fuzzyExample, maxRelativeScoreGap: amplitude } },
+  gaps: { score: {
+    count: 1, example: fuzzyExample, maxRelativeScoreGap: amplitude,
+    divergences: [{ example: fuzzyExample, count: 1, maxRelativeScoreGap: amplitude }],
+  } },
 });
 
 // The recorded gap passes, live and replayed: the live gap carries its amplitude and fuzzy example
@@ -74,5 +78,42 @@ assert.equal(findUnrecordedGaps({}, [{ ...recordedReplay, gaps: ['total'] }]).le
 
 // When Elasticsearch disagrees with its second index, the gap is not proven against surch.
 assert.deepEqual(findUnrecordedGaps({}, [{ ...recordedReplay, form: 'name_only.exact', elasticsearchUnstable: true }]), []);
+
+// Each live divergence is tied to its own replay — request, clause and amplitude. A second
+// divergence on another clause of the same form, hidden under the first example and maximum
+// (0.003 known + 0.002 on another clause), is a new divergence: the recorded replay of the
+// first request does not cover it.
+const otherClauseExample = { query: { bool: { must: [{ term: { SEXE: 'F' } }] } } };
+assert.ok(findUnrecordedGaps({ 'fulltext.fuzzy': { gaps: { score: {
+  count: 2, example: fuzzyExample, maxRelativeScoreGap: 0.003,
+  divergences: [
+    { example: fuzzyExample, count: 1, maxRelativeScoreGap: 0.003 },
+    { example: otherClauseExample, count: 1, maxRelativeScoreGap: 0.002 },
+  ],
+} } } }, [recordedFulltext]).length >= 1,
+'a second live divergence on another clause is not covered by the first recorded replay');
+
+// Same recorded clause on another request still needs the replay of that request.
+const otherRequestExample = {
+  query: { bool: { must: [{ match: { NOM: { query: 'ari exemple', fuzziness: 'auto' } } }] } },
+};
+assert.equal(findUnrecordedGaps({ 'fulltext.fuzzy': { gaps: { score: {
+  count: 2, example: fuzzyExample, maxRelativeScoreGap: 0.003,
+  divergences: [
+    { example: fuzzyExample, count: 1, maxRelativeScoreGap: 0.003 },
+    { example: otherRequestExample, count: 1, maxRelativeScoreGap: 0.002 },
+  ],
+} } } }, [recordedFulltext]).length, 1,
+'a live divergence on another request is not tied to the replay of a different request');
+
+// An amplitude that could not be measured is not covered by the maximum of another divergence.
+assert.equal(findUnrecordedGaps({ 'fulltext.fuzzy': { gaps: { score: {
+  count: 2, example: fuzzyExample, maxRelativeScoreGap: 0.003,
+  divergences: [
+    { example: fuzzyExample, count: 1, maxRelativeScoreGap: 0.003 },
+    { example: fuzzyExample, count: 1, unmeasurable: 1 },
+  ],
+} } } }, [recordedFulltext]).length, 1,
+'an unmeasurable live amplitude is not covered by another divergence maximum');
 
 console.log('known-gaps check passed');

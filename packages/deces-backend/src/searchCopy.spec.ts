@@ -555,6 +555,68 @@ describe('counters', () => {
     expect(form('fulltext.fuzzy').gaps.score.maxRelativeScoreGap).toBeCloseTo(0.002, 3);
   });
 
+  it('records each live score divergence with its own example and amplitude', async () => {
+    const scored = (b: number) => ({
+      took: 1, _shards: { failed: 0 },
+      hits: {
+        total: { value: 2, relation: 'eq' },
+        hits: [
+          { _id: 'a', _score: 10, _source: { UID: 'a' } },
+          { _id: 'b', _score: b, _source: { UID: 'b' } },
+        ],
+      },
+    });
+    const fulltext = { queryShape: 'fulltext.fuzzy', engine: 'es' } as SearchAccessLog;
+    // First divergence: a q search, relative gap 0.003.
+    search.mockResolvedValue(scored(5));
+    reply = () => ({ json: scored(5.015) });
+    await runSearchRequest(bodyFor({ q: 'Ari Exemplet' }), '', fulltext);
+    await idle();
+    // Second divergence, same form but another request and clause set, relative gap 0.002.
+    reply = () => ({ json: scored(5.01) });
+    await runSearchRequest(bodyFor({ lastName: 'Exemplet' }), '', fulltext);
+    await idle();
+    const entry = form('fulltext.fuzzy').gaps.score;
+    expect(entry.count).toBe(2);
+    expect(entry.divergences).toHaveLength(2);
+    expect(JSON.stringify(entry.divergences[0].example)).not.toBe(JSON.stringify(entry.divergences[1].example));
+    const amplitudes = entry.divergences.map(({ maxRelativeScoreGap }) => maxRelativeScoreGap).sort((x, y) => (x ?? 0) - (y ?? 0));
+    expect(amplitudes[0]).toBeCloseTo(0.002, 3);
+    expect(amplitudes[1]).toBeCloseTo(0.003, 3);
+  });
+
+  it('does not cover an unmeasurable score amplitude with another divergence', async () => {
+    const scored = (b: number) => ({
+      took: 1, _shards: { failed: 0 },
+      hits: {
+        total: { value: 2, relation: 'eq' },
+        hits: [
+          { _id: 'a', _score: 10, _source: { UID: 'a' } },
+          { _id: 'b', _score: b, _source: { UID: 'b' } },
+        ],
+      },
+    });
+    const fulltext = { queryShape: 'fulltext.fuzzy', engine: 'es' } as SearchAccessLog;
+    // Measurable divergence first: relative gap 0.002 on the same request as below.
+    search.mockResolvedValue(scored(5));
+    reply = () => ({ json: scored(5.01) });
+    await runSearchRequest(bodyFor({ q: 'Ari Exemplet' }), '', fulltext);
+    await idle();
+    // Then an amplitude that cannot be measured: the Elasticsearch score is 0.
+    search.mockResolvedValue(scored(0));
+    reply = () => ({ json: scored(0.5) });
+    await runSearchRequest(bodyFor({ q: 'Ari Exemplet' }), '', fulltext);
+    await idle();
+    const entry = form('fulltext.fuzzy').gaps.score;
+    expect(entry.count).toBe(2);
+    // The aggregate maximum still comes from the measurable divergence alone...
+    expect(entry.maxRelativeScoreGap).toBeCloseTo(0.002, 3);
+    // ...but the divergence itself is recorded as unmeasurable, under its own example.
+    expect(entry.divergences).toHaveLength(1);
+    expect(entry.divergences[0].unmeasurable).toBe(1);
+    expect(entry.divergences[0].maxRelativeScoreGap).toBeCloseTo(0.002, 3);
+  });
+
   it('classifies a gap with a synthetic example, and keeps searches and people out of logs and counters', async () => {
     const request = bodyFor({ lastName: 'PrivateName', birthDate: '17/04/1902' });
     reply = () => ({ json: page(['a', 'surch-person'], undefined, 7) });

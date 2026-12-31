@@ -15,6 +15,9 @@ const index = 'deces';
 const maxScrollLinks = 500;
 const maxGapSamples = 1000;
 const maxUserSamples = 5000;
+// Distinct live score divergences recorded per form and gap class, by synthetic example.
+// Beyond this, divergences are counted as not recorded instead of being silently dropped.
+const maxLiveDivergences = 50;
 
 // Why a search was served without being compared. Each one is counted for its form.
 export type NotComparedReason =
@@ -34,13 +37,25 @@ export type CopiedSearch =
   | {kind: 'scroll'; scrollId: string; scroll: string}
   | {kind: 'msearch'; searches: unknown};
 
+// One live score divergence, bound to the request that produced it through its synthetic example.
+// An amplitude that cannot be measured is counted here, never covered by another divergence maximum.
+interface LiveDivergence {
+  example: unknown;
+  count: number;
+  maxRelativeScoreGap?: number;
+  unmeasurable?: number;
+}
+
 interface FormCounters {
   copies: number;
   identical: number;
   different: number;
   inconclusive: number;
   allowed: {tieOrder: number; cardinalityWithinLimit: number};
-  gaps: Partial<Record<GapClass, {count: number; example: unknown; maxRelativeScoreGap?: number}>>;
+  gaps: Partial<Record<GapClass, {
+    count: number; example: unknown; maxRelativeScoreGap?: number;
+    divergences?: LiveDivergence[]; divergencesOverflow?: number;
+  }>>;
   failed: {surch: number; es: number; both: number};
   surchErrors: Record<string, number>;
   notCompared: Partial<Record<NotComparedReason, number>>;
@@ -211,7 +226,11 @@ const compareItem = (
   if (result.tieOrder) counters.allowed.tieOrder++;
   if (result.cardinalityWithinLimit) counters.allowed.cardinalityWithinLimit++;
   // Largest relative score gap of this search, so a live score gap is bound by amplitude like a replayed one.
+  // A score difference whose amplitude cannot be measured (no score on a side, or an Elasticsearch score
+  // of 0) makes this divergence unmeasurable: neither its own measurable part nor another divergence
+  // maximum may cover it.
   let scoreGap: number | undefined;
+  let unmeasurable = false;
   if (result.gaps.includes('score')) {
     const surchScores = new Map(surch.observation.hits.map(hit => [hit.uid, hit.score]));
     for (const hit of es.observation.hits) {
@@ -219,17 +238,38 @@ const compareItem = (
       if (!other || other === hit.score) continue;
       const esScore = scoreValue(hit.score);
       const surchScore = scoreValue(other);
-      if (esScore === null || surchScore === null || esScore === 0) continue;
+      if (esScore === null || surchScore === null || esScore === 0) {
+        unmeasurable = true;
+        continue;
+      }
       const relative = Math.abs(surchScore - esScore) / Math.abs(esScore);
       scoreGap = scoreGap === undefined ? relative : Math.max(scoreGap, relative);
     }
   }
+  const example = result.gaps.length ? syntheticExample(body) : undefined;
   for (const gap of result.gaps) {
-    counters.gaps[gap] ??= {count: 0, example: syntheticExample(body)};
-    counters.gaps[gap].count++;
-    if (gap === 'score' && scoreGap !== undefined) {
-      const entry = counters.gaps[gap];
-      entry.maxRelativeScoreGap = Math.max(entry.maxRelativeScoreGap ?? 0, scoreGap);
+    const entry = counters.gaps[gap] ??= {count: 0, example};
+    entry.count++;
+    if (gap === 'score') {
+      // Each divergence is recorded under its own request, so the filter can tie it to its own replay.
+      entry.divergences ??= [];
+      let divergence = entry.divergences.find(item => JSON.stringify(item.example) === JSON.stringify(example));
+      if (!divergence && entry.divergences.length < maxLiveDivergences) {
+        divergence = {example, count: 0};
+        entry.divergences.push(divergence);
+      }
+      if (divergence) {
+        divergence.count++;
+        if (unmeasurable) divergence.unmeasurable = (divergence.unmeasurable ?? 0) + 1;
+        else if (scoreGap !== undefined) {
+          divergence.maxRelativeScoreGap = Math.max(divergence.maxRelativeScoreGap ?? 0, scoreGap);
+        }
+      } else {
+        entry.divergencesOverflow = (entry.divergencesOverflow ?? 0) + 1;
+      }
+      if (!unmeasurable && scoreGap !== undefined) {
+        entry.maxRelativeScoreGap = Math.max(entry.maxRelativeScoreGap ?? 0, scoreGap);
+      }
     }
   }
   // Form names, gap names and durations only: nothing that identifies a search, a user or a person.
