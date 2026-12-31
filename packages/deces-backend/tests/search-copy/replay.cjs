@@ -13,7 +13,27 @@ const ask = async (engine, body) => {
   return observe(await response.json(), body.sort);
 };
 
-// How each engine computed the score of one result, for the engines that can tell.
+// Clauses of a search that compute a part of the score.
+const leaves = node => {
+  if (Array.isArray(node)) return node.flatMap(leaves);
+  if (typeof node !== 'object' || node === null) return [];
+  return Object.entries(node).flatMap(([key, value]) => key === 'match' || key === 'prefix' ? [{ [key]: value }] : leaves(value));
+};
+
+// The clauses that score differently on their own: the smallest searches that reproduce the gap.
+const isolate = async body => {
+  const clauses = new Map(leaves(body.query).map(clause => [JSON.stringify(clause), clause]));
+  const different = [];
+  for (const query of clauses.values()) {
+    const alone = { query, size: 1, sort: body.sort, track_total_hits: true, _source: ['UID'] };
+    const [es, surch] = await Promise.all([ask('elasticsearch', alone), ask('surch', alone)]);
+    const { gaps } = compareSearch(es, surch);
+    if (gaps.length) different.push({ query, gaps, es: [es.total, scoreOf(es.hits[0]?.score)], surch: [surch.total, scoreOf(surch.hits[0]?.score)] });
+  }
+  return { clauses: clauses.size, different };
+};
+
+// How Elasticsearch computed the score of one result. surch does not explain its scores.
 const explain = async (engine, body, uid) => {
   const response = await fetch(`http://${engine}:9200/deces/_search`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, explain: true }),
@@ -26,6 +46,7 @@ const explain = async (engine, body, uid) => {
 const steps = (a, b) => a === 'none' || b === 'none' ? null : Math.abs(parseInt(a, 16) - parseInt(b, 16));
 const scoreOf = bits => {
   const view = new DataView(new ArrayBuffer(4));
+  if (!bits || bits === 'none') return null;
   view.setUint32(0, parseInt(bits, 16));
   return view.getFloat32(0);
 };
@@ -47,10 +68,8 @@ const main = async () => {
     const scores = es.hits.filter(hit => surchHits.has(hit.uid) && surchHits.get(hit.uid).score !== hit.score).map(({ uid, score }) => ({
       uid, es: scoreOf(score), surch: scoreOf(surchHits.get(uid).score), steps: steps(score, surchHits.get(uid).score),
     }));
-    const explained = scores.length ? {
-      es: await explain('elasticsearch', body, scores[0].uid), surch: await explain('surch', body, scores[0].uid),
-    } : undefined;
-    result.gaps.push({ label, params, gaps, results: es.hits.length, scores, body, explained });
+    const explained = scores.length ? await explain('elasticsearch', body, scores[0].uid) : undefined;
+    result.gaps.push({ label, params, gaps, results: es.hits.length, scores, isolated: await isolate(body), body, explained });
   }
   process.stdout.write(JSON.stringify(result));
 };

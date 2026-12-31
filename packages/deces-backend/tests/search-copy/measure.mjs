@@ -16,6 +16,9 @@ const roundSeconds = 10;
 // Each share is measured at four moments, in both orders, so that a drift of the runner affects them all.
 const rounds = [0, 5, 25, 100, 100, 25, 5, 0, 0, 5, 25, 100, 100, 25, 5, 0];
 
+// Gaps recorded in the backend README. They stay counted as different. Any other one fails the job.
+const knownGaps = ['score'];
+
 const problems = [];
 const check = (condition, message) => { if (!condition) problems.push(message); };
 
@@ -306,6 +309,9 @@ const main = async () => {
   for (const [name, { notCompared }] of byForm) check(!Object.keys(notCompared).length, `${name} was not always compared: ${JSON.stringify(notCompared)}`);
 
   const delta = percent => `${(users[percent].p50 - users[0].p50).toFixed(2)} / ${(users[percent].p95 - users[0].p95).toFixed(2)}`;
+  for (const [name, { gaps: kinds }] of byForm) {
+    for (const kind of Object.keys(kinds)) check(knownGaps.includes(kind), `${name} has a gap that is not recorded: ${kind}`);
+  }
   const report = [
     '## Copy of searches to surch',
     `${people} synthetic people; Elasticsearch, surch and the backend limited to 1 CPU each, on the same runner.`,
@@ -328,6 +334,11 @@ const main = async () => {
     gaps.gaps.length ? table(['Search', 'Synthetic input', 'Gaps', 'Results with another score', 'Elasticsearch', 'surch', 'Largest gap, in f32 values'],
       gaps.gaps.map(({ label, params, gaps: kinds, results, scores }) => [label, `\`${JSON.stringify(params)}\``, kinds.join(', '),
         `${scores.length} / ${results}`, scores[0]?.es ?? '', scores[0]?.surch ?? '', Math.max(0, ...scores.map(({ steps }) => steps))])) : '',
+    ...gaps.gaps.map(({ params, isolated }) => [
+      `- \`${JSON.stringify(params)}\`: ${isolated.different.length} of ${isolated.clauses} clauses differ on their own.`,
+      ...isolated.different.map(({ query, gaps: kinds, es, surch }) =>
+        `  - \`${JSON.stringify(query)}\`: ${kinds.join(', ')}. Elasticsearch ${es.join(', best score ')}; surch ${surch.join(', best score ')}.`),
+    ].join('\n')),
     ...problems.map(problem => `- **Failed check**: ${problem}`),
   ].join('\n\n').replaceAll('|\n\n|', '|\n|');
   console.log(report);
