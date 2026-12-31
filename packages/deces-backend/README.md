@@ -173,8 +173,8 @@ open, it suspends the copies and changes nothing for users.
   and may differ by 2% (`c2.cardinalite_ecart_relatif_max_pct`).
 
 When a page starts or ends inside a tie group, its members can differ without breaking
-these rules: the verdict is then `inconclusive`. The repository has no Elasticsearch
-calibration run against itself (ES/ES'), so a gap is never excused as Elasticsearch
+these rules: the verdict is then `inconclusive`. The backend does not calibrate
+Elasticsearch against itself (ES/ES'), so it never excuses a gap as Elasticsearch
 instability.
 
 **Counters.** `GET /search-split` returns them under `copy`. For each form of search,
@@ -201,8 +201,20 @@ Logs hold form names, gap names, error codes and durations only: neither searche
 person ids. `SURCH_COPY_DIFFERENT` reports a gap and `SURCH_COPY_FAILED` a failure.
 
 `tests/search-copy` runs the backend against real Elasticsearch and surch with
-synthetic people, in the K8s smoke workflow. It lists the gaps by form and measures the
-response time with the copy off, then on.
+synthetic people, in the K8s smoke workflow. It lists the gaps by form, replays them
+clause by clause, compares two Elasticsearch indices of the same people (ES/ES'), and
+measures the response time with the copy off, then on. A kind of gap that is not listed
+below fails the job.
+
+**Known gaps.** They stay counted as `different`.
+
+- `score`: a fuzzy `match` on two words that are within two edits of each other, such as
+  `{"match": {"PRENOMS_NOM": {"query": "Rodufe Rofe", "fuzziness": "auto"}}}`. Totals,
+  results and groups are the same, but scores differ by up to about 0.4%. This was seen
+  on 3 or 4 of the 925 searches of the bench. The cause is unknown. In one run, ES and
+  ES' agreed on all of them, but across runs on the same people the Elasticsearch score
+  of `Loro Zozoro` changed (55.2155, then 55.1427) while the surch score did not
+  (55.0979). To be settled in surch before it serves users.
 
 ## Bulk-match replay capture
 
