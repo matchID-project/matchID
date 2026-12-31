@@ -3,6 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -152,6 +153,11 @@ const searches = {
 };
 const aggregations = [['sex'], ['deathAge'], ['lastName'], ['birthCity'], ['deathDate'], ['birthDate'], ['sex', 'deathDepartment'], ['birthDepartment', 'deathDate']];
 
+// Searches made by checkForms, to replay those that differ.
+const replayed = [];
+// The default blocking of bulk matching, defaultBlock in processStream.ts.
+const block = { scope: ['name', 'birthDate'], minimum_match: 1, should: true };
+
 const checkForms = async () => {
   await setCopy(100);
   const rand = random(42);
@@ -161,8 +167,12 @@ const checkForms = async () => {
     await send();
     await idle();
   };
-  for (const build of Object.values(searches)) {
-    for (let i = 0; i < 25; i++) await compared(() => search(build(someone())));
+  for (const [label, build] of Object.entries(searches)) {
+    for (let i = 0; i < 25; i++) {
+      const params = build(someone());
+      replayed.push({ label, params });
+      await compared(() => search(params));
+    }
   }
   for (const aggs of aggregations) {
     await compared(() => aggregate({ firstName: someone().PRENOM, aggs }));
@@ -184,7 +194,11 @@ const checkForms = async () => {
 
   const form = new FormData();
   for (const [name, value] of Object.entries({ firstName: 'first', lastName: 'last', birthDate: 'birth', sep: ',', chunkSize: '50' })) form.append(name, value);
-  const rows = Array.from({ length: 500 }, someone).map(p => [p.PRENOM, p.NOM, slashDate(p.DATE_NAISSANCE)].join(','));
+  const matched = Array.from({ length: 500 }, someone);
+  const rows = matched.map(p => [p.PRENOM, p.NOM, slashDate(p.DATE_NAISSANCE)].join(','));
+  replayed.push(...matched.map(p => ({
+    label: 'bulk matching', params: { firstName: p.PRENOM, lastName: p.NOM, birthDate: slashDate(p.DATE_NAISSANCE), block },
+  })));
   form.append('fileName', new Blob([['first,last,birth', ...rows].join('\n')], { type: 'text/csv' }), 'people.csv');
   const { id } = JSON.parse(await call(`${api}/search/csv`, { method: 'POST', headers: auth, body: form }));
   const csv = await waitFor('bulk matching did not finish', async () => {
@@ -263,16 +277,21 @@ const measureOutage = async () => {
   return { users: summary(users.filter(value => value !== null)), dropped: during.inFlight + during.queued, cutMs };
 };
 
+const replay = () => JSON.parse(execFileSync('docker', [
+  'exec', '-i', 'search-copy-backend', 'node', '-e', readFileSync(fileURLToPath(new URL('replay.cjs', import.meta.url)), 'utf8'),
+], { input: JSON.stringify(replayed), maxBuffer: 64 * 1024 * 1024, encoding: 'utf8' }));
+
 const table = (header, rows) => [header, header.map(() => '---'), ...rows].map(row => `| ${row.join(' | ')} |`).join('\n');
 
 const main = async () => {
   await load();
   await waitFor('the backend did not start', () => call(`${api}/healthcheck`));
   const forms = await checkForms();
+  const gaps = replay();
   const users = await measureUsers();
   const server = (await copyStats()).userResponseMs;
   const outage = await measureOutage();
-  writeFileSync(`${reportDir}/report.json`, JSON.stringify({ people, requestsPerSecond, rounds, forms, users, server, outage }, null, 2));
+  writeFileSync(`${reportDir}/report.json`, JSON.stringify({ people, requestsPerSecond, rounds, forms, gaps, users, server, outage }, null, 2));
 
   const byForm = Object.entries(forms.byForm);
   const total = key => byForm.reduce((sum, [, form]) => sum + form[key], 0);
@@ -300,6 +319,11 @@ const main = async () => {
         Object.entries(form.surchErrors).map(([error, count]) => `${error} ${count}`).join(', '),
         `${form.surchFirst} / ${form.esFirst}`, `${form.gapMs.median} / ${form.gapMs.p95}`])),
     ...byForm.flatMap(([name, form]) => Object.entries(form.gaps).map(([gap, { example }]) => `- ${name}, ${gap}: \`${JSON.stringify(example)}\``)),
+    '### Replay, with Elasticsearch asked twice',
+    `${gaps.searches} searches replayed: ${gaps.identical} identical, ${gaps.gaps.length} different. Elasticsearch differed from itself on ${gaps.unstableElasticsearch}.`,
+    gaps.gaps.length ? table(['Search', 'Synthetic input', 'Gaps', 'Results with another score', 'Elasticsearch', 'surch', 'Largest gap, in f32 values'],
+      gaps.gaps.map(({ label, params, gaps: kinds, results, scores }) => [label, `\`${JSON.stringify(params)}\``, kinds.join(', '),
+        `${scores.length} / ${results}`, scores[0]?.es ?? '', scores[0]?.surch ?? '', Math.max(0, ...scores.map(({ steps }) => steps))])) : '',
     ...problems.map(problem => `- **Failed check**: ${problem}`),
   ].join('\n\n').replaceAll('|\n\n|', '|\n|');
   console.log(report);
