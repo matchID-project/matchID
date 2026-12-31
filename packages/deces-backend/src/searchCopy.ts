@@ -26,6 +26,7 @@ export type NotComparedReason =
   | 'stopped' // copy cut off while queued or in flight
   | 'scrollNotCopied' // the previous page of this scroll was not copied
   | 'unknownBatch' // msearch whose searches cannot be listed
+  | 'outsideShare' // left out by the copied percentage
   | 'internalError';
 
 export type CopiedSearch =
@@ -98,6 +99,7 @@ interface ScrollLink {
 interface Copy {
   search: CopiedSearch;
   form: string;
+  accessLog?: SearchAccessLog;
   createdAt: number;
   esStartedAt: number;
   es: Promise<EsReply | undefined>;
@@ -110,6 +112,9 @@ interface Copy {
 const scrollLinks = new Map<string, ScrollLink>();
 const running = new Set<Copy>();
 let queue: Copy[] = [];
+// Bumped on every cut-off: a scroll link observed for an older generation must not be registered,
+// or pages after a reactivation would be compared with the wrong surch page.
+let copyGeneration = 0;
 
 const rememberScroll = (id: string, link: ScrollLink) => {
   scrollLinks.delete(id);
@@ -126,6 +131,20 @@ class CopyDropped extends Error {
 /** Searches of a batch, or undefined when they cannot be listed. */
 const batchBodies = (searches: unknown): any[] | undefined =>
   Array.isArray(searches) && searches.length % 2 === 0 ? searches.filter((_item, i) => i % 2 === 1) : undefined;
+
+const formOf = (search: CopiedSearch, accessLog?: SearchAccessLog): string =>
+  search.kind === 'msearch' ? 'msearch' : search.kind === 'scroll' ? 'scroll_next_page'
+    : searchForm(search.body, accessLog?.queryShape.startsWith('fulltext'), Boolean(search.scroll));
+
+/** Form of every search a refusal applies to: one per sub-search of a batch, the batch itself when unlistable. */
+const formsOf = (search: CopiedSearch, accessLog?: SearchAccessLog): string[] => {
+  const bodies = search.kind === 'msearch' ? batchBodies(search.searches) : undefined;
+  return bodies ? bodies.map(body => `msearch.${searchForm(body)}`) : [formOf(search, accessLog)];
+};
+
+const countNotComparedFor = (search: CopiedSearch, reason: NotComparedReason, accessLog?: SearchAccessLog) => {
+  for (const form of formsOf(search, accessLog)) countNotCompared(form, reason);
+};
 
 const observeItem = (response: any, sort: unknown): ItemResult => {
   if (response?.error) return {error: `item_${Number(response.status) || 'error'}`};
@@ -160,24 +179,26 @@ const requestOf = (search: CopiedSearch, surchScrollId?: string): {path: string;
 };
 
 const recordRace = (counters: FormCounters, simultaneous: boolean, esMs: number, surchMs: number) => {
-  // A copy that left after the Elasticsearch request did not run the same race.
-  if (!simultaneous) {
-    counters.notSimultaneous++;
-    return;
-  }
+  // A copy that left after the Elasticsearch request did not run the same start, but the engines' own
+  // durations are still comparable: count the arrival, and flag the departure separately.
+  if (!simultaneous) counters.notSimultaneous++;
   counters[surchMs < esMs ? 'surchFirst' : 'esFirst']++;
   counters.gapMs.add(Math.abs(surchMs - esMs));
   counters.surchMinusEsMs.add(surchMs - esMs);
 };
 
-const compareItem = (form: string, es: ItemResult, surch: ItemResult, body: unknown, offset: number, esMs: number, surchMs: number) => {
+const compareItem = (
+  form: string, es: ItemResult, surch: ItemResult, body: unknown, offset: number, size: number | undefined,
+  esMs: number, surchMs: number, simultaneous: boolean,
+) => {
   const counters = formCounters(form);
   if (surch.error) counters.surchErrors[surch.error] = (counters.surchErrors[surch.error] ?? 0) + 1;
   if (es.error || surch.error) {
     counters.failed[es.error && surch.error ? 'both' : es.error ? 'es' : 'surch']++;
     return;
   }
-  const result = compareSearch(es.observation, surch.observation, offset);
+  const result = compareSearch(es.observation, surch.observation, offset, size);
+  recordRace(counters, simultaneous, esMs, surchMs);
   counters[result.verdict]++;
   if (result.tieOrder) counters.allowed.tieOrder++;
   if (result.cardinalityWithinLimit) counters.allowed.cardinalityWithinLimit++;
@@ -191,35 +212,56 @@ const compareItem = (form: string, es: ItemResult, surch: ItemResult, body: unkn
   }
 };
 
-const compareCopy = ({search, form, link}: Copy, es: EsReply, surch: ItemResult[], esMs: number, surchMs: number) => {
+const compareCopy = (
+  {search, form, link}: Copy, es: EsReply, surch: ItemResult[], esMs: number, surchMs: number, simultaneous: boolean,
+) => {
   if (search.kind === 'msearch') {
-    // The batch has one duration. Its searches are compared one by one, under their own form.
+    // The batch has one duration per engine. Its searches are compared and timed one by one, under their own form.
     batchBodies(search.searches).forEach((body, i) =>
-      compareItem(`${form}.${searchForm(body)}`, es.items[i], surch[i], body, body?.from ?? 0, esMs, surchMs));
+      compareItem(`${form}.${searchForm(body)}`, es.items[i], surch[i], body, body?.from ?? 0, body?.size, esMs, surchMs, simultaneous));
   } else {
     const body = search.kind === 'search' ? search.body : link.body;
-    compareItem(form, es.items[0], surch[0], body, search.kind === 'search' ? body?.from ?? 0 : link.seen, esMs, surchMs);
+    compareItem(
+      form, es.items[0], surch[0], body, search.kind === 'search' ? body?.from ?? 0 : link.seen, body?.size,
+      esMs, surchMs, simultaneous,
+    );
   }
 };
 
 const run = async (copy: Copy, config: SplitConfig): Promise<void> => {
   const {controller, form, link, search} = copy;
+  if (performance.now() - copy.createdAt > config.copyTimeoutMs) {
+    copy.resolveScroll();
+    countNotComparedFor(search, 'waitedTooLong', copy.accessLog);
+    return;
+  }
   const admission = breaker.admit(config);
   if (!admission) {
     copy.resolveScroll();
-    countNotCompared(form, 'breakerOpen');
+    countNotComparedFor(search, 'breakerOpen', copy.accessLog);
     return;
   }
   running.add(copy);
   const counters = formCounters(form);
-  const timer = setTimeout(() => controller.abort(new SurchError('timeout')), config.copyTimeoutMs);
+  // One deadline for the whole copy, queue waiting included, armed until the comparison is written:
+  // every wait below is raced against the signal, so an abandon frees the place at once.
+  const timer = setTimeout(
+    () => controller.abort(new SurchError('timeout')),
+    Math.max(0, config.copyTimeoutMs - (performance.now() - copy.createdAt)),
+  );
+  const untilAborted = async <T>(promise: Promise<T>): Promise<T> => {
+    if (controller.signal.aborted) throw controller.signal.reason;
+    return Promise.race([promise, new Promise<never>((_resolve, reject) => {
+      controller.signal.addEventListener('abort', () => reject(controller.signal.reason), {once: true});
+    })]);
+  };
   let items: ItemResult[];
   let surchMs = 0;
   let sent = false;
   try {
     // The surch scroll id is not known yet when the user asks for the next page before surch has answered.
     const simultaneous = !copy.queued && (!link || link.surchId !== undefined);
-    const surchScrollId = link && (link.surchId ?? await link.ready);
+    const surchScrollId = link && (link.surchId ?? await untilAborted(link.ready));
     if (link && surchScrollId === undefined) throw new CopyDropped('scrollNotCopied');
     if (controller.signal.aborted) {
       throw controller.signal.reason instanceof CopyDropped ? controller.signal.reason : new CopyDropped('waitedTooLong');
@@ -227,6 +269,8 @@ const run = async (copy: Copy, config: SplitConfig): Promise<void> => {
     const {path, body, contentType} = requestOf(search, surchScrollId);
     counters.copies++;
     sent = true;
+    // The user response counts as copied only from here: admitted by the breaker and actually sent.
+    if (copy.accessLog) copy.accessLog.copy = 'copied';
     const startedAt = simultaneous ? copy.esStartedAt : performance.now();
     try {
       const response = await postSurch(`${config.baseUrl}${path}`, body, controller.signal, contentType);
@@ -238,29 +282,34 @@ const run = async (copy: Copy, config: SplitConfig): Promise<void> => {
       throw error;
     }
     breaker.record(config, admission.probe, !items.some(({error}) => error));
-    clearTimeout(timer);
 
-    const es = await copy.es;
-    // Cut off while waiting for Elasticsearch: leave this comparison out.
-    controller.signal.throwIfAborted();
+    // The deadline stays armed while waiting for Elasticsearch: an abandon leaves the comparison out at once.
+    const es = await untilAborted(copy.es);
     const esMs = es.arrivedAt - copy.esStartedAt;
-    if (![...es.items, ...items].some(({error}) => error)) recordRace(counters, simultaneous, esMs, surchMs);
-    compareCopy(copy, es, items, esMs, surchMs);
+    compareCopy(copy, es, items, esMs, surchMs, simultaneous);
   } catch (error) {
     copy.resolveScroll();
     if (error instanceof CopyDropped) {
       if (!items) breaker.release(admission.probe);
-      countNotCompared(form, error.reason);
+      countNotComparedFor(search, error.reason, copy.accessLog);
+    } else if (error instanceof SurchError && error.message === 'timeout' && (!sent || items)) {
+      // Expired before sending, or waiting for Elasticsearch after surch answered in time.
+      if (!items) breaker.release(admission.probe);
+      countNotComparedFor(search, 'waitedTooLong', copy.accessLog);
     } else if (!sent || items) {
       if (!items) breaker.release(admission.probe);
-      countNotCompared(form, 'internalError');
+      countNotComparedFor(search, 'internalError', copy.accessLog);
     } else {
       breaker.record(config, admission.probe, false);
-      const reason = errorReason(error);
-      counters.surchErrors[reason] = (counters.surchErrors[reason] ?? 0) + 1;
-      log({code: 'SURCH_COPY_FAILED', form, reason});
-      const es = await copy.es;
-      counters.failed[es.items.every(item => item.error) ? 'both' : 'surch']++;
+      const es = await untilAborted(copy.es).catch(() => undefined);
+      if (controller.signal.aborted && controller.signal.reason instanceof CopyDropped) {
+        countNotComparedFor(search, 'stopped', copy.accessLog);
+      } else {
+        const reason = errorReason(error);
+        counters.surchErrors[reason] = (counters.surchErrors[reason] ?? 0) + 1;
+        log({code: 'SURCH_COPY_FAILED', form, reason});
+        counters.failed[es?.items.every(item => item.error) ? 'both' : 'surch']++;
+      }
     }
   } finally {
     clearTimeout(timer);
@@ -276,18 +325,20 @@ const runNext = () => {
     const copy = queue.shift();
     if (performance.now() - copy.createdAt > config.copyTimeoutMs) {
       copy.resolveScroll();
-      countNotCompared(copy.form, 'waitedTooLong');
+      countNotComparedFor(copy.search, 'waitedTooLong', copy.accessLog);
     } else void run(copy, config);
   }
 };
 
-/** Drops every queued copy and aborts those in flight. */
+/** Drops every queued copy and aborts those in flight. Scroll links die with the cut-off. */
 const stopCopies = () => {
+  copyGeneration++;
+  scrollLinks.clear();
   const dropped = queue;
   queue = [];
-  for (const {form, resolveScroll} of dropped) {
-    resolveScroll();
-    countNotCompared(form, 'stopped');
+  for (const copy of dropped) {
+    copy.resolveScroll();
+    countNotComparedFor(copy.search, 'stopped', copy.accessLog);
   }
   for (const {controller} of running) controller.abort(new CopyDropped('stopped'));
 };
@@ -296,6 +347,9 @@ const stopCopies = () => {
  * Changes the share of searches copied, without a restart. At 0, new copies stop at once and those in flight are aborted.
  * The value lasts until the process restarts, which brings back SURCH_COPY_PERCENT.
  */
+/** Whether searches are currently copied: the access log keeps connection data out of search lines meanwhile. */
+export const copyActive = (): boolean => effectivePercent(readSplitConfig()) > 0;
+
 export const setCopyPercent = (percent: number): void => {
   runtimePercent = percent;
   if (percent === 0) stopCopies();
@@ -306,32 +360,33 @@ const startCopy = (
   config: SplitConfig, percent: number, search: CopiedSearch, response: Promise<unknown>, esStartedAt: number,
   accessLog: SearchAccessLog | undefined, skip: NotComparedReason | undefined
 ): void => {
-  const form = search.kind === 'msearch' ? 'msearch' : search.kind === 'scroll' ? 'scroll_next_page'
-    : searchForm(search.body, accessLog?.queryShape.startsWith('fulltext'), Boolean(search.scroll));
+  const form = formOf(search, accessLog);
   const link = search.kind === 'scroll' ? scrollLinks.get(search.scrollId) : undefined;
   // Each page moves the surch scroll forward: a page that is not copied ends the copy of its scroll.
   if (search.kind === 'scroll') scrollLinks.delete(search.scrollId);
-  if (skip) return countNotCompared(form, skip);
+  if (skip) return countNotComparedFor(search, skip, accessLog);
   // The pages of a scroll follow its first page. Other searches are drawn at random.
-  if (search.kind === 'scroll' && !link) return countNotCompared(form, 'scrollNotCopied');
+  if (search.kind === 'scroll' && !link) return countNotComparedFor(search, 'scrollNotCopied', accessLog);
   if (search.kind !== 'scroll' && Math.random() * 100 >= percent) {
     outsideShare++;
+    countNotComparedFor(search, 'outsideShare', accessLog);
     return;
   }
-  if (search.kind === 'msearch' && !batchBodies(search.searches)) return countNotCompared(form, 'unknownBatch');
+  if (search.kind === 'msearch' && !batchBodies(search.searches)) return countNotComparedFor(search, 'unknownBatch', accessLog);
   const queued = running.size >= config.copyMaxInFlight;
-  if (queued && queue.length >= config.copyMaxQueued) return countNotCompared(form, 'tooManyCopies');
+  if (queued && queue.length >= config.copyMaxQueued) return countNotComparedFor(search, 'tooManyCopies', accessLog);
 
   let resolveScroll: (id?: string) => void;
   const ready = new Promise<string | undefined>(resolve => { resolveScroll = resolve; });
   const opensScroll = search.kind === 'scroll' || (search.kind === 'search' && Boolean(search.scroll));
   const nextLink: ScrollLink | undefined = opensScroll
     ? {body: search.kind === 'search' ? search.body : link.body, seen: link?.seen ?? 0, ready} : undefined;
+  const generation = copyGeneration;
   // Observed before the caller gets the response, because callers change it.
   const es = response.then((result: any): EsReply => {
     const arrivedAt = performance.now();
     const items = observeReply({search, link}, result);
-    if (nextLink && result?._scroll_id) {
+    if (nextLink && result?._scroll_id && generation === copyGeneration) {
       nextLink.seen += items[0].observation?.hits.length ?? 0;
       rememberScroll(result._scroll_id, nextLink);
     }
@@ -341,13 +396,12 @@ const startCopy = (
     arrivedAt: performance.now(),
   }));
   const copy: Copy = {
-    search, form, link, queued, es, esStartedAt, createdAt: performance.now(), controller: new AbortController(),
+    search, form, accessLog, link, queued, es, esStartedAt, createdAt: performance.now(), controller: new AbortController(),
     resolveScroll: id => {
       if (nextLink && id) nextLink.surchId = id;
       resolveScroll(id);
     },
   };
-  if (accessLog) accessLog.copy = 'copied';
   if (queued) queue.push(copy);
   else void run(copy, config);
 };
@@ -363,7 +417,8 @@ export const withCopy = <T>(
   const percent = effectivePercent(config);
   if (accessLog) accessLog.copy ??= percent ? 'notCopied' : 'copyOff';
   if (!percent) {
-    if (running.size || queue.length) stopCopies();
+    // A page served while the copy is off ends its scroll copy, like a cut-off does.
+    stopCopies();
     return sendToElasticsearch();
   }
   const startedAt = performance.now();
@@ -371,7 +426,7 @@ export const withCopy = <T>(
   try {
     startCopy(config, percent, search, response, startedAt, accessLog, skip);
   } catch {
-    countNotCompared(search.kind, 'internalError');
+    countNotComparedFor(search, 'internalError', accessLog);
   }
   return response;
 };

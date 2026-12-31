@@ -136,6 +136,21 @@ describe('what is copied', () => {
     expect(form('msearch.name_only.fuzzy.sorted_date')).toMatchObject({ different: 1, gaps: { groupMembers: { count: 1 } } });
   });
 
+  it('counts the batch race under each of its searches', async () => {
+    const other = bodyFor({ firstName: 'Ari', lastName: 'Exemplet', birthDate: '17/04/1902' });
+    msearch.mockResolvedValue({ responses: [page(['a']), page(['b'])] });
+    reply = () => ({ json: { responses: [page(['a']), page(['b'])] }, delayMs: 30 });
+    await runBulkRequest({ searches: [{}, body, {}, other] });
+    await idle();
+    for (const name of ['msearch.name_only.fuzzy', 'msearch.name_date.fuzzy']) {
+      const counters = form(name);
+      expect(counters.identical).toBe(1);
+      expect(counters.surchFirst + counters.esFirst).toBe(1);
+      expect(counters.gapMs.count).toBe(1);
+      expect(counters.gapMs.median).not.toBeNull();
+    }
+  });
+
   it('names a batch it cannot list', async () => {
     msearch.mockResolvedValue({ responses: [] });
     await runBulkRequest({ searches: 'raw text' });
@@ -172,7 +187,26 @@ describe('scroll', () => {
     await next('es-1');
     expect(copyStats().inFlight).toBe(2);
     await idle();
-    expect(form('scroll_next_page')).toMatchObject({ identical: 1, notSimultaneous: 1, surchFirst: 0, esFirst: 0 });
+    // The copy waited for the surch cursor, but its race is still counted.
+    expect(form('scroll_next_page')).toMatchObject({ identical: 1, notSimultaneous: 1 });
+    expect(form('scroll_next_page').surchFirst + form('scroll_next_page').esFirst).toBe(1);
+    expect(form('scroll_next_page').gapMs.count).toBe(1);
+  });
+
+  it('does not reuse the surch scroll cursor across a cut-off and reactivation', async () => {
+    search.mockResolvedValue(page(['a', 'b'], 'es-1', 6));
+    reply = () => ({ json: page(['a', 'b'], 'surch-1', 6) });
+    await runRequest(body, '1m');
+    await idle();
+    scroll.mockResolvedValue(page(['c', 'd'], 'es-1', 6));
+    setCopyPercent(0);
+    await next('es-1');
+    setCopyPercent(100);
+    await next('es-1');
+    await idle();
+    // The page consumed while the copy was off breaks the chain: surch-1 would answer page 2 again.
+    expect(received.map(({ url }) => url)).toEqual(['/deces/_search?scroll=1m']);
+    expect(form('scroll_next_page')).toMatchObject({ copies: 0, notCompared: { scrollNotCopied: 1 } });
   });
 
   it('names the pages whose previous page was not copied', async () => {
@@ -223,8 +257,57 @@ describe('departure and bounds', () => {
     expect(copyStats()).toMatchObject({ inFlight: 2, queued: 3 });
     await idle();
     expect(received).toHaveLength(5);
-    // A queued copy is compared, but its arrival is not: it did not leave with the Elasticsearch request.
-    expect(form('name_only.fuzzy')).toMatchObject({ identical: 5, notSimultaneous: 3, notCompared: { tooManyCopies: 4 }, gapMs: { count: 2 } });
+    // A queued copy is compared and its arrival counted: durations are still the engines', only the start differs.
+    expect(form('name_only.fuzzy')).toMatchObject({ identical: 5, notSimultaneous: 3, notCompared: { tooManyCopies: 4 }, gapMs: { count: 5 } });
+    expect(form('name_only.fuzzy').surchFirst + form('name_only.fuzzy').esFirst).toBe(5);
+  });
+
+  it('frees its place at the deadline while Elasticsearch is still answering', async () => {
+    vi.stubEnv('SURCH_COPY_TIMEOUT_MS', '100');
+    let releaseEs: (value: any) => void = () => undefined;
+    search.mockImplementation(() => new Promise(resolve => { releaseEs = resolve; }));
+    reply = () => ({ json: page(['a', 'b']) });
+    const user = runRequest(body, '');
+    await vi.waitFor(() => expect(received).toHaveLength(1));
+    await vi.waitFor(() => expect(copyStats().inFlight).toBe(0), { timeout: 2_000 });
+    expect(form('name_only.fuzzy').notCompared).toEqual({ waitedTooLong: 1 });
+    releaseEs(page(['a', 'b']));
+    await user;
+    search.mockImplementation(() => Promise.resolve(page(['a', 'b'])));
+    await runRequest(body, '');
+    await idle();
+    expect(form('name_only.fuzzy').identical).toBe(1);
+  });
+
+  it('frees its place at once when cut off while waiting for Elasticsearch', async () => {
+    let releaseEs: (value: any) => void = () => undefined;
+    search.mockImplementation(() => new Promise(resolve => { releaseEs = resolve; }));
+    reply = () => ({ json: page(['a', 'b']) });
+    const user = runRequest(body, '');
+    await vi.waitFor(() => expect(received).toHaveLength(1));
+    await pause(30);
+    expect(copyStats().inFlight).toBe(1);
+    setCopyPercent(0);
+    await vi.waitFor(() => expect(copyStats()).toMatchObject({ inFlight: 0, queued: 0 }), { timeout: 2_000 });
+    expect(form('name_only.fuzzy').notCompared).toEqual({ stopped: 1 });
+    releaseEs(page(['a', 'b']));
+    await user;
+  });
+
+  it('does not restart the copy timeout for a queued copy', async () => {
+    vi.stubEnv('SURCH_COPY_TIMEOUT_MS', '300');
+    vi.stubEnv('SURCH_COPY_MAX_IN_FLIGHT', '1');
+    reply = () => ({ json: page(['a', 'b']), delayMs: 40 });
+    search.mockImplementation(async () => { await pause(600); return page(['a', 'b']); });
+    const first = runRequest(body, '');
+    await pause(150);
+    const second = runRequest(body, '');
+    await Promise.all([first, second]);
+    await vi.waitFor(() => expect(copyStats().inFlight).toBe(0), { timeout: 2_000 });
+    // One deadline from creation (300 ms): the first copy expires waiting for Elasticsearch at 300 ms,
+    // the queued one starts then with 150 ms left and expires too — a fresh budget would have compared both.
+    expect(received).toHaveLength(2);
+    expect(form('name_only.fuzzy')).toMatchObject({ identical: 0, notCompared: { waitedTooLong: 2 } });
   });
 
   it('drops the copies that stay queued longer than the timeout', async () => {
@@ -270,6 +353,23 @@ describe('share and cut-off', () => {
     const { notCompared } = form('name_only.fuzzy');
     expect(received.length + (notCompared.tooManyCopies ?? 0)).toBe(percent);
     expect(copyStats().outsideShare).toBe(100 - percent);
+    expect(notCompared.outsideShare ?? 0).toBe(100 - percent);
+  });
+
+  it('counts a refused batch under each of its searches', async () => {
+    vi.stubEnv('SURCH_COPY_MAX_IN_FLIGHT', '1');
+    vi.stubEnv('SURCH_COPY_MAX_QUEUED', '0');
+    reply = () => ({ hang: true });
+    await runRequest(body, '');
+    await vi.waitFor(() => expect(received).toHaveLength(1));
+    const other = bodyFor({ firstName: 'Ari', lastName: 'Exemplet', birthDate: '17/04/1902' });
+    msearch.mockResolvedValue({ responses: [page(['a']), page(['b'])] });
+    await runBulkRequest({ searches: [{}, body, {}, other] });
+    setCopyPercent(0);
+    await idle();
+    expect(form('msearch.name_only.fuzzy')?.notCompared).toEqual({ tooManyCopies: 1 });
+    expect(form('msearch.name_date.fuzzy')?.notCompared).toEqual({ tooManyCopies: 1 });
+    expect(form('msearch')?.notCompared).toBeUndefined();
   });
 
   it('cuts off queued and running copies at once, without a restart', async () => {
@@ -347,6 +447,21 @@ describe('copy circuit breaker', () => {
     await runBulkRequest({ searches: [{}, body] });
     await idle();
     expect(copyStats().breakerState).toBe('open');
+  });
+
+  it('marks a search as copied only once its copy is actually sent', async () => {
+    vi.stubEnv('SURCH_BREAKER_THRESHOLD', '1');
+    reply = () => ({ status: 503, json: {} });
+    const first: SearchAccessLog = { queryShape: 'name_only.fuzzy', engine: 'es' };
+    await runSearchRequest(body, '', first);
+    await idle();
+    expect(first.copy).toBe('copied');
+    const refused: SearchAccessLog = { queryShape: 'name_only.fuzzy', engine: 'es' };
+    await runSearchRequest(body, '', refused);
+    await idle();
+    // The breaker refused this copy: it never reached surch, so it is not a copied user response.
+    expect(refused.copy).toBe('notCopied');
+    expect(form('name_only.fuzzy').notCompared).toEqual({ breakerOpen: 1 });
   });
 
   it('lets another copy probe surch when the probe is cut off', async () => {
