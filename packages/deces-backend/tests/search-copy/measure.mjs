@@ -1,6 +1,6 @@
 // Checks the copy of searches to surch against real engines, and measures what it costs users.
 // Every person, search and name below is generated: no real data.
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -277,9 +277,13 @@ const measureOutage = async () => {
   return { users: summary(users.filter(value => value !== null)), dropped: during.inFlight + during.queued, cutMs };
 };
 
-const replay = () => JSON.parse(execFileSync('docker', [
-  'exec', '-i', 'search-copy-backend', 'node', '-e', readFileSync(fileURLToPath(new URL('replay.cjs', import.meta.url)), 'utf8'),
-], { input: JSON.stringify(replayed), maxBuffer: 64 * 1024 * 1024, encoding: 'utf8' }));
+// Asynchronous: blocking this process for that long would leave it with connections the backend has closed.
+const replay = () => new Promise((resolve, reject) => {
+  const script = readFileSync(fileURLToPath(new URL('replay.cjs', import.meta.url)), 'utf8');
+  const child = execFile('docker', ['exec', '-i', 'search-copy-backend', 'node', '-e', script], { maxBuffer: 64 * 1024 * 1024 },
+    (error, stdout) => error ? reject(error) : resolve(JSON.parse(stdout.slice(stdout.lastIndexOf('\n') + 1))));
+  child.stdin.end(JSON.stringify(replayed));
+});
 
 const table = (header, rows) => [header, header.map(() => '---'), ...rows].map(row => `| ${row.join(' | ')} |`).join('\n');
 
@@ -287,7 +291,7 @@ const main = async () => {
   await load();
   await waitFor('the backend did not start', () => call(`${api}/healthcheck`));
   const forms = await checkForms();
-  const gaps = replay();
+  const gaps = await replay();
   const users = await measureUsers();
   const server = (await copyStats()).userResponseMs;
   const outage = await measureOutage();
