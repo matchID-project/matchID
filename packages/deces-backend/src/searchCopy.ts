@@ -252,7 +252,7 @@ const run = async (copy: Copy, config: SplitConfig): Promise<void> => {
   const untilAborted = async <T>(promise: Promise<T>): Promise<T> => {
     if (controller.signal.aborted) throw controller.signal.reason;
     return Promise.race([promise, new Promise<never>((_resolve, reject) => {
-      controller.signal.addEventListener('abort', () => reject(controller.signal.reason), {once: true});
+      controller.signal.addEventListener('abort', () => reject(controller.signal.reason as Error), {once: true});
     })]);
   };
   let items: ItemResult[];
