@@ -6,9 +6,11 @@ import express, {
 import { ValidateError } from 'tsoa';
 import { JsonWebTokenError } from 'jsonwebtoken';
 import morgan from 'morgan';
+import { performance } from 'node:perf_hooks';
 import { RegisterRoutes } from './routes/routes';
 import loggerStream from './logger';
 import type { SearchAccessLog } from './searchAccessLog';
+import { recordUserResponse } from './searchCopy';
 import crypto from 'crypto';
 import { isIP } from 'node:net';
 import { router as documentation } from './controllers/documentation';
@@ -139,6 +141,17 @@ const formatAsJson = (tokens: any, req: ExRequest & {user?: {user?: unknown}}, r
   })
 }
 
+// Full response time of searches, with and without a copy to surch. CSV exports last as long as their download.
+app.use((_req, res: ExResponse, next: NextFunction) => {
+  const startedAt = performance.now();
+  res.once('finish', () => {
+    const copy = (res.locals.searchAccessLog as SearchAccessLog | undefined)?.copy;
+    if (copy && !String(res.getHeader('content-type')).startsWith('text/csv')) {
+      recordUserResponse(copy, performance.now() - startedAt);
+    }
+  });
+  next();
+});
 app.use(morgan(formatAsJson, { stream: loggerStream }))
 
 // eslint-disable-next-line @typescript-eslint/no-unused-vars

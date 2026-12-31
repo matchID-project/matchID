@@ -550,6 +550,33 @@ describe('search fields in the JSON access log', () => {
     }
   });
 
+  it('changes the share of copied searches without a restart, for administrators only', async () => {
+    const copy = `${base}/search-split/copy`;
+    await api.put(copy).send({ percent: 5 }).expect(409);
+    vi.stubEnv('SURCH_BASE_URL', 'http://surch.example.test');
+    for (const percent of [-1, 101, 2.5, 'all', null]) await api.put(copy).send({ percent }).expect(422);
+    const surch = vi.fn().mockImplementation(() => Promise.resolve(Response.json(engineResult)));
+    vi.stubGlobal('fetch', surch);
+    try {
+      expect((await api.put(copy).send({ percent: 100 }).expect(200)).body).toMatchObject({ percent: 100, percentSource: 'runtime' });
+      expect(authenticate).toHaveBeenLastCalledWith(expect.anything(), 'jwt', ['admin'], expect.anything());
+      const result = await api.post(`${base}/search`).send({ firstName: 'Ari' }).expect(200);
+      expect(result.body.response.total).toBe(42);
+      expect(surch).toHaveBeenCalledOnce();
+      // Cutting off works even when the settings are gone.
+      vi.stubEnv('SURCH_BASE_URL', '');
+      await api.put(copy).send({ percent: 0 }).expect(200);
+      vi.stubEnv('SURCH_BASE_URL', 'http://surch.example.test');
+      await api.post(`${base}/search`).send({ firstName: 'Ari' }).expect(200);
+      expect(surch).toHaveBeenCalledOnce();
+      const { userResponseMs } = (await api.get(`${base}/search-split`).expect(200)).body.copy;
+      expect(userResponseMs.copied.count).toBe(1);
+      expect(userResponseMs.copyOff.count).toBeGreaterThan(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('omits search fields on a non-search request', async () => {
     await api.get(`${base}/healthcheck`).expect(200);
     expect(loggedFields()).toEqual({});

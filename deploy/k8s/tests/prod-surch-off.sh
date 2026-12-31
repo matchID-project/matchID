@@ -20,8 +20,8 @@ backend='.[] | select(.kind == "Deployment" and .metadata.name == "deces-backend
   | .spec.template.spec.containers[] | select(.name == "deces-backend") | .env'
 surch='.[] | select(.kind == "StatefulSet" and .metadata.name == "surch")'
 
-check 'the surch comparison must be off' \
-  "[$backend | .[] | select(.name == \"SURCH_SHADOW\") | .value] == [\"0\"]"
+check 'the copy of searches to surch must be off' \
+  "[$backend | .[] | select(.name == \"SURCH_COPY_PERCENT\") | .value] == [\"0\"]"
 check 'surch must serve no traffic' \
   "[$backend | .[] | select(.name == \"SURCH_TRAFFIC_PERCENT\") | .value] == [\"0\"]"
 check 'the backend must have no surch URL' \

@@ -1,9 +1,21 @@
-import { Controller, Get, Route, Response, Security, Tags } from 'tsoa';
+import { Body, Controller, Get, Put, Route, Response, Security, Tags } from 'tsoa';
 import { HealthcheckResponse, ReadinessResponse } from '../models/result';
 import { checkClientHealth, getClient, getSearchIndex } from '../elasticsearch';
 import { checkRedisHealth } from '../redisClient';
 import loggerStream from '../logger';
+import { setCopyPercent, withCopy } from '../searchCopy';
 import { splitStats } from '../searchSplit';
+import { readSplitConfig } from '../surchConfig';
+
+interface CopyShare {
+  /**
+   * Part des recherches envoyées aussi à surch. 0 coupe la copie immédiatement.
+   * @isInt percent must be an integer
+   * @minimum 0
+   * @maximum 100
+   */
+  percent: number;
+}
 
 interface DecesRecord {
   DATE_DECES: string;
@@ -67,6 +79,25 @@ export class StatusController extends Controller {
   }
 
   /**
+   * Change the share of searches copied to surch, without a restart. 0 stops new copies and aborts those in flight.
+   * The value is lost when the process restarts: SURCH_COPY_PERCENT applies again.
+   * @summary Régler ou couper la copie des recherches vers surch
+   */
+  @Security('jwt', ['admin'])
+  @Response('409', 'SURCH_BASE_URL is missing or the surch settings are invalid')
+  @Tags('Check')
+  @Put('/search-split/copy')
+  public setSearchCopy(@Body() share: CopyShare): any {
+    // Cutting the copy off must work whatever the settings are.
+    if (share.percent > 0 && !readSplitConfig().baseUrl) {
+      this.setStatus(409);
+      return { msg: 'surch is not configured' };
+    }
+    setCopyPercent(share.percent);
+    return splitStats().copy;
+  }
+
+  /**
    * Backend version endpoint
    * @summary Obtenir la version du backend
    */
@@ -84,16 +115,14 @@ export class StatusController extends Controller {
 
       let lastRecordDate: string;
       let lastDataset: string;
-      const searchResponse = await client.search({
-        index,
-        body: {
-          sort: [
-            { SOURCE: 'desc' },
-            { 'DATE_DECES.raw': 'desc' }
-          ],
-          size: 1
-        } as any
-      });
+      const lastRecord: any = {
+        sort: [
+          { SOURCE: 'desc' },
+          { 'DATE_DECES.raw': 'desc' }
+        ],
+        size: 1
+      };
+      const searchResponse = await withCopy({kind: 'search', body: lastRecord}, () => client.search({ index, body: lastRecord }));
 
       if (searchResponse.hits.hits.length > 0) {
         const source = searchResponse.hits.hits[0]._source as DecesRecord;

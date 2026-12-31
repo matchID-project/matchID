@@ -5,7 +5,8 @@ import { buildRequest } from './buildRequest';
 import type { BodyResponse } from './models/body';
 import { RequestInput } from './models/requestInput';
 import type { SearchAccessLog } from './searchAccessLog';
-import { chooseBackend, readSplitConfig, resetSplitState, runSearchRequest, searchBucket, splitStats } from './searchSplit';
+import { chooseBackend, resetSplitState, runSearchRequest, searchBucket, splitStats } from './searchSplit';
+import { readSplitConfig } from './surchConfig';
 
 const { search, scroll, writeLog } = vi.hoisted(() => ({
   search: vi.fn(), scroll: vi.fn(), writeLog: vi.fn<(line: string) => void>(),
@@ -22,7 +23,7 @@ const page = (uids: string[], scrollId?: string) => ({
   ...(scrollId ? { _scroll_id: scrollId } : {}),
 });
 const bodyFor = (params: Record<string, unknown>) => buildRequest(new RequestInput(params)) as BodyResponse;
-const body = bodyFor({ q: 'Georges Pompidou' });
+const body = bodyFor({ q: 'Ari Exemplet' });
 // Full-text search ignores words without letters, so names must differ by their letters.
 const fullName = (i: number) => `jean ${[i, i / 26, i / 676].map(n => String.fromCharCode(97 + Math.floor(n) % 26)).join('')}`;
 const ids = (result: any) => result.hits.hits.map((hit: any) => hit._source.UID);
@@ -60,7 +61,7 @@ beforeEach(() => {
   search.mockReset().mockImplementation(() => Promise.resolve(page(['es-1', 'es-2'])));
   scroll.mockReset();
   for (const name of [
-    'SURCH_SHADOW', 'SURCH_TIMEOUT_MS', 'SURCH_SHADOW_TIMEOUT_MS', 'SURCH_SHADOW_LOG_IDS',
+    'SURCH_TIMEOUT_MS', 'SURCH_COPY_PERCENT', 'SURCH_COPY_TIMEOUT_MS', 'SURCH_COPY_MAX_IN_FLIGHT', 'SURCH_COPY_MAX_QUEUED',
     'SURCH_BREAKER', 'SURCH_BREAKER_THRESHOLD', 'SURCH_BREAKER_WINDOW_MS', 'SURCH_BREAKER_OPEN_MS',
   ]) vi.stubEnv(name, '');
   vi.stubEnv('SURCH_BASE_URL', `http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
@@ -74,9 +75,9 @@ describe('routing', () => {
 
   it('sends the same normalized query to the same backend', () => {
     const bucket = searchBucket(body.query);
-    expect(searchBucket(bodyFor({ q: '  GEORGES   pompidou ' }).query)).toBe(bucket);
-    expect(searchBucket(bodyFor({ q: 'Géorges Pompidou' }).query)).toBe(bucket);
-    expect(searchBucket(bodyFor({ q: 'Georges Pompidou', page: 3, size: 50, sort: '[{"deathDate":"asc"}]' }).query)).toBe(bucket);
+    expect(searchBucket(bodyFor({ q: '  ARI   exemplet ' }).query)).toBe(bucket);
+    expect(searchBucket(bodyFor({ q: 'Arï Exemplet' }).query)).toBe(bucket);
+    expect(searchBucket(bodyFor({ q: 'Ari Exemplet', page: 3, size: 50, sort: '[{"deathDate":"asc"}]' }).query)).toBe(bucket);
     const choices = Array.from({ length: 20 }, () => chooseBackend(body.query, 50));
     expect(new Set(choices).size).toBe(1);
   });
@@ -126,8 +127,8 @@ describe('configuration', () => {
   it.each([
     ['SURCH_TRAFFIC_PERCENT', '101'], ['SURCH_TRAFFIC_PERCENT', '-1'], ['SURCH_TRAFFIC_PERCENT', '12.5'],
     ['SURCH_TRAFFIC_PERCENT', 'half'], ['SURCH_BASE_URL', ''], ['SURCH_BASE_URL', 'surch:9200'],
-    ['SURCH_BASE_URL', 'http://user:PrivateValue@surch:9200'], ['SURCH_SHADOW', 'yes'], ['SURCH_TIMEOUT_MS', '0'],
-    ['SURCH_SHADOW_LOG_IDS', 'yes'], ['SURCH_BREAKER', 'off'], ['SURCH_BREAKER_THRESHOLD', '0'],
+    ['SURCH_BASE_URL', 'http://user:PrivateValue@surch:9200'], ['SURCH_COPY_PERCENT', 'yes'], ['SURCH_COPY_PERCENT', '101'], ['SURCH_TIMEOUT_MS', '0'],
+    ['SURCH_COPY_TIMEOUT_MS', '0'], ['SURCH_COPY_MAX_IN_FLIGHT', '0'], ['SURCH_COPY_MAX_QUEUED', '-1'], ['SURCH_BREAKER', 'off'], ['SURCH_BREAKER_THRESHOLD', '0'],
     ['SURCH_BREAKER_WINDOW_MS', '1m'], ['SURCH_BREAKER_OPEN_MS', '-1'],
   ])('uses only Elasticsearch and warns once when %s is "%s"', async (name, value) => {
     vi.stubEnv(name, value);
@@ -142,14 +143,15 @@ describe('configuration', () => {
   it('is disabled without a warning by default', () => {
     vi.stubEnv('SURCH_TRAFFIC_PERCENT', undefined);
     vi.stubEnv('SURCH_BASE_URL', undefined);
-    expect(readSplitConfig()).toMatchObject({ baseUrl: '', percent: 0, shadow: false });
+    expect(readSplitConfig()).toMatchObject({ baseUrl: '', percent: 0, copyPercent: 0 });
     expect(writeLog).not.toHaveBeenCalled();
     expect(splitStats().breakerState).toBe('disabled');
   });
 
-  it('enables the circuit breaker and omits person ids by default', () => {
+  it('enables the circuit breaker, bounds the copies and copies nothing by default', () => {
     expect(readSplitConfig()).toMatchObject({
-      breaker: true, breakerThreshold: 10, breakerWindowMs: 60000, breakerOpenMs: 30000, shadowLogIds: false,
+      breaker: true, breakerThreshold: 10, breakerWindowMs: 60000, breakerOpenMs: 30000,
+      copyPercent: 0, copyTimeoutMs: 10000, copyMaxInFlight: 10, copyMaxQueued: 20,
     });
   });
 });
@@ -314,40 +316,21 @@ describe('circuit breaker', () => {
     expect(surchRequests.length).toBeGreaterThan(0);
     expect(splitStats().breakerState).toBe(state);
   });
-
-  it('is not opened by comparison errors', async () => {
-    vi.stubEnv('SURCH_TRAFFIC_PERCENT', '0');
-    vi.stubEnv('SURCH_SHADOW', '1');
-    reply = () => failure;
-    await searches(4);
-    await vi.waitFor(() => expect(splitStats().shadow.failed).toBe(4));
-    expect(splitStats()).toMatchObject({ breakerState: 'closed', errors: { surch: 4 } });
-  });
-
-  it('does not compare a query refused by the open circuit', async () => {
-    await open();
-    vi.stubEnv('SURCH_SHADOW', '1');
-    await searches(1);
-    await new Promise(resolve => setImmediate(resolve));
-    expect(splitStats().shadow).toMatchObject({ skipped: 1, compared: 0, failed: 0 });
-    expect(surchRequests).toHaveLength(3);
-  });
 });
 
 describe('dates and request shapes', () => {
   let fetchSpy: ReturnType<typeof vi.spyOn>;
   const withQuery = (clause: unknown): BodyResponse => ({ ...body, query: { bool: { must: [clause] } } });
   const withSort = (sort: unknown) => ({ ...body, sort }) as BodyResponse;
-  const byName = { match: { NOM: 'Pompidou' } };
+  const byName = { match: { NOM: 'Exemplet' } };
   const dateFields = [['DATE_NAISSANCE_NORM', 'dateNaissance'], ['DATE_DECES_NORM', 'dateDeces']];
 
-  // The comparison starts in a setImmediate callback: let it run before checking that surch was not called.
+  // Let anything started by the request run before checking that surch was not called.
   const settle = async () => {
     for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve));
   };
   const expectSurch = async (request: BodyResponse, byShape: Record<string, number>) => {
     expect(ids(await runSearchRequest(request, ''))).toEqual(['surch-1', 'surch-2']);
-    await vi.waitFor(() => expect(splitStats().shadow).toMatchObject({ compared: 1, skipped: 0 }));
     expect(fetchSpy).toHaveBeenCalledOnce();
     expect(surchRequests).toEqual([{ url: '/deces/_search', body: JSON.parse(JSON.stringify(request)) }]);
     expect(splitStats()).toMatchObject({ served: { es: 0, surch: 1 }, fallbacks: 0 });
@@ -360,16 +343,13 @@ describe('dates and request shapes', () => {
     expect(search).toHaveBeenCalledOnce();
     expect(splitStats()).toMatchObject({
       served: { es: 1, surch: 0 }, requests: { es: 1, surch: 0 }, fallbacks: 0, breakerRejections: 0,
-      shadow: { skipped: 1, compared: 0, failed: 0 },
     });
     expect(splitStats().byShape).toEqual({ dateNaissance: 0, dateDeces: 0, noDate: 0, ...byShape });
   };
 
   beforeEach(() => {
-    vi.stubEnv('SURCH_SHADOW', '1');
     fetchSpy = vi.spyOn(globalThis, 'fetch');
   });
-  // A failed test can leave its comparison pending: do not let it reach the next test.
   afterEach(async () => {
     await settle();
     fetchSpy.mockRestore();
@@ -377,25 +357,25 @@ describe('dates and request shapes', () => {
 
   describe.each(dateFields)('on %s', (field, shape) => {
     it.each<[string, unknown]>([
-      ['exact match', { match: { [field]: '19110705' } }],
-      ['exact term', { term: { [field]: '19110705' } }],
-      ['fuzzy match', { match: { [field]: { query: '19110705', fuzziness: 'auto' } } }],
-      ['fuzzy', { fuzzy: { [field]: '19110705' } }],
-      ['range', { range: { [field]: { gte: '19110101', lte: '19111231' } } }],
-      ['year prefix', { prefix: { [field]: '1911' } }],
-      ['should clause', { bool: { must: [byName], should: [{ match: { [field]: '19110705' } }] } }],
-      ['filter object', { bool: { must: [byName], filter: { range: { [field]: { gte: '19110101' } } } } }],
-      ['must_not clause', { bool: { must: [byName], must_not: [{ prefix: { [field]: '1911' } }] } }],
+      ['exact match', { match: { [field]: '19020417' } }],
+      ['exact term', { term: { [field]: '19020417' } }],
+      ['fuzzy match', { match: { [field]: { query: '19020417', fuzziness: 'auto' } } }],
+      ['fuzzy', { fuzzy: { [field]: '19020417' } }],
+      ['range', { range: { [field]: { gte: '19020101', lte: '19021231' } } }],
+      ['year prefix', { prefix: { [field]: '1902' } }],
+      ['should clause', { bool: { must: [byName], should: [{ match: { [field]: '19020417' } }] } }],
+      ['filter object', { bool: { must: [byName], filter: { range: { [field]: { gte: '19020101' } } } } }],
+      ['must_not clause', { bool: { must: [byName], must_not: [{ prefix: { [field]: '1902' } }] } }],
       ['exists', { exists: { field } }],
-      ['nested function_score', { function_score: { query: { bool: { must: [byName, { bool: { should: [{ prefix: { [field]: '1911' } }] } }] } } } }],
+      ['nested function_score', { function_score: { query: { bool: { must: [byName, { bool: { should: [{ prefix: { [field]: '1902' } }] } }] } } } }],
     ])('allows %s on surch', (_label, clause) => expectSurch(withQuery(clause), { [shape]: 1 }));
 
     it.each<[string, unknown]>([
-      ['function_score filter', { function_score: { query: byName, functions: [{ filter: { term: { [field]: '19110705' } }, weight: 2 }] } }],
-      ['multi_match', { multi_match: { query: '19110705', fields: ['NOM', `${field}^2`] } }],
-      ['query_string', { query_string: { query: '1911*', fields: [field] } }],
-      ['terms', { terms: { [field]: ['19110705'] } }],
-      ['a term that also names another field', { term: { [field]: '19110705', NOM: 'Pompidou' } }],
+      ['function_score filter', { function_score: { query: byName, functions: [{ filter: { term: { [field]: '19020417' } }, weight: 2 }] } }],
+      ['multi_match', { multi_match: { query: '19020417', fields: ['NOM', `${field}^2`] } }],
+      ['query_string', { query_string: { query: '1902*', fields: [field] } }],
+      ['terms', { terms: { [field]: ['19020417'] } }],
+      ['a term that also names another field', { term: { [field]: '19020417', NOM: 'Exemplet' } }],
     ])('keeps an unknown clause on Elasticsearch (%s)', (_label, clause) => expectEsOnly(withQuery(clause), { [shape]: 1 }));
 
     it.each<[string, unknown]>([
@@ -404,48 +384,48 @@ describe('dates and request shapes', () => {
     ])('keeps a sort given as %s on Elasticsearch', (_label, sort) => expectEsOnly(withSort(sort), { [shape]: 1 }));
 
     it('keeps a date search sorted by date on Elasticsearch', () =>
-      expectEsOnly({ ...withQuery({ match: { [field]: '19110705' } }), sort: [{ [field]: 'asc' }] } as BodyResponse, { [shape]: 1 }));
+      expectEsOnly({ ...withQuery({ match: { [field]: '19020417' } }), sort: [{ [field]: 'asc' }] } as BodyResponse, { [shape]: 1 }));
 
-    it('never compares a date sort when Elasticsearch serves everything', () => {
+    it('serves a date sort from Elasticsearch at 0 percent', () => {
       vi.stubEnv('SURCH_TRAFFIC_PERCENT', '0');
       return expectEsOnly(withSort([{ [field]: 'asc' }]), { [shape]: 1 });
     });
 
     it.each(['aggs', 'aggregations', 'post_filter'])('keeps a date search with %s on Elasticsearch', key =>
-      expectEsOnly({ ...withQuery({ match: { [field]: '19110705' } }), [key]: { byAge: { terms: { field: 'AGE_DECES' } } } }, { [shape]: 1 }));
+      expectEsOnly({ ...withQuery({ match: { [field]: '19020417' } }), [key]: { byAge: { terms: { field: 'AGE_DECES' } } } }, { [shape]: 1 }));
   });
 
   // The API filters on DATE_NAISSANCE and DATE_DECES, without the _NORM suffix.
   it.each<[string, Record<string, unknown>, Record<string, number>]>([
-    ['exact birth date', { birthDate: '05/07/1911' }, { dateNaissance: 1 }],
-    ['fuzzy birth date', { lastName: 'Pompidou', birthDate: '05/07/1911', fuzzy: 'true' }, { dateNaissance: 1 }],
-    ['birth date range', { birthDate: '01/01/1911-31/12/1911' }, { dateNaissance: 1 }],
-    ['birth year', { lastName: 'Pompidou', birthDate: '1911' }, { dateNaissance: 1 }],
-    ['death date', { deathDate: '02/04/1974' }, { dateDeces: 1 }],
-    ['last seen alive date', { lastName: 'Pompidou', lastSeenAliveDate: '01/01/1970' }, { dateDeces: 1 }],
-    ['full text with a date', { q: 'Georges Pompidou 05/07/1911' }, { dateNaissance: 1, dateDeces: 1 }],
+    ['exact birth date', { birthDate: '17/04/1902' }, { dateNaissance: 1 }],
+    ['fuzzy birth date', { lastName: 'Exemplet', birthDate: '17/04/1902', fuzzy: 'true' }, { dateNaissance: 1 }],
+    ['birth date range', { birthDate: '01/01/1902-31/12/1902' }, { dateNaissance: 1 }],
+    ['birth year', { lastName: 'Exemplet', birthDate: '1902' }, { dateNaissance: 1 }],
+    ['death date', { deathDate: '21/06/1971' }, { dateDeces: 1 }],
+    ['last seen alive date', { lastName: 'Exemplet', lastSeenAliveDate: '01/01/1970' }, { dateDeces: 1 }],
+    ['full text with a date', { q: 'Ari Exemplet 17/04/1902' }, { dateNaissance: 1, dateDeces: 1 }],
   ])('allows an API search by %s on surch', (_label, params, byShape) => expectSurch(bodyFor(params), byShape));
 
   it.each<[string, Record<string, unknown>, Record<string, number>]>([
-    ['birth date sort', { q: 'Georges Pompidou', sort: '[{"birthDate":"asc"}]' }, { dateNaissance: 1 }],
-    ['death date sort', { q: 'Georges Pompidou', sort: '[{"deathDate":"desc"}]' }, { dateDeces: 1 }],
+    ['birth date sort', { q: 'Ari Exemplet', sort: '[{"birthDate":"asc"}]' }, { dateNaissance: 1 }],
+    ['death date sort', { q: 'Ari Exemplet', sort: '[{"deathDate":"desc"}]' }, { dateDeces: 1 }],
   ])('keeps an API search by %s on Elasticsearch', (_label, params, byShape) => expectEsOnly(bodyFor(params), byShape));
 
   it.each<[string, BodyResponse]>([
     ['date fields in _source', { ...body, _source: ['NOM', 'DATE_NAISSANCE_NORM', 'DATE_DECES_NORM'] }],
     ['a field name as search text', withQuery({ match: { NOM: 'DATE_NAISSANCE_NORM' } })],
-    ['full text', bodyFor({ q: 'Georges Pompidou' })],
+    ['full text', bodyFor({ q: 'Ari Exemplet' })],
     ['names, places and age', bodyFor({
-      firstName: 'Georges', lastName: 'Pompidou', sex: 'M', birthCity: 'Montboudif', deathAge: '60-65', fuzzy: 'false',
-      birthGeoPoint: { latitude: 45.3, longitude: 2.7, distance: '5km' }, sort: '[{"lastName":"asc"}]',
+      firstName: 'Ari', lastName: 'Exemplet', sex: 'M', birthCity: 'Exampleville', deathAge: '60-65', fuzzy: 'false',
+      birthGeoPoint: { latitude: 10, longitude: 20, distance: '5km' }, sort: '[{"lastName":"asc"}]',
     })],
   ])('allows %s on surch', (_label, request) => expectSurch(request, { noDate: 1 }));
 
   it.each<[string, BodyResponse]>([
-    ['query_string', withQuery({ query_string: { query: 'DATE_NAISSANCE_NORM:1911*' } })],
+    ['query_string', withQuery({ query_string: { query: 'DATE_NAISSANCE_NORM:1902*' } })],
     ['script', withQuery({ script: { script: "doc['DATE_NAISSANCE_NORM'].size() > 0" } })],
-    ['term on another field', withQuery({ term: { NOM: 'Pompidou' } })],
-    ['fuzzy on another field', withQuery({ fuzzy: { NOM: 'Pompidou' } })],
+    ['term on another field', withQuery({ term: { NOM: 'Exemplet' } })],
+    ['fuzzy on another field', withQuery({ fuzzy: { NOM: 'Exemplet' } })],
     ['exists on another field', withQuery({ exists: { field: 'NOM' } })],
     ['exists without a field', withQuery({ exists: {} })],
     ['empty clause', withQuery({})],
@@ -458,7 +438,7 @@ describe('dates and request shapes', () => {
   ])('keeps an unknown shape on Elasticsearch (%s)', (_label, request) => expectEsOnly(request, { noDate: 1 }));
 
   it.each<[string, BodyResponse | undefined]>([
-    ['a date sort', bodyFor({ birthDate: '05/07/1911', sort: '[{"birthDate":"asc"}]' })], ['an unknown search', undefined],
+    ['a date sort', bodyFor({ birthDate: '17/04/1902', sort: '[{"birthDate":"asc"}]' })], ['an unknown search', undefined],
   ])('does not continue on surch the scroll of %s', async (_label, request) => {
     search.mockResolvedValue(page(['es-page-1'], 'es-a'));
     scroll.mockResolvedValue(page(['es-page-2'], 'es-b'));
@@ -470,16 +450,16 @@ describe('dates and request shapes', () => {
 
   it('continues on surch the scroll of a date search', async () => {
     const next = { scroll: '1m', scroll_id: 'surch:1:raw' };
-    const result = await runSearchRequest(next, '1m', undefined, () => bodyFor({ birthDate: '05/07/1911' }));
+    const result = await runSearchRequest(next, '1m', undefined, () => bodyFor({ birthDate: '17/04/1902' }));
     expect(ids(result)).toEqual(['surch-1', 'surch-2']);
     expect(surchRequests).toEqual([{ url: '/_search/scroll', body: { scroll: '1m', scroll_id: 'raw' } }]);
     expect(search).not.toHaveBeenCalled();
   });
 
   it('counts shapes while the split is off', async () => {
-    for (const name of ['SURCH_BASE_URL', 'SURCH_TRAFFIC_PERCENT', 'SURCH_SHADOW']) vi.stubEnv(name, '');
+    for (const name of ['SURCH_BASE_URL', 'SURCH_TRAFFIC_PERCENT']) vi.stubEnv(name, '');
     await runSearchRequest(body, '');
-    await runSearchRequest(bodyFor({ birthDate: '05/07/1911' }), '');
+    await runSearchRequest(bodyFor({ birthDate: '17/04/1902' }), '');
     expect(splitStats()).toMatchObject({ byShape: { dateNaissance: 1, dateDeces: 0, noDate: 1 }, served: { es: 0, surch: 0 } });
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(writeLog).not.toHaveBeenCalled();
@@ -541,76 +521,5 @@ describe('scroll', () => {
     expect((await nextPage('surch:999999:x', () => body)).error).toBe(true);
     expect(search).not.toHaveBeenCalled();
     expect(scroll).toHaveBeenCalledOnce();
-  });
-});
-
-describe('shadow comparison', () => {
-  const comparison = async () => {
-    await vi.waitFor(() => expect(logs('SEARCH_SHADOW_COMPARED')).toHaveLength(1));
-    return logs('SEARCH_SHADOW_COMPARED')[0];
-  };
-
-  beforeEach(() => vi.stubEnv('SURCH_SHADOW', '1'));
-
-  it.each([
-    ['es', '0', '', false], ['surch', '100', '0', false], ['es', '0', '1', true], ['surch', '100', '1', true],
-  ])('keeps the %s response (percent %s) and with log ids "%s" logs person ids: %s', async (servedBy, percent, logIds, hasIds) => {
-    vi.stubEnv('SURCH_TRAFFIC_PERCENT', percent);
-    vi.stubEnv('SURCH_SHADOW_LOG_IDS', logIds);
-    const accessLog: SearchAccessLog = { queryShape: 'fulltext.fuzzy', engine: 'es' };
-    expect(await runSearchRequest(body, '', accessLog)).toEqual(page([`${servedBy}-1`, `${servedBy}-2`]));
-    expect(await comparison()).toEqual({
-      'server-date': expect.any(String),
-      code: 'SEARCH_SHADOW_COMPARED',
-      'correlation-id': accessLog.correlationId,
-      'served-by': servedBy,
-      identical: false,
-      es: { ...(hasIds && { ids: ['es-1', 'es-2'] }), total: 42, 'latency-ms': expect.any(Number) },
-      surch: { ...(hasIds && { ids: ['surch-1', 'surch-2'] }), total: 42, 'latency-ms': expect.any(Number) },
-    });
-    expect(splitStats().shadow).toEqual({ compared: 1, identical: 0, different: 1, failed: 0, skipped: 0, identicalRate: 0 });
-    const written = JSON.stringify(writeLog.mock.calls);
-    expect(written).not.toMatch(/pompidou/i);
-    if (!hasIds) expect(written).not.toMatch(/(es|surch)-[12]/);
-  });
-
-  it.each([[['a', 'b'], true], [['b', 'a'], false]])('compares the order of ids (%j)', async (surchIds, identical) => {
-    search.mockImplementation(() => Promise.resolve(page(['a', 'b'])));
-    reply = () => ({ json: page(surchIds) });
-    await runSearchRequest(body, '');
-    expect((await comparison()).identical).toBe(identical);
-  });
-
-  it('answers before a slow surch and counts its timeout', async () => {
-    vi.stubEnv('SURCH_TRAFFIC_PERCENT', '0');
-    vi.stubEnv('SURCH_SHADOW_TIMEOUT_MS', '100');
-    reply = () => ({ hang: true });
-    expect(ids(await runSearchRequest(body, ''))).toEqual(['es-1', 'es-2']);
-    expect(logs('SEARCH_SHADOW_COMPARED')).toHaveLength(0);
-    expect(await comparison()).toMatchObject({ identical: null, surch: { error: 'timeout' } });
-    expect(splitStats()).toMatchObject({ errors: { es: 0, surch: 1 }, fallbacks: 0, shadow: { compared: 0, failed: 1 } });
-  });
-
-  it('swallows and counts an Elasticsearch shadow error', async () => {
-    search.mockRejectedValue(new Error('PrivateEngineError'));
-    expect(ids(await runSearchRequest(body, ''))).toEqual(['surch-1', 'surch-2']);
-    expect(await comparison()).toMatchObject({ identical: null, es: { error: 'request_failed' } });
-    expect(splitStats()).toMatchObject({ errors: { es: 1, surch: 0 }, shadow: { failed: 1 } });
-    expect(JSON.stringify(writeLog.mock.calls)).not.toContain('PrivateEngineError');
-  });
-
-  it('records a fallback without querying surch twice', async () => {
-    reply = () => ({ status: 503, json: {} });
-    await runSearchRequest(body, '');
-    expect(await comparison()).toMatchObject({ 'served-by': 'es', identical: null, surch: { error: 'http_503' } });
-    expect(surchRequests).toHaveLength(1);
-  });
-
-  it('limits concurrent comparisons', async () => {
-    vi.stubEnv('SURCH_TRAFFIC_PERCENT', '0');
-    vi.stubEnv('SURCH_SHADOW_TIMEOUT_MS', '100');
-    reply = () => ({ hang: true });
-    await Promise.all(Array.from({ length: 15 }, () => runSearchRequest(body, '')));
-    await vi.waitFor(() => expect(splitStats().shadow).toMatchObject({ failed: 10, skipped: 5 }));
   });
 });

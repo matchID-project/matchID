@@ -359,8 +359,8 @@ legacy VM monitoring path, and falls back to `STORAGE_ACCESS_KEY`/
   network; override it explicitly only after re-testing TCP from a backend pod.
 - **Surch swap** — the long-term plan is to drop the ES StatefulSet
   and point `deces-backend` at the surch tenant's `surch-api` Service.
-  Blocked on the DSL inventory in `EXPERIMENT_SURCH.md`. The comparison mode
-  below comes first and is off by default.
+  Blocked on the DSL inventory in `EXPERIMENT_SURCH.md`. The copy of
+  searches below comes first and is off by default.
 - **Secrets** — backend secrets (`BACKEND_TOKEN_KEY`, SMTP creds,
   etc.) are declared as `envFrom: secretRef`; `make -C deploy/k8s apply-dev`
   applies `deces-backend-secrets` first from local root `artifacts`/environment
@@ -398,13 +398,13 @@ overlay is part of M1 (see `K8S_READINESS_AUDIT.md`).
 
 ## surch next to Elasticsearch
 
-`overlays/prod/surch.prod.yaml` declares surch beside Elasticsearch for the
-comparison mode of `deces-backend` (see "Search split between Elasticsearch and
+`overlays/prod/surch.prod.yaml` declares surch beside Elasticsearch, to receive a
+copy of the searches of `deces-backend` (see "Search split between Elasticsearch and
 surch" in [the backend README](../../packages/deces-backend/README.md)). Release
 Prod applies it with the rest of the overlay. It is off by default:
 
 - the `surch` StatefulSet has zero replicas: no pod runs and no volume is created;
-- the backend has `SURCH_SHADOW=0`, `SURCH_TRAFFIC_PERCENT=0` and no
+- the backend has `SURCH_COPY_PERCENT=0`, `SURCH_TRAFFIC_PERCENT=0` and no
   `SURCH_BASE_URL`, so it only calls Elasticsearch.
 
 `deploy/k8s/tests/prod-surch-off.sh` checks this in the K8s smoke workflow. An
@@ -427,12 +427,15 @@ Activate in two releases, so that surch is loaded before the backend calls it:
 1. Set `replicas: 1` in `surch.prod.yaml`, release, load the index and compare its
    document count with Elasticsearch.
 2. In `deces-backend.prod.yaml`, add `SURCH_BASE_URL=http://surch:9200` and set
-   `SURCH_SHADOW` to `1`. Keep `SURCH_TRAFFIC_PERCENT` at `0`: users still get
-   Elasticsearch results only.
+   `SURCH_COPY_PERCENT` to `5`, then `25`, then `100`. Keep
+   `SURCH_TRAFFIC_PERCENT` at `0`: users still get Elasticsearch results only.
+   Before each step, read `GET /search-split`: gaps, failures, searches not
+   compared, and user response times with and without a copy.
 
-To stop the comparison, set `SURCH_SHADOW` back to `0` and remove
-`SURCH_BASE_URL`. This restarts the backend. Then set `replicas: 0`; the volume is
-kept until its claim `data-surch-0` is deleted.
+To stop the copy at once, without a restart, an administrator sends
+`{"percent": 0}` to `PUT /search-split/copy`. A restart brings back the value of
+the manifest, so also set `SURCH_COPY_PERCENT` to `0` there. Then set
+`replicas: 0`; the volume is kept until its claim `data-surch-0` is deleted.
 
 ## Bulk-match replay capture
 

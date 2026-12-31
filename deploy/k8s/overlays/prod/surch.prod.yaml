@@ -1,5 +1,5 @@
-# surch next to Elasticsearch, for the comparison mode of deces-backend.
-# Off by default: zero replicas here and SURCH_SHADOW=0 in deces-backend.prod.yaml.
+# surch next to Elasticsearch, which receives a copy of the searches of deces-backend.
+# Off by default: zero replicas here and SURCH_COPY_PERCENT=0 in deces-backend.prod.yaml.
 # No pod runs and no volume is created until an activation commit; see
 # "surch next to Elasticsearch" in deploy/k8s/README.md.
 apiVersion: v1
