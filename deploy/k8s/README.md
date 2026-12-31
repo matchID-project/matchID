@@ -359,7 +359,8 @@ legacy VM monitoring path, and falls back to `STORAGE_ACCESS_KEY`/
   network; override it explicitly only after re-testing TCP from a backend pod.
 - **Surch swap** — the long-term plan is to drop the ES StatefulSet
   and point `deces-backend` at the surch tenant's `surch-api` Service.
-  Blocked on the DSL inventory in `EXPERIMENT_SURCH.md`.
+  Blocked on the DSL inventory in `EXPERIMENT_SURCH.md`. The comparison mode
+  below comes first and is off by default.
 - **Secrets** — backend secrets (`BACKEND_TOKEN_KEY`, SMTP creds,
   etc.) are declared as `envFrom: secretRef`; `make -C deploy/k8s apply-dev`
   applies `deces-backend-secrets` first from local root `artifacts`/environment
@@ -394,6 +395,44 @@ Aligned with the poc-k8s intake (`requests/matchid.md`) :
 
 Totals : **425m / 2300m CPU, 864Mi / 1856Mi RAM**. Quota tuning per
 overlay is part of M1 (see `K8S_READINESS_AUDIT.md`).
+
+## surch next to Elasticsearch
+
+`overlays/prod/surch.prod.yaml` declares surch beside Elasticsearch for the
+comparison mode of `deces-backend` (see "Search split between Elasticsearch and
+surch" in [the backend README](../../packages/deces-backend/README.md)). Release
+Prod applies it with the rest of the overlay. It is off by default:
+
+- the `surch` StatefulSet has zero replicas: no pod runs and no volume is created;
+- the backend has `SURCH_SHADOW=0`, `SURCH_TRAFFIC_PERCENT=0` and no
+  `SURCH_BASE_URL`, so it only calls Elasticsearch.
+
+`deploy/k8s/tests/prod-surch-off.sh` checks this in the K8s smoke workflow. An
+activation commit has to update that test as well.
+
+Before activation:
+
+1. `poc-k8s` owns the `matchid-prod` NetworkPolicies and denies ingress by
+   default. It must allow `deces-backend` to reach `surch` on port 9200, and the
+   workload that loads the index too.
+2. Check the tenant quota. surch requests 500m CPU and 1150Mi of memory, with
+   limits of 1 CPU and 2Gi. Its volume is the fourth of the four allowed.
+3. Decide whether surch needs a lower PriorityClass than Elasticsearch, which
+   shares its node. That object is cluster-wide, so the platform has to create it.
+4. Choose how to load the `deces` index. No job in this repository does it yet,
+   and surch cannot restore an Elasticsearch snapshot.
+
+Activate in two releases, so that surch is loaded before the backend calls it:
+
+1. Set `replicas: 1` in `surch.prod.yaml`, release, load the index and compare its
+   document count with Elasticsearch.
+2. In `deces-backend.prod.yaml`, add `SURCH_BASE_URL=http://surch:9200` and set
+   `SURCH_SHADOW` to `1`. Keep `SURCH_TRAFFIC_PERCENT` at `0`: users still get
+   Elasticsearch results only.
+
+To stop the comparison, set `SURCH_SHADOW` back to `0` and remove
+`SURCH_BASE_URL`. This restarts the backend. Then set `replicas: 0`; the volume is
+kept until its claim `data-surch-0` is deleted.
 
 ## Bulk-match replay capture
 

@@ -102,6 +102,12 @@ spec:
               value: "3"
             - name: BACKEND_BULK_CAPTURE_RATIO
               value: "0"
+            # Comparison with surch: off. Without SURCH_BASE_URL, the backend uses
+            # Elasticsearch alone. To activate it, see deploy/k8s/README.md.
+            - name: SURCH_SHADOW
+              value: "0"
+            - name: SURCH_TRAFFIC_PERCENT
+              value: "0"
           envFrom:
             - secretRef:
                 name: deces-backend-secrets

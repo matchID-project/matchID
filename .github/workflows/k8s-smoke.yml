@@ -44,6 +44,9 @@ jobs:
       - name: Check raw production image pins match content versions
         run: bash deploy/k8s/tests/runtime-images.sh
 
+      - name: Check that surch is off in the production overlay
+        run: bash deploy/k8s/tests/prod-surch-off.sh
+
       - name: Build app images from the checkout
         run: |
           set -euo pipefail
