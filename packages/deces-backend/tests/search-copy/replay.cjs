@@ -107,7 +107,10 @@ const main = async () => {
     }));
     const explained = scores.length ? await explain('elasticsearch', body, scores[0].uid) : undefined;
     const isolated = await isolate(body);
-    const clauses = [...new Set(isolated.different.flatMap(({ query }) => clauseSignatures(query)))];
+    // Only clauses whose solo search has a score gap can explain this one.
+    const clauses = [...new Set(isolated.different
+      .filter(({ gaps: soloGaps }) => soloGaps.includes('score'))
+      .flatMap(({ query }) => clauseSignatures(query)))];
     const maxRelativeScoreGap = scores.length &&
       scores.every(({ es: score, surch: otherScore }) => score !== null && otherScore !== null && score !== 0)
       ? Math.max(...scores.map(({ es: score, surch: otherScore }) => Math.abs(otherScore - score) / Math.abs(score))) : null;
