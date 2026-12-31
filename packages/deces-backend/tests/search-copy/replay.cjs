@@ -120,7 +120,8 @@ const main = async () => {
     const body = buildRequest(new RequestInput(entry.params));
     const [es, surch] = await Promise.all([ask('elasticsearch', body), ask('surch', body)]);
     const other = await ask('elasticsearch', body, 'deces_calibration');
-    await examine(entry, body, searchForm(body), es, surch, other);
+    // Same full-text flag as the live copy: a q search is fulltext, whatever its fields are.
+    await examine(entry, body, searchForm(body, Boolean(entry.params?.q)), es, surch, other);
   }
   // Batch searches are replayed through _msearch, the path bulk matching takes in production.
   const batches = searches.filter(({ batch }) => batch);
