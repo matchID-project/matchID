@@ -310,9 +310,19 @@ const run = async (copy: Copy, config: SplitConfig): Promise<void> => {
         countNotComparedFor(search, 'stopped', copy.accessLog);
       } else {
         const reason = errorReason(error);
-        counters.surchErrors[reason] = (counters.surchErrors[reason] ?? 0) + 1;
         log({code: 'SURCH_COPY_FAILED', form, reason});
-        counters.failed[es?.items.every(item => item.error) ? 'both' : 'surch']++;
+        const failedBy = es?.items.every(item => item.error) ? 'both' as const : 'surch' as const;
+        if (search.kind === 'msearch') {
+          // No per-item results on a failed request: count it under each search of the batch.
+          for (const item of batchBodies(search.searches) ?? []) {
+            const sub = formCounters(`msearch.${searchForm(item)}`);
+            sub.surchErrors[reason] = (sub.surchErrors[reason] ?? 0) + 1;
+            sub.failed[failedBy]++;
+          }
+        } else {
+          counters.surchErrors[reason] = (counters.surchErrors[reason] ?? 0) + 1;
+          counters.failed[failedBy]++;
+        }
       }
     }
   } finally {

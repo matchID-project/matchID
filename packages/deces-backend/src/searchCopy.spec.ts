@@ -152,6 +152,17 @@ describe('what is copied', () => {
     }
   });
 
+  it('counts a failed batch request under each of its searches', async () => {
+    const other = bodyFor({ firstName: 'Ari', lastName: 'Exemplet', birthDate: '17/04/1902' });
+    msearch.mockResolvedValue({ responses: [page(['a']), page(['b'])] });
+    reply = () => ({ status: 500, json: {} });
+    await runBulkRequest({ searches: [{}, body, {}, other] });
+    await idle();
+    // The HTTP failure has no per-item results: it is still counted under each search of the batch.
+    expect(form('msearch.name_only.fuzzy')).toMatchObject({ copies: 1, failed: { surch: 1 }, surchErrors: { http_500: 1 } });
+    expect(form('msearch.name_date.fuzzy')).toMatchObject({ copies: 1, failed: { surch: 1 }, surchErrors: { http_500: 1 } });
+  });
+
   it('names a batch it cannot list', async () => {
     msearch.mockResolvedValue({ responses: [] });
     await runBulkRequest({ searches: 'raw text' });
