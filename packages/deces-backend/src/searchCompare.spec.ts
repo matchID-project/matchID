@@ -85,9 +85,10 @@ describe('ISO comparison', () => {
     // The page asked for 10 results and got 2: the group of score 1 is complete, its member differs.
     expect(compare(response(es, total), response(surch, total), byScore, 0, 10))
       .toMatchObject({ verdict: 'different', gaps: ['groupMembers'] });
-    // The page is full: the next hit is unobserved and may belong to the group.
+    // The page is full with an exact total beyond its end: the last group is held complete,
+    // so the replaced member is a difference (see the full-page test below).
     expect(compare(response(es, total), response(surch, total), byScore, 0, 2))
-      .toMatchObject({ verdict: 'inconclusive' });
+      .toMatchObject({ verdict: 'different', gaps: ['groupMembers'] });
   });
 
   it('reports a replacement in the last tie group when the exact total is exhausted', () => {
@@ -97,6 +98,46 @@ describe('ISO comparison', () => {
     // The page is full, but the exact total leaves no next hit: the group of score 1 is complete.
     expect(compare(response(es, total), response(surch, total), byScore, 0, 2))
       .toMatchObject({ verdict: 'different', gaps: ['groupMembers'] });
+  });
+
+  it('reports a replacement in the last tie group of a full page with an exact total beyond the page', () => {
+    const total = { value: 3, relation: 'eq' };
+    const es: Hit[] = [['a', 2], ['b', 1]];
+    const surch: Hit[] = [['a', 2], ['c', 1]];
+    // Lane 2 counterexample: full page of 2, exact total 3, b replaced by c in the score-1 group
+    // (the next hit of both full rankings is d at 0.5). This is a divergence, not a presumed cut.
+    expect(compare(response(es, total), response(surch, total), byScore, 0, 2))
+      .toMatchObject({ verdict: 'different', gaps: ['groupMembers'] });
+  });
+
+  it('does not conclude on a cut tie group when the neighbouring key is outside the page', () => {
+    const total = { value: 3, relation: 'eq' };
+    // Bounded subcase, proved by slicing two different full rankings to their first page:
+    // a legitimate cut (the score-1 group continues with its other member) and a replacement
+    // (the next hit is d at 0.5 on both sides) give identical page observations. With no
+    // requested size, nothing in the page proves whether the group continues past it,
+    // so both stay inconclusive instead of one being called a divergence.
+    const firstPage = (full: Hit[]) => response(full.slice(0, 2), total);
+    const legitEs = firstPage([['a', 2], ['b', 1], ['c', 1]]);
+    const legitSurch = firstPage([['a', 2], ['c', 1], ['b', 1]]);
+    const replacedEs = firstPage([['a', 2], ['b', 1], ['d', 0.5]]);
+    const replacedSurch = firstPage([['a', 2], ['c', 1], ['d', 0.5]]);
+    expect(observe(replacedEs, byScore)).toEqual(observe(legitEs, byScore));
+    expect(observe(replacedSurch, byScore)).toEqual(observe(legitSurch, byScore));
+    expect(compare(legitEs, legitSurch, byScore, 0)).toMatchObject({ verdict: 'inconclusive', gaps: [] });
+    expect(compare(replacedEs, replacedSurch, byScore, 0)).toMatchObject({ verdict: 'inconclusive', gaps: [] });
+  });
+
+  it('keeps a replacement inconclusive when the total is only a lower bound or absent', () => {
+    const es: Hit[] = [['a', 2], ['b', 1]];
+    const surch: Hit[] = [['a', 2], ['c', 1]];
+    // A lower-bound (gte) total does not prove the remaining hits: the neighbouring key is unobserved.
+    const gte = { value: 3, relation: 'gte' };
+    expect(compare(response(es, gte), response(surch, gte), byScore, 0, 2))
+      .toMatchObject({ verdict: 'inconclusive', gaps: [] });
+    // No total at all: the verdict stays inconclusive, as before.
+    expect(compare(response(es, null), response(surch, null), byScore, 0, 2))
+      .toMatchObject({ verdict: 'inconclusive', gaps: [] });
   });
 
   it('rejects a response without results', () => expect(() => observe({ hits: {} }, byScore)).toThrow(SyntaxError));

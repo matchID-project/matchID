@@ -129,12 +129,17 @@ const compareHits = (es: Observation, surch: Observation, offset: number, size: 
   // A page can start or end in the middle of a tie group. Which of its members are on the page is then free.
   // The last group can only continue past the page when the page is full: with the requested size known,
   // a short page means the results are exhausted, whatever a remaining or lower-bound total suggests.
-  // An exact total already reached leaves no next hit in any case, full page or not.
+  // An exact total already reached leaves no next hit in any case, full page or not. A full page with an
+  // exact total beyond its end is held complete too: a replaced member of its last group is a difference,
+  // not a presumed cut. The presumption remains only where the neighbouring key is not observable from
+  // the page: requested size unknown, total absent or only a lower bound (gte) — and, for the first group
+  // below, a page that starts inside a group (offset > 0). Those cases stay inconclusive.
   const exhausted = es.totalValue !== undefined && es.total?.startsWith('eq:') &&
     offset + es.hits.length >= es.totalValue;
+  const exactTotal = es.totalValue !== undefined && es.total?.startsWith('eq:');
   const continues = exhausted ? false : size === undefined
     ? es.totalValue === undefined || es.total?.startsWith('gte') || offset + es.hits.length < es.totalValue
-    : es.hits.length >= size;
+    : es.hits.length >= size && !exactTotal;
   esGroups.forEach(({uids}, i) => {
     const others = surchGroups[i].uids;
     if (uids.length !== others.length) gaps.add('groupSize');
