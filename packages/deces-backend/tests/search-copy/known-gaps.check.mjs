@@ -11,12 +11,13 @@ const fuzzyExample = {
 const recordedReplay = {
   form: 'msearch.name_date.fuzzy', gaps: ['score'], clauses: ['match+fuzziness'],
   maxRelativeScoreGap: 0.004, elasticsearchUnstable: false, example: fuzzyExample,
+  requestFingerprint: 'fp-recorded',
 };
 
 const liveRecorded = (amplitude = 0.003) => ({
   gaps: { score: {
     count: 1, example: fuzzyExample, maxRelativeScoreGap: amplitude,
-    divergences: [{ example: fuzzyExample, count: 1, maxRelativeScoreGap: amplitude }],
+    divergences: [{ example: fuzzyExample, count: 1, maxRelativeScoreGap: amplitude, requestFingerprint: 'fp-recorded' }],
   } },
 });
 
@@ -87,8 +88,8 @@ const otherClauseExample = { query: { bool: { must: [{ term: { SEXE: 'F' } }] } 
 assert.ok(findUnrecordedGaps({ 'fulltext.fuzzy': { gaps: { score: {
   count: 2, example: fuzzyExample, maxRelativeScoreGap: 0.003,
   divergences: [
-    { example: fuzzyExample, count: 1, maxRelativeScoreGap: 0.003 },
-    { example: otherClauseExample, count: 1, maxRelativeScoreGap: 0.002 },
+    { example: fuzzyExample, count: 1, maxRelativeScoreGap: 0.003, requestFingerprint: 'fp-recorded' },
+    { example: otherClauseExample, count: 1, maxRelativeScoreGap: 0.002, requestFingerprint: 'fp-other-clause' },
   ],
 } } } }, [recordedFulltext]).length >= 1,
 'a second live divergence on another clause is not covered by the first recorded replay');
@@ -100,8 +101,8 @@ const otherRequestExample = {
 assert.equal(findUnrecordedGaps({ 'fulltext.fuzzy': { gaps: { score: {
   count: 2, example: fuzzyExample, maxRelativeScoreGap: 0.003,
   divergences: [
-    { example: fuzzyExample, count: 1, maxRelativeScoreGap: 0.003 },
-    { example: otherRequestExample, count: 1, maxRelativeScoreGap: 0.002 },
+    { example: fuzzyExample, count: 1, maxRelativeScoreGap: 0.003, requestFingerprint: 'fp-recorded' },
+    { example: otherRequestExample, count: 1, maxRelativeScoreGap: 0.002, requestFingerprint: 'fp-other-request' },
   ],
 } } } }, [recordedFulltext]).length, 1,
 'a live divergence on another request is not tied to the replay of a different request');
@@ -110,10 +111,30 @@ assert.equal(findUnrecordedGaps({ 'fulltext.fuzzy': { gaps: { score: {
 assert.equal(findUnrecordedGaps({ 'fulltext.fuzzy': { gaps: { score: {
   count: 2, example: fuzzyExample, maxRelativeScoreGap: 0.003,
   divergences: [
-    { example: fuzzyExample, count: 1, maxRelativeScoreGap: 0.003 },
-    { example: fuzzyExample, count: 1, unmeasurable: 1 },
+    { example: fuzzyExample, count: 1, maxRelativeScoreGap: 0.003, requestFingerprint: 'fp-recorded' },
+    { example: fuzzyExample, count: 1, unmeasurable: 1, requestFingerprint: 'fp-recorded' },
   ],
 } } } }, [recordedFulltext]).length, 1,
 'an unmeasurable live amplitude is not covered by another divergence maximum');
+
+// Same form, same structure, two real requests differing only by their typed text: their
+// synthetic examples collapse to the same constant (fuzzyExample), so only the hashed
+// fingerprint of each request tells them apart. Amplitudes 0.003 and 0.002, one stable
+// replay bounded at 0.004 for the first request only: the second divergence is rejected.
+// With both requests replayed, both divergences are accepted. Bound 0.004 unchanged.
+const ariReplay = { ...recordedFulltext, requestFingerprint: 'fp-ari' };
+const twinLive = { gaps: { score: {
+  count: 2, example: fuzzyExample, maxRelativeScoreGap: 0.003,
+  divergences: [
+    { example: fuzzyExample, count: 1, maxRelativeScoreGap: 0.003, requestFingerprint: 'fp-ari' },
+    { example: fuzzyExample, count: 1, maxRelativeScoreGap: 0.002, requestFingerprint: 'fp-zora' },
+  ],
+} } };
+assert.equal(findUnrecordedGaps(
+  { 'fulltext.fuzzy': twinLive }, [ariReplay],
+).length, 1, 'a second divergence on an unreplayed request is not covered by the replay of its synthetic twin');
+assert.deepEqual(findUnrecordedGaps(
+  { 'fulltext.fuzzy': twinLive }, [ariReplay, { ...ariReplay, requestFingerprint: 'fp-zora' }],
+), [], 'both divergences are recorded once each request is replayed');
 
 console.log('known-gaps check passed');

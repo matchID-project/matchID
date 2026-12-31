@@ -2,7 +2,7 @@ import { performance } from 'node:perf_hooks';
 import { createSamples, type Samples } from './samples';
 import type { CopyMode, SearchAccessLog } from './searchAccessLog';
 import { compareSearch, observe, type GapClass, type Observation } from './searchCompare';
-import { searchForm, syntheticExample } from './searchForm';
+import { requestFingerprint, searchForm, syntheticExample } from './searchForm';
 import { createBreaker, errorReason, postSurch, SurchError } from './surchClient';
 import { log, readSplitConfig, type SplitConfig } from './surchConfig';
 
@@ -37,10 +37,12 @@ export type CopiedSearch =
   | {kind: 'scroll'; scrollId: string; scroll: string}
   | {kind: 'msearch'; searches: unknown};
 
-// One live score divergence, bound to the request that produced it through its synthetic example.
-// An amplitude that cannot be measured is counted here, never covered by another divergence maximum.
+// One live score divergence, bound to the request that produced it by a hashed fingerprint of
+// that request (its synthetic example only carries the clause structure). An amplitude that
+// cannot be measured is counted here, never covered by another divergence maximum.
 interface LiveDivergence {
   example: unknown;
+  requestFingerprint: string;
   count: number;
   maxRelativeScoreGap?: number;
   unmeasurable?: number;
@@ -193,13 +195,15 @@ const requestOf = (search: CopiedSearch, surchScrollId?: string): {path: string;
   return {path: `/${index}/_search${parameters}`, body: JSON.stringify(search.body)};
 };
 
-const recordRace = (counters: FormCounters, simultaneous: boolean, esMs: number, surchMs: number) => {
-  // A copy that left after the Elasticsearch request did not run the same start, but the engines' own
-  // durations are still comparable: count the arrival, and flag the departure separately.
+const recordRace = (counters: FormCounters, simultaneous: boolean, surchMinusEsArrivalMs: number) => {
+  // The winner and the gap are the arrival instants, as the README defines them (which response
+  // arrived first, and the interval between responses): a copy that left after the Elasticsearch
+  // request (queued, or waited for the surch scroll id) cannot invert the published arrival order
+  // with a duration measured from its later start. The departure is still flagged separately.
   if (!simultaneous) counters.notSimultaneous++;
-  counters[surchMs < esMs ? 'surchFirst' : 'esFirst']++;
-  counters.gapMs.add(Math.abs(surchMs - esMs));
-  counters.surchMinusEsMs.add(surchMs - esMs);
+  counters[surchMinusEsArrivalMs < 0 ? 'surchFirst' : 'esFirst']++;
+  counters.gapMs.add(Math.abs(surchMinusEsArrivalMs));
+  counters.surchMinusEsMs.add(surchMinusEsArrivalMs);
 };
 
 // Number behind f32 score bits as stored in an observation ('none' when the search has no score).
@@ -212,7 +216,7 @@ const scoreValue = (bits: string): number | null => {
 
 const compareItem = (
   form: string, es: ItemResult, surch: ItemResult, body: unknown, offset: number, size: number | undefined,
-  esMs: number, surchMs: number, simultaneous: boolean,
+  esMs: number, surchMs: number, simultaneous: boolean, surchMinusEsArrivalMs: number,
 ) => {
   const counters = formCounters(form);
   if (surch.error) counters.surchErrors[surch.error] = (counters.surchErrors[surch.error] ?? 0) + 1;
@@ -221,7 +225,7 @@ const compareItem = (
     return;
   }
   const result = compareSearch(es.observation, surch.observation, offset, size);
-  recordRace(counters, simultaneous, esMs, surchMs);
+  recordRace(counters, simultaneous, surchMinusEsArrivalMs);
   counters[result.verdict]++;
   if (result.tieOrder) counters.allowed.tieOrder++;
   if (result.cardinalityWithinLimit) counters.allowed.cardinalityWithinLimit++;
@@ -252,10 +256,13 @@ const compareItem = (
     entry.count++;
     if (gap === 'score') {
       // Each divergence is recorded under its own request, so the filter can tie it to its own replay.
+      // Grouped by request identity, not by synthetic example: requests differing only by typed
+      // text share an example but stay distinct divergences, each tied to its own replay.
       entry.divergences ??= [];
-      let divergence = entry.divergences.find(item => JSON.stringify(item.example) === JSON.stringify(example));
+      const fingerprint = requestFingerprint(body);
+      let divergence = entry.divergences.find(item => item.requestFingerprint === fingerprint);
       if (!divergence && entry.divergences.length < maxLiveDivergences) {
-        divergence = {example, count: 0};
+        divergence = {example, requestFingerprint: fingerprint, count: 0};
         entry.divergences.push(divergence);
       }
       if (divergence) {
@@ -280,16 +287,18 @@ const compareItem = (
 
 const compareCopy = (
   {search, form, link}: Copy, es: EsReply, surch: ItemResult[], esMs: number, surchMs: number, simultaneous: boolean,
+  surchMinusEsArrivalMs: number,
 ) => {
   if (search.kind === 'msearch') {
-    // The batch has one duration per engine. Its searches are compared and timed one by one, under their own form.
+    // The batch has one duration and one pair of arrivals per engine. Its searches are compared
+    // and timed one by one, under their own form.
     batchBodies(search.searches).forEach((body, i) =>
-      compareItem(`${form}.${searchForm(body)}`, es.items[i], surch[i], body, body?.from ?? 0, body?.size, esMs, surchMs, simultaneous));
+      compareItem(`${form}.${searchForm(body)}`, es.items[i], surch[i], body, body?.from ?? 0, body?.size, esMs, surchMs, simultaneous, surchMinusEsArrivalMs));
   } else {
     const body = search.kind === 'search' ? search.body : link.body;
     compareItem(
       form, es.items[0], surch[0], body, search.kind === 'search' ? body?.from ?? 0 : link.seen, body?.size,
-      esMs, surchMs, simultaneous,
+      esMs, surchMs, simultaneous, surchMinusEsArrivalMs,
     );
   }
 };
@@ -356,7 +365,9 @@ const run = async (copy: Copy, config: SplitConfig): Promise<void> => {
     // The deadline stays armed while waiting for Elasticsearch: an abandon leaves the comparison out at once.
     const es = await untilAborted(copy.es);
     const esMs = es.arrivedAt - copy.esStartedAt;
-    compareCopy(copy, es, items, esMs, surchMs, simultaneous);
+    // Absolute arrivals: surch answered at startedAt + surchMs, Elasticsearch at es.arrivedAt.
+    // For a simultaneous copy this is exactly surchMs - esMs, as before.
+    compareCopy(copy, es, items, esMs, surchMs, simultaneous, startedAt + surchMs - es.arrivedAt);
   } catch (error) {
     copy.resolveScroll();
     if (error instanceof CopyDropped) {

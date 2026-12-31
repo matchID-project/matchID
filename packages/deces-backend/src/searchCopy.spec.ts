@@ -526,6 +526,27 @@ describe('counters', () => {
     expect(surchMinusEsMs.p95).toBeGreaterThan(20);
   });
 
+  it('credits the arrival order, not the durations, when the copy left later', async () => {
+    // The only copy slot is busy, so the second search is copied from the queue, after
+    // Elasticsearch answered: ES arrives 30 ms after its start, the queued copy leaves
+    // at ~250 ms and surch answers at once (arrives ~253 ms). ES arrived first by
+    // ~220 ms, although the surch duration (~a few ms) is shorter than the ES one (30 ms):
+    // durations from different starts must not invert the published winner.
+    // The server reads its reply when the request arrives, which can lag the fetch: queue
+    // the delays by request order (the occupying copy first, the queued one after it).
+    vi.stubEnv('SURCH_COPY_MAX_IN_FLIGHT', '1');
+    let served = 0;
+    reply = () => ({ json: page(['a', 'b']), delayMs: served++ === 0 ? 250 : 0 });
+    await runRequest(body, '');
+    search.mockImplementation(async () => { await pause(30); return page(['a', 'b']); });
+    await runRequest(bodyFor({ lastName: 'Zora Exemplet', sort: '[{"lastName":"asc"}]' }), '');
+    await idle();
+    const counters = form('name_only.fuzzy.sorted');
+    expect(counters).toMatchObject({ esFirst: 1, surchFirst: 0, notSimultaneous: 1 });
+    expect(counters.gapMs.median).toBeGreaterThan(100);
+    expect(counters.surchMinusEsMs.median).toBeGreaterThan(0);
+  });
+
   it('observes the Elasticsearch response before its caller changes it', async () => {
     const aggregations = () => ({ sex: { buckets: [{ key: 'F', doc_count: 2 }, { key: 'M', doc_count: 1 }] } });
     search.mockResolvedValue({ ...page([]), aggregations: aggregations() });
@@ -580,6 +601,38 @@ describe('counters', () => {
     expect(entry.count).toBe(2);
     expect(entry.divergences).toHaveLength(2);
     expect(JSON.stringify(entry.divergences[0].example)).not.toBe(JSON.stringify(entry.divergences[1].example));
+    const amplitudes = entry.divergences.map(({ maxRelativeScoreGap }) => maxRelativeScoreGap).sort((x, y) => (x ?? 0) - (y ?? 0));
+    expect(amplitudes[0]).toBeCloseTo(0.002, 3);
+    expect(amplitudes[1]).toBeCloseTo(0.003, 3);
+  });
+
+  it('records divergences differing only by typed text under distinct fingerprints', async () => {
+    const scored = (b: number) => ({
+      took: 1, _shards: { failed: 0 },
+      hits: {
+        total: { value: 2, relation: 'eq' },
+        hits: [
+          { _id: 'a', _score: 10, _source: { UID: 'a' } },
+          { _id: 'b', _score: b, _source: { UID: 'b' } },
+        ],
+      },
+    });
+    const fulltext = { queryShape: 'fulltext.fuzzy', engine: 'es' } as SearchAccessLog;
+    // Two requests of the same form and structure, differing only by the typed name:
+    // their synthetic examples collapse to the same constant, so only the hashed
+    // fingerprint of each real request tells the divergences apart.
+    search.mockResolvedValue(scored(5));
+    reply = () => ({ json: scored(5.015) });
+    await runSearchRequest(bodyFor({ q: 'Ari Exemplet' }), '', fulltext);
+    await idle();
+    reply = () => ({ json: scored(5.01) });
+    await runSearchRequest(bodyFor({ q: 'Zora Exemplet' }), '', fulltext);
+    await idle();
+    const entry = form('fulltext.fuzzy').gaps.score;
+    expect(entry.count).toBe(2);
+    expect(entry.divergences).toHaveLength(2);
+    expect(JSON.stringify(entry.divergences[0].example)).toBe(JSON.stringify(entry.divergences[1].example));
+    expect(entry.divergences[0].requestFingerprint).not.toBe(entry.divergences[1].requestFingerprint);
     const amplitudes = entry.divergences.map(({ maxRelativeScoreGap }) => maxRelativeScoreGap).sort((x, y) => (x ?? 0) - (y ?? 0));
     expect(amplitudes[0]).toBeCloseTo(0.002, 3);
     expect(amplitudes[1]).toBeCloseTo(0.003, 3);

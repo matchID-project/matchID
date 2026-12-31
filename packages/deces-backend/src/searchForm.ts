@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { classifySearchBody } from './searchAccessLog';
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -74,3 +75,20 @@ const synthesize = (node: unknown, path: string, key = ''): unknown => {
 
 /** The search with every value the user typed replaced by a synthetic one, to replay on a synthetic index. */
 export const syntheticExample = (body: any): unknown => synthesize({...body, _source: undefined}, '');
+
+// Identity of a request as sent, hashed so no typed text is kept: keys sorted, and the totals
+// observation flag dropped (the batch replay asks for totals the live batch body does not;
+// the identity of the search itself is unchanged). Distinct typed texts give distinct
+// fingerprints even where their synthetic examples collapse to the same constant.
+const canonicalRequest = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(canonicalRequest);
+  if (isObject(value)) {
+    return Object.fromEntries(Object.keys(value)
+      .filter(key => key !== 'track_total_hits' && value[key] !== undefined).sort()
+      .map(key => [key, canonicalRequest(value[key])]));
+  }
+  return value;
+};
+
+export const requestFingerprint = (body: unknown): string =>
+  createHash('sha256').update(JSON.stringify(canonicalRequest(body)) ?? '').digest('hex');

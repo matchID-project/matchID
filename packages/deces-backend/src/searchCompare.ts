@@ -129,17 +129,23 @@ const compareHits = (es: Observation, surch: Observation, offset: number, size: 
   // A page can start or end in the middle of a tie group. Which of its members are on the page is then free.
   // The last group can only continue past the page when the page is full: with the requested size known,
   // a short page means the results are exhausted, whatever a remaining or lower-bound total suggests.
-  // An exact total already reached leaves no next hit in any case, full page or not. A full page with an
-  // exact total beyond its end is held complete too: a replaced member of its last group is a difference,
-  // not a presumed cut. The presumption remains only where the neighbouring key is not observable from
-  // the page: requested size unknown, total absent or only a lower bound (gte) — and, for the first group
-  // below, a page that starts inside a group (offset > 0). Those cases stay inconclusive.
+  // An exact total already reached leaves no next hit in any case, full page or not.
+  // Bounded sub-case: a full page whose exact total lies beyond it also cuts its last group at an
+  // unobservable key: a legitimate choice of members at the cut (the order inside a tie group is
+  // free) and a real replacement (next hit at a lower key on both sides) slice to identical pages,
+  // so a member disagreement confined to that last group is undecidable from the page and stays
+  // inconclusive unless another gap decides. The presumption applies only where the neighbouring
+  // key is not observable from the page: requested size unknown, total absent or only a lower
+  // bound (gte), exact total beyond a full page — and, for the first group below, a page that
+  // starts inside a group (offset > 0). Those cases stay inconclusive.
   const exhausted = es.totalValue !== undefined && es.total?.startsWith('eq:') &&
     offset + es.hits.length >= es.totalValue;
   const exactTotal = es.totalValue !== undefined && es.total?.startsWith('eq:');
+  const fullBeyondExactTotal = exactTotal && size !== undefined && es.hits.length >= size &&
+    es.totalValue !== undefined && offset + es.hits.length < es.totalValue;
   const continues = exhausted ? false : size === undefined
     ? es.totalValue === undefined || es.total?.startsWith('gte') || offset + es.hits.length < es.totalValue
-    : es.hits.length >= size && !exactTotal;
+    : (es.hits.length >= size && !exactTotal) || fullBeyondExactTotal;
   esGroups.forEach(({uids}, i) => {
     const others = surchGroups[i].uids;
     if (uids.length !== others.length) gaps.add('groupSize');

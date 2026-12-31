@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { compareSearch, gapClasses, maxCardinalityGapPercent, observe, scoreBits } from './searchCompare';
-import { searchForm, syntheticExample } from './searchForm';
+import { requestFingerprint, searchForm, syntheticExample } from './searchForm';
 
 type Hit = [uid: string, score: number | null, sort?: unknown[]];
 const byScore = [{ _score: 'desc' }];
@@ -78,17 +78,19 @@ describe('ISO comparison', () => {
       .toMatchObject({ verdict: 'inconclusive', gaps: [] });
   });
 
-  it('reports a replacement in the last tie group when the page is not full', () => {
+  it('reports a replacement in the last tie group when the short page proves it complete', () => {
     const total = { value: 3, relation: 'eq' };
     const es: Hit[] = [['a', 2], ['b', 1]];
     const surch: Hit[] = [['a', 2], ['c', 1]];
     // The page asked for 10 results and got 2: the group of score 1 is complete, its member differs.
     expect(compare(response(es, total), response(surch, total), byScore, 0, 10))
       .toMatchObject({ verdict: 'different', gaps: ['groupMembers'] });
-    // The page is full with an exact total beyond its end: the last group is held complete,
-    // so the replaced member is a difference (see the full-page test below).
+    // The same page, full (size 2) with the exact total beyond it (3): the score-1 group may
+    // continue past the page at an unknown key, so a member disagreement confined to it is
+    // undecidable — a legitimate cut and a replacement slice to these same pages (bounded
+    // sub-case in the indistinguishability test below).
     expect(compare(response(es, total), response(surch, total), byScore, 0, 2))
-      .toMatchObject({ verdict: 'different', gaps: ['groupMembers'] });
+      .toMatchObject({ verdict: 'inconclusive', gaps: [] });
   });
 
   it('reports a replacement in the last tie group when the exact total is exhausted', () => {
@@ -100,23 +102,29 @@ describe('ISO comparison', () => {
       .toMatchObject({ verdict: 'different', gaps: ['groupMembers'] });
   });
 
-  it('reports a replacement in the last tie group of a full page with an exact total beyond the page', () => {
+  it('does not conclude on the last tie group of a full page whose exact total lies beyond it', () => {
     const total = { value: 3, relation: 'eq' };
     const es: Hit[] = [['a', 2], ['b', 1]];
     const surch: Hit[] = [['a', 2], ['c', 1]];
-    // Lane 2 counterexample: full page of 2, exact total 3, b replaced by c in the score-1 group
-    // (the next hit of both full rankings is d at 0.5). This is a divergence, not a presumed cut.
+    // Bounded sub-case: full page (size 2), exact total 3 beyond the page, disagreement confined
+    // to the last group (score 1). The neighbouring key is unobservable: a legitimate cut of the
+    // group and a replacement (next hit d at 0.5 on both sides) slice to identical pages, so
+    // observation cannot decide — inconclusive, unless another gap decides.
     expect(compare(response(es, total), response(surch, total), byScore, 0, 2))
-      .toMatchObject({ verdict: 'different', gaps: ['groupMembers'] });
+      .toMatchObject({ verdict: 'inconclusive', gaps: [] });
+    // A deciding gap elsewhere (here the total) still decides the same pages.
+    expect(compare(response(es, total), response(surch, { value: 4, relation: 'eq' }), byScore, 0, 2))
+      .toMatchObject({ verdict: 'different', gaps: ['total'] });
   });
 
   it('does not conclude on a cut tie group when the neighbouring key is outside the page', () => {
     const total = { value: 3, relation: 'eq' };
     // Bounded subcase, proved by slicing two different full rankings to their first page:
     // a legitimate cut (the score-1 group continues with its other member) and a replacement
-    // (the next hit is d at 0.5 on both sides) give identical page observations. With no
-    // requested size, nothing in the page proves whether the group continues past it,
-    // so both stay inconclusive instead of one being called a divergence.
+    // (the next hit is d at 0.5 on both sides) give identical page observations. With the
+    // requested size passed (full page of 2, exact total 3 beyond it), nothing in the page
+    // proves whether the group continues past it, so neither world is decidable from the
+    // page: both stay inconclusive instead of one being called a divergence.
     const firstPage = (full: Hit[]) => response(full.slice(0, 2), total);
     const legitEs = firstPage([['a', 2], ['b', 1], ['c', 1]]);
     const legitSurch = firstPage([['a', 2], ['c', 1], ['b', 1]]);
@@ -124,8 +132,8 @@ describe('ISO comparison', () => {
     const replacedSurch = firstPage([['a', 2], ['c', 1], ['d', 0.5]]);
     expect(observe(replacedEs, byScore)).toEqual(observe(legitEs, byScore));
     expect(observe(replacedSurch, byScore)).toEqual(observe(legitSurch, byScore));
-    expect(compare(legitEs, legitSurch, byScore, 0)).toMatchObject({ verdict: 'inconclusive', gaps: [] });
-    expect(compare(replacedEs, replacedSurch, byScore, 0)).toMatchObject({ verdict: 'inconclusive', gaps: [] });
+    expect(compare(legitEs, legitSurch, byScore, 0, 2)).toMatchObject({ verdict: 'inconclusive', gaps: [] });
+    expect(compare(replacedEs, replacedSurch, byScore, 0, 2)).toMatchObject({ verdict: 'inconclusive', gaps: [] });
   });
 
   it('keeps a replacement inconclusive when the total is only a lower bound or absent', () => {
@@ -206,6 +214,20 @@ describe('form names and examples', () => {
       ], minimum_should_match: 1 } },
       aggs: { sex: { terms: { field: 'SEXE', size: 7 } }, unknown_key: { terms: { field: 'ari exemple' } } },
     });
+  });
+
+  it('fingerprints requests by identity, without keeping their texts', () => {
+    const ari = { query: { bool: { must: [{ match: { PRENOMS_NOM: { query: 'Ari Exemplet', fuzziness: 'auto' } } }] } } };
+    const zora = { query: { bool: { must: [{ match: { PRENOMS_NOM: { query: 'Zora Exemplet', fuzziness: 'auto' } } }] } } };
+    // Same form and structure, different typed text: synthetic examples collapse, fingerprints differ.
+    expect(syntheticExample(ari)).toEqual(syntheticExample(zora));
+    expect(requestFingerprint(ari)).not.toBe(requestFingerprint(zora));
+    expect(requestFingerprint(ari)).toBe(requestFingerprint(JSON.parse(JSON.stringify(ari))));
+    // Key order and the totals observation flag do not change identity (batch replay asks for
+    // totals the live batch body does not).
+    expect(requestFingerprint({ ...ari, track_total_hits: false }))
+      .toBe(requestFingerprint({ ...ari, track_total_hits: true }));
+    expect(requestFingerprint(ari)).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it('names every gap once', () => expect(new Set(gapClasses).size).toBe(gapClasses.length));

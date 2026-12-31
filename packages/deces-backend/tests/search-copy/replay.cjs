@@ -5,7 +5,7 @@
 const { buildRequest } = require('/deces-backend/dist/buildRequest');
 const { RequestInput } = require('/deces-backend/dist/models/requestInput');
 const { compareSearch, observe } = require('/deces-backend/dist/searchCompare');
-const { searchForm, syntheticExample } = require('/deces-backend/dist/searchForm');
+const { requestFingerprint, searchForm, syntheticExample } = require('/deces-backend/dist/searchForm');
 
 const ask = async (engine, body, index = 'deces') => {
   const response = await fetch(`http://${engine}:9200/${index}/_search`, {
@@ -117,8 +117,10 @@ const main = async () => {
     result.gaps.push({
       label, params, form, gaps, elasticsearchUnstable: calibration.verdict === 'different',
       results: es.hits.length, scores, maxRelativeScoreGap, clauses, isolated, body, explained,
-      // The request as the live copy records it, so a live divergence is tied to this replay.
+      // The request as the live copy records it (synthetic example), and its hashed fingerprint,
+      // so a live divergence is tied to this replay of its own request.
       example: syntheticExample(body),
+      requestFingerprint: requestFingerprint(body),
     });
   };
   for (const entry of searches.filter(({ batch }) => !batch)) {
