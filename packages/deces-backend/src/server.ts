@@ -10,7 +10,7 @@ import { performance } from 'node:perf_hooks';
 import { RegisterRoutes } from './routes/routes';
 import loggerStream from './logger';
 import type { SearchAccessLog } from './searchAccessLog';
-import { recordUserResponse } from './searchCopy';
+import { copyActive, recordUserResponse } from './searchCopy';
 import crypto from 'crypto';
 import { isIP } from 'node:net';
 import { router as documentation } from './controllers/documentation';
@@ -115,13 +115,17 @@ const formatAsJson = (tokens: any, req: ExRequest & {user?: {user?: unknown}}, r
   const user = typeof req.user?.user === 'string' ? req.user.user : '';
   const remoteAddress = [req.ip, req.socket.remoteAddress].find(isLogAddress);
   const agent = req.get('User-Agent');
+  // While searches are copied, their access lines carry no connection data: addresses, account hash or mail domain.
+  // The rest of the journal is unchanged, before and during the copy.
+  const duringCopy = searchAccessLog !== undefined &&
+    (searchAccessLog.copy !== undefined ? searchAccessLog.copy !== 'copyOff' : copyActive());
   return JSON.stringify({
     backend: {
-      'remote-address': remoteAddress,
-      'forwarded-address': forwardedAddresses(req),
+      'remote-address': duringCopy ? undefined : remoteAddress,
+      'forwarded-address': duringCopy ? undefined : forwardedAddresses(req),
       'server-date': tokens.date(req, res, 'iso'),
-      'user': user ? crypto.createHash('sha256').update(user).digest('hex').substring(0, 16) : undefined,
-      'maildomain': user ? mailDomain(user) : undefined,
+      'user': !duringCopy && user ? crypto.createHash('sha256').update(user).digest('hex').substring(0, 16) : undefined,
+      'maildomain': !duringCopy && user ? mailDomain(user) : undefined,
       'response-time': +tokens['response-time'](req, res, 'iso'),
       method: tokens.method(req, res),
       url: routeTemplate(req),
@@ -146,7 +150,7 @@ app.use((_req, res: ExResponse, next: NextFunction) => {
   const startedAt = performance.now();
   res.once('finish', () => {
     const copy = (res.locals.searchAccessLog as SearchAccessLog | undefined)?.copy;
-    if (copy && !String(res.getHeader('content-type')).startsWith('text/csv')) {
+    if (copy) {
       recordUserResponse(copy, performance.now() - startedAt);
     }
   });

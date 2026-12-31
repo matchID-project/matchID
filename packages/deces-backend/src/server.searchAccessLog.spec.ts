@@ -11,6 +11,7 @@ import { sign } from 'jsonwebtoken';
 import supertest from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QUERY_SHAPES } from './searchAccessLog';
+import { copyStats, resetCopyState } from './searchCopy';
 import { app } from './server';
 import { updatedFields } from './updatedIds';
 
@@ -575,6 +576,31 @@ describe('search fields in the JSON access log', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  // Last on purpose: enabling the copy here would add to the served and copied counters the tests above read.
+  it('omits connection data from search logs while the copy is on', async () => {
+    resetCopyState();
+    vi.stubEnv('SURCH_BASE_URL', 'http://127.0.0.1:9');
+    vi.stubEnv('SURCH_COPY_PERCENT', '100');
+    await api.get(`${base}/search`).query({ firstName: 'Ari' })
+      .set('X-Forwarded-For', '192.0.2.10').auth('test-user', 'test-password').expect(200);
+    const logged = accessRecord();
+    for (const field of ['remote-address', 'forwarded-address', 'user', 'maildomain']) {
+      expect(logged).not.toHaveProperty(field);
+    }
+    expect(logged).toMatchObject({
+      'query-shape': 'name_only.fuzzy', engine: 'es', hits: 42, page: 1, size: 20,
+    });
+  });
+
+  it('counts CSV search responses in the copied user times while the copy is on', async () => {
+    resetCopyState();
+    vi.stubEnv('SURCH_BASE_URL', 'http://127.0.0.1:9');
+    vi.stubEnv('SURCH_COPY_PERCENT', '100');
+    const before = copyStats().userResponseMs.copied.count;
+    await api.post(`${base}/search`).set('Accept', 'text/csv').send({ firstName: 'Ari', size: 5 }).expect(200);
+    await vi.waitFor(() => expect(copyStats().userResponseMs.copied.count).toBe(before + 1));
   });
 
   it('omits search fields on a non-search request', async () => {
