@@ -6,6 +6,8 @@ import { buildResultSingle, Result } from './models/result';
 import { RequestInput } from './models/requestInput';
 import { estypes } from '@elastic/elasticsearch';
 import type { SearchAccessLog } from './searchAccessLog';
+import { getSearchIndex } from './elasticsearch';
+import { isReadonlyCopy } from './backendMode';
 
 const walk = (directory: string): string[]=> {
   const fileList: string[] = [];
@@ -30,6 +32,8 @@ const walk = (directory: string): string[]=> {
 }
 
 const rawData: any = {};
+// In readonly_copy mode the copy serves no corrections: never walk PROOFS.
+if (!isReadonlyCopy()) {
 try {
     const jsonFiles = walk(`${process.env.PROOFS}`)
     jsonFiles.forEach((jsonFile: string) => {
@@ -41,6 +45,7 @@ try {
 } catch(e) {
     // eslint-disable-next-line no-console
     console.log('Failed loading updatedFields',e);
+}
 }
 export const updatedFields: any = Object.keys(rawData).length ? rawData : {};
 
@@ -75,7 +80,7 @@ export const getAuthorUpdates = (author: string):any => {
 export const resultsFromUpdates = async (updates: any, accessLog?: SearchAccessLog): Promise<estypes.MsearchResponse['responses']> => {
   const bulkRequest = {searches: Object.keys(updates).map((id: any) => {
     const requestInput = new RequestInput({id});
-    return [{index: "deces"}, buildRequest(requestInput)];
+    return [{index: getSearchIndex()}, buildRequest(requestInput)];
   }).flat()}
   const result =  await runBulkRequest(bulkRequest, accessLog);
   return result.responses

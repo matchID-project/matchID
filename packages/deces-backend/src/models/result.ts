@@ -360,8 +360,11 @@ export interface HealthcheckResponse {
  */
 export interface ReadinessResponse {
   msg: string;
+  mode?: string;
   dependencies: {
     elasticsearch: boolean;
-    redis: boolean;
+    redis?: boolean;
+    engine?: boolean;
+    indexGeneration?: string;
   };
 }

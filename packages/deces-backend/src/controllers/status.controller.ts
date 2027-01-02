@@ -1,8 +1,9 @@
 import { Controller, Get, Route, Response, Tags } from 'tsoa';
 import { HealthcheckResponse, ReadinessResponse } from '../models/result';
-import { checkClientHealth, getClient, getSearchIndex } from '../elasticsearch';
+import { checkClientHealth, getClient, getSearchIndex, resolveConcreteIndex } from '../elasticsearch';
 import { checkRedisHealth } from '../redisClient';
 import loggerStream from '../logger';
+import { isReadonlyCopy } from '../backendMode';
 
 interface DecesRecord {
   DATE_DECES: string;
@@ -38,6 +39,33 @@ export class StatusController extends Controller {
   @Tags('Check')
   @Get('/readiness')
   public async readiness(): Promise<ReadinessResponse> {
+    if (isReadonlyCopy()) {
+      // The copy has no Redis: readiness depends only on the engine (ES_URL)
+      // and on the effective presence of the concrete search index behind
+      // the alias. The `redis` dependency is omitted entirely (not false).
+      const engine = await checkClientHealth();
+      let indexGeneration: string | undefined;
+      let indexReady = false;
+      if (engine) {
+        try {
+          indexGeneration = await resolveConcreteIndex();
+          indexReady = Boolean(await getClient().indices.exists({ index: indexGeneration }));
+        } catch {
+          indexReady = false;
+        }
+      }
+      const copyReady = engine && indexReady;
+      this.setStatus(copyReady ? 200 : 503);
+      return {
+        msg: copyReady ? 'OK' : 'Unavailable',
+        mode: 'readonly_copy',
+        dependencies: {
+          elasticsearch: engine,
+          engine,
+          ...(indexGeneration !== undefined ? { indexGeneration } : {}),
+        },
+      };
+    }
     const [elasticsearch, redis] = await Promise.all([
       checkClientHealth(),
       checkRedisHealth(),

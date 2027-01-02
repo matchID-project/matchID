@@ -1,5 +1,6 @@
 import Redis, { RedisOptions } from 'ioredis';
 import loggerStream from './logger';
+import { isReadonlyCopy } from './backendMode';
 
 /**
  * Shared Redis client for non-BullMQ usage (OTP store, rate-limit, etc.).
@@ -38,6 +39,9 @@ const buildOptions = (): RedisOptions => ({
 let client: Redis | null = null;
 
 export const getRedisClient = (): Redis => {
+  if (isReadonlyCopy()) {
+    throw new Error('Redis client is disabled in readonly_copy mode');
+  }
   if (!client) {
     client = new Redis(buildOptions());
     client.on('error', (err) => {
@@ -56,6 +60,9 @@ export const __setRedisClientForTests = (mock: Redis | null) => {
 };
 
 export const checkRedisHealth = async (): Promise<boolean> => {
+  if (isReadonlyCopy()) {
+    return false;
+  }
   try {
     const redis = getRedisClient();
     await redis.ping();

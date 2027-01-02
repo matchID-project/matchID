@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { isReadonlyCopy } from './backendMode';
 
 interface DatagouvCatalog {
   data: {
@@ -16,6 +17,9 @@ const dataGouvRewrite = {
 };
 
 const getDataGouvCatalog = async (): Promise<any> => {
+  if (isReadonlyCopy()) {
+    return null;
+  }
   const response: DatagouvCatalog = await axios.get(process.env.DATAGOUV_CATALOG_URL);
   const resources = await response.data.resources;
   if (resources) {
@@ -33,8 +37,7 @@ const getDataGouvCatalog = async (): Promise<any> => {
 
 export let catalogData: any;
 
-getDataGouvCatalog().then(response => {
-  catalogData = response
-})
+// No top-level network call: importing this module must be side-effect free.
+// Callers that need the catalog invoke getDataGouvCatalog() explicitly.
 
 export default getDataGouvCatalog

@@ -2,6 +2,7 @@ import express from 'express';
 import { Job, Queue, JobType } from 'bullmq';
 import { Controller, Get, Route, Tags, Path, Query, Request, Security } from 'tsoa';
 import { buildRedisConnectionOptions } from '../redisClient';
+import { isReadonlyCopy } from '../backendMode';
 import { csvFailureResponse, readCsvFailure } from '../csvFailure';
 import type { CsvFailureDetails } from '../csvFailure';
 import { isCancelled, readCsvJob, readStoredCsvHeaders } from '../processStream';
@@ -124,6 +125,10 @@ export class JobsController extends Controller {
   public async jobName(
     @Query() name?: 'jobs'|'chunks',
   ): Promise<any> {
+    if (isReadonlyCopy()) {
+      this.setStatus(403);
+      return { msg: 'Forbidden in readonly_copy mode' };
+    }
     if (name !== undefined) {
       const jobQueue = new Queue(name, {
         connection: buildRedisConnectionOptions(),
@@ -155,6 +160,10 @@ export class JobsController extends Controller {
     @Query() jobId?: string,
     @Query() jobsType?: JobType,
   ): Promise<{jobs: QueueJob[]} | {job: QueueJob} | {msg: string}> {
+    if (isReadonlyCopy()) {
+      this.setStatus(403);
+      return { msg: 'Forbidden in readonly_copy mode' };
+    }
     const {user, scopes} = (request as express.Request & {user: {user: string; scopes: string[]}}).user;
     const admin = scopes.includes('admin');
     const owns = (job: Job) => job.data.user === user;
