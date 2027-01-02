@@ -6,6 +6,7 @@ import { csvHandle, returnBulkResults, deleteThreadJob } from '../processStream'
 import { readCsvOptions, resolveCsvDateFormat } from '../csvOptions';
 import type { BulkResultFailure, BulkResultCancellation } from '../csvFailure';
 import { validateWebhookUrl, isWebhookValidated } from '../webhook';
+import { isReadonlyCopy } from '../backendMode';
 import { startSearchAccessLog } from '../searchAccessLog';
 
 interface BulkActiveStatus {
@@ -164,6 +165,10 @@ export class BulkController extends Controller {
   @Hidden()
   @Post('/csv')
   public async uploadCsv(@Request() request: express.Request): Promise<any> {
+    if (isReadonlyCopy()) {
+      this.setStatus(403);
+      return { msg: 'Forbidden in readonly_copy mode' };
+    }
     await this.handleFile(request);
     // file will be in request.randomFileIsHere, it is a buffer
     if (request.files && request.files.length as number > 0) {
@@ -215,6 +220,10 @@ export class BulkController extends Controller {
   public async downloadCsv(
     @Request() request: express.Request, @Path() jobId: string, @Query() order?: string
   ): Promise<BulkPollingResponse | BulkResultMessage> {
+    if (isReadonlyCopy()) {
+      this.setStatus(403);
+      return { msg: 'Forbidden in readonly_copy mode' };
+    }
     await returnBulkResults(request.res, jobId, 'csv', order);
     return undefined;
   }
@@ -228,8 +237,13 @@ export class BulkController extends Controller {
   public async downloadJson(
     @Request() request: express.Request, @Path() jobId: string
   ): Promise<BulkPollingResponse | BulkResultMessage | BulkResultRecord[]> {
+    if (isReadonlyCopy()) {
+      this.setStatus(403);
+      return { msg: 'Forbidden in readonly_copy mode' };
+    }
     await returnBulkResults(request.res, jobId, 'json', undefined);
     return undefined;
+
   }
 
   /**
@@ -262,8 +276,13 @@ export class BulkController extends Controller {
   @Tags('Bulk')
   @Hidden()
   @Delete('/csv/{jobId}')
-  public async deleteJob(@Request() request: express.Request, @Path() jobId: string): Promise<void> {
+  public async deleteJob(@Request() request: express.Request, @Path() jobId: string): Promise<BulkResultMessage | void> {
+    if (isReadonlyCopy()) {
+      this.setStatus(403);
+      return { msg: 'Forbidden in readonly_copy mode' };
+    }
     await deleteThreadJob(request.res, jobId, (request as express.Request & {user: {user: string; scopes: string[]}}).user);
+
   }
 
 

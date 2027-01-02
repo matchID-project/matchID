@@ -72,11 +72,11 @@ vi.mock('./redisClient', async importOriginal => ({
 }));
 
 vi.mock('./logger', async importOriginal => {
-  const logger = (await importOriginal<{default: {write(line: string): void}}>()).default;
+  const logger = (await importOriginal<{default: {write(line: string): void; error(line: string): void}}>()).default;
   return {default: {write: (line: string) => {
     writeLog(line);
     logger.write(line);
-  }}};
+  }, error: (line: string) => logger.error(line)}};
 });
 vi.mock('./elasticsearch', () => ({
   getClient: () => ({ msearch }),

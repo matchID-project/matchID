@@ -5,6 +5,7 @@ import { BulkCaptureStorage, maxCaptureBytes, maxSegmentBytes } from './bulkCapt
 import { fuzzyTransform } from './masks';
 import { bulkSearchFields } from './models/requestInput';
 import { classifySearchBody, engineLabel } from './searchAccessLog';
+import { isReadonlyCopy } from './backendMode';
 
 export interface BulkCaptureOptions {
   estimatedLineBreaks?: number;
@@ -92,7 +93,8 @@ const boundedInteger = (value: string | undefined, fallback: number, max: number
 
 const directory = process.env.BACKEND_BULK_CAPTURE_DIR;
 const ratio = Number(process.env.BACKEND_BULK_CAPTURE_RATIO);
-export const bulkCaptureEnabled = Boolean(directory && isAbsolute(directory) && ratio > 0 && ratio <= 1);
+// The readonly copy never writes captures to disk, whatever the env says.
+export const bulkCaptureEnabled = Boolean(directory && isAbsolute(directory) && ratio > 0 && ratio <= 1) && !isReadonlyCopy();
 const maxBytes = Math.min(maxCaptureBytes,
   boundedInteger(process.env.BACKEND_BULK_CAPTURE_MAX_BYTES, maxCaptureBytes, Number.MAX_SAFE_INTEGER, 512));
 const segmentBytes = Math.min(maxBytes,

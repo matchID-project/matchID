@@ -12,7 +12,7 @@ const {msearch, writeLog, registerWorker, addChunk} = vi.hoisted(() => ({
   msearch: vi.fn(), writeLog: vi.fn(), registerWorker: vi.fn(), addChunk: vi.fn(),
 }));
 
-vi.mock('./logger', () => ({default: {write: writeLog}}));
+vi.mock('./logger', () => ({default: {write: writeLog, error: vi.fn()}}));
 vi.mock('./elasticsearch', () => ({
   getClient: () => ({msearch, serializer: activeClient.serializer}), getSearchIndex: () => 'deces',
 }));
@@ -128,7 +128,8 @@ describe('bulk search capture', () => {
 
   it('omits capture metadata from an unselected chunk and does not resample it in the worker', async () => {
     vi.stubEnv('BACKEND_BULK_CAPTURE_RATIO', '0.5');
-    const {ProcessStream} = await import('./processStream');
+    const {ProcessStream, startBulkWorkers} = await import('./processStream');
+    startBulkWorkers();
     const random = vi.spyOn(Math, 'random').mockReturnValueOnce(0.50).mockReturnValue(0);
     const chunkWorker = registerWorker.mock.calls.find(([name]) => name === 'chunks')[1];
     addChunk.mockImplementation((_jobId, data) => ({
@@ -155,7 +156,8 @@ describe('bulk search capture', () => {
   });
 
   it('captures transport bytes, effective clauses and safe metrics from the CSV worker', async () => {
-    const {ProcessStream} = await import('./processStream');
+    const {ProcessStream, startBulkWorkers} = await import('./processStream');
+    startBulkWorkers();
     const chunkWorker = registerWorker.mock.calls.find(([name]) => name === 'chunks')[1];
     addChunk.mockImplementation((_jobId, data) => ({
       waitUntilFinished: () => chunkWorker({data: JSON.parse(JSON.stringify(data))}),
@@ -327,11 +329,12 @@ describe('bulk search capture', () => {
   });
 
   it('labels the legacy queued upload estimate and counts all LF, CRLF and quoted line breaks explicitly', async () => {
-    const {countEstimatedLineBreaks} = await import('./processStream');
+    const {countEstimatedLineBreaks, startBulkWorkers} = await import('./processStream');
     expect(countEstimatedLineBreaks(Buffer.from('name,city\nX,Y\n'))).toBe(2);
     expect(countEstimatedLineBreaks(Buffer.from('name,city\r\nX,Y\r\n'))).toBe(4);
     expect(countEstimatedLineBreaks(Buffer.from('name,city\n"X\nX",Y\n'))).toBe(3);
 
+    startBulkWorkers();
     const chunkWorker = registerWorker.mock.calls.find(([name]) => name === 'chunks')[1];
     backendResponse.mockReturnValueOnce({responses: [success]});
     await chunkWorker({data: {chunk: [{lastName: marker}], captureJob: {totalRows: 42}, candidateNumber: 1}});

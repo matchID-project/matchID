@@ -128,7 +128,10 @@ WORKDIR /${app_path}
 COPY package.json ./
 COPY --from=production-build /app/dist ./dist
 COPY --from=production-dependencies /app/node_modules ./node_modules
-COPY --chown=65532:65532 ${DATA_DIR}/communes.json ${DATA_DIR}/disposable-mail.txt ${DATA_DIR}/userDB.json ${DATA_DIR}/wikidata.json ./data/
+COPY --chown=65532:65532 ${DATA_DIR}/communes.json ${DATA_DIR}/disposable-mail.txt ${DATA_DIR}/wikidata.json ./data/
+# The common A/B image never embeds real accounts: A receives its userDB.json
+# through a Secret/volume mount, B runs with this empty database.
+RUN ["/usr/bin/node", "-e", "const fs = require('node:fs'); fs.writeFileSync('data/userDB.json', '{}'); fs.chownSync('data/userDB.json', 65532, 65532);"]
 COPY prepare-storage.cjs ./
 RUN ["/usr/bin/node", "-e", "const fs = require('node:fs'); for (const dir of ['data/jobs', 'data/proofs']) { fs.mkdirSync(dir); fs.chownSync(dir, 65532, 65532); }"]
 

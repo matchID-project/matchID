@@ -4,6 +4,7 @@ import loggerStream from './logger';
 import crypto from 'crypto';
 import { readFileSync } from 'fs';
 import { getRedisClient } from './redisClient';
+import { isReadonlyCopy } from './backendMode';
 
 interface MailConfig {
   host: string;
@@ -17,31 +18,44 @@ interface MailConfig {
   };
 }
 
-let disposableMails: string[] = [];
+// Lazy loading: importing this module must have no file or SMTP side
+// effect, and in readonly_copy mode nothing here is ever loaded or called.
+let disposableMails: string[] | null = null;
 
-try {
-  disposableMails = readFileSync(`${process.env.DISPOSABLE_MAIL}`,'utf8').split("\n");
-} catch(e) {
-  // eslint-disable-next-line no-console
-  console.log('Failed loading disposable email',e);
-}
-
-const mailConfig: MailConfig = {
-  host: process.env.SMTP_HOST,
-  port: Number(process.env.SMTP_PORT),
-  tls: {
-    rejectUnauthorized: process.env.SMTP_TLS_SELFSIGNED ? false : true,
-  },
- };
-
-if (process.env.SMTP_PWD !== undefined) {
-  mailConfig.auth = {
-    user: process.env.SMTP_USER,
-    pass: process.env.SMTP_PWD
+const loadDisposableMails = (): string[] => {
+  if (disposableMails === null) {
+    try {
+      disposableMails = readFileSync(`${process.env.DISPOSABLE_MAIL}`,'utf8').split("\n");
+    } catch(e) {
+      disposableMails = [];
+      // eslint-disable-next-line no-console
+      console.log('Failed loading disposable email',e);
+    }
   }
-}
+  return disposableMails;
+};
 
-const transporter = nodemailer.createTransport(mailConfig);
+let transporter: any = null;
+
+const getTransporter = (): any => {
+  if (!transporter) {
+    const mailConfig: MailConfig = {
+      host: process.env.SMTP_HOST,
+      port: Number(process.env.SMTP_PORT),
+      tls: {
+        rejectUnauthorized: process.env.SMTP_TLS_SELFSIGNED ? false : true,
+      },
+    };
+    if (process.env.SMTP_PWD !== undefined) {
+      mailConfig.auth = {
+        user: process.env.SMTP_USER,
+        pass: process.env.SMTP_PWD
+      }
+    }
+    transporter = nodemailer.createTransport(mailConfig);
+  }
+  return transporter;
+};
 
 const log = (json:any) => {
     loggerStream.write(JSON.stringify({
@@ -109,9 +123,12 @@ const generateOtpCode = (): string => {
 }
 
 export const sendOTP = async (email: string): Promise<sendOTPResponse> => {
+    if (isReadonlyCopy()) {
+      return { msg: "Service temporairement indisponible", valid: false };
+    }
     try {
       const provider = email.split("@")[1].toLowerCase();
-      if (disposableMails.includes(provider)) {
+      if (loadDisposableMails().includes(provider)) {
         return {
           msg: "Le courriel fourni appartient à un fournisseur d'addresses temporaires",
           valid: false
@@ -174,7 +191,7 @@ export const sendOTP = async (email: string): Promise<sendOTPResponse> => {
 
       const hash = crypto.createHash('sha256').update(email).digest('hex').substring(0, 16);
       try {
-        await transporter.sendMail({
+        await getTransporter().sendMail({
             subject: `Validez votre identité - ${process.env.APP_DNS} - ${hash}`,
             text: `Votre code, valide 6 heures: ${code}`,
             from: process.env.API_EMAIL,
@@ -211,6 +228,7 @@ export const sendOTP = async (email: string): Promise<sendOTPResponse> => {
 }
 
 export const validateOTP = async (email: string, otp: string): Promise<boolean> => {
+    if (isReadonlyCopy()) return false;
     if (!otp) return false;
     try {
         const entry = await readOtpEntry(email);
@@ -226,6 +244,7 @@ export const validateOTP = async (email: string, otp: string): Promise<boolean> 
 }
 
 export const sendJobUpdate = async (email:string, content: string, jobId: string): Promise<boolean> => {
+    if (isReadonlyCopy()) return false;
     try {
         const message: any = {
             from: process.env.API_EMAIL,
@@ -243,7 +262,7 @@ export const sendJobUpdate = async (email:string, content: string, jobId: string
               l'équipe matchID
               </html>
               `
-        await transporter.sendMail(message);
+        await getTransporter().sendMail(message);
         return true;
     } catch (err) {
         return false;
@@ -252,6 +271,7 @@ export const sendJobUpdate = async (email:string, content: string, jobId: string
 
 
 export const sendUpdateConfirmation = async (email:string, status: ReviewStatus, rejectMsg: string, id: string): Promise<boolean> => {
+    if (isReadonlyCopy()) return false;
     try {
         const message: any = {
             from: process.env.API_EMAIL,
@@ -282,7 +302,7 @@ export const sendUpdateConfirmation = async (email:string, status: ReviewStatus,
             </html>
             `, alternative: true};
         }
-        await transporter.sendMail(message);
+        await getTransporter().sendMail(message);
         return true;
     } catch (err) {
         return false;

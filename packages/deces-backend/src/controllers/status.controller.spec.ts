@@ -1,12 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { StatusController } from './status.controller';
-import { checkClientHealth, getClient, getSearchIndex } from '../elasticsearch';
+import { checkClientHealth, getClient, getSearchIndex, resolveConcreteIndex } from '../elasticsearch';
 import { checkRedisHealth } from '../redisClient';
 
 vi.mock('../elasticsearch', () => ({
   checkClientHealth: vi.fn(),
   getClient: vi.fn(),
   getSearchIndex: vi.fn(),
+  resolveConcreteIndex: vi.fn(),
 }));
 
 vi.mock('../redisClient', () => ({
@@ -14,11 +15,16 @@ vi.mock('../redisClient', () => ({
 }));
 
 describe('status.controller.ts', () => {
+  afterEach(() => {
+    delete process.env.BACKEND_MODE;
+  });
+
   beforeEach(() => {
     vi.mocked(checkClientHealth).mockReset();
     vi.mocked(getClient).mockReset();
     vi.mocked(getSearchIndex).mockReset();
     vi.mocked(getSearchIndex).mockReturnValue('deces');
+    vi.mocked(resolveConcreteIndex).mockReset();
     vi.mocked(checkRedisHealth).mockReset();
   });
 
@@ -37,6 +43,43 @@ describe('status.controller.ts', () => {
         redis: true,
       },
     });
+  });
+
+  it('/readiness in readonly_copy mode does not require Redis', async () => {
+    process.env.BACKEND_MODE = 'readonly_copy';
+    vi.mocked(checkClientHealth).mockResolvedValue(true);
+    vi.mocked(resolveConcreteIndex).mockResolvedValue('deces-2024-m05');
+    vi.mocked(getClient).mockReturnValue({
+      indices: { exists: vi.fn().mockResolvedValue(true) },
+    } as any);
+
+    const controller = new StatusController();
+    const result = await (controller as any).readiness();
+
+    expect(controller.getStatus()).toBe(200);
+    expect(result.mode).toBe('readonly_copy');
+    expect(result.dependencies.elasticsearch).toBe(true);
+    expect(result.dependencies.engine).toBe(true);
+    expect(result.dependencies.indexGeneration).toBe('deces-2024-m05');
+    expect(result.dependencies).not.toHaveProperty('redis');
+    expect(vi.mocked(checkRedisHealth)).not.toHaveBeenCalled();
+  });
+
+  it('/readiness in readonly_copy mode is 503 when the concrete index is missing', async () => {
+    process.env.BACKEND_MODE = 'readonly_copy';
+    vi.mocked(checkClientHealth).mockResolvedValue(true);
+    vi.mocked(resolveConcreteIndex).mockResolvedValue('deces-2099-m01');
+    vi.mocked(getClient).mockReturnValue({
+      indices: { exists: vi.fn().mockResolvedValue(false) },
+    } as any);
+
+    const controller = new StatusController();
+    const result = await (controller as any).readiness();
+
+    expect(controller.getStatus()).toBe(503);
+    expect(result.msg).toBe('Unavailable');
+    expect(result.dependencies.indexGeneration).toBe('deces-2099-m01');
+    expect(result.dependencies).not.toHaveProperty('redis');
   });
 
   it('/readiness returns 503 when a runtime dependency is unavailable', async () => {

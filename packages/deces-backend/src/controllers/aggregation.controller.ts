@@ -6,6 +6,9 @@ import { RequestInput, RequestBody, AggsInputParams } from '../models/requestInp
 import { ResultAgg } from '../models/result';
 import { StrAndNumber } from '../models/entities';
 import { startSearchAccessLog } from '../searchAccessLog';
+import { isReadonlyCopy } from '../backendMode';
+import { applyEngineErrorToController } from '../engineErrors';
+import { getContextSignal } from '../requestContext';
 
 /**
  * @swagger
@@ -77,7 +80,7 @@ export class AggregationController extends Controller {
       this.setStatus(400);
       return  { msg: "error - simple and complex request at the same time" };
     }
-    await this.streamAggs(request.res, requestInput, accept)
+    return await this.streamAggs(request.res, requestInput, accept)
   }
 
   /**
@@ -108,22 +111,49 @@ export class AggregationController extends Controller {
       this.setStatus(400);
       return requestInput.validationResponse;
     }
-    await this.streamAggs(request.res, requestInput, accept)
+    return await this.streamAggs(request.res, requestInput, accept)
   }
 
   private async streamAggs(response: express.Response, requestInput: RequestInput, accept: string) {
     const accessLog = startSearchAccessLog(response, 'agg');
-    let requestBuild = buildRequest(requestInput);
     const transformedAggs = requestInput.aggs.mask.transform(requestInput.aggs.value)
-    let result = await runRequest(requestBuild, null, accessLog);
+    if (isReadonlyCopy()) {
+      if ((accept || '').toLowerCase().includes('text/csv')) {
+        this.setStatus(403);
+        return { msg: "error - csv export is disabled in readonly_copy mode" };
+      }
+      // Refuse composite (multi-dimension) aggregations and date histograms
+      // BEFORE any engine call: the copy must not shed them onto surch as a
+      // false 429 queue after execution (v6.1 §3).
+      const isSingleNonDateAgg = transformedAggs.length === 1
+        && !['birthDate', 'deathDate'].includes(transformedAggs[0]);
+      if (!isSingleNonDateAgg) {
+        this.setStatus(403);
+        return { msg: "error - only single-dimension non-date aggregations are allowed in readonly_copy mode" };
+      }
+    }
+    const signal = getContextSignal();
+    let requestBuild = buildRequest(requestInput);
+    let result;
+    try {
+      result = await runRequest(requestBuild, null, accessLog, { signal });
+    } catch (err) {
+      if (applyEngineErrorToController(this, err)) {
+        return { msg: (err as Error).message };
+      }
+      throw err;
+    }
 
     let afterKey
     let buckets
     const cardinality: any = {}
     let { took: delay } = result
     if (result.error) {
-      response.status(result.status).json({msg: result.statusText});
-      return;
+      this.setStatus(result.status);
+      if (result.shed) {
+        this.setHeader('X-Copy-Shed', result.shed);
+      }
+      return  { msg: result.statusText };
     }
     if (result.aggregations.bucketResults) {
       afterKey = result.aggregations.bucketResults.after_key
@@ -161,10 +191,18 @@ export class AggregationController extends Controller {
           response.write(Object.values(aggKeys).join(",") + '\n')
         })
       }
-      while (result.aggregations.bucketResults && result.aggregations.bucketResults.buckets.length > 0 ) {
+      while (!isReadonlyCopy() && result.aggregations.bucketResults && result.aggregations.bucketResults.buckets.length > 0 ) {
         requestInput.afterKey = afterKey
         requestBuild = buildRequest(requestInput);
-        result = await runRequest(requestBuild, null, accessLog);
+        try {
+          result = await runRequest(requestBuild, null, accessLog, { signal });
+        } catch (err) {
+          if (applyEngineErrorToController(this, err)) {
+            response.end();
+            return { msg: (err as Error).message };
+          }
+          throw err;
+        }
         afterKey = result.aggregations.bucketResults.after_key
         delay += result.took
         const { buckets: afterBucket } = result.aggregations.bucketResults
@@ -208,10 +246,18 @@ export class AggregationController extends Controller {
         response.write(JSON.stringify(firstItem[0]))
         buckets.forEach((bucketItem: any) => response.write("," + JSON.stringify(bucketItem)))
       }
-      while (result.aggregations.bucketResults && result.aggregations.bucketResults.buckets.length > 0 ) {
+      while (!isReadonlyCopy() && result.aggregations.bucketResults && result.aggregations.bucketResults.buckets.length > 0 ) {
         requestInput.afterKey = afterKey
         requestBuild = buildRequest(requestInput);
-        result = await runRequest(requestBuild, null, accessLog);
+        try {
+          result = await runRequest(requestBuild, null, accessLog, { signal });
+        } catch (err) {
+          if (applyEngineErrorToController(this, err)) {
+            response.end();
+            return { msg: (err as Error).message };
+          }
+          throw err;
+        }
         afterKey = result.aggregations.bucketResults.after_key
         delay += result.took
         const { buckets: afterBucket } = result.aggregations.bucketResults

@@ -20,6 +20,14 @@ import "./controllers/status.controller";
 import "./controllers/job.controller";
 import "./controllers/auth.controller";
 import "./controllers/webhook.controller";
+import { assertReadonlyStartupConfig, isReadonlyCopy } from './backendMode';
+import { createCopyBodyGate, createCopyGate } from './copyGate';
+import { requestSignalMiddleware } from './requestContext';
+import { startBulkWorkers } from './processStream';
+
+// Fail fast in readonly_copy mode when ES_URL or the internal copy token
+// is missing (no silent fallback). No-op in public mode.
+assertReadonlyStartupConfig();
 
 const log = (json:any) => {
   loggerStream.write(JSON.stringify({
@@ -32,7 +40,18 @@ const log = (json:any) => {
 
 export const app = express();
 
-app.enable('trust proxy');
+// Bulk workers only start in public mode; in readonly_copy mode importing
+// the controllers above created no queue, worker or Redis connection.
+if (!isReadonlyCopy()) {
+  startBulkWorkers();
+}
+
+if (isReadonlyCopy()) {
+  // Y never forwards X-Forwarded-* headers or client IPs to the copy.
+  app.disable('trust proxy');
+} else {
+  app.enable('trust proxy');
+}
 
 const isLogAddress = (value: string | undefined): boolean =>
   Boolean(value && /^[0-9a-f:.]+$/i.test(value) && isIP(value));
@@ -138,13 +157,26 @@ const formatAsJson = (tokens: any, req: ExRequest & {user?: {user?: unknown}}, r
   })
 }
 
-app.use(morgan(formatAsJson, { stream: loggerStream }))
+// Access logs are unchanged on A (arbitrage A2). In readonly_copy mode no
+// per-request access log is emitted at all on B: nothing request-derived
+// (IP, user, query shape, hits) is kept beyond what is strictly necessary.
+if (!isReadonlyCopy()) {
+  app.use(morgan(formatAsJson, { stream: loggerStream }))
+}
 
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 const addRawBody = (req: any, res: any, buf: any, encoding: any) => {
     req.rawBody = buf.toString();
 }
 
+app.use(requestSignalMiddleware);
+// In readonly_copy mode the admission gate runs BEFORE any body parsing:
+// token, closed surface, Accept, query and concurrency are decided before
+// express.json() buffers or parses an unauthenticated body. The body gate
+// (scroll / page window) runs right after parsing below.
+if (isReadonlyCopy()) {
+  app.use(createCopyGate());
+}
 app.use((req: ExRequest, res: ExResponse, next: NextFunction) => {
     express.json({
         verify: addRawBody,
@@ -157,8 +189,15 @@ app.use((req: ExRequest, res: ExResponse, next: NextFunction) => {
     });
 });
 app.use(express.urlencoded({ extended: false }));
+if (isReadonlyCopy()) {
+  app.use(createCopyBodyGate());
+}
 RegisterRoutes(app);
-app.use(`${process.env.BACKEND_PROXY_PATH}/docs`, documentation);
+if (!isReadonlyCopy()) {
+  // documentation.ts builds its swagger specs lazily on first use; the
+  // readonly copy never mounts the router at all.
+  app.use(`${process.env.BACKEND_PROXY_PATH}/docs`, documentation);
+}
 app.use((_req, res: ExResponse) => res.status(404).send({message: 'Route not found'}));
 app.use((
   err: unknown,
@@ -173,6 +212,10 @@ app.use((
   }
   const path = routeTemplate(req);
   if (err instanceof ValidateError) {
+    // validationDetails keeps only allowlisted field names: tsoa field
+    // values (raw user input) are never logged nor echoed, on A or B.
+    // In readonly_copy this log goes out at info level and is dropped by
+    // the copy's error-level logger (see logger.ts).
     const details = validationDetails(err.fields);
     log({code: 'VALIDATION_FAILED', path, details});
     return res.status(422).json({message: 'Validation Failed', code: 'VALIDATION_FAILED', details});
@@ -186,3 +229,4 @@ app.use((
   log({code: 'INTERNAL_SERVER_ERROR', path});
   return res.status(500).json({message: 'Internal Server Error', code: 'INTERNAL_SERVER_ERROR'});
 });
+

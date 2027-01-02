@@ -22,7 +22,7 @@ const { search, scroll, msearch, getAlias, writeLog, authenticate } = vi.hoisted
   };
 });
 
-vi.mock('./logger', () => ({ default: { write: writeLog } }));
+vi.mock('./logger', () => ({ default: { write: writeLog, error: writeLog } }));
 vi.mock('@elastic/elasticsearch', () => {
   class ClientMock {
     search = search;
@@ -403,7 +403,10 @@ describe('search fields in the JSON access log', () => {
   it('classifies scroll continuation without logging its cursor', async () => {
     await api.get(`${base}/search`).query({ scroll: '1m', scrollId: 'private-cursor' }).expect(200);
     expect(loggedFields()).toEqual({ 'query-shape': 'scroll_next_page', engine: 'es', 'engine-time-ms': 2.4, hits: 42 });
-    expect(scroll).toHaveBeenCalledWith({ scroll: '1m', scroll_id: 'private-cursor' });
+    expect(scroll).toHaveBeenCalledWith(
+      { scroll: '1m', scroll_id: 'private-cursor' },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
   });
 
   it('sums search CSV engine calls and counts the hit total once', async () => {

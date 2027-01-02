@@ -73,6 +73,8 @@ import {
   CHUNK_EVENTS_MAX_LEN,
   CHUNK_REMOVE_ON_COMPLETE,
   CHUNK_REMOVE_ON_FAIL,
+  getChunkQueue,
+  getJobQueue,
   JOB_EVENTS_MAX_LEN,
   ProcessStream,
 } from './processStream';
@@ -89,7 +91,6 @@ const streamRows = async (name: string) => {
 };
 
 describe('BullMQ Redis memory bounds (streams.events.maxLen & chunks cleanup)', () => {
-  const startupQueueCalls = [...bullMocks.queueCalls];
 
   beforeEach(() => {
     bullMocks.chunkAdd.mockReset();
@@ -100,8 +101,12 @@ describe('BullMQ Redis memory bounds (streams.events.maxLen & chunks cleanup)', 
   });
 
   it('caps jobs and chunks event streams while keeping jobs history intact', () => {
-    const jobsCall = startupQueueCalls.find(([name]) => name === 'jobs');
-    const chunksCall = startupQueueCalls.find(([name]) => name === 'chunks');
+    // Queues are created lazily since the readonly-copy refactor: force
+    // their creation, then assert on the recorded constructor options.
+    getJobQueue();
+    getChunkQueue();
+    const jobsCall = bullMocks.queueCalls.find(([name]) => name === 'jobs');
+    const chunksCall = bullMocks.queueCalls.find(([name]) => name === 'chunks');
 
     expect(jobsCall).toBeDefined();
     expect(jobsCall[1].streams).toEqual({ events: { maxLen: JOB_EVENTS_MAX_LEN } });

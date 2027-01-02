@@ -1,5 +1,6 @@
 import * as express from "express";
 import * as jwt from "jsonwebtoken";
+import { isReadonlyCopy } from './backendMode';
 
 const bannedIP: any = {};
 const toBeBannedIP: any = {};
@@ -11,6 +12,18 @@ export const expressAuthentication = (
 ): Promise<any> => {
 
   if (securityName === "jwt" || securityName === "tmp") {
+    // Readonly copy: requests validated by the internal Y -> B admission
+    // gate (arbitrage A1) never touch the anonymous ban counters, timers or
+    // JWT verification — the copy receives no end-user JWT at all.
+    if (isReadonlyCopy()) {
+      if (securityName === "jwt") {
+        return Promise.reject(new jwt.JsonWebTokenError("JWT authentication is disabled in readonly_copy mode"));
+      }
+      if ((request as any).internalCopy) {
+        return Promise.resolve({ internalCopy: true });
+      }
+      return Promise.reject(new jwt.JsonWebTokenError("Internal copy authentication required"));
+    }
     const authHeader = request.headers.Authorization || request.headers.authorization;
     const { ip } = request;
     return new Promise((resolve, reject) => {
@@ -37,8 +50,10 @@ export const expressAuthentication = (
             }
             resolve({});
           }
+          return;
         } else {
           reject(new jwt.JsonWebTokenError("No token provided"));
+          return;
         }
       }
       let token

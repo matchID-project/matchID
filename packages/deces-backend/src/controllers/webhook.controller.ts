@@ -1,6 +1,7 @@
 import { Body, Controller, Post, Route, Security, Tags } from 'tsoa';
 import { requestChallenge, validateChallenge, getWebhookStatus, deleteWebhook } from '../webhook';
 import { WebhookRequest } from '../models/entities';
+import { isReadonlyCopy } from '../backendMode';
 
 @Route('webhook')
 export class WebhookValidationController extends Controller {
@@ -10,6 +11,10 @@ export class WebhookValidationController extends Controller {
   public async webhook(
     @Body() body: WebhookRequest
   ): Promise<{ status: string; challenge?: string; msg?: string }> {
+    if (isReadonlyCopy()) {
+      this.setStatus(403);
+      return { status: 'error', msg: 'Forbidden in readonly_copy mode' };
+    }
     switch (body.action) {
       case 'register':
         return requestChallenge(body.url);

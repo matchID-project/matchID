@@ -5,6 +5,7 @@ import {userDB} from '../userDB';
 import crypto from 'crypto';
 import { validateOTP, sendOTP } from '../mail';
 import loggerStream from '../logger';
+import { isReadonlyCopy } from '../backendMode';
 
 const log = (json:any) => {
     loggerStream.write(JSON.stringify({
@@ -32,6 +33,10 @@ export class AuthController extends Controller {
   public async register(
     @Body() register: Register
   ): Promise<sendOTPResponse> {
+    if (isReadonlyCopy()) {
+      this.setStatus(403);
+      return { valid: false, msg: "Forbidden in readonly_copy mode" };
+    }
     try {
       return await sendOTP(register.user);
     } catch(e) {
@@ -52,6 +57,10 @@ export class AuthController extends Controller {
   public async auth(
     @Body() jsonToken: JsonToken
   ): Promise<AccessToken> {
+    if (isReadonlyCopy()) {
+      this.setStatus(403);
+      return { msg: "Forbidden in readonly_copy mode" };
+    }
     if (jsonToken.user === process.env.BACKEND_TOKEN_USER) {
       // admin username may not be overrided through user db or any other mean
       if (jsonToken.password === process.env.BACKEND_TOKEN_PASSWORD) {

@@ -7,8 +7,11 @@ import { mkdir, open, realpath, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { resultsHeader, jsonPath, prettyString } from '../processStream';
+import { resultsHeader, jsonPath, prettyString } from '../resultFormatting';
 import { runRequest } from '../runRequest';
+import { isReadonlyCopy } from '../backendMode';
+import { applyEngineErrorToController } from '../engineErrors';
+import { getContextSignal, getRequestSignal } from '../requestContext';
 import { buildRequest } from '../buildRequest';
 import { RequestInput, RequestBody } from '../models/requestInput';
 import { StrAndNumber, Modification, UpdateRequest, UpdateUserRequest, Review, statusAuthMap, PersonCompare } from '../models/entities';
@@ -139,7 +142,15 @@ export class SearchController extends Controller {
       }
       const requestBuild = buildRequest(requestInput);
       const accessLog = startSearchRequestLog(request?.res, requestInput, requestBuild, Boolean(sort));
-      const result = await runRequest(requestBuild, scroll, accessLog);
+      let result;
+      try {
+        result = await runRequest(requestBuild, scroll, accessLog, { signal: getContextSignal() });
+      } catch (err) {
+        if (applyEngineErrorToController(this, err)) {
+          return { msg: (err as Error).message };
+        }
+        throw err;
+      }
       const builtResult = buildResult(result, requestInput)
       this.setStatus(200);
       return  builtResult;
@@ -177,13 +188,25 @@ export class SearchController extends Controller {
         this.setStatus(400);
         return requestInput.validationResponse;
       }
+      if (accept === 'text/csv' && isReadonlyCopy()) {
+        this.setStatus(403);
+        return { msg: "error - csv export is disabled in readonly_copy mode" };
+      }
       if (accept === 'text/csv') {
         requestInput.scroll = '1m'
         requestInput.size = 1000
       }
       const requestBuild = buildRequest(requestInput);
       const accessLog = startSearchRequestLog(response, requestInput, requestBuild, Boolean(requestBody.sort));
-      const result = await runRequest(requestBuild, requestInput.scroll, accessLog);
+      let result;
+      try {
+        result = await runRequest(requestBuild, requestInput.scroll, accessLog, { signal: getRequestSignal(request) });
+      } catch (err) {
+        if (applyEngineErrorToController(this, err)) {
+          return { msg: (err as Error).message };
+        }
+        throw err;
+      }
       const builtResult = buildResult(result, requestInput)
 
       if (accept === 'text/csv') {
@@ -248,7 +271,7 @@ export class SearchController extends Controller {
     while ( builtResult.response.persons.length > 0 ) {
       requestInput.scrollId = builtResult.response.scrollId
       requestBuild = buildRequest(requestInput);
-      result = await runRequest(requestBuild, requestInput.scroll, accessLog);
+      result = await runRequest(requestBuild, requestInput.scroll, accessLog, { signal: getContextSignal() });
       builtResult = buildResult(result, requestInput)
       builtResult.response.persons.forEach((row: any) => {
         csvStream.write([
@@ -275,7 +298,15 @@ export class SearchController extends Controller {
     const requestInput = new RequestInput({id});
     const accessLog = startSearchAccessLog(request?.res, 'id_lookup');
     const requestBuild = buildRequest(requestInput);
-    const result = await runRequest(requestBuild, requestInput.scroll, accessLog);
+    let result;
+    try {
+      result = await runRequest(requestBuild, requestInput.scroll, accessLog, { signal: getContextSignal() });
+    } catch (err) {
+      if (applyEngineErrorToController(this, err)) {
+        return { msg: (err as Error).message };
+      }
+      throw err;
+    }
     const builtResult = buildResult(result, requestInput)
     return builtResult
   }
@@ -299,6 +330,10 @@ export class SearchController extends Controller {
     @Body() updateRequest: UpdateRequest,
     @Request() request: express.Request
   ): Promise<any> {
+    if (isReadonlyCopy()) {
+      this.setStatus(403);
+      return { msg: "Forbidden in readonly_copy mode" };
+    }
     // get user & rights from Security
     if (process.env.CORRECTION_WRITES_PAUSED === 'true') {
       this.setStatus(503);
@@ -313,7 +348,15 @@ export class SearchController extends Controller {
     const requestInput = new RequestInput({id});
     const accessLog = startSearchAccessLog(request.res, 'id_lookup');
     const requestBuild = buildRequest(requestInput);
-    const result = await runRequest(requestBuild, requestInput.scroll, accessLog);
+    let result;
+    try {
+      result = await runRequest(requestBuild, requestInput.scroll, accessLog, { signal: getRequestSignal(request) });
+    } catch (err) {
+      if (applyEngineErrorToController(this, err)) {
+        return { msg: (err as Error).message };
+      }
+      throw err;
+    }
     const builtResult = buildResult(result, requestInput)
     if (builtResult.response.persons.length > 0) {
       const proofDir = resolvePath(process.env.PROOFS, id);
@@ -431,6 +474,10 @@ export class SearchController extends Controller {
   @Tags('Simple')
   @Get('/updated')
   public async updateList(@Request() request: express.Request): Promise<any>  {
+    if (isReadonlyCopy()) {
+      this.setStatus(403);
+      return { msg: "Forbidden in readonly_copy mode" };
+    }
     const author = (request as any).user && (request as any).user.user
     const isAdmin = (request as any).user && (request as any).user.scopes && (request as any).user.scopes.includes('admin');
     const updates:any = isAdmin ? getAllUpdates() : getAuthorUpdates(author);
@@ -477,6 +524,10 @@ export class SearchController extends Controller {
     @Request() request: express.Request,
     @Path() id: string,
   ): Promise<any> {
+    if (isReadonlyCopy()) {
+      this.setStatus(403);
+      return { msg: "Forbidden in readonly_copy mode" };
+    }
     const match = /^(.*)-([a-f0-9]+)$/.exec(id);
     const [, personId, updateId] = match ?? [];
     if (!isPathComponent(personId) || !Object.prototype.hasOwnProperty.call(updatedFields, personId)) {

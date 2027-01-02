@@ -4,6 +4,7 @@ import loggerStream from './logger';
 import { URL } from 'url';
 import net from 'net';
 import crypto from 'crypto';
+import { isReadonlyCopy } from './backendMode';
 
 const log = (json: any) => {
   loggerStream.write(
@@ -152,6 +153,9 @@ export const requestChallenge = (url: string): { status: string; challenge?: str
 };
 
 export const validateChallenge = async (url: string): Promise<{ status: string; msg?: string }> => {
+  if (isReadonlyCopy()) {
+    return { status: 'failed', msg: 'Webhooks are disabled in readonly_copy mode' };
+  }
   const now = Date.now();
   const urlValidationRes = (exports.validateWebhookUrl as typeof validateWebhookUrl)(url);
 
@@ -268,6 +272,10 @@ export const sendWebhook = async (
   event: string,
   jobId?: string
 ): Promise<boolean> => {
+
+  if (isReadonlyCopy()) {
+    return false;
+  }
 
   if (!url) {
     return false;

@@ -23,6 +23,32 @@ API for people who died in France from 1970.
 
 Detailed documentation is available at [this swagger page](https://deces.matchid.io/deces/api/v1/docs)
 
+## Run modes (`BACKEND_MODE`)
+
+The same image runs in two modes, selected by `BACKEND_MODE`:
+
+* `public` (default): the historical backend A. Behaviour is unchanged
+  (Redis/BullMQ bulk workers, SMTP, proofs on disk, access logs).
+* `readonly_copy`: the read-only copy B. It
+  * requires `ES_URL` (no fallback) and `BACKEND_COPY_TOKEN`, and fails fast
+    at startup when either is missing;
+  * honours `ES_INDEX` (default `deces`), caps the engine timeout at
+    650 ms (`ES_REQUEST_TIMEOUT_MS`, clamped to 650), sets `maxRetries: 0`,
+    and propagates an `AbortSignal` (client disconnect + deadline) to the
+    engine calls;
+  * never connects to Redis, never starts BullMQ workers, never creates an
+    SMTP transport, never reads `DB_JSON`/`PROOFS`, and writes nothing;
+  * only serves `GET/POST /search`, `GET/POST /agg` and `GET /id/{id}` (plus
+    `/healthcheck` and `/readiness`) behind the internal admission gate:
+    requests must carry the `X-MatchID-Copy-Auth` header matching
+    `BACKEND_COPY_TOKEN` (constant-time comparison, arbitrage A1 without
+    mTLS), local concurrency is bounded (`BACKEND_COPY_MAX_CONCURRENCY`,
+    default 8), and every other route is refused with `403`. Engine `429`s
+    are propagated with `X-Copy-Shed: queue|memory` instead of an empty 200;
+  * emits no per-request access log (`BACKEND_LOG_LEVEL=error` by default).
+
+Public mode (A) access logs are unchanged (arbitrage A2).
+
 ## Installation
 
 Install using docker compose:

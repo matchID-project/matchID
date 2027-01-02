@@ -29,6 +29,10 @@ import { createCsvParser, isBlockJson, readCsvHeaders, resolveCsvDateFormat, res
 import timer from './timer';
 import { buildRedisConnectionOptions, getRedisClient } from './redisClient';
 import { bulkCaptureEnabled, captureBlock, selectBulkCapture, type BulkCaptureOptions } from './bulkCapture';
+import { isReadonlyCopy } from './backendMode';
+import { resultsHeader, jsonPath, prettyString } from './resultFormatting';
+
+export { resultsHeader, jsonPath, prettyString };
 
 const timerRunBulkRequest = timer(runBulkRequest, 'runBulkRequest', 1);
 const BULK_CHUNK_SIZE = 50;
@@ -93,37 +97,68 @@ export const CHUNK_REMOVE_ON_FAIL = true;
 const chunkFailureTtl = 300;
 const chunkFailureLimit = 200;
 
-const jobQueue = new Queue('jobs', {
-  connection: buildRedisConnectionOptions(),
-  defaultJobOptions: {stackTraceLimit: 0},
-  streams: {
-    events: {
-      maxLen: JOB_EVENTS_MAX_LEN,
-    },
-  },
-});
+// BullMQ queues are created lazily: importing this module must have no
+// Redis connection side effect, and in readonly_copy mode queues and
+// workers are never created at all.
+let jobQueue: Queue | null = null;
+let chunkQueue: Queue | null = null;
+let chunkEvents: QueueEvents | null = null;
+let bulkWorkersStarted = false;
 
-const chunkEvents = new QueueEvents('chunks', {
-  connection: buildRedisConnectionOptions()
-});
+const assertBulkEnabled = (): void => {
+  if (isReadonlyCopy()) {
+    throw new Error('Bulk queues are disabled in readonly_copy mode');
+  }
+};
 
-const chunkQueue = new Queue('chunks', {
-  connection: buildRedisConnectionOptions(),
-  streams: {
-    events: {
-      maxLen: CHUNK_EVENTS_MAX_LEN,
-    },
-  },
-  defaultJobOptions: {
-    removeOnComplete: CHUNK_REMOVE_ON_COMPLETE,
-    removeOnFail: CHUNK_REMOVE_ON_FAIL,
-    stackTraceLimit: 0,
-  },
-});
+export const getJobQueue = (): Queue => {
+  assertBulkEnabled();
+  if (!jobQueue) {
+    jobQueue = new Queue('jobs', {
+      connection: buildRedisConnectionOptions(),
+      defaultJobOptions: {stackTraceLimit: 0},
+      streams: {
+        events: {
+          maxLen: JOB_EVENTS_MAX_LEN,
+        },
+      },
+    });
+    jobQueue.on('error', () => log({code: 'CSV_QUEUE_ERROR'}));
+  }
+  return jobQueue;
+};
 
-jobQueue.on('error', () => log({code: 'CSV_QUEUE_ERROR'}));
-chunkQueue.on('error', () => log({code: 'CHUNK_QUEUE_ERROR'}));
-chunkEvents.on('error', () => log({code: 'CHUNK_QUEUE_EVENTS_ERROR'}));
+export const getChunkQueue = (): Queue => {
+  assertBulkEnabled();
+  if (!chunkQueue) {
+    chunkQueue = new Queue('chunks', {
+      connection: buildRedisConnectionOptions(),
+      streams: {
+        events: {
+          maxLen: CHUNK_EVENTS_MAX_LEN,
+        },
+      },
+      defaultJobOptions: {
+        removeOnComplete: CHUNK_REMOVE_ON_COMPLETE,
+        removeOnFail: CHUNK_REMOVE_ON_FAIL,
+        stackTraceLimit: 0,
+      },
+    });
+    chunkQueue.on('error', () => log({code: 'CHUNK_QUEUE_ERROR'}));
+  }
+  return chunkQueue;
+};
+
+export const getChunkEvents = (): QueueEvents => {
+  assertBulkEnabled();
+  if (!chunkEvents) {
+    chunkEvents = new QueueEvents('chunks', {
+      connection: buildRedisConnectionOptions()
+    });
+    chunkEvents.on('error', () => log({code: 'CHUNK_QUEUE_EVENTS_ERROR'}));
+  }
+  return chunkEvents;
+};
 
 const ToLinesStream = () => {
   let soFar: string;
@@ -362,12 +397,12 @@ const saveChunkFailure = `
     end
   end
 `;
-const chunkFailureKey = (id: string) => chunkQueue.toKey(`failure:${id}`);
-const chunkFailureIndex = () => chunkQueue.toKey('failure-index');
+const chunkFailureKey = (id: string) => getChunkQueue().toKey(`failure:${id}`);
+const chunkFailureIndex = () => getChunkQueue().toKey('failure-index');
 const retainChunkFailure = async (chunkJob: Job, failure: CsvFailure) => {
   try {
     const redis = getRedisClient();
-    await redis.eval(saveChunkFailure, 3, jobQueue.toKey(chunkJob.id.replace(/-\d+$/, '')),
+    await redis.eval(saveChunkFailure, 3, getJobQueue().toKey(chunkJob.id.replace(/-\d+$/, '')),
       chunkFailureKey(chunkJob.id), chunkFailureIndex(),
       JSON.stringify({code: failure.code, row: failure.row}), Date.now(), chunkFailureTtl, chunkFailureLimit);
   } catch {
@@ -390,7 +425,13 @@ const takeChunkFailure = async (id: string): Promise<CsvFailure | undefined> => 
   }
 };
 
-const workerChunks = new Worker('chunks', (chunkJob: Job) => runCsvWorker(async () => {
+export const startBulkWorkers = (): void => {
+  if (isReadonlyCopy() || bulkWorkersStarted) {
+    return;
+  }
+  bulkWorkersStarted = true;
+
+  const workerChunks = new Worker('chunks', (chunkJob: Job) => runCsvWorker(async () => {
   const {data} = chunkJob;
   try {
     return await processChunk(data.chunk, data.candidateNumber, {
@@ -428,8 +469,11 @@ const workerJobs = new Worker('jobs', (job: Job) =>
   concurrency: Number(process.env.BACKEND_JOB_CONCURRENCY || 1)
 })
 
-workerChunks.on('error', () => log({code: 'CHUNK_WORKER_ERROR'}));
-workerJobs.on('error', () => log({code: 'CSV_WORKER_ERROR'}));
+  workerChunks.on('error', () => log({code: 'CHUNK_WORKER_ERROR'}));
+  workerJobs.on('error', () => log({code: 'CSV_WORKER_ERROR'}));
+  workerJobs.on('completed', (job: Job) => finishJob(job, 'completed'));
+  workerJobs.on('failed', (job: Job) => finishJob(job, 'failed'));
+};
 
 const jsonErrorCodes = new Map<string, CsvErrorCode>([
   ['birthGeoPoint', 'INVALID_BIRTH_GEOPOINT_JSON'],
@@ -533,7 +577,7 @@ export class ProcessStream extends Transform {
         block: captureBlock(this.blockDefault),
       };
     }
-    const job = await chunkQueue.add(jobId, {
+    const job = await getChunkQueue().add(jobId, {
       chunk,
       dateFormat: this.dateFormat,
       blockDefault: this.blockDefault,
@@ -547,7 +591,7 @@ export class ProcessStream extends Transform {
 
     let records: Record[][];
     try {
-      records = await job.waitUntilFinished(chunkEvents);
+      records = await job.waitUntilFinished(getChunkEvents());
     } catch (error) {
       throw await takeChunkFailure(jobId) ?? readCsvFailure(error instanceof Error ? error.message : undefined, 'CHUNK_PROCESSING_FAILED');
     } finally {
@@ -631,7 +675,7 @@ const patchCsvJobData = `
 const patchJobData = async (id: string, state: 'active' | TerminalState | '',
   patch: (data: Options) => Options | undefined): Promise<Options | undefined> => {
   const redis = getRedisClient();
-  const key = jobQueue.toKey(id);
+  const key = getJobQueue().toKey(id);
   for (;;) {
     const raw = await redis.hget(key, 'data');
     if (!raw) return;
@@ -639,7 +683,7 @@ const patchJobData = async (id: string, state: 'active' | TerminalState | '',
     const changes = patch(data);
     if (!changes) return;
     const updated = {...data, ...changes};
-    const result = await redis.eval(patchCsvJobData, 2, key, state ? jobQueue.toKey(state) : key,
+    const result = await redis.eval(patchCsvJobData, 2, key, state ? getJobQueue().toKey(state) : key,
       raw, JSON.stringify(updated), state, id);
     if (result !== -1) return result === 1 ? updated : undefined;
   }
@@ -706,7 +750,7 @@ const finishJob = async (job: Job, status: TerminalState) => {
         ? undefined : {csvOutcome: status, csvTerminalClaimed: true});
     if (status === 'failed' || !data) {
       // A failed worker event can also be emitted for a retry.
-      if (await job.getState() === status && (status === 'failed' || isCancelled(await jobQueue.getJob(job.id)))) {
+      if (await job.getState() === status && (status === 'failed' || isCancelled(await getJobQueue().getJob(job.id)))) {
         await confirmJobCleanup(job, status).catch(() => log({code: 'CSV_CLEANUP_STATUS_UPDATE_FAILED'}));
       }
     } else {
@@ -724,9 +768,6 @@ const finishJob = async (job: Job, status: TerminalState) => {
   }
 };
 
-workerJobs.on('completed', (job: Job) => finishJob(job, 'completed'));
-workerJobs.on('failed', (job: Job) => finishJob(job, 'failed'));
-
 // The volume survives restarts. Each pass advances a bounded window over the history and volume.
 export const createCsvFileReconciler = () => {
   const offsets = {completed: 0, failed: 0};
@@ -742,7 +783,7 @@ export const createCsvFileReconciler = () => {
       for (const status of ['completed', 'failed'] as const) {
         const offset = offsets[status];
         if (offset < 0) continue;
-        const jobs = await jobQueue.getJobs(status, offset, offset + pageSize - 1, true);
+        const jobs = await getJobQueue().getJobs(status, offset, offset + pageSize - 1, true);
         offsets[status] = jobs.length < pageSize ? -1 : offset + pageSize;
         for (const job of jobs) {
           try {
@@ -772,7 +813,7 @@ export const createCsvFileReconciler = () => {
           const id = /^([a-f0-9]{64})\.(?:in|out)\.enc$/.exec(entry.name)?.[1];
           if (!entry.isFile() || !id || uploadingJobs.has(id)) continue;
           try {
-            if (!await jobQueue.getJob(id) && !uploadingJobs.has(id)) {
+            if (!await getJobQueue().getJob(id) && !uploadingJobs.has(id)) {
               if (await removeJobFile(`${process.env.JOBS}/${entry.name}`, false)) orphaned++;
               else errors++;
             }
@@ -823,7 +864,7 @@ export const countEstimatedLineBreaks = (buffer: Buffer): number => {
 export const csvHandle = async (request: Request, options: Options, accessLog?: SearchAccessLog): Promise<any> => {
   // Use hash key index
   const jobId = crypto.createHash('sha256').update(options.randomKey).digest('hex');
-  const jobsActive = await jobQueue.getJobs(['active', 'prioritized', 'wait'], 0, 100, true);
+  const jobsActive = await getJobQueue().getJobs(['active', 'prioritized', 'wait'], 0, 100, true);
   const jobsUser = jobsActive.filter(job => job.data.user === options.user && !isCancelled(job));
   if ((jobsUser && jobsUser.length === 0) || (options.user === process.env.BACKEND_TOKEN_USER)) {
     const readStream = Readable.from([(request.files as Express.Multer.File[])[0].buffer]).on('data', (buffer: Buffer) => {
@@ -851,13 +892,13 @@ export const csvHandle = async (request: Request, options: Options, accessLog?: 
       }
       const priority = Math.round(options.totalRows/1000)+1;
       try {
-        await jobQueue.add(jobId,
+        await getJobQueue().add(jobId,
           {...options, csvLifecycleVersion, inputFile, inputSize: options.totalRows, priority, esIndex},
           {jobId, priority}
         );
       } catch {
         // A lost acknowledgement may leave a valid job. Remove the file only after a successful lookup.
-        if (!await jobQueue.getJob(jobId)) {
+        if (!await getJobQueue().getJob(jobId)) {
           await removeJobFile(inputFile);
           throw new CsvFailure('CSV_PROCESSING_FAILED');
         }
@@ -948,7 +989,7 @@ export const readStoredCsvHeaders = async (job: Job, status: string): Promise<st
 
 export const returnBulkResults = async (response: Response, id: string, outputFormat: 'csv' | 'json', order: string): Promise<void> => {
   const jobId = crypto.createHash('sha256').update(id).digest('hex');
-  const {job, status: jobStatus} = await readCsvJob(jobQueue, jobId);
+  const {job, status: jobStatus} = await readCsvJob(getJobQueue(), jobId);
   if (job && isCancelled(job)) {
     response.status(400).send({msg: 'Job was cancelled'});
     return;
@@ -1034,8 +1075,8 @@ export const returnBulkResults = async (response: Response, id: string, outputFo
     response.send({status: 'active', id, progress: job.progress});
   } else if (job && ['wait', 'prioritized'].includes(jobStatus)) {
     const [jobsWaiting, jobsActive] = await Promise.all([
-      jobQueue.getJobs(['wait', 'prioritized'], 0, 100, true),
-      jobQueue.getJobs(['active'], 0, 100, true),
+      getJobQueue().getJobs(['wait', 'prioritized'], 0, 100, true),
+      getJobQueue().getJobs(['active'], 0, 100, true),
     ]);
     const remainingRowsActive = jobsActive.map((val: any) => {
       const remainingRows = ((100.0 - val.progress.percentage) * val.progress.rows) / val.progress.percentage
@@ -1063,7 +1104,7 @@ export const returnBulkResults = async (response: Response, id: string, outputFo
 
 export const deleteThreadJob = async (response: Response, id: string, user: {user: string; scopes: string[]}): Promise<void> => {
   const jobId = crypto.createHash('sha256').update(id).digest('hex');
-  const job = await jobQueue.getJob(jobId) ?? await jobQueue.getJob(id);
+  const job = await getJobQueue().getJob(jobId) ?? await getJobQueue().getJob(id);
   if (!job || (job.data.user !== user?.user && !user?.scopes?.includes('admin'))) {
     response.send({msg: 'no job found'});
     return;
@@ -1075,7 +1116,7 @@ export const deleteThreadJob = async (response: Response, id: string, user: {use
     response.send({msg: 'Job cancelled'});
     return;
   }
-  const {job: current, status} = await readCsvJob(jobQueue, job.id);
+  const {job: current, status} = await readCsvJob(getJobQueue(), job.id);
   if (current && (status === 'failed' || (status === 'completed' && isCancelled(current)))) {
     await confirmJobCleanup(current, status).catch(() => log({code: 'CSV_CLEANUP_STATUS_UPDATE_FAILED'}));
   }
@@ -1089,63 +1130,3 @@ interface JobInput {
   priority: number
 }
 
-interface Json {
-  [Key: string]: any;
-}
-
-export const jsonPath = (json: Json, path: string): any => {
-  if (!json || !path) { return undefined }
-  if (!path.includes('.')) {
-    return json[path];
-  } else {
-    return jsonPath(
-      json[path.replace(/\..*$/,'')],
-      path.replace(/^.*?\./,'')
-    );
-  }
-}
-
-export const prettyString = (json: Json|Json[]|number|string): string => {
-  if ((json === undefined) || (json === null)) {
-    return '';
-  }
-  if (typeof(json) === 'object') {
-    if (Array.isArray(json)) {
-      /* eslint-disable-next-line @typescript-eslint/no-base-to-string */
-      return json.join(', ');
-    }
-    return JSON.stringify(json);
-  } else {
-    return json.toString();
-  }
-}
-
-export const resultsHeader = [
-  {label: 'score', labelFr: 'score'},
-  {label: 'scores', labelFr: 'scores'},
-  {label: 'source', labelFr: 'source_INSEE'},
-  {label: 'id', labelFr: 'id'},
-  {label: 'name.last', labelFr: 'nom', id: 'lastName'},
-  {label: 'name.first', labelFr: 'prénoms', id: 'firstName'},
-  {label: 'sex', labelFr: 'sexe', id: 'sex'},
-  {label: 'birth.date', labelFr: 'date_naissance', id: 'birthDate'},
-  {label: 'birth.location.city', labelFr: 'commune_naissance', id: 'birthCity'},
-  {label: 'birth.location.code', labelFr: 'code_INSEE_naissance', id: 'birthLocationCode'},
-  {label: 'birth.location.codePostal', labelFr: 'code_postal_naissance', id: 'birthPostalCode'},
-  {label: 'birth.location.departmentCode', labelFr: 'département_naissance', id: 'birthDepartment'},
-  {label: 'birth.location.country', labelFr: 'pays_naissance', id: 'birthCountry'},
-  {label: 'birth.location.countryCode', labelFr: 'pays_ISO_naissance'},
-  {label: 'birth.location.latitude', labelFr: 'latitude_naissance'},
-  {label: 'birth.location.longitude', labelFr: 'longitude_naissance'},
-  {label: 'death.certificateId', labelFr: 'id_certificat'},
-  {label: 'death.age', id: 'deathAge', labelFr: 'age_décès'},
-  {label: 'death.date', id: 'deathDate', labelFr: 'date_décès'},
-  {label: 'death.location.city', id: 'deathCity', labelFr: 'commune_décès'},
-  {label: 'death.location.code', labelFr: 'code_INSEE_décès', id: 'deathLocationCode'},
-  {label: 'death.location.codePostal', labelFr: 'code_postal_décès', id: 'deathPostalCode'},
-  {label: 'death.location.departmentCode', id: 'deathDepartment', labelFr: 'département_décès'},
-  {label: 'death.location.country', labelFr: 'pays_décès', id: 'deathCountry'},
-  {label: 'death.location.countryCode', labelFr: 'pays_ISO_décès'},
-  {label: 'death.location.latitude', labelFr: 'latitude_décès'},
-  {label: 'death.location.longitude', labelFr: 'longitude_décès'}
-]
