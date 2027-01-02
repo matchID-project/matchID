@@ -2,7 +2,7 @@ import { Client, ClientOptions, estypes } from '@elastic/elasticsearch';
 import { performance } from 'node:perf_hooks';
 import loggerStream from './logger';
 import { recordEngineTime, SearchAccessLog } from './searchAccessLog';
-import { getEngineRequestTimeoutMs, isReadonlyCopy } from './backendMode';
+import { getEngineRequestTimeoutMs, isReadonlyCopy, normalizeEngineUrl } from './backendMode';
 
 /**
  * Build the engine client options from the environment.
@@ -16,8 +16,22 @@ export const buildClientOptions = (): ClientOptions => {
   if (readonly && !esUrl) {
     throw new Error('ES_URL is required in readonly_copy mode (no fallback to http://elasticsearch:9200)');
   }
+  // ES_URL may arrive scheme-less (`host:port`, or `:port` when the host
+  // interpolation is empty): normalize before handing it to the client,
+  // which rejects such values. In public mode an unusable ES_URL falls
+  // back to the historical default node; in readonly_copy it fails fast.
+  let node = 'http://elasticsearch:9200';
+  if (esUrl) {
+    try {
+      node = normalizeEngineUrl(esUrl);
+    } catch {
+      if (readonly) {
+        throw new Error('Invalid ES_URL in readonly_copy mode: expected a reachable engine URL such as http://host:9200');
+      }
+    }
+  }
   return {
-    node: esUrl || 'http://elasticsearch:9200',
+    node,
     requestTimeout: readonly ? getEngineRequestTimeoutMs() : 30000,
     maxRetries: readonly ? 0 : 3
   };

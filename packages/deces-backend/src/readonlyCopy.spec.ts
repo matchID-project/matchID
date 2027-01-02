@@ -137,6 +137,16 @@ describe('elasticsearch client options', () => {
     process.env.ES_URL = 'http://elsewhere:9200';
     expect(buildClientOptions().node).toBe('http://elsewhere:9200');
   });
+
+  it('normalizes scheme-less ES_URL values from deployment wiring', () => {
+    delete process.env.BACKEND_MODE;
+    // Compose interpolates ES_URL as a bare host:port with no scheme.
+    process.env.ES_URL = 'elasticsearch:9200';
+    expect(buildClientOptions().node).toBe('http://elasticsearch:9200');
+    // An empty host interpolation (`:9200`) falls back to the public default.
+    process.env.ES_URL = ':9200';
+    expect(buildClientOptions().node).toBe('http://elasticsearch:9200');
+  });
 });
 
 describe('classifyEngineError (R3)', () => {

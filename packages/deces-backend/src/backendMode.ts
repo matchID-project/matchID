@@ -67,12 +67,34 @@ export const timingSafeTokenEqual = (provided: string, expected: string): boolea
  * Fail-fast startup validation for the readonly copy: ES_URL and the internal
  * copy token are mandatory, with no silent fallback.
  */
+/**
+ * Normalize an engine URL coming from the environment. Deployment wiring
+ * provides ES_URL as a bare `host:port` (compose interpolation
+ * `${ES_HOST}:${ES_PORT}`) with no scheme, which the Elasticsearch client
+ * rejects. Scheme-less values gain `http://`; values already carrying a
+ * scheme are returned unchanged. Throws when the result has no host.
+ */
+export const normalizeEngineUrl = (raw: string): string => {
+  const value = raw.trim();
+  const withScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value) ? value : `http://${value}`;
+  const url = new URL(withScheme);
+  if (!url.hostname) {
+    throw new Error('ES_URL has no host');
+  }
+  return withScheme;
+};
+
 export const assertReadonlyStartupConfig = (): void => {
   if (!isReadonlyCopy()) {
     return;
   }
   if (!(process.env.ES_URL || '').trim()) {
     throw new Error('ES_URL is required in readonly_copy mode (no fallback to http://elasticsearch:9200)');
+  }
+  try {
+    normalizeEngineUrl(process.env.ES_URL);
+  } catch {
+    throw new Error('Invalid ES_URL in readonly_copy mode: expected a reachable engine URL such as http://host:9200');
   }
   if (!(process.env.BACKEND_COPY_TOKEN || '').trim()) {
     throw new Error('BACKEND_COPY_TOKEN is required in readonly_copy mode');
